@@ -491,19 +491,129 @@ pub fn has_history(root: &Path, path: &str) -> Result<bool, String> {
     Ok(!String::from_utf8_lossy(&output.stdout).trim().is_empty())
 }
 
-/// Performs a history-preserving rename as one serialized Git transaction. The active path must
-/// be Git-clean so the automatically-created rename commit cannot silently absorb unrelated note
-/// edits. Unrelated staged paths are preserved by the path-limited `git commit --only`.
-pub fn rename_file_with_commit(root: &Path, from: &str, to: &str) -> Result<(), String> {
-    let status = status_file(root, from)?;
-    if status.changed {
-        return Err(
-            "The file has uncommitted Git changes. Commit/discard them first, or choose rename without Git history."
-                .into(),
-        );
+/// What Git can say about a path's history *before* a rename moves it.
+///
+/// The rename prompt used to ask one boolean question — does `git log --follow` find anything — and
+/// that answer says nothing about the working tree. A tracked file with edits Git has not seen has
+/// history *and* cannot be renamed through Git, so the reader chose "rename with Git history" and
+/// then got `Git rename failed: The file has uncommitted Git changes` with the rename lost.
+///
+/// Four states, and an enum rather than a pair of booleans because a caller that forgets one state
+/// is a build error instead of a refusal at the wrong moment.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RenameHistory {
+    /// Tracked, clean, and reachable from a commit: `git mv` plus a rename commit keeps the trail.
+    Preserved,
+    /// Tracked, but the working tree or the index has changes for it.
+    Dirty,
+    /// Git has never seen this path.
+    Untracked,
+    /// Tracked, but no commit is reachable (a shallow or empty repository).
+    NoCommits,
+}
+
+impl RenameHistory {
+    /// Whether the reader may be offered a history-preserving rename.
+    #[must_use]
+    pub fn preserves_history(self) -> bool {
+        matches!(self, Self::Preserved)
     }
-    if !has_history(root, from)? {
-        return Err("The file no longer has Git history to preserve".into());
+
+    /// The reason a rename of this path cannot go through Git, or `None` when it can.
+    #[must_use]
+    pub fn plain_reason(self) -> Option<PlainRenameReason> {
+        match self {
+            Self::Preserved => None,
+            Self::Dirty => Some(PlainRenameReason::Dirty),
+            Self::Untracked => Some(PlainRenameReason::Untracked),
+            Self::NoCommits => Some(PlainRenameReason::NoCommits),
+        }
+    }
+}
+
+/// Why a rename happened on disk only.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PlainRenameReason {
+    /// The file has changes Git has not committed, so a rename commit would swallow them.
+    Dirty,
+    /// The file is not in Git yet, so there is no history to carry.
+    Untracked,
+    /// There is no commit that holds this path.
+    NoCommits,
+    /// Git was asked and failed anyway (a lock, a race, a hook): the move still happened.
+    GitFailed,
+}
+
+impl PlainRenameReason {
+    /// The sentence the reader sees. One spelling, so the notice and the log cannot disagree.
+    #[must_use]
+    pub fn message(self) -> &'static str {
+        match self {
+            Self::Dirty => "it has uncommitted Git changes",
+            Self::Untracked => "it is not committed to Git yet",
+            Self::NoCommits => "Git has no commit that holds it",
+            Self::GitFailed => "Git could not complete the move",
+        }
+    }
+}
+
+/// How a rename was performed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RenameOutcome {
+    /// The move went through Git and a rename commit records it.
+    Committed,
+    /// The move happened on disk only, for `reason`.
+    Plain {
+        reason: PlainRenameReason,
+        /// The Git error, when there was one. Empty for the states decided before the move.
+        detail: String,
+    },
+}
+
+/// Decide, before anything moves, how this path's rename can be performed.
+pub fn rename_history(root: &Path, path: &str) -> Result<RenameHistory, String> {
+    let status = status_file(root, path)?;
+    if status.untracked {
+        return Ok(RenameHistory::Untracked);
+    }
+    if status.changed {
+        return Ok(RenameHistory::Dirty);
+    }
+    if !has_history(root, path)? {
+        return Ok(RenameHistory::NoCommits);
+    }
+    Ok(RenameHistory::Preserved)
+}
+
+/// The filesystem move a rename makes when Git is not carrying it.
+///
+/// The same operation the vault's own `rename` performs, including the "target already exists"
+/// refusal: `fs::rename` would overwrite on Unix, and a rename that silently replaces another note
+/// is not a rename.
+fn plain_rename(root: &Path, from: &str, to: &str) -> Result<(), String> {
+    let source = root.join(from);
+    let target = root.join(to);
+    if target.exists() {
+        return Err("a file with that name already exists".into());
+    }
+    std::fs::rename(&source, &target)
+        .map_err(|error| format!("could not move {}: {error}", source.display()))
+}
+
+/// Performs a rename, preserving history when Git can carry it and moving on disk when it cannot.
+///
+/// The decision is made before the filesystem is touched, because after a plain rename the old path
+/// is gone and `git mv` has nothing to work with. A path that Git cannot carry — untracked, dirty,
+/// or without a commit — is renamed anyway: losing the rename is a worse outcome than losing the
+/// trail, and the reader is told which one they got.
+pub fn rename_file_with_commit(root: &Path, from: &str, to: &str) -> Result<RenameOutcome, String> {
+    let history = rename_history(root, from)?;
+    if let Some(reason) = history.plain_reason() {
+        plain_rename(root, from, to)?;
+        return Ok(RenameOutcome::Plain {
+            reason,
+            detail: String::new(),
+        });
     }
 
     let mut move_command = git_command(root);
@@ -512,7 +622,15 @@ pub fn rename_file_with_commit(root: &Path, from: &str, to: &str) -> Result<(), 
     move_command.arg(to);
     let moved = run(move_command)?;
     if !moved.status.success() {
-        return Err(stderr_message(&moved));
+        // `git mv` refuses for reasons the preflight cannot see (an index lock, a hook, a path Git
+        // normalizes differently). The file has not moved, so the rename the reader asked for is
+        // still available on disk — and it is what they get.
+        let detail = stderr_message(&moved);
+        plain_rename(root, from, to).map_err(|error| format!("{detail}\n{error}"))?;
+        return Ok(RenameOutcome::Plain {
+            reason: PlainRenameReason::GitFailed,
+            detail,
+        });
     }
 
     let mut commit = git_command(root);
@@ -523,7 +641,7 @@ pub fn rename_file_with_commit(root: &Path, from: &str, to: &str) -> Result<(), 
     commit.arg(to);
     let committed = run(commit)?;
     if committed.status.success() {
-        return Ok(());
+        return Ok(RenameOutcome::Committed);
     }
 
     let commit_error = stderr_message(&committed);
@@ -532,9 +650,15 @@ pub fn rename_file_with_commit(root: &Path, from: &str, to: &str) -> Result<(), 
     rollback.arg(to);
     rollback.arg(from);
     match run(rollback) {
-        Ok(output) if output.status.success() => Err(format!(
-            "{commit_error}\nThe filesystem/index rename was rolled back because the commit failed."
-        )),
+        Ok(output) if output.status.success() => {
+            plain_rename(root, from, to).map_err(|error| {
+                format!("{commit_error}\nThe Git rename was rolled back, and {error}")
+            })?;
+            Ok(RenameOutcome::Plain {
+                reason: PlainRenameReason::GitFailed,
+                detail: commit_error,
+            })
+        }
         Ok(output) => Err(format!(
             "{commit_error}\nGit rename rollback also failed: {}. Inspect `git status` before continuing.",
             stderr_message(&output)

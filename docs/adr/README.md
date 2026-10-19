@@ -118,3 +118,8 @@ Changes to the architectural rules in the implementation handbook require an ADR
 - [ADR-0112: Iteration 82 third — the spelling pass coalesces at a floor, and a wrong-layout conversion outranks the system pass](0112-iteration-82-third-the-spelling-pass-coalesces-at-a-floor-and-a-wrong-layout-conversion-outranks-the-system-pass.md)
 - [ADR-0113: Iteration 82 fourth — an image's cache identity is its resolved target, and a network image asks once per note](0113-iteration-82-fourth-an-images-cache-identity-is-its-resolved-target-and-a-network-image-asks-once.md)
 - [ADR-0114: Iteration 82 fifth — the Read Aloud player is composition, not an overlay](0114-iteration-82-fifth-the-read-aloud-player-is-composition-not-an-overlay.md)
+- [ADR-0115: Iteration 84 — the spell-check pass runs in this process](0115-iteration-84-the-spell-check-pass-runs-in-this-process.md)
+- [ADR-0116: Iteration 84 second — a scan window and a remembered range are coordinates in different texts](0116-iteration-84-a-scan-window-and-a-remembered-range-are-coordinates-in-different-texts.md)
+- [ADR-0117: Iteration 84 third — a rename never depends on Git](0117-iteration-84-a-rename-never-depends-on-git.md)
+- [ADR-0118: Iteration 84 fourth — following the active file reveals, and only centres what is off screen](0118-iteration-84-following-reveals-and-only-centres-what-is-off-screen.md)
+- [ADR-0119: Iteration 84 fifth — the auto-commit ladder starts at five minutes and ends at a day, named once](0119-iteration-84-the-auto-commit-ladder-ends-at-a-day-named-once.md)

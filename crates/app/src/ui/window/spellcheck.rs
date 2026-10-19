@@ -21,7 +21,24 @@ impl WorkspaceWindow {
         if previous_revision.0.saturating_add(1) != outcome.revision.0 {
             return;
         }
-        self.spellcheck_ranges = rebase_source_ranges_after_edit(&self.spellcheck_ranges, outcome);
+        // The rebase needs to know whether the keystroke closed the word or extended it, and that
+        // is a property of the inserted text, not of its length. The document already holds the
+        // text the outcome describes, so the slice is read here rather than threaded through the
+        // outcome — `EditOutcome` is a core type with many readers, and only this one asks.
+        let inserted =
+            self.vault
+                .documents
+                .get(&document_id)
+                .map_or_else(String::new, |document| {
+                    document
+                        .editor
+                        .source()
+                        .get(outcome.new_range.start.0..outcome.new_range.end.0)
+                        .unwrap_or_default()
+                        .to_owned()
+                });
+        self.spellcheck_ranges =
+            rebase_source_ranges_after_edit(&self.spellcheck_ranges, outcome, &inserted);
         self.spellcheck_revision = Some(outcome.revision);
     }
 

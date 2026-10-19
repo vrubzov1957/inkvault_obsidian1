@@ -652,10 +652,10 @@ impl WorkspaceWindow {
                     }
                 }
             }
-            GitResult::HasHistory {
+            GitResult::RenamePreflight {
                 generation,
                 path,
-                has_history,
+                history,
             } => {
                 let Some(pending) = self.pending_git_rename.as_ref() else {
                     return;
@@ -663,15 +663,19 @@ impl WorkspaceWindow {
                 if generation != pending.generation || path != pending.from.0.as_str() {
                     return;
                 }
-                match has_history {
-                    Ok(true) => {
+                match history {
+                    Ok(history) if history.preserves_history() => {
                         if let Some(pending) = self.pending_git_rename.as_mut() {
                             pending.checking = false;
                         }
                         self.git.error = None;
                         self.show_notice("Git history found; choose how to rename the file");
                     }
-                    Ok(false) => {
+                    Ok(history) => {
+                        // Git cannot carry this rename, and asking it would refuse *after* the
+                        // reader had chosen. The rename happens on disk, and the completion message
+                        // says why the history stayed behind.
+                        let reason = history.plain_reason();
                         let pending = self
                             .pending_git_rename
                             .take()
@@ -681,6 +685,7 @@ impl WorkspaceWindow {
                         self.begin_file_operation(FileOperationKind::Rename {
                             from: pending.from,
                             new_stem: pending.new_stem,
+                            note: reason.map(PlainRenameReason::message),
                         });
                         if focus_editor {
                             self.focus_editor_body_start();
@@ -720,7 +725,7 @@ impl WorkspaceWindow {
                     .expect("Git rename result matched in-flight state");
                 self.git.operation_in_flight = false;
                 match result {
-                    Ok(()) => {
+                    Ok(outcome) => {
                         self.git.error = None;
                         self.git.active_status = None;
                         self.git.last_status_signature = None;
@@ -744,17 +749,38 @@ impl WorkspaceWindow {
                                 Ok((tree, deltas)) => {
                                     let _ = tx
                                         .send_blocking(AppEvent::VaultReconciled { tree, deltas });
-                                    let _ = tx.send_blocking(AppEvent::OperationSucceeded {
-                                        message: format!(
-                                            "Renamed to {} and committed the rename to Git",
-                                            in_flight.to.file_name()
-                                        ),
-                                    });
+                                    let name = in_flight.to.file_name();
+                                    let message = match &outcome {
+                                        RenameOutcome::Committed => {
+                                            format!(
+                                                "Renamed to {name} and committed the rename to Git"
+                                            )
+                                        }
+                                        // The Git half failed and the command fell back to the
+                                        // filesystem move: the rename the reader asked for happened,
+                                        // so the message says so and names the cost.
+                                        RenameOutcome::Plain { reason, detail } => {
+                                            let detail = detail.trim();
+                                            if detail.is_empty() {
+                                                format!(
+                                                    "Renamed to {name} without Git history: {}",
+                                                    reason.message()
+                                                )
+                                            } else {
+                                                format!(
+                                                    "Renamed to {name} without Git history: {} ({detail})",
+                                                    reason.message()
+                                                )
+                                            }
+                                        }
+                                    };
+                                    let _ =
+                                        tx.send_blocking(AppEvent::OperationSucceeded { message });
                                 }
                                 Err(error) => {
                                     let _ = tx.send_blocking(AppEvent::OperationFailed {
                                         message: format!(
-                                            "Git rename was committed, but vault refresh failed: {error}"
+                                            "Git rename finished, but vault refresh failed: {error}"
                                         ),
                                     });
                                 }
@@ -2254,6 +2280,9 @@ impl WorkspaceWindow {
                                         this.begin_file_operation(FileOperationKind::Rename {
                                             from: pending.from,
                                             new_stem: pending.new_stem,
+                                            // The reader chose this in the prompt, which already
+                                            // explained what a plain rename costs.
+                                            note: None,
                                         });
                                         if focus_editor {
                                             this.focus_editor_body_start();

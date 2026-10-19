@@ -3,6 +3,7 @@
 //! Moved verbatim; `pub(super)` and the `use search_helpers::*;` in `mod.rs` keep every call site
 //! unchanged.
 
+use super::spelling::inserted_text_closes_a_word;
 use super::*;
 
 /// Which slot of `find_input_bounds` a find field's hit-test bounds live in.
@@ -75,14 +76,15 @@ pub(super) fn spotlight_highlight_terms(
 pub(super) fn rebase_source_ranges_after_edit(
     ranges: &[Range<SourceOffset>],
     outcome: &EditOutcome,
+    inserted: &str,
 ) -> Arc<[Range<SourceOffset>]> {
     let old_start = outcome.old_range.start.0;
     let old_end = outcome.old_range.end.0;
     let new_start = outcome.new_range.start.0;
     let new_end = outcome.new_range.end.0;
     let removed = old_end.saturating_sub(old_start);
-    let inserted = new_end.saturating_sub(new_start);
-    let shift = inserted as i64 - removed as i64;
+    let inserted_bytes = new_end.saturating_sub(new_start);
+    let shift = inserted_bytes as i64 - removed as i64;
     let insertion = old_start == old_end;
     let mut rebased = Vec::with_capacity(ranges.len());
 
@@ -94,19 +96,25 @@ pub(super) fn rebase_source_ranges_after_edit(
                 let shifted_start = (start as i64 + shift).max(0) as usize;
                 let shifted_end = (end as i64 + shift).max(0) as usize;
                 rebased.push(SourceOffset(shifted_start)..SourceOffset(shifted_end));
-            } else if old_start >= end {
-                // `>=`, not `>`: an insertion exactly at the range's end does not touch the
-                // word's own bytes — it is the boundary keystroke that *closes* it, which is
-                // the moment the autocorrect apply (ADR-0090) reads this very range. `>` made
-                // the correction unreachable on the boundary: the plan is derived from the
-                // rebased ranges synchronously, before the next pass can re-flag the word. The
-                // word stops being flagged when the next pass says so, not when a separator
-                // lands behind it.
+            } else if old_start > end {
+                // Strictly behind the range: the word's bytes did not move.
+                rebased.push(range.clone());
+            } else if old_start == end && inserted_text_closes_a_word(inserted) {
+                // The boundary keystroke that *closes* the word, which is the moment the
+                // autocorrect apply (ADR-0090) reads this very range. `>` here made the correction
+                // unreachable on the boundary: the plan is derived from the rebased ranges
+                // synchronously, before the next pass can re-flag the word.
+                //
+                // A keystroke that *extends* the word is the opposite case, and iteration 84 is
+                // what separated them: the old rule kept the range for any insertion at its end,
+                // so typing one letter behind a flagged word left the wave under the first half of
+                // a longer word until the next pass answered — the reported "half a word stays
+                // underlined for a couple of seconds". The word changed, so the range goes.
                 rebased.push(range.clone());
             }
-            // Insertion strictly inside the range changes that lexical word; drop only that
-            // range until the bounded system worker publishes the authoritative replacement.
-            // This avoids a provisional underline that covers only the old suffix.
+            // An insertion strictly inside the range changes that lexical word, and an insertion
+            // at its end that extends it does too: drop both until the bounded system worker
+            // publishes the authoritative replacement.
             continue;
         }
         if end <= old_start {

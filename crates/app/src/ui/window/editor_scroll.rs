@@ -361,6 +361,51 @@ pub(super) fn center_fixed_row_list_item(list: &ListState, index: usize, row_hei
     });
 }
 
+/// Whether a row's last painted rect lies inside the list's viewport.
+///
+/// The geometry alone, so the rule can be tested without a window: half a pixel of slack, because
+/// the row's bounds come from the layout and the viewport from the element, and a row that exactly
+/// fills the viewport must not read as clipped.
+pub(super) fn row_rect_is_visible(row: Bounds<Pixels>, viewport: Bounds<Pixels>) -> bool {
+    let slack = px(0.5);
+    row.top() >= viewport.top() - slack && row.bottom() <= viewport.bottom() + slack
+}
+
+/// Whether the row is fully inside the list's viewport as it was last painted.
+///
+/// `bounds_for_item` answers for the layout the list last produced and is `None` for a row outside
+/// the materialised window — which is exactly the row that has to be brought in. Reading it during
+/// a render is what the centring path above already does with `viewport_bounds`, and the answer is
+/// one frame old, which is the right age for a decision about where the list already is.
+pub(super) fn fixed_row_list_item_is_visible(list: &ListState, index: usize) -> bool {
+    let Some(bounds) = list.bounds_for_item(index) else {
+        return false;
+    };
+    row_rect_is_visible(bounds, list.viewport_bounds())
+}
+
+/// Bring a fixed-height row into view the way the queued reveal asked for.
+///
+/// Following the active file passes [`RevealStrategy::CentreIfOffscreen`]: a row the reader can
+/// already see must not move, because they are looking at it, and only an off-screen row is
+/// centred. A row the app just created passes [`RevealStrategy::Centre`] — the gesture's point is
+/// to show that it exists.
+pub(super) fn reveal_fixed_row_list_item(
+    list: &ListState,
+    index: usize,
+    row_height: f32,
+    strategy: RevealStrategy,
+) {
+    match strategy {
+        RevealStrategy::Centre => center_fixed_row_list_item(list, index, row_height),
+        RevealStrategy::CentreIfOffscreen => {
+            if !fixed_row_list_item_is_visible(list, index) {
+                center_fixed_row_list_item(list, index, row_height);
+            }
+        }
+    }
+}
+
 /// Give a name list a new length while keeping the reader where they were (iteration 79, item 4).
 ///
 /// A `ListState` can only learn a new count through `reset`, and `reset` returns it to the top. That

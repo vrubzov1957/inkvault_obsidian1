@@ -5,6 +5,9 @@ mod test_support;
 mod trash;
 mod worker;
 
+/// The rename decision, re-exported because `GitResult` carries it: a public enum may not name a
+/// type that only a private module can see.
+pub use command::{PlainRenameReason, RenameHistory, RenameOutcome};
 /// The trash API the rest of the crate is allowed to see.
 ///
 /// Deliberately short: the move, restore and purge themselves are reached only through

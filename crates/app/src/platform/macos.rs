@@ -218,10 +218,43 @@ fn reply_keys(value: &serde_json::Value) -> String {
 /// report rather than papered over: fixing it means scanning only the changed window and rebasing the
 /// ranges outside it, which is a design change with its own correctness traps.
 ///
+/// **Iteration 84** measured the launch again, and it is worse than the 0.10 s above: `osascript -l
+/// JavaScript -e …` costs **331 ms** on this machine before a single word is examined. That is the
+/// floor every pass paid, which is why the incremental scan of iteration 82 could not be felt. The
+/// pass now runs in this process through [`super::macos_spellcheck`] — same checker, same algorithm,
+/// no launch — and the bridge below is kept only as the fallback for a system whose shared checker
+/// refuses to answer.
+///
 /// The two things this function does do about the cost: it computes every flagged word's corrections
 /// inside the same pass (the process is already paid for), and it reads the system's language lists
 /// once per pass rather than once per word.
 pub fn spellcheck_scan(text: &str) -> Result<SpellcheckScan, String> {
+    if text.is_empty() {
+        return Ok(SpellcheckScan::default());
+    }
+    // In-process first: one dictionary lookup instead of a 331 ms process launch. The bridge is not
+    // dead code — it is the answer on a system where the shared checker has no dictionaries or the
+    // bindings are missing a symbol — but it is the slow path, so it must not be the default.
+    match super::macos_spellcheck::scan(text) {
+        Ok(scan) => return Ok(scan),
+        Err(error) => {
+            tracing::warn!(
+                target: "inkvault::spellcheck",
+                %error,
+                "in-process spell checker refused; falling back to the JXA bridge"
+            );
+        }
+    }
+    spellcheck_scan_via_bridge(text)
+}
+
+/// The pre-iteration-84 path: write the text to a temporary file and drive `NSSpellChecker` from a
+/// fresh `osascript` process.
+///
+/// Kept because it is the only fallback when the in-process checker cannot answer, and because it is
+/// what the measured numbers in the doc comment above were taken against. Nothing should call it
+/// except [`spellcheck_scan`].
+fn spellcheck_scan_via_bridge(text: &str) -> Result<SpellcheckScan, String> {
     if text.is_empty() {
         return Ok(SpellcheckScan::default());
     }
@@ -340,11 +373,14 @@ mod tests {
     /// environment. JXA bridges a missing variable as a truthy ObjC `nil` placeholder, so a mode
     /// selection that tests truthiness instead of an unwrapped string makes the whole-document
     /// request answer with a `suggestions` reply: the editor then silently loses every misspelling
-    /// underline while the worker only logs a warning. These tests drive the real system bridge so
-    /// that regression fails the suite instead of shipping as a quiet runtime warning.
+    /// underline while the worker only logs a warning. These tests drive the real system checker —
+    /// in process since iteration 84, through the bridge only if that refuses — so that regression
+    /// fails the suite instead of shipping as a quiet runtime warning.
     #[test]
     fn system_spellcheck_answers_a_whole_document_request_with_ranges() {
         let source = "This is a smaple sentnce with a typo.";
+        // ASCII only on purpose: the ranges are UTF-16 units, which for this string are also bytes,
+        // so the slice below is meaningful. A Cyrillic assertion would need the worker's conversion.
         let scan = spellcheck_scan(source)
             .expect("a whole-document request must be answered with misspelling ranges");
         let words = scan

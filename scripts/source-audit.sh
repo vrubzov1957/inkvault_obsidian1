@@ -343,7 +343,7 @@ check "no source TODO/FIXME/unimplemented markers" tree_not_grep_q -u 'TODO|FIXM
 check "vault operations re-exported" grep_q 'create_folder, create_note, move_to, move_to_trash, rename, validate_rename_stem' crates/core/src/vault/mod.rs
 check "reconcile APIs re-exported" bash -c 'gq -q "full_reconcile, full_reconcile_after_rename, reconcile_snapshot_after_known_rename" crates/core/src/vault/mod.rs'
 check "watcher rename echo is normalized before external-delta handling" grep_q 'reconcile_snapshot_after_known_rename' crates/app/src/ui/window
-check "Git rename preflight checks file history" grep_q 'GitRequest::HasHistory' crates/app/src/ui/window
+check "Git rename preflight checks file history" bash -c 'gq -q "GitRequest::RenamePreflight" crates/app/src/ui/window && gq -q "pub enum RenameHistory" crates/app/src/git/command.rs && gq -q "fn preserves_history" crates/app/src/git/command.rs && gq -q "preserves_history()" crates/app/src/ui/window'
 check "Git rename is serialized through git mv" grep_q 'move_command.args\(\["mv", "--"\]\)' crates/app/src/git/command.rs
 check "Git history enables rename and copy detection" bash -c 'grep -q '"'"'"--find-renames"'"'"' crates/app/src/git/command.rs && grep -q '"'"'"--find-copies"'"'"' crates/app/src/git/command.rs'
 check "search FTS schema carries relative path" grep_q 'file_name, title, rel_path, body' crates/search-index/src/schema.rs
@@ -1191,17 +1191,20 @@ for regression in ("whitespace_on_both_sides_of_an_emphasis_run_lands_outside_th
                    "emphasis_that_never_receives_content_leaves_no_stray_delimiters"):
     assert regression in rich, f"the {regression} regression must stay covered"
 PY6'
-check "unsafe-code exceptions are confined to the two audited platform modules" bash -c 'python3 - <<"PY4"
+check "unsafe-code exceptions are confined to the three audited platform modules" bash -c 'python3 - <<"PY4"
 from pathlib import Path
 
-# The workspace denies unsafe code. Exactly two modules opt back in, and both are pinned by path, so
-# a third exception anywhere else in the tree fails here rather than at review time. The pasteboard
+# The workspace denies unsafe code. Exactly three modules opt back in, and all are pinned by path, so
+# a fourth exception anywhere else in the tree fails here rather than at review time. The pasteboard
 # reader is the original (Iteration 38/41); the media session joined it in Iteration 50 because the
 # `MediaPlayer` remote-command API is reachable only through Objective-C message sends, which
-# `objc2` exposes as `unsafe fn`. ADR-0043 records the trade and the alternatives it rejected.
+# `objc2` exposes as `unsafe fn`; the in-process spell checker joined in Iteration 84 because
+# `NSSpellChecker` takes an out-parameter for the word count. ADR-0043 records the trade and the
+# alternatives it rejected; ADR-0115 records the third exception and its bound.
 pasteboard = "crates/app/src/rich_clipboard.rs"
 media_session = "crates/app/src/platform/media_session.rs"
-allowed = {pasteboard, media_session}
+spellcheck = "crates/app/src/platform/macos_spellcheck.rs"
+allowed = {pasteboard, media_session, spellcheck}
 
 lint = Path("Cargo.toml").read_text()
 assert "unsafe_code = \"deny\"" in lint, "the workspace must deny unsafe code by default"
@@ -1239,6 +1242,20 @@ assert media[: media.index("mod macos {")].count("unsafe {") == 0, (
 # The exception has to buy what it claims: the two framework entry points the module exists for.
 for symbol in ("MPRemoteCommandCenter", "addTargetWithHandler", "MPNowPlayingInfoCenter", "setPlaybackState"):
     assert symbol in media, f"the media-session exception exists for {symbol}"
+
+# The spell-check allowance is a single FFI boundary too: one `unsafe {` in the whole file, and the
+# call it guards must be the scan entry point of the checker. A second `unsafe` block appearing here
+# means the exception grew past the one call ADR-0115 records.
+spell = Path(spellcheck).read_text()
+assert spell.count("#![allow(unsafe_code)]") == 1, "exactly one module may opt in"
+assert spell.count("unsafe {") == 1, "the spell-check exception must stay a single expression"
+assert "checkSpellingOfString_startingAt_language_wrap_inSpellDocumentWithTag_wordCount" in spell, (
+    "the spell-check exception exists for the checker scan entry point"
+)
+# And it must not have become a general escape hatch: no raw pointer plumbing beyond the one null
+# out-parameter, no `transmute`, no `mem::forget`.
+for forbidden in ("transmute", "mem::forget", "as *mut", "as *const", "from_raw_parts"):
+    assert forbidden not in spell, f"the spell-check exception must not use {forbidden}"
 PY4'
 check "settings open in a standalone GPUI window" bash -c 'gq -q "pub struct SettingsWindow" crates/app/src/ui/window && gq -q "pub fn open_settings_window" crates/app/src/bootstrap.rs && gq -A35 "fn open_settings" crates/app/src/ui/window | grep -q "open_settings_window"'
 
@@ -2239,7 +2256,7 @@ check "Iteration 40 minimap track click and marker drag are independent from acc
 check "Iteration 40 spelling discovers and intersects user/system dictionaries on macOS and Windows" bash -c 'gq -q "userPreferredLanguages" crates/app/src/platform/macos.rs && gq -q "availableLanguages" crates/app/src/platform/macos.rs && gq -q "Get-WinUserLanguageList" crates/app/src/platform/windows.rs && gq -q "get_SupportedLanguages" crates/app/src/platform/windows.rs && gq -q "Cyrillic" crates/app/src/platform/macos.rs crates/app/src/platform/windows.rs && gq -q "common = common.filter" crates/app/src/platform/macos.rs && gq -q "common.IntersectWith(misses)" crates/app/src/platform/windows.rs'
 check "Iteration 40 search health audit compares files, FTS and source metadata before targeted repair" bash -c 'gq -q "pub struct IndexExpectedDocument" crates/search-index/src/model.rs && gq -q "AuditDocuments" crates/search-index/src/model.rs crates/search-index/src/writer.rs && gq -q "document_audit_rows" crates/search-index/src/lib.rs && gq -q "fts_document_paths" crates/search-index/src/lib.rs && gq -q "outdated_paths" crates/search-index/src/model.rs crates/search-index/src/writer.rs && gq -q "health-audit expected=" crates/app/src/ui/window && gq -q "health-repair repaired=" crates/app/src/ui/window'
 check "Iteration 40 search diagnostics are guaranteed visible when render diagnostics are enabled" bash -c 'gq -q "console_diagnostics = enabled || env_enabled(\"INKVAULT_RENDER_TELEMETRY\")" crates/app/src/diagnostics.rs && test "$(count_lines "\[search-telemetry\]" crates/app/src/ui/window)" -ge 6'
-check "Iteration 40 sidebar follow has its own control and tree/flat top paths persist across sessions" bash -c 'gq -q "fn sidebar_follow_button" crates/app/src/ui/window && gq -q "pending_sidebar_reveal_center" crates/app/src/ui/window && gq -q "sidebar_tree_top_path" crates/core/src/session.rs crates/app/src/ui/window && gq -q "sidebar_flat_top_path" crates/core/src/session.rs crates/app/src/ui/window && gq -q "center_fixed_row_list_item" crates/app/src/ui/window && gq -q "sidebar_tree_top_path, None" crates/core/src/session.rs && gq -q "archive/older.md" crates/core/src/session.rs'
+check "Iteration 40 sidebar follow has its own control and tree/flat top paths persist across sessions" bash -c 'gq -q "fn sidebar_follow_button" crates/app/src/ui/window && gq -q "pending_sidebar_reveal" crates/app/src/ui/window && gq -Fq "strategy: RevealStrategy::CentreIfOffscreen," crates/app/src/ui/window && gq -q "sidebar_tree_top_path" crates/core/src/session.rs crates/app/src/ui/window && gq -q "sidebar_flat_top_path" crates/core/src/session.rs crates/app/src/ui/window && gq -q "reveal_fixed_row_list_item" crates/app/src/ui/window && gq -q "center_fixed_row_list_item" crates/app/src/ui/window && gq -q "sidebar_tree_top_path, None" crates/core/src/session.rs && gq -q "archive/older.md" crates/core/src/session.rs'
 check "Iteration 40 tree disclosure uses the shared row click handler only" bash -c 'python3 - <<"PY2"
 from pathlib import Path
 s=__import__("window_source").text()
@@ -7158,8 +7175,8 @@ anchor = "AppEvent::ItemCreated {\n                relative_path,\n             
 start = s.index(anchor)
 end = s.index("AppEvent::ExternalWorkspaceEntryCreated", start)
 arm = s[start:end]
-assert "self.pending_sidebar_reveal = Some(file_id);" in arm, "the created file must be revealed"
-assert "self.pending_sidebar_reveal_center = true;" in arm
+assert "self.pending_sidebar_reveal = Some(SidebarReveal {" in arm, "the created file must be revealed"
+assert "strategy: RevealStrategy::Centre," in arm, "a created file is centred, not merely revealed"
 assert "expand_tree_ancestors_for_file(file_id)" in arm, "a tree reveal must open the parents"
 assert "self.app.sidebar_visible" in arm, "the reveal is armed only while a list is on screen"
 assert "focus_editor_body_start()" in arm
@@ -7816,7 +7833,9 @@ def body(name):
     return text[start : text.index("\n    fn ", start + 1)]
 
 reveal = body("reveal_pending_flat_file")
-assert "center_fixed_row_list_item(&self.flat_list, index, self.flat_row_height())" in reveal, "the reveal centres against a stale row height"
+assert "reveal_fixed_row_list_item(" in reveal, "the reveal goes through the strategy"
+assert "reveal.strategy," in reveal, "the queued strategy must reach the list"
+assert "self.flat_row_height()," in reveal, "the reveal centres against a stale row height"
 assert "TREE_ROW_HEIGHT * self.app.settings.ui_zoom" not in reveal, "the reveal still hard-codes the single-line height"
 helper = body("flat_row_height")
 assert "self.effective_flat_two_line()" in helper, "the helper no longer asks the composed shell"

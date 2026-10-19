@@ -229,13 +229,25 @@ pub(super) fn unix_now_ms() -> i64 {
         })
 }
 
+/// The ladder's last step. One definition, because the step and its label are the same fact stated
+/// twice — arithmetic in the cycle, a phrase in the menu — and two literals would let them drift.
+pub(super) const AUTO_COMMIT_ONCE_A_DAY_MINUTES: u32 = 24 * 60;
+
+/// The next period in the auto-commit cycle: off, five minutes, then the longer ones, then a day.
+///
+/// Five minutes and "once a day" are the two the reader asked for (iteration 84): the old ladder
+/// started at a quarter of an hour, which is coarser than a writer who wants their notes committed
+/// while they work, and stopped at six hours, which is finer than a writer who wants one commit a
+/// day and is willing to say so.
 pub(super) fn next_git_auto_commit_interval(minutes: u32) -> u32 {
     match minutes {
-        0 => 15,
-        1..=15 => 30,
+        0 => 5,
+        1..=5 => 15,
+        6..=15 => 30,
         16..=30 => 60,
         31..=60 => 120,
         61..=120 => 360,
+        121..=360 => AUTO_COMMIT_ONCE_A_DAY_MINUTES,
         _ => 0,
     }
 }

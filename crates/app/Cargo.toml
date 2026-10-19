@@ -38,12 +38,16 @@ security-framework = "=3.7.0"
 # far too slow for the foreground paste handler.
 #
 # `objc2-app-kit` is already in the dependency graph (blade-graphics uses it), so this adds no
-# crate: with `default-features = false` the only AppKit surface compiled in is `NSPasteboard` and
-# its `objc2-foundation` prerequisites. The crate's `default` feature is the whole of AppKit and
-# would pull in objc2-cloud-kit, objc2-core-data, objc2-core-graphics, objc2-core-image,
-# objc2-core-text and objc2-core-video as well. Features are additive across the graph, so turning
-# the default set off here cannot disable anything gpui's own edge enables.
-objc2-app-kit = { version = "=0.3.2", default-features = false, features = ["std", "NSPasteboard"] }
+# crate: with `default-features = false` the only AppKit surface compiled in is `NSPasteboard`,
+# `NSSpellChecker` and their `objc2-foundation` prerequisites. The crate's `default` feature is the
+# whole of AppKit and would pull in objc2-cloud-kit, objc2-core-data, objc2-core-graphics,
+# objc2-core-image, objc2-core-text and objc2-core-video as well. Features are additive across the
+# graph, so turning the default set off here cannot disable anything gpui's own edge enables.
+#
+# `NSSpellChecker` (iteration 84) replaces the `osascript -l JavaScript` bridge for spell checking:
+# that launch measured 331 ms before a single word was examined, and the checker is a shared AppKit
+# object reachable in-process. See ADR-0115.
+objc2-app-kit = { version = "=0.3.2", default-features = false, features = ["std", "NSPasteboard", "NSSpellChecker"] }
 # Register InkVault as the OS "Now Playing" app so the media keys (the keyboard pause key, the
 # forward/back transport buttons, AirPods, Control Center) drive the host-owned Read Aloud playback
 # instead of going to whichever other app happens to own the slot. `MPRemoteCommandCenter` is the
@@ -65,7 +69,7 @@ objc2-media-player = { version = "=0.3.2", default-features = false, features = 
 # directly is what lets this crate build those values, and `block2` is also required as a *feature*
 # of `objc2-media-player` above because its `addTargetWithHandler` is gated on it.
 objc2 = { version = "=0.6.4", default-features = false, features = ["std"] }
-objc2-foundation = { version = "=0.3.2", default-features = false, features = ["std", "NSObject", "NSString", "NSDictionary", "NSValue"] }
+objc2-foundation = { version = "=0.3.2", default-features = false, features = ["std", "NSObject", "NSString", "NSDictionary", "NSValue", "NSArray", "NSRange"] }
 block2 = { version = "=0.6.2", default-features = false, features = ["alloc"] }
 
 # Windows executable resources (icon + VERSIONINFO) are compiled by `build.rs`, which no-ops on

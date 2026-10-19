@@ -1,5 +1,68 @@
 # Changelog
 
+## Iteration 84 — deleting text no longer aborts the app, the spell checker stops paying a 331 ms launch, and a rename never depends on Git — 2026-10-19
+
+- **The crash on deleting text was ours, and it is fixed.** The reader's report — "каждый раз
+  происходит когда пытаемся удалить текст из заметки" — resolved to
+  `gpui-0.2.2/src/platform/mac/text_system.rs:448`, where `layout_line` slices a row with
+  `TextRun::len` (a **byte** count) and aborts when that offset falls inside a character. The length
+  came from our own decoration: the incremental spell-check pass of iteration 82 compared a range in
+  the *pre-edit* text against a window in the *post-edit* text, so a deletion made the window look
+  `delta` bytes short, ranges the window had just re-scanned were shifted instead of dropped, and in
+  a Cyrillic run every odd byte is inside a character. `SpellcheckMemory::merge` now converts the
+  window into the remembered text's coordinates exactly once, through a typed `ScanWindow` that a
+  plain range cannot impersonate, and a shifted range is kept only when it lands on character
+  boundaries. Two further layers are kept on purpose: the highlight composer snaps every decoration
+  to a character boundary — **and snaps the containment test with it**, because the first build
+  snapped only the boundaries and lost the wave entirely — and the shaping path asserts the
+  invariant in debug and floors/ceils in release. Three tests cover it, one of them reproducing the
+  "half a Cyrillic letter" range directly.
+- **The spell checker is no longer 331 ms behind.** That is what `/usr/bin/osascript -l JavaScript`
+  cost before examining a single word, and every pass paid it — which is why the incremental scan of
+  iteration 82 was never felt. The pass now drives `NSSpellChecker` in-process through the
+  `objc2-app-kit` bindings the pasteboard reader already uses. The algorithm is the bridge's,
+  unchanged, because it is what makes a mixed Russian/English note work: whole-document language
+  identification off, one run per Unicode script, and a word counts as misspelled only where **every**
+  dictionary for its script agrees. Measured: the three tests that drive the real checker — one of
+  them a live AppKit call — finish in 0.15 s together. The JXA bridge stays as the fallback and logs
+  a warning when it is used. This is the workspace's third audited `unsafe` exception: one
+  expression, pinned by path, and bounded by the audit against `transmute`, raw pointers and
+  `from_raw_parts`.
+- **A half-typed word stops staying underlined.** `rebase_source_ranges_after_edit` kept a range when
+  the edit landed exactly at its end — right for a separator that closes the word, wrong for a letter
+  that extends it: the range then covered the first half of the longer word until the next pass
+  answered, which is the reader's "half a word stays marked for a couple of seconds". The rebase now
+  asks `inserted_text_closes_a_word`.
+- **Renaming a file with uncommitted changes works.** The preflight asked only "does Git know this
+  file", so the refusal arrived after the reader had already chosen "rename with history" — and the
+  rename was lost. It now answers a four-state `RenameHistory` (preserved / dirty / untracked / no
+  commits), and a rename Git cannot carry happens anyway with a notice naming the reason. A `git mv`
+  or commit that fails afterwards rolls back and performs the plain move. `RenameOutcome` is typed, so
+  "renamed without history" is a success with a reason rather than a `Git rename failed`.
+- **Follow-the-file centres only what is off screen.** Every activation re-centred the list, so a
+  click on a row already in view moved it under the cursor. The queued reveal now carries a strategy
+  — `CentreIfOffscreen` for follow and for the toolbar's reveal, `Centre` for a row the app just
+  created — and visibility is the row's last painted rect against the list's viewport, with half a
+  pixel of slack.
+- **Auto-commit gains five minutes and once a day.** The cycle is
+  `off → 5 → 15 → 30 → 60 → 120 → 360 → 1440 → off`, and the last rung is labelled "Once a day" from
+  the same constant the ladder uses, so the step and its name cannot drift apart.
+- **A backtrace recipe, so the next crash does not need a hand-written command.**
+  `just run-backtrace` builds the `profiling` profile — the one profile that keeps symbols — and runs
+  it with `RUST_BACKTRACE=full`, teeing everything to a timestamped log in `tmp/` (gitignored).
+  `just run-package-backtrace` does the same for the packaged artifact on this host: on macOS
+  `dist/InkVault.app`, or `--app /Applications/InkVault.app` for the installed copy. The two exist
+  separately because the release profile sets `strip = "symbols"`: the packaged run proves the
+  shipped binary still crashes, and only the local run can name the function (measured: 16 378
+  symbols against 0). Both work on macOS, Linux and Windows; on Windows a non-debug build is a
+  GUI-subsystem program with no console, so `--profile dev` is the one that prints a backtrace there.
+- Five decision records (ADR-0115…0119); the unsafe-exception guard widened to three audited modules
+  and bounded; three guards re-pinned to the new shapes (rename preflight, follow/reveal, created-file
+  reveal), each proven non-vacuous by a mutation probe — the follow guard's first version passed on a
+  *doc comment*, which is why it now pins the construction. Ten new tests (597 app tests). The
+  audit's failure set is byte-identical to the iteration-83 baseline (890 PASS / 14 FAIL, all
+  pre-existing).
+
 ## Iteration 83 — the trash catches deletions made outside the app, and the player row loses its duplicate — 2026-10-19
 
 - **A file deleted in Finder or another editor is now rescued into the git trash.** Until now only

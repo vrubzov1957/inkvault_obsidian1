@@ -8,8 +8,8 @@ use crate::{
     find_in_file::{FindRequest, FindResult, FindWorker, replacement_edits},
     font_catalog::{FontCatalogWorker, with_recommended_fonts},
     git::{
-        GitRepoState, GitRequest, GitResult, GitWorker, now_unix_ms, remove_empty_directories,
-        trash_members, trash_paths_with_commit,
+        GitRepoState, GitRequest, GitResult, GitWorker, PlainRenameReason, RenameOutcome,
+        now_unix_ms, remove_empty_directories, trash_members, trash_paths_with_commit,
     },
     image_media::LocaliseWorker,
     inline_image::{
@@ -783,6 +783,26 @@ struct GitRenameInFlight {
     baseline: VaultTreeSnapshot,
 }
 
+/// How a queued sidebar reveal should place the row it names.
+///
+/// The strategy travels instead of a boolean because the decision needs the list's geometry, which
+/// only exists while the list is being painted — and because "centre" and "reveal" were two fields
+/// that could disagree. Following the active file used to centre on *every* activation, so a click
+/// on a row already on screen moved the list under the reader's cursor.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RevealStrategy {
+    /// Centre the row, but leave the list alone when the row is already fully visible.
+    CentreIfOffscreen,
+    /// Centre unconditionally: the gesture's whole point is "look, this row exists".
+    Centre,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct SidebarReveal {
+    file_id: FileId,
+    strategy: RevealStrategy,
+}
+
 mod overlays;
 use overlays::*;
 
@@ -993,6 +1013,13 @@ enum FileOperationKind {
     Rename {
         from: VaultRelativePath,
         new_stem: String,
+        /// Why this rename cannot preserve Git history, when the preflight decided it cannot.
+        ///
+        /// Carried with the operation rather than shown before it, because the operation paints its
+        /// own progress and completion notices: a notice raised before it would be overwritten by
+        /// the one that says the rename actually happened, which is the message the reader needs to
+        /// see *with* the caveat attached.
+        note: Option<&'static str>,
     },
     GitRename {
         from: VaultRelativePath,
@@ -2215,8 +2242,8 @@ pub struct WorkspaceWindow {
     /// the epoch is what separates "a new query must jump back to its first row" from "another page
     /// was appended and the reader's scroll position must be left alone".
     search_results_revealed: Option<(u64, usize)>,
-    pending_sidebar_reveal: Option<FileId>,
-    pending_sidebar_reveal_center: bool,
+    /// The row the file list should bring into view, and how.
+    pending_sidebar_reveal: Option<SidebarReveal>,
     /// A session capture+persist a sidebar scroll handler asked for but may not perform itself.
     ///
     /// `set_scroll_handler` is invoked from `StateInner::scroll` while the list's own `RefCell` is
@@ -2848,7 +2875,6 @@ impl WorkspaceWindow {
             search_results_list: ListState::new(0, ListAlignment::Top, px(SEARCH_RESULT_HEIGHT)),
             search_results_revealed: None,
             pending_sidebar_reveal: None,
-            pending_sidebar_reveal_center: false,
             deferred_session_dirty: false,
             pending_replace_undo_reveal: None,
             pending_tree_scroll_restore: initial_tree_scroll_restore,
@@ -3762,8 +3788,10 @@ impl WorkspaceWindow {
                     if matches!(self.sidebar_panel_mode, SidebarPanelMode::Tree) {
                         self.expand_tree_ancestors_for_file(file_id);
                     }
-                    self.pending_sidebar_reveal = Some(file_id);
-                    self.pending_sidebar_reveal_center = true;
+                    self.pending_sidebar_reveal = Some(SidebarReveal {
+                        file_id,
+                        strategy: RevealStrategy::Centre,
+                    });
                 }
                 // A nested create (the sidebar's context menu always names a parent) starts a rename
                 // on the new item with the **whole name selected**, so one keystroke replaces the
@@ -6812,7 +6840,7 @@ impl WorkspaceWindow {
             let from = edit.relative_path.clone();
             let to = rename_target_relative_path(&from, &edit.value, true);
             let generation = self.git.next_generation();
-            let request = GitRequest::HasHistory {
+            let request = GitRequest::RenamePreflight {
                 generation,
                 path: from.0.to_string(),
             };
@@ -6842,6 +6870,7 @@ impl WorkspaceWindow {
         self.begin_file_operation(FileOperationKind::Rename {
             from: edit.relative_path,
             new_stem: edit.value,
+            note: None,
         });
         if focus_editor {
             self.focus_editor_body_start();
@@ -6984,7 +7013,7 @@ impl WorkspaceWindow {
             self.dispatch_git_rename_operation(from.clone(), to.clone());
             return;
         }
-        if let FileOperationKind::Rename { from, new_stem } = &kind
+        if let FileOperationKind::Rename { from, new_stem, .. } = &kind
             && let Some(to) = self.vault.tree.by_path(from).map(|node| {
                 rename_target_relative_path(
                     from,
@@ -7005,7 +7034,11 @@ impl WorkspaceWindow {
         let tx = self.events_tx.clone();
         self.show_notice(kind.progress_message());
         thread::spawn(move || match kind {
-            FileOperationKind::Rename { from, new_stem } => {
+            FileOperationKind::Rename {
+                from,
+                new_stem,
+                note,
+            } => {
                 let result = (|| {
                     let target =
                         rename(&root, &from, &new_stem).map_err(|error| error.to_string())?;
@@ -7019,9 +7052,16 @@ impl WorkspaceWindow {
                 match result {
                     Ok((tree, deltas, to)) => {
                         let _ = tx.send_blocking(AppEvent::VaultReconciled { tree, deltas });
-                        let _ = tx.send_blocking(AppEvent::OperationSucceeded {
-                            message: format!("Renamed to {}", to.file_name()),
-                        });
+                        // The caveat travels with the success, so the reader cannot read one without
+                        // the other: "Renamed to X" alone would imply the history came along.
+                        let message = match note {
+                            Some(reason) => format!(
+                                "Renamed to {} without Git history: {reason}",
+                                to.file_name()
+                            ),
+                            None => format!("Renamed to {}", to.file_name()),
+                        };
+                        let _ = tx.send_blocking(AppEvent::OperationSucceeded { message });
                     }
                     Err(message) => {
                         let _ = tx.send_blocking(AppEvent::OperationFailed {
@@ -14897,7 +14937,6 @@ impl WorkspaceWindow {
         self.follow_suspended_until_active_file = false;
         let Some(file_id) = self.vault.active_file() else {
             self.pending_sidebar_reveal = None;
-            self.pending_sidebar_reveal_center = false;
             return;
         };
         if !self.effective_follow_active_file() {
@@ -14906,14 +14945,15 @@ impl WorkspaceWindow {
         if matches!(self.sidebar_panel_mode, SidebarPanelMode::Tree) {
             self.expand_tree_ancestors_for_file(file_id);
         }
-        self.pending_sidebar_reveal = Some(file_id);
-        // Following is centring, not merely revealing. The reveal that stops at the nearest edge is
-        // the right answer for "the app moved the reader somewhere" (a rename, a jump), but follow
-        // is a mode the reader asked for: it says "keep this file in the middle of the list", and a
-        // file parked against the top or bottom edge of the viewport is exactly the state the mode
-        // exists to avoid. The centre is the only position that is stable as the reader moves
-        // between tabs — an edge reveal drifts every time the file's index changes by one.
-        self.pending_sidebar_reveal_center = true;
+        // Following centres *only when it has to*. A row the reader can already see must not move:
+        // clicking a file in the tree activates it, and re-centring on every click scrolled the list
+        // under the cursor. A row that is off screen — the ordinary case when a tab or a history
+        // entry changes the active file — is centred, because the centre is the only position that
+        // stays put as the reader moves between tabs; an edge reveal drifts by one row each time.
+        self.pending_sidebar_reveal = Some(SidebarReveal {
+            file_id,
+            strategy: RevealStrategy::CentreIfOffscreen,
+        });
     }
 
     /// A wheel or a scrollbar drag over the file list is the reader taking the scroll back.
@@ -14945,7 +14985,6 @@ impl WorkspaceWindow {
         self.follow_suspended_until_active_file = true;
         self.vault.session.sidebar_follow_active_file = false;
         self.pending_sidebar_reveal = None;
-        self.pending_sidebar_reveal_center = false;
         self.deferred_session_dirty = true;
     }
 
@@ -15024,15 +15063,16 @@ impl WorkspaceWindow {
                 if matches!(self.sidebar_panel_mode, SidebarPanelMode::Tree) {
                     self.expand_tree_ancestors_for_file(file_id);
                 }
-                self.pending_sidebar_reveal = Some(file_id);
-                self.pending_sidebar_reveal_center = true;
+                self.pending_sidebar_reveal = Some(SidebarReveal {
+                    file_id,
+                    strategy: RevealStrategy::CentreIfOffscreen,
+                });
                 self.show_notice("Follow active file enabled");
             } else {
                 self.show_notice("Follow active file enabled · no active file");
             }
         } else {
             self.pending_sidebar_reveal = None;
-            self.pending_sidebar_reveal_center = false;
             self.show_notice("Follow active file disabled");
         }
         self.mark_session_dirty();
@@ -15043,21 +15083,17 @@ impl WorkspaceWindow {
         if !matches!(self.sidebar_panel_mode, SidebarPanelMode::Tree) {
             return;
         }
-        let Some(file_id) = self.pending_sidebar_reveal else {
+        let Some(reveal) = self.pending_sidebar_reveal else {
             return;
         };
-        if let Some(index) = rows.iter().position(|row| row.node.id == file_id) {
-            if self.pending_sidebar_reveal_center {
-                center_fixed_row_list_item(
-                    &self.tree_list,
-                    index,
-                    TREE_ROW_HEIGHT * self.app.settings.ui_zoom,
-                );
-            } else {
-                self.tree_list.scroll_to_reveal_item(index);
-            }
+        if let Some(index) = rows.iter().position(|row| row.node.id == reveal.file_id) {
+            reveal_fixed_row_list_item(
+                &self.tree_list,
+                index,
+                TREE_ROW_HEIGHT * self.app.settings.ui_zoom,
+                reveal.strategy,
+            );
             self.pending_sidebar_reveal = None;
-            self.pending_sidebar_reveal_center = false;
         }
     }
 
@@ -15069,17 +15105,17 @@ impl WorkspaceWindow {
         if !self.sidebar_paints_flat_files() {
             return;
         }
-        let Some(file_id) = self.pending_sidebar_reveal else {
+        let Some(reveal) = self.pending_sidebar_reveal else {
             return;
         };
-        if let Some(index) = rows.iter().position(|row| row.id == file_id) {
-            if self.pending_sidebar_reveal_center {
-                center_fixed_row_list_item(&self.flat_list, index, self.flat_row_height());
-            } else {
-                self.flat_list.scroll_to_reveal_item(index);
-            }
+        if let Some(index) = rows.iter().position(|row| row.id == reveal.file_id) {
+            reveal_fixed_row_list_item(
+                &self.flat_list,
+                index,
+                self.flat_row_height(),
+                reveal.strategy,
+            );
             self.pending_sidebar_reveal = None;
-            self.pending_sidebar_reveal_center = false;
         }
     }
 

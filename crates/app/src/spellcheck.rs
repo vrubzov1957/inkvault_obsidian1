@@ -167,11 +167,41 @@ struct SpellcheckMemory {
     suggestions: Vec<(String, Arc<[String]>)>,
 }
 
+/// A byte span of the text a pass is about to scan.
+///
+/// Its own type, because a window and the ranges a previous pass remembered are coordinates in
+/// **different texts**. A deletion makes the same position differ by the edit's length, so comparing
+/// one against the other silently classifies a range the edit moved as a range it never touched —
+/// and a range shifted by a length that does not match the characters around it lands in the middle
+/// of a UTF-8 character, which is a panic inside the platform text system rather than a wrong
+/// underline. `before` is the only way to reach the other space, and it is explicit.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ScanWindow {
+    start: usize,
+    end: usize,
+}
+
+impl ScanWindow {
+    fn as_range(self) -> Range<usize> {
+        self.start..self.end
+    }
+
+    /// The same window in the coordinates of the text the previous pass remembered.
+    ///
+    /// `start` needs no conversion: it is always inside the common prefix (widening only moves it
+    /// left), and that prefix is byte-identical in both texts. `end` is not — it lies in the common
+    /// suffix or in the text the edit created, so it has to travel back by the edit's own length
+    /// change.
+    fn before(self, delta: isize) -> Range<usize> {
+        self.start..(self.end as isize - delta).max(0) as usize
+    }
+}
+
 impl SpellcheckMemory {
     fn scan(&mut self, request: &SpellcheckRequest) -> SpellcheckResult {
         let window = self.changed_window(&request.source);
         let (text, base) = match &window {
-            Some(window) => (&request.source[window.clone()], window.start),
+            Some(window) => (&request.source[window.as_range()], window.start),
             None => (&request.source[..], 0),
         };
         let outcome = platform_spellcheck(text);
@@ -225,7 +255,7 @@ impl SpellcheckMemory {
     /// `None` is the honest answer for everything the shortcut cannot improve: no memory, another
     /// document, a small note, an unchanged text, or an edit so large that scanning it whole is
     /// cheaper than rebasing around it.
-    fn changed_window(&self, new: &str) -> Option<Range<usize>> {
+    fn changed_window(&self, new: &str) -> Option<ScanWindow> {
         let old = self.source.as_deref()?;
         if self.document_id.is_none() || old == new || new.len() < INCREMENTAL_MIN_BYTES {
             return None;
@@ -247,7 +277,7 @@ impl SpellcheckMemory {
         if (end - start) as f32 > new.len() as f32 * INCREMENTAL_MAX_SHARE {
             return None;
         }
-        Some(start..end)
+        Some(ScanWindow { start, end })
     }
 
     /// Fold a window's answer into the remembered one.
@@ -257,9 +287,16 @@ impl SpellcheckMemory {
     /// touch it are dropped because the new scan is their authority. Dropping is not a guess — a
     /// range that straddles the edit has a start or an end the edit may have moved, and the new
     /// scan has just answered for that region.
+    ///
+    /// The three rules are stated against the **remembered** text's coordinates. The window arrives
+    /// in the new text's, so it is converted once, up front. Iteration 82 compared the two spaces
+    /// directly; with a deletion the window's end then sat `delta` bytes behind the position it
+    /// described, ranges that the window had just re-scanned were shifted instead of dropped, and a
+    /// one-byte deletion in front of Cyrillic text moved every later range into the middle of a
+    /// character — the panic reported as "deleting text closes the app".
     fn merge(
         &self,
-        window: Range<usize>,
+        window: ScanWindow,
         scanned: Vec<Range<SourceOffset>>,
         scanned_suggestions: Vec<(String, Arc<[String]>)>,
         new_source: &str,
@@ -269,6 +306,7 @@ impl SpellcheckMemory {
             .as_ref()
             .map_or(new_source.len(), |text| text.len());
         let delta = new_source.len() as isize - old_len as isize;
+        let window = window.before(delta);
         let mut merged = Vec::with_capacity(self.ranges.len() + scanned.len());
         for range in &self.ranges {
             if range.end.0 <= window.start {
@@ -276,7 +314,17 @@ impl SpellcheckMemory {
             } else if range.start.0 >= window.end {
                 let start = (range.start.0 as isize + delta).max(0) as usize;
                 let end = (range.end.0 as isize + delta).max(0) as usize;
-                merged.push(SourceOffset(start)..SourceOffset(end));
+                // The shift is arithmetic on byte offsets, so it is the one place where a wrong
+                // `delta` can produce a range the text cannot express. A range that does not land
+                // on character boundaries is not a misspelling of anything: drop it rather than
+                // hand it to a renderer that will slice a string with it.
+                if start < end
+                    && end <= new_source.len()
+                    && new_source.is_char_boundary(start)
+                    && new_source.is_char_boundary(end)
+                {
+                    merged.push(SourceOffset(start)..SourceOffset(end));
+                }
             }
         }
         merged.extend(scanned);
@@ -488,6 +536,64 @@ mod tests {
         assert_eq!(utf16_offset_to_byte("😀", 1), None);
     }
 
+    /// A range the re-scan window already answered for is dropped, never shifted.
+    ///
+    /// This is the panic: `merge` used to compare the window — coordinates of the text *after* the
+    /// edit — with ranges in the text *before* it. After a one-byte deletion the window's end sat
+    /// one byte behind the position it described, so a range at old offset 11 looked like it began
+    /// after a window that ended at old offset 12. It was shifted to 10, and in the new text offset
+    /// 10 is inside the second `н`. That run length reached GPUI's `layout_line`, which slices the
+    /// line with it and aborts the process.
+    #[test]
+    fn a_range_the_window_rescanned_is_dropped_not_shifted() {
+        let old = format!("ab{}", "н".repeat(10));
+        let new = format!("b{}", "н".repeat(10));
+        assert_eq!((old.len(), new.len()), (22, 21));
+        assert!(
+            !new.is_char_boundary(10),
+            "the shifted start would split 'н'"
+        );
+
+        let memory = SpellcheckMemory {
+            document_id: None,
+            source: Some(Arc::from(old.as_str())),
+            ranges: vec![SourceOffset(11)..SourceOffset(13)],
+            suggestions: Vec::new(),
+        };
+        let (merged, _) = memory.merge(
+            ScanWindow { start: 0, end: 10 },
+            Vec::new(),
+            Vec::new(),
+            &new,
+        );
+        assert!(
+            merged.is_empty(),
+            "a range inside the re-scanned window must be dropped: {merged:?}"
+        );
+    }
+
+    /// A range the window did not touch still moves by the edit's length, and lands exactly.
+    #[test]
+    fn a_range_after_the_window_moves_by_the_edit_length() {
+        let old = format!("ab{}", "н".repeat(10));
+        let new = format!("b{}", "н".repeat(10));
+
+        let memory = SpellcheckMemory {
+            document_id: None,
+            source: Some(Arc::from(old.as_str())),
+            ranges: vec![SourceOffset(20)..SourceOffset(22)],
+            suggestions: Vec::new(),
+        };
+        let (merged, _) = memory.merge(
+            ScanWindow { start: 0, end: 10 },
+            Vec::new(),
+            Vec::new(),
+            &new,
+        );
+        assert_eq!(merged, vec![SourceOffset(19)..SourceOffset(21)]);
+        assert_eq!(new.get(19..21), Some("н"));
+    }
+
     #[test]
     fn a_correction_list_never_contains_the_word_or_a_blank() {
         let values = vec![
@@ -611,14 +717,14 @@ mod incremental_tests {
             .changed_window(&new)
             .expect("a one-word edit in a long note must be scannable as a window");
         assert!(
-            new[window.clone()].contains("browne"),
+            new[window.as_range()].contains("browne"),
             "{:?}",
-            &new[window.clone()]
+            &new[window.as_range()]
         );
         assert!(
-            window.len() * 4 < new.len(),
+            window.as_range().len() * 4 < new.len(),
             "the window is {} of {} bytes",
-            window.len(),
+            window.as_range().len(),
             new.len()
         );
     }
@@ -629,10 +735,13 @@ mod incremental_tests {
     fn a_window_pass_keeps_the_ranges_outside_it_and_shifts_the_ones_after_it() {
         let old = "smaple one two three four sentnce";
         let new = "smaple one two three fours sentnce"; // one byte longer before `sentnce`
+        // `smaple` 0..6, `four` 21..25, `sentnce` 26..33 in the old text.
         let before = SourceOffset(0)..SourceOffset(6);
-        let after = SourceOffset(29)..SourceOffset(36);
+        let after = SourceOffset(26)..SourceOffset(33);
         let memory = memory(old, vec![before.clone(), after.clone()]);
-        let window = 18..28;
+        // The window is the edited word `fours`, in the **new** text's coordinates. It ends where
+        // `sentnce` begins in the old text, so `after` is not inside it and must survive by moving.
+        let window = ScanWindow { start: 21, end: 27 };
         let scanned = vec![SourceOffset(21)..SourceOffset(26)];
         let (ranges, _) = memory.merge(window, scanned.clone(), Vec::new(), new);
         assert_eq!(
@@ -640,7 +749,7 @@ mod incremental_tests {
             vec![
                 before,
                 scanned[0].clone(),
-                SourceOffset(30)..SourceOffset(37)
+                SourceOffset(27)..SourceOffset(34)
             ]
         );
     }

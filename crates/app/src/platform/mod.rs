@@ -3,6 +3,10 @@ pub mod app_menu;
 pub mod linux;
 #[cfg(target_os = "macos")]
 pub mod macos;
+/// `NSSpellChecker` in-process. Its own module because it is the workspace's third audited
+/// `unsafe` exception, and the audit guard pins the exception by path.
+#[cfg(target_os = "macos")]
+pub mod macos_spellcheck;
 pub mod media_session;
 pub mod open_requests;
 pub mod paths;

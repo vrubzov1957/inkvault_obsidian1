@@ -109,8 +109,16 @@ pub(super) fn editor_shaped_text_runs(
     };
 
     for (range, style) in &prepared.highlights {
-        let start = range.start.min(prepared.text.len());
-        let end = range.end.min(prepared.text.len());
+        // `TextRun::len` is a byte count and GPUI slices the line with it, so a length that ends
+        // inside a character aborts the process in the platform text system. `prepare` snaps its
+        // boundaries (iteration 84); this is the second lock on the same door, because the cost of
+        // being wrong here is not a wrong colour, it is the window disappearing.
+        let start = prepared
+            .text
+            .floor_char_boundary(range.start.min(prepared.text.len()));
+        let end = prepared
+            .text
+            .ceil_char_boundary(range.end.min(prepared.text.len()));
         if start >= end || end <= cursor {
             continue;
         }
@@ -137,6 +145,26 @@ pub(super) fn editor_shaped_text_runs(
     push_base(&mut runs, prepared.text.len().saturating_sub(cursor));
     if runs.is_empty() && !prepared.text.is_empty() {
         push_base(&mut runs, prepared.text.len());
+    }
+    #[cfg(debug_assertions)]
+    {
+        // The invariant GPUI needs, stated where it is created: every run boundary is a character
+        // boundary and the runs cover the row exactly. A test that feeds a misaligned decoration
+        // through `prepare` fails here with a byte offset instead of taking the harness down.
+        let mut boundary = 0usize;
+        for run in &runs {
+            boundary += run.len;
+            debug_assert!(
+                prepared.text.is_char_boundary(boundary),
+                "a font run ends inside a character at byte {boundary} of {:?}",
+                prepared.text
+            );
+        }
+        debug_assert_eq!(
+            boundary,
+            prepared.text.len(),
+            "the runs must cover the whole row"
+        );
     }
     runs
 }

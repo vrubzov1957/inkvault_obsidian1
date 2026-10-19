@@ -956,7 +956,7 @@ fn spellcheck_rebase_shifts_unaffected_ranges_and_drops_edited_word() {
         .set_cursor(SourceOffset(4), false)
         .expect("cursor before insertion");
     let inserted = editor.insert("very ").expect("insert");
-    let rebased = rebase_source_ranges_after_edit(&ranges, &inserted);
+    let rebased = rebase_source_ranges_after_edit(&ranges, &inserted, "very ");
     assert_eq!(
         rebased.as_ref(),
         &[
@@ -969,7 +969,7 @@ fn spellcheck_rebase_shifts_unaffected_ranges_and_drops_edited_word() {
         .set_cursor(SourceOffset(1), false)
         .expect("cursor inside misspelling");
     let inside = editor.insert("x").expect("insert inside");
-    let rebased = rebase_source_ranges_after_edit(&rebased, &inside);
+    let rebased = rebase_source_ranges_after_edit(&rebased, &inside, "x");
     assert_eq!(rebased.as_ref(), &[SourceOffset(15)..SourceOffset(19)]);
 }
 
@@ -985,7 +985,7 @@ fn spellcheck_rebase_drops_ranges_crossed_by_deletion() {
         .select(SourceOffset(2), SourceOffset(9))
         .expect("selection");
     let outcome = editor.backspace().expect("delete").expect("edit");
-    let rebased = rebase_source_ranges_after_edit(&ranges, &outcome);
+    let rebased = rebase_source_ranges_after_edit(&ranges, &outcome, "");
     assert_eq!(rebased.as_ref(), &[]);
 }
 
@@ -1007,7 +1007,7 @@ fn spellcheck_rebase_keeps_a_range_when_the_boundary_lands_at_its_end() {
         .expect("cursor behind «делаь»");
     let spaced = editor.insert(" ").expect("the boundary keystroke");
     assert_eq!(editor.source(), "делаь  потом");
-    let rebased = rebase_source_ranges_after_edit(&ranges, &spaced);
+    let rebased = rebase_source_ranges_after_edit(&ranges, &spaced, " ");
     assert_eq!(
         rebased.as_ref(),
         &[
@@ -1022,7 +1022,7 @@ fn spellcheck_rebase_keeps_a_range_when_the_boundary_lands_at_its_end() {
         .set_cursor(SourceOffset(22), false)
         .expect("cursor at «потом»'s end");
     let entered = editor.insert("\n").expect("newline boundary");
-    let rebased = rebase_source_ranges_after_edit(&rebased, &entered);
+    let rebased = rebase_source_ranges_after_edit(&rebased, &entered, "\n");
     assert_eq!(
         rebased.as_ref(),
         &[
@@ -1037,11 +1037,37 @@ fn spellcheck_rebase_keeps_a_range_when_the_boundary_lands_at_its_end() {
         .set_cursor(SourceOffset(2), false)
         .expect("cursor inside «делаь»");
     let inside = editor.insert("x").expect("insert inside the word");
-    let rebased = rebase_source_ranges_after_edit(&rebased, &inside);
+    let rebased = rebase_source_ranges_after_edit(&rebased, &inside, "x");
     assert_eq!(
         rebased.as_ref(),
         &[SourceOffset(13)..SourceOffset(23)],
         "«делаь» is gone, «потом» moved one byte right"
+    );
+}
+
+/// A letter typed behind a flagged word *extends* it, so the range goes with the keystroke.
+///
+/// The reported defect: typing quickly, the wave stayed under the first half of a longer word for a
+/// couple of seconds, until the next pass answered. ADR-0091's boundary rule kept any range whose
+/// end the insertion touched; only a separator closes a word, so only a separator may keep it.
+#[test]
+fn spellcheck_rebase_drops_a_range_when_the_boundary_keystroke_extends_the_word() {
+    let mut editor = EditorAdapter::new("делаь потом");
+    let ranges: Arc<[Range<SourceOffset>]> = Arc::from([
+        SourceOffset(0)..SourceOffset(10),
+        SourceOffset(11)..SourceOffset(21),
+    ]);
+
+    editor
+        .set_cursor(SourceOffset(10), false)
+        .expect("cursor behind «делаь»");
+    let typed = editor.insert("т").expect("a letter extends the word");
+    assert_eq!(editor.source(), "делаьт потом");
+    let rebased = rebase_source_ranges_after_edit(&ranges, &typed, "т");
+    assert_eq!(
+        rebased.as_ref(),
+        &[SourceOffset(13)..SourceOffset(23)],
+        "«делаь» became «делаьт»: its wave must go, «потом» still shifts"
     );
 }
 
@@ -1996,4 +2022,48 @@ fn match_centred_window_is_a_strict_subrange_of_the_value() {
             }
         }
     }
+}
+
+/// Following the active file must not move a list the reader is already looking at.
+///
+/// The defect this asserts against (iteration 84, item 3): every activation armed centring, so a
+/// click on a row that was already on screen re-centred the list under the cursor. The rule is
+/// geometry, and the geometry is what is tested here — a row inside the viewport is left alone, and
+/// only a row the viewport clips or does not contain is centred.
+#[test]
+fn following_reveals_a_row_only_when_the_viewport_does_not_hold_it() {
+    let viewport = Bounds {
+        origin: gpui::point(px(0.0), px(100.0)),
+        size: gpui::size(px(300.0), px(200.0)),
+    };
+    let row = |top: f32, height: f32| Bounds {
+        origin: gpui::point(px(0.0), px(top)),
+        size: gpui::size(px(300.0), px(height)),
+    };
+
+    assert!(row_rect_is_visible(row(120.0, 20.0), viewport), "inside");
+    assert!(
+        row_rect_is_visible(row(100.0, 200.0), viewport),
+        "a row that exactly fills the viewport is visible, not clipped"
+    );
+    assert!(
+        row_rect_is_visible(row(99.8, 20.0), viewport),
+        "sub-pixel layout rounding must not read as clipped"
+    );
+    assert!(
+        !row_rect_is_visible(row(90.0, 20.0), viewport),
+        "a row cut by the top edge is not fully visible"
+    );
+    assert!(
+        !row_rect_is_visible(row(290.0, 20.0), viewport),
+        "a row cut by the bottom edge is not fully visible"
+    );
+    assert!(
+        !row_rect_is_visible(row(400.0, 20.0), viewport),
+        "a row below the viewport is not visible"
+    );
+    assert!(
+        !row_rect_is_visible(row(0.0, 20.0), viewport),
+        "a row above the viewport is not visible"
+    );
 }

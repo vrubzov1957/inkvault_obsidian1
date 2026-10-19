@@ -2,6 +2,7 @@ use super::command;
 use super::trash::{
     TrashEntry, enforce_trash_limit, list_trash, now_unix_ms, purge_from_trash, restore_from_trash,
 };
+use super::{RenameHistory, RenameOutcome};
 use async_channel::{Receiver, Sender};
 use inkvault_core::{DocumentId, Revision};
 use std::{path::PathBuf, thread};
@@ -79,7 +80,8 @@ pub enum GitRequest {
         historical_path: String,
         commit_oid: String,
     },
-    HasHistory {
+    /// Decide how a rename of `path` can be performed, before anything moves.
+    RenamePreflight {
         generation: u64,
         path: String,
     },
@@ -172,16 +174,16 @@ pub enum GitResult {
         commit_oid: String,
         source: Result<String, String>,
     },
-    HasHistory {
+    RenamePreflight {
         generation: u64,
         path: String,
-        has_history: Result<bool, String>,
+        history: Result<RenameHistory, String>,
     },
     RenameFile {
         generation: u64,
         from: String,
         to: String,
-        result: Result<(), String>,
+        result: Result<RenameOutcome, String>,
     },
     Changes {
         generation: u64,
@@ -312,9 +314,9 @@ fn process_request(root: &std::path::Path, request: GitRequest, tx: &Sender<GitR
             path,
             commit_oid,
         },
-        GitRequest::HasHistory { generation, path } => GitResult::HasHistory {
+        GitRequest::RenamePreflight { generation, path } => GitResult::RenamePreflight {
             generation,
-            has_history: command::has_history(root, &path),
+            history: command::rename_history(root, &path),
             path,
         },
         GitRequest::RenameFile {

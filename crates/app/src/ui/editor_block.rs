@@ -431,7 +431,7 @@ pub fn prepare_with_document_language(
         push_composed_highlights(
             &mut highlights,
             start,
-            value.len(),
+            value,
             base,
             HighlightOverlays {
                 syntax_spans: &syntax_spans,
@@ -650,13 +650,32 @@ struct HighlightOverlays<'a> {
     selection: Option<&'a Range<usize>>,
 }
 
+/// A decoration's start, rounded down to a character boundary of `text`.
+fn boundary_start(text: &str, offset: usize) -> usize {
+    text.floor_char_boundary(offset.min(text.len()))
+}
+
+/// A decoration's end, rounded up to a character boundary of `text`.
+fn boundary_end(text: &str, offset: usize) -> usize {
+    text.ceil_char_boundary(offset.min(text.len()))
+}
+
+/// Compose one run's base style with the overlays that fall inside it.
+///
+/// `text` is the run's own text, not its length, because the boundary set is built from byte
+/// offsets that arrive from elsewhere — a decoration rebased after an edit, a syntax span, a
+/// selection — and an offset is only meaningful if the text agrees it is a character boundary.
+/// Snapping here is the last place where a range can be corrected without losing the decoration:
+/// downstream, the highlight ranges become GPUI `TextRun` lengths, and a length that ends inside a
+/// character makes the platform text system abort the process.
 fn push_composed_highlights(
     output: &mut Vec<(Range<usize>, HighlightStyle)>,
     global_start: usize,
-    len: usize,
+    text: &str,
     base: HighlightStyle,
     overlays: HighlightOverlays<'_>,
 ) {
+    let len = text.len();
     let HighlightOverlays {
         syntax_spans,
         search_matches,
@@ -665,6 +684,22 @@ fn push_composed_highlights(
         corrections,
         selection,
     } = overlays;
+    // Snap **once**, up front, and use the snapped ranges for both jobs: the boundary set and the
+    // "is this slice inside that decoration" test. Doing one and not the other is how a snapped
+    // range loses its own style — the boundary lands at 4 while the containment test still asks
+    // whether 0..4 fits inside 0..3, which it does not, so the decoration silently disappears.
+    let snap =
+        |range: &Range<usize>| boundary_start(text, range.start)..boundary_end(text, range.end);
+    let syntax_spans = syntax_spans
+        .iter()
+        .map(|syntax| (snap(&syntax.range), syntax.color))
+        .collect::<Vec<_>>();
+    let search_matches = search_matches.iter().map(snap).collect::<Vec<_>>();
+    let active_match = active_match.map(snap);
+    let misspellings = misspellings.iter().map(snap).collect::<Vec<_>>();
+    let corrections = corrections.iter().map(snap).collect::<Vec<_>>();
+    let selection = selection.map(snap);
+
     let selection_boundary_count = if selection.is_some() { 2 } else { 0 };
     let active_boundary_count = if active_match.is_some() { 2 } else { 0 };
     let mut boundaries = Vec::with_capacity(
@@ -677,29 +712,29 @@ fn push_composed_highlights(
     );
     boundaries.push(0);
     boundaries.push(len);
-    for syntax in syntax_spans {
-        boundaries.push(syntax.range.start.min(len));
-        boundaries.push(syntax.range.end.min(len));
+    for (range, _) in &syntax_spans {
+        boundaries.push(range.start);
+        boundaries.push(range.end);
     }
-    for search in search_matches {
-        boundaries.push(search.start.min(len));
-        boundaries.push(search.end.min(len));
+    for search in &search_matches {
+        boundaries.push(search.start);
+        boundaries.push(search.end);
     }
-    if let Some(active_match) = active_match {
-        boundaries.push(active_match.start.min(len));
-        boundaries.push(active_match.end.min(len));
+    if let Some(active_match) = &active_match {
+        boundaries.push(active_match.start);
+        boundaries.push(active_match.end);
     }
-    for misspelling in misspellings {
-        boundaries.push(misspelling.start.min(len));
-        boundaries.push(misspelling.end.min(len));
+    for misspelling in &misspellings {
+        boundaries.push(misspelling.start);
+        boundaries.push(misspelling.end);
     }
-    for correction in corrections {
-        boundaries.push(correction.start.min(len));
-        boundaries.push(correction.end.min(len));
+    for correction in &corrections {
+        boundaries.push(correction.start);
+        boundaries.push(correction.end);
     }
-    if let Some(selection) = selection {
-        boundaries.push(selection.start.min(len));
-        boundaries.push(selection.end.min(len));
+    if let Some(selection) = &selection {
+        boundaries.push(selection.start);
+        boundaries.push(selection.end);
     }
     boundaries.sort_unstable();
     boundaries.dedup();
@@ -711,11 +746,11 @@ fn push_composed_highlights(
             continue;
         }
         let mut highlight = base;
-        if let Some(syntax) = syntax_spans
+        if let Some((_, color)) = syntax_spans
             .iter()
-            .find(|syntax| syntax.range.start <= start && end <= syntax.range.end)
+            .find(|(range, _)| range.start <= start && end <= range.end)
         {
-            highlight.color = Some(Hsla::from(syntax.color));
+            highlight.color = Some(Hsla::from(*color));
         }
         if search_matches
             .iter()
@@ -725,7 +760,10 @@ fn push_composed_highlights(
         }
         // After the match background and before the selection, so the active match reads as "this
         // match, specifically" without overruling the writer's own selection.
-        if active_match.is_some_and(|active| active.start <= start && end <= active.end) {
+        if active_match
+            .as_ref()
+            .is_some_and(|active| active.start <= start && end <= active.end)
+        {
             highlight.background_color = Some(Hsla::from(ACTIVE_SEARCH_MATCH_BG));
         }
         if misspellings
@@ -758,7 +796,10 @@ fn push_composed_highlights(
                 wavy: false,
             });
         }
-        if selection.is_some_and(|selection| selection.start <= start && end <= selection.end) {
+        if selection
+            .as_ref()
+            .is_some_and(|selection| selection.start <= start && end <= selection.end)
+        {
             highlight.background_color = Some(Hsla::from(EDITOR_SELECTION_BG));
         }
         output.push((global_start + start..global_start + end, highlight));
@@ -918,6 +959,57 @@ mod tests {
                 .highlights
                 .iter()
                 .any(|(_, style)| style.background_color.is_some())
+        );
+    }
+
+    /// A decoration that does not land on a character boundary still yields runs GPUI can slice.
+    ///
+    /// The misspelling set is rebased after every edit, and a rebase that is off by one byte
+    /// produces exactly this: an end inside `р`. Before iteration 84 those offsets became
+    /// `TextRun` lengths verbatim, and GPUI's macOS `layout_line` sliced the row with one and
+    /// aborted the process. The decoration is widened to the character it touched, not dropped —
+    /// a word is either underlined or not, and half of a Cyrillic letter has no meaning.
+    #[test]
+    fn a_decoration_that_splits_a_character_is_snapped_to_it() {
+        let text = "привет";
+        let block = VisualBlock {
+            source: SourceOffset(0)..SourceOffset(12),
+            line_index: 0,
+            raw_reveal: true,
+            code_block: None,
+            code_line_number: None,
+            code_language: None,
+            list_content_start: None,
+            task_marker: None,
+            table_row: None,
+            block_style: TextStyleId::Body,
+            runs: vec![VisualRun::Text {
+                source: SourceOffset(0)..SourceOffset(12),
+                text: text.into(),
+                style: TextStyleId::Body,
+            }],
+        };
+        let decorations = BlockDecorations {
+            // Byte 3 is inside 'р' (bytes 2..4): the shape a one-byte rebase error produces.
+            misspellings: Arc::from([SourceOffset(0)..SourceOffset(3)]),
+            ..BlockDecorations::default()
+        };
+        let prepared = prepare(&block, &decorations);
+        assert_eq!(prepared.text, text);
+        for (range, _) in &prepared.highlights {
+            assert!(
+                prepared.text.is_char_boundary(range.start)
+                    && prepared.text.is_char_boundary(range.end),
+                "{range:?} is not on a character boundary"
+            );
+        }
+        assert!(
+            prepared
+                .highlights
+                .iter()
+                .any(|(range, style)| style.underline.is_some() && *range == (0..4)),
+            "the wave must cover the whole character it touched: {:?}",
+            prepared.highlights
         );
     }
 

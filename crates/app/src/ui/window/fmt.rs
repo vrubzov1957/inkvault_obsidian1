@@ -3,12 +3,17 @@
 //! Moved verbatim; `pub(super)` and the `use fmt::*;` in `mod.rs` keep every call site
 //! unchanged.
 
+use super::chrome_helpers::AUTO_COMMIT_ONCE_A_DAY_MINUTES;
 use super::*;
 
 pub(super) fn git_auto_commit_interval_label(minutes: u32) -> String {
     match minutes {
         0 => "Off".into(),
         60 => "Every hour".into(),
+        // The ladder's last step, and the only one the reader names as a habit rather than an
+        // interval: "every 24 hours" is arithmetic, "once a day" is the thing they asked for. The
+        // constant is the ladder's own, so the label cannot outlive the step it names.
+        AUTO_COMMIT_ONCE_A_DAY_MINUTES => "Once a day".into(),
         minutes if minutes % 60 == 0 => format!("Every {} hours", minutes / 60),
         minutes => format!("Every {minutes} min"),
     }
@@ -124,4 +129,51 @@ pub(super) fn civil_from_days(days_since_unix_epoch: i64) -> (i64, i64, i64) {
     let d = doy - (153 * mp + 2).div_euclid(5) + 1;
     let m = mp + if mp < 10 { 3 } else { -9 };
     (y + if m <= 2 { 1 } else { 0 }, m, d)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::chrome_helpers::{AUTO_COMMIT_ONCE_A_DAY_MINUTES, next_git_auto_commit_interval};
+    use super::*;
+
+    /// Both periods the reader asked for (iteration 84, item 4) must be reachable from "off" by
+    /// clicking, and the cycle must come back to "off" — a ladder that never returns to 0 has no way
+    /// to switch auto-commit off again.
+    #[test]
+    fn the_auto_commit_cycle_reaches_five_minutes_and_a_day_and_returns_to_off() {
+        let mut seen = Vec::new();
+        let mut minutes = 0;
+        for _ in 0..12 {
+            minutes = next_git_auto_commit_interval(minutes);
+            if minutes == 0 {
+                break;
+            }
+            seen.push(minutes);
+        }
+        assert!(seen.contains(&5), "five minutes is missing from {seen:?}");
+        assert!(
+            seen.contains(&AUTO_COMMIT_ONCE_A_DAY_MINUTES),
+            "a day is missing from {seen:?}"
+        );
+        assert_eq!(minutes, 0, "the cycle must end at off, not run on");
+        assert_eq!(
+            next_git_auto_commit_interval(AUTO_COMMIT_ONCE_A_DAY_MINUTES),
+            0,
+            "the last rung must lead back to off"
+        );
+    }
+
+    /// The label of the last rung is the reader's own phrase, and it is derived from the same
+    /// constant the ladder uses, so the step and its name cannot drift apart.
+    #[test]
+    fn the_last_rung_is_named_once_a_day() {
+        assert_eq!(
+            git_auto_commit_interval_label(AUTO_COMMIT_ONCE_A_DAY_MINUTES),
+            "Once a day"
+        );
+        assert_eq!(git_auto_commit_interval_label(0), "Off");
+        assert_eq!(git_auto_commit_interval_label(5), "Every 5 min");
+        assert_eq!(git_auto_commit_interval_label(60), "Every hour");
+        assert_eq!(git_auto_commit_interval_label(120), "Every 2 hours");
+    }
 }

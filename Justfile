@@ -41,6 +41,18 @@ perf-dev *args:
     INKVAULT_RENDER_TELEMETRY=1 INKVAULT_RENDER_TELEMETRY_INTERVAL_MS="${INKVAULT_RENDER_TELEMETRY_INTERVAL_MS:-4000}" \
     $(bash ./scripts/cargo_toolchain.sh) run -p inkvault-app --profile profiling --locked -- --diagnostics {{args}}
 
+# The profiling profile keeps symbols, so a panic names our functions; `--package` runs the packaged
+# artifact instead and only proves it still crashes (release strips symbols). On Windows a non-debug
+# build has no console, so `--profile dev` is the one that prints a backtrace there.
+#
+# Run InkVault with a backtrace on, teed to a log in tmp/ (gitignored).
+run-backtrace *args:
+    bash ./scripts/run_backtrace.sh {{args}}
+
+# The artifact a reader actually runs — on macOS dist/InkVault.app, or --app for the installed copy.
+run-package-backtrace *args:
+    bash ./scripts/run_backtrace.sh --package {{args}}
+
 fmt:
     cargo fmt --all
 
