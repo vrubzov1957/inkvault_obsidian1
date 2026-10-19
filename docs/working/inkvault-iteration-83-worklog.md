@@ -49,15 +49,18 @@ script is built from the audit's head plus one block.
   muted otherwise. The render button's `LINK` highlight moved into the icon colour the same way.
 * The render control gets a new `icons/tts-download.svg` (down arrow onto a line), registered in
   `icons::ALL` + `assets.rs`; the speaker stays in the planning panel.
-* Seek: strip 18 px tall, cells `h_full` (was 7 px bars in an 18 px strip), 44 → 36 buckets.
-  Drag-scrub deliberately not built. Reader correction on top: the scrubber must not move when
-  content changes. So the strip is the row's only growing element (`flex_grow` +
-  `flex_basis(168 px)` + `flex_shrink_0`) and every other width is a constant: the file/provider
-  identity lives in one fixed 140 px slot (also the row's single shrinkable element on a narrow
-  window — the iteration-82 collapse-first rule, unchanged), the preview sits in a fixed 64 px
-  window, the counter in a fixed 48 px one. Timeline width = row width − constants: content can
-  no longer nudge it, only the window (or a sidebar) can. gpui note: `flex_grow()`/`flex_shrink()`
-  take no arguments (they set 1.0); "never shrink" is `flex_shrink_0()`.
+* Seek: strip 18 px tall, cells `h_full` (was 7 px bars in an 18 px strip). Drag-scrub
+  deliberately not built. Reader corrections on top, same day:
+  - **120 buckets, not 36** — I had squeezed the floating panel's `READ_ALOUD_TIMELINE_BUCKETS`
+    120 down and a 1 000-segment note lost most of its sections; restored the count and the
+    per-bucket "Chunk X of Y · click to seek" tooltips the row had dropped.
+  - **The chip hugs the preview**: name capped at 12 chars (`compact_single_line_preview`), chip
+    content-sized (max 96 px, still the row's one shrinkable element), preview fixed 64 px and
+    muted — the reader accepted that a different name length moves the scrubber's *start* a
+    little, the scrubber's *width* stays row-driven.
+  - **Accent = sound being made**: Playing/Preparing red, Paused grey (the old `active` blurred
+    them), Idle/Finished/Error keep TEXT. Guard 46 re-pinned; guard 37's `-A320` window widened
+    to `-A420` because the function grew.
 
 ## 3. Audit
 

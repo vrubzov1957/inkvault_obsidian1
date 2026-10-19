@@ -12,18 +12,21 @@
   from the trash folder itself is never rescued back; a failed rescue commit rolls its copies back
   so a retry never stacks duplicates.
 - **TTS player row, corrected** (reader report against `tts10.png`): the spoken-text preview is cut
-  to at most eight characters with an ellipsis; the duplicate "go to the spoken position" button —
-  same glyph as the follow toggle, which itself jumps when enabled — is retired, and follow's icon
-  now actually paints its state (accent while following, warning when the spoken note is not the
-  one on screen — the colour previously sat on the wrapper div and never reached the SVG glyph);
-  the render-to-file control wears a proper download icon (down arrow onto a line) instead of a
-  speaker; and the seek timeline's click targets grew from a 7 px sliver to full-height cells
-  (≈4.6×18 px each) that a mouse can reliably hit. The scrubber is now the row's only growing
-  element and never shrinks: the file/provider identity slot, the preview and the counter are all
-  fixed widths, so the timeline's width is a function of the row's width alone — what is being
-  read, how long the preview is, which buttons change state cannot nudge it; only a resized window
-  or a sidebar can. The identity slot is also the row's one shrinkable element, collapsing to zero
-  on a narrow window before anything else moves (the iteration-82 rule, kept).
+  to at most eight characters with an ellipsis, painted in the muted colour, in a fixed-width
+  window; the duplicate "go to the spoken position" button — same glyph as the follow toggle,
+  which itself jumps when enabled — is retired, and follow's icon now actually paints its state
+  (accent while following, warning when the spoken note is not the one on screen — the colour
+  previously sat on the wrapper div and never reached the SVG glyph); the render-to-file control
+  wears a proper download icon (down arrow onto a line) instead of a speaker; the seek timeline's
+  click targets grew from a 7 px sliver to full-height cells that a mouse can reliably hit, and
+  the **120-bucket scale of the floating panel is back** — the row had squeezed it to 36 and a
+  1 000-segment note lost most of its sections; every bucket carries the old "Chunk X of Y ·
+  click to seek" tooltip. The transport button is accent **only while sound is made** — playing,
+  or the spinner on the way into playback; a paused session is grey. The file chip hugs the
+  preview as one "name preview" phrase, capped at twelve characters; the scrubber stays the row's
+  only growing element (fixed 64 px preview, fixed 48 px counter), so its width is a function of
+  the row's width alone — only a resized window or a sidebar moves it, and the chip remains the
+  one element that collapses on a narrow window.
 - Three audit guards re-pinned onto the folded player shape (iterations 36, 59, 63); the audit's
   failure set is byte-identical to the iteration-82 baseline (14, all pre-existing). Keeper tests:
   three new trash-rescue tests (587 app tests). Guards: one new "rescued before the loss is

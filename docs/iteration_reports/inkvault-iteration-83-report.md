@@ -118,6 +118,28 @@ All four in `render_read_aloud_player`:
    provider, an advancing counter — none of it moves it; only a resized window or a sidebar does.
    Click-to-seek is per bucket; a drag-scrub is still not built and is the natural next ask.
 
+### 2.5 Correction (same day, after the reader's second look)
+
+* **The 120-bucket scale is back.** The row had squeezed the floating panel's `120` buckets to 36,
+  and a 1 000-segment note lost most of its sections; the bucket loop is the pre-81 scheme again —
+  120 buckets, per-bucket "Chunk X of Y · click to seek · green/blue = buffered" tooltips (which
+  the row had dropped), every bucket a click target. The strip keeps the still-scrubber rules
+  below; cells fill the 18 px strip.
+* **The chip hugs the preview.** The fixed 140 px identity slot is gone: the file name is capped
+  at twelve characters (`compact_single_line_preview(&name, 12)`), the chip is content-sized next
+  to the fixed 64 px preview, and the reader reads "name preview" as one phrase. The reader
+  accepted that a shorter or longer name moves the scrubber's *start* a little between files; the
+  scrubber's *width* is still a function of the row's width alone (fixed preview, fixed 48 px
+  counter, `flex_grow` + `flex_shrink_0` + basis on the strip), and the chip remains the row's one
+  shrinkable element on a narrow window. The preview is painted in the muted colour — secondary by
+  design.
+* **Accent means sound is being made.** The transport glyph was red for every `active` state,
+  which blurred playing and paused. Now: red while playing, red on the spinner the moment play is
+  pressed (the spinner only ever shows on the way into playback), **grey when paused**, and the
+  ordinary text colour for idle, finished and failed — those are invitations to press, not states
+  to mute. Audit guard 46 re-pinned onto the colour rule; guard 37's `-A320` window grew to
+  `-A420` because the function did.
+
 ## 3. Audit guards re-pinned (the honest cost of folding a control)
 
 The fold of the "to file" button regressed three guards; the baseline worktree diff named them
