@@ -4,6 +4,89 @@ set -euo pipefail
 pass=0
 fail=0
 
+# --- Stripes: the guards run in parallel ------------------------------------
+#
+# The audit is ~900 guards and ~2700 searches. A search is one `git grep` process (~35 ms on this
+# host, where the system `grep` is shimmed and costs 200 ms per call), so the run is dominated by
+# process startup repeated serially: measured 115.8 s of checks for 119 s of wall clock, of which
+# ~95 s is the searches themselves and the rest is one `bash -c` and two `date` forks per guard.
+# Nothing in that profile gets faster by making any single guard smarter -- the cost is the
+# *number* of processes -- so the guards are now spread over workers.
+#
+# Every guard only *reads* the repository (verified before this was written: the nine guards whose
+# text mentions a write token mention it inside an assertion string), and the audit's own
+# `GIT_OPTIONAL_LOCKS=0` guarantees it cannot even touch the index, so running them at once is
+# safe. This process becomes the driver: it runs the preamble once, starts N copies of itself with
+# INKVAULT_AUDIT_STRIPE set, and prints their results in the original guard order.
+#
+# A worker is the same script with a stripe: `check` skips every guard whose index is not in its
+# stripe, and appends `index  status  ms  label` to a shared results file instead of printing.
+# Nothing else changes, so a guard cannot behave differently under either mode -- and that is
+# checked, not assumed: the parallel report is `diff`-identical to the serial one, 904 lines in the
+# same order (iteration 84 §7).
+#
+# Measured here (8 cores, one run after another in a quiet window): 80.3 s at one worker, 28.2 s at
+# four, 26.1 s at eight -- with 0.98, 3.41 and 4.50 cores busy and 1.00x, 1.22x and 1.48x the energy.
+# Eight buys 8% over four because this host hands out ~4.2 cores; the earlier set taken at load
+# average 53 was 119 / 51.5 / 44.8 s and the summed guard time rose 116 s -> 324 s, which is the
+# workers queueing for CPU rather than serialising on a lock. Those numbers are load-dependent (the
+# same `git grep` costs 13 ms quiet and 35 ms loaded), so compare runs taken in one sitting.
+#
+# Controls: INKVAULT_AUDIT_JOBS=N sets the worker count, INKVAULT_AUDIT_SERIAL=1 forces the old
+# single-process behaviour (what to use when a guard is being debugged), INKVAULT_AUDIT_TIMING=0
+# drops the two clock forks per guard.
+audit_worker=0
+audit_driver=0
+audit_stripe_n=0
+audit_stripe_k=0
+if [[ -n "${INKVAULT_AUDIT_STRIPE:-}" ]]; then
+  audit_worker=1
+  audit_stripe_k="${INKVAULT_AUDIT_STRIPE%%/*}"
+  audit_stripe_n="${INKVAULT_AUDIT_STRIPE##*/}"
+  # A malformed stripe would make the modulo below a division by zero, which aborts the
+  # worker and leaves the driver reporting missing guards. Refuse loudly instead.
+  if [[ ! "$audit_stripe_k" =~ ^[0-9]+$ || ! "$audit_stripe_n" =~ ^[0-9]+$ ]] ||
+    (( audit_stripe_n < 1 || audit_stripe_k >= audit_stripe_n )); then
+    printf 'ERROR: INKVAULT_AUDIT_STRIPE must be <k>/<n> with 0 <= k < n, got %q\n' \
+      "$INKVAULT_AUDIT_STRIPE" >&2
+    exit 2
+  fi
+  if [[ -z "${INKVAULT_AUDIT_RESULTS:-}" ]]; then
+    printf 'ERROR: INKVAULT_AUDIT_STRIPE needs INKVAULT_AUDIT_RESULTS to write into\n' >&2
+    exit 2
+  fi
+fi
+guard_seq=0
+audit_results="${INKVAULT_AUDIT_RESULTS:-}"
+
+# How many workers. `getconf _NPROCESSORS_ONLN` is the one CPU count that answers on both
+# macOS and Linux without `nproc`/`sysctl` branching.
+#
+# The default is *half* the cores, capped at four, and that is a deliberate thermal choice rather
+# than a throughput one. Eight workers on an eight-core laptop pin every core for the whole run: the
+# wall clock drops, but the package temperature goes from ~70 °C to ~90 °C, because heat follows
+# power and power follows the number of cores boosting at once. Four workers keep roughly 80% of the
+# speedup and half the cores. `INKVAULT_AUDIT_JOBS=8` buys the rest back on a machine with headroom
+# (a desktop, or a laptop on a desk with the fans audible); `INKVAULT_AUDIT_JOBS=1` is the coolest.
+if [[ -n "${INKVAULT_AUDIT_JOBS:-}" ]]; then
+  audit_jobs="$INKVAULT_AUDIT_JOBS"
+else
+  audit_jobs=$(getconf _NPROCESSORS_ONLN 2>/dev/null || printf '1')
+  [[ "$audit_jobs" =~ ^[0-9]+$ ]] || audit_jobs=1
+  audit_jobs=$(( (audit_jobs + 1) / 2 ))
+  (( audit_jobs > 4 )) && audit_jobs=4
+fi
+# INKVAULT_AUDIT_SERIAL=1 is the escape hatch: one process, guards in file order, the way the
+# audit behaved before stripes existed. It is what to reach for when a guard is being debugged.
+if [[ -n "${INKVAULT_AUDIT_SERIAL:-}" ]]; then
+  audit_jobs=1
+fi
+(( audit_jobs < 1 )) && audit_jobs=1
+# The top-level process becomes the driver only when there is something to drive.
+if (( ! audit_worker && audit_jobs > 1 )); then
+  audit_driver=1
+fi
+
 # --- Stage timing -----------------------------------------------------------
 #
 # Why this exists: the audit used to take several minutes on a developer machine
@@ -16,7 +99,13 @@ fail=0
 # next to the several greps each guard already spawns.
 # Set INKVAULT_AUDIT_TIMING=0 to skip the per-guard clock reads entirely.
 timing_enabled=${INKVAULT_AUDIT_TIMING:-1}
-timings_file=$(mktemp "${TMPDIR:-/tmp}/inkvault-audit-timings.XXXXXX")
+# A worker reports its own timings through the results file, so it must not leave a temp file
+# behind: the driver removes only its own.
+if (( audit_worker )); then
+  timings_file=/dev/null
+else
+  timings_file=$(mktemp "${TMPDIR:-/tmp}/inkvault-audit-timings.XXXXXX")
+fi
 audit_start_ms=$(date +%s)
 audit_start_ms=$((audit_start_ms * 1000))
 
@@ -34,10 +123,36 @@ now_ms() {
 check() {
   local label="$1"
   shift
-  local start_ms end_ms result=0
-  start_ms=$(now_ms)
+  # The driver runs no guard of its own: it starts the workers and merges what they report.
+  if (( audit_driver )); then
+    return 0
+  fi
+  guard_seq=$((guard_seq + 1))
+  # Stripe membership is decided on the guard's position in the file, so the driver can put the
+  # results back in that order and a guard keeps its identity whatever the stripe count.
+  if (( audit_worker )) && (( (guard_seq - 1) % audit_stripe_n != audit_stripe_k )); then
+    return 0
+  fi
+  local start_ms=0 end_ms=0 result=0
+  # Two `date` forks per guard is ~1.5% of the run; skipped entirely when timing is off, in either
+  # mode, so INKVAULT_AUDIT_TIMING=0 means what it says.
+  if (( timing_enabled )); then
+    start_ms=$(now_ms)
+  fi
   "$@" || result=$?
-  end_ms=$(now_ms)
+  if (( timing_enabled )); then
+    end_ms=$(now_ms)
+  fi
+  if (( audit_worker )); then
+    # Buffered: the driver prints every result in file order once all workers are done, so the
+    # report reads the same as a serial run.
+    if (( result == 0 )); then
+      printf '%d\tPASS\t%d\t%s\n' "$guard_seq" "$(( end_ms - start_ms ))" "$label" >>"$audit_results"
+    else
+      printf '%d\tFAIL\t%d\t%s\n' "$guard_seq" "$(( end_ms - start_ms ))" "$label" >>"$audit_results"
+    fi
+    return 0
+  fi
   if (( result == 0 )); then
     printf 'PASS: %s\n' "$label"
     pass=$((pass + 1))
@@ -95,6 +210,14 @@ export PYTHONUTF8=1
 # files, and this puts it on the import path. Only the audit's own heredocs set it.
 export PYTHONPATH="scripts${PYTHONPATH:+:$PYTHONPATH}"
 
+# Every one of the 219 python guards runs as `python3 -S -`, and that `-S` is worth more than it
+# looks: on this host `python3 -c pass` costs 79 ms, of which 62 ms is `site` processing the
+# interpreter's `.pth` files, and `python3 -S -c pass` costs 17 ms. Times 219 that is ~13 s of the
+# run spent importing nothing. The guards import only the standard library (`pathlib`, `re`, `json`,
+# `hashlib`, `tomllib`, `importlib.util`) and `window_source`, none of which needs `site`, and
+# `PYTHONPATH` is on `sys.path` with or without it. Measured after the change: the report is
+# byte-identical to the run before it.
+
 # Surface a lock that is already there instead of letting a later staging/commit
 # fail with a confusing message. Removal is opt-in, because deleting a lock while a
 # real Git process holds it can corrupt the index.
@@ -102,7 +225,7 @@ git_index_lock=''
 if git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
   git_index_lock=$(git rev-parse --git-path index.lock 2>/dev/null || true)
 fi
-if [[ -n "$git_index_lock" && -e "$git_index_lock" ]]; then
+if [[ -n "$git_index_lock" && -e "$git_index_lock" ]] && (( ! audit_worker )); then
   printf '\nWARNING: stale Git index lock present: %s\n' "$git_index_lock"
   printf '         Git writes (staging, commits) fail until it is gone.\n'
   printf '         This audit runs read-only queries with GIT_OPTIONAL_LOCKS=0 and does not create it.\n'
@@ -150,7 +273,12 @@ bench_probe() {
   printf '%s' "$(( (end - start) / 1000000 ))"
 }
 
-if git rev-parse --is-inside-work-tree >/dev/null 2>&1 &&
+if [[ -n "${INKVAULT_AUDIT_GIT_GREP:-}" ]]; then
+  # A worker inherits the driver's verdict instead of paying for the benchmark again: the two
+  # probes are three `grep -R` runs (~260 ms each here), which would cost more than a whole
+  # stripe of guards.
+  git_grep_ok="$INKVAULT_AUDIT_GIT_GREP"
+elif git rev-parse --is-inside-work-tree >/dev/null 2>&1 &&
   git cat-file -e ":$window_probe_file" 2>/dev/null; then
   probes=3
   plain_probe_ms=$(bench_probe "$probes" grep -Rq "fn render_editor" "$window_file")
@@ -489,7 +617,7 @@ check "scroll restore uses exact GPUI ListOffset" grep_q 'scroll_to\(ListOffset'
 # the reader position -- and it routinely is, because the rows are captured during one render and read on
 # a later turn. It also refuses `scroll_by` in the step: that is the measured-height space, which cannot
 # express a page while the virtual list has only laid out the viewport plus its overdraw.
-check "the editor page controls turn one animated page and jump to the edge on shift" bash -c 'python3 - <<"PY57A"
+check "the editor page controls turn one animated page and jump to the edge on shift" bash -c 'python3 -S - <<"PY57A"
 from pathlib import Path
 s = __import__("window_source").text()
 def body(name):
@@ -696,7 +824,7 @@ PY57A'
 # negative. It must not: the list paints its leading overdraw by walking *upward* from `offset_in_item`
 # and only ever *measures* the items it finds, so a negative offset would leave the screen above the
 # anchor unpainted while the viewport claimed to be there.
-check "a page turn animates along one straight pixel line" bash -c 'python3 - <<"PY57C"
+check "a page turn animates along one straight pixel line" bash -c 'python3 -S - <<"PY57C"
 from pathlib import Path
 w = __import__("window_source").text()
 def body(name, s=w):
@@ -763,7 +891,7 @@ PY57C'
 # toggle, both surfaces (the document menu row and the breadcrumb lock) and the two mutation choke points
 # that sat outside the lock entirely: the find bar replaces through one function for all four of its
 # buttons, and a spelling suggestion rewrites the misspelled word in the editor.
-check "the read-only lock refuses every editor change and shows the lock in the chrome" bash -c 'python3 - <<"PY57B"
+check "the read-only lock refuses every editor change and shows the lock in the chrome" bash -c 'python3 -S - <<"PY57B"
 from pathlib import Path
 w = __import__("window_source").text()
 c = Path("crates/core/src/session.rs").read_text(encoding="utf-8")
@@ -863,7 +991,7 @@ check "vault switching waits for durable saves" bash -c 'gq -q "struct PendingVa
 check "vault switching replaces current workspace root rather than opening a second vault window" grep_q 'window\.replace_root\(app, move \|window, cx\|' crates/app/src/ui/window
 check "vault switching rechecks durable state after target preparation" bash -c 'gq -q "let can_replace" crates/app/src/ui/window && gq -q "New edits arrived while opening the next vault" crates/app/src/ui/window'
 check "folder rail button restores file-tree mode" bash -c 'gq -A55 "fn rail_open_vault_button" crates/app/src/ui/window | grep -q "show_file_tree"'
-check "the top-left chrome is the vault selector alone and the folder button is gone" bash -c 'gq -q "fn top_vault_selector" crates/app/src/ui/window && ! gq -q "top_open_vault_button" crates/app/src/ui/window && ! gq -q "top-open-vault\"" crates/app/src/ui/window && gq -A30 "fn top_vault_selector" crates/app/src/ui/window | grep -q "vault-switcher-trigger" && gq -A30 "fn top_vault_selector" crates/app/src/ui/window | grep -q "toggle_vault_switcher" && python3 - <<"PY57B"
+check "the top-left chrome is the vault selector alone and the folder button is gone" bash -c 'gq -q "fn top_vault_selector" crates/app/src/ui/window && ! gq -q "top_open_vault_button" crates/app/src/ui/window && ! gq -q "top-open-vault\"" crates/app/src/ui/window && gq -A30 "fn top_vault_selector" crates/app/src/ui/window | grep -q "vault-switcher-trigger" && gq -A30 "fn top_vault_selector" crates/app/src/ui/window | grep -q "toggle_vault_switcher" && python3 -S - <<"PY57B"
 from pathlib import Path
 source = __import__("window_source").text()
 def body(name):
@@ -892,7 +1020,7 @@ assert topbar.index("self.render_editor_page_controls(cx)") < topbar.index("self
 assert topbar.index("self.history_button(") < topbar.index("self.render_git_navigation_controls(cx)"), topbar
 assert "self.render_reading_mode_control" not in topbar, "reading mode left the topbar"
 PY57B'
-check "the vault selector is text-wide, capped, git-labelled and has no disclosure triangle" bash -c 'python3 - <<"PY57C"
+check "the vault selector is text-wide, capped, git-labelled and has no disclosure triangle" bash -c 'python3 -S - <<"PY57C"
 from pathlib import Path
 source = __import__("window_source").text()
 def body(name):
@@ -912,7 +1040,7 @@ assert ".flex_1()" not in sel, "the selector sizes to its text, not to the strip
 assert "git available" in sel, sel
 assert "GitRepoState::Ready" in sel, sel
 PY57C'
-check "the bottom bar leads with the sidebar toggle and closes with the right-pane toggle" bash -c 'python3 - <<"PY57D"
+check "the bottom bar leads with the sidebar toggle and closes with the right-pane toggle" bash -c 'python3 -S - <<"PY57D"
 from pathlib import Path
 source = __import__("window_source").text()
 def body(name):
@@ -951,7 +1079,7 @@ check "settings overlay occludes workspace hit testing" bash -c 'gq -A90 "fn ren
 check "settings interface page mutates real sidebar/status settings" bash -c 'gq -q "settings-sidebar-visible" crates/app/src/ui/window && gq -q "settings-status-visible" crates/app/src/ui/window'
 check "settings editor page mutates persisted font size" bash -c 'gq -q "settings-font-smaller" crates/app/src/ui/window && gq -q "settings-font-larger" crates/app/src/ui/window && gq -q "editor_font_size" crates/app/src/ui/window'
 check "settings files page mutates real tree sort" grep_q 'settings-tree-sort' crates/app/src/ui/window
-check "the status-bar setting gates the readouts and never the rail or the panel toggles" bash -c 'python3 - <<"PY55B"
+check "the status-bar setting gates the readouts and never the rail or the panel toggles" bash -c 'python3 -S - <<"PY55B"
 from pathlib import Path
 source = __import__("window_source").text()
 def body(name):
@@ -1104,7 +1232,7 @@ check "Git history icon reflects clean changed and preview states" bash -c 'gq -
 check "vertical editor movement preserves grapheme column" bash -c 'gq -q "pub fn move_vertical_line" crates/core/src/document/editor_adapter.rs && gq -q "vertical_line_movement_preserves_preferred_grapheme_column" crates/core/tests/editor_properties.rs && gq -q "vertical_line_movement_never_splits_emoji_graphemes" crates/core/tests/editor_properties.rs'
 check "read-only typing attempts show a transient notice" bash -c 'gq -q "fn keystroke_attempts_edit" crates/app/src/ui/window && gq -q "show_read_only_edit_notice" crates/app/src/ui/window'
 check "strong delimiters cannot degrade into single emphasis" bash -c 'gq -q "is_isolated_asterisk" crates/core/src/display_map/builder.rs && gq -q "strong_delimiters_are_never_reinterpreted_as_single_emphasis" crates/core/tests/display_map_golden.rs'
-check "code-block spacing no longer depends on hidden fence state" bash -c 'python3 - <<"PY2"
+check "code-block spacing no longer depends on hidden fence state" bash -c 'python3 -S - <<"PY2"
 from pathlib import Path
 s=__import__("window_source").text()
 start=s.index("fn render_editor_block")
@@ -1114,7 +1242,7 @@ chunk=s[start:start+28000]
 assert chunk.index("if is_code") < chunk.index("else if is_hidden_only")
 PY2'
 check "tree and editor indentation guides are rendered" bash -c 'gq -q "indent_guide_count" crates/app/src/ui/editor_block.rs && gq -q "let mut indent_guides" crates/app/src/ui/window && gq -q "let mut guide_layer" crates/app/src/ui/window'
-check "rich clipboard paste converts to Markdown in-process with a literal escape hatch" bash -c 'python3 - <<"PY3"
+check "rich clipboard paste converts to Markdown in-process with a literal escape hatch" bash -c 'python3 -S - <<"PY3"
 from pathlib import Path
 
 converter = Path("crates/app/src/rich_clipboard.rs").read_text()
@@ -1154,7 +1282,7 @@ menu = window.index("context-paste-plain-text")
 assert "paste_editor_clipboard_literal" in window[menu : menu + 400], \
     "the context-menu escape hatch must paste literally"
 PY3'
-check "emphasis delimiters are written only once they have text to hug" bash -c 'python3 - <<"PY6"
+check "emphasis delimiters are written only once they have text to hug" bash -c 'python3 -S - <<"PY6"
 from pathlib import Path
 
 rich = Path("crates/app/src/rich_clipboard.rs").read_text()
@@ -1191,7 +1319,7 @@ for regression in ("whitespace_on_both_sides_of_an_emphasis_run_lands_outside_th
                    "emphasis_that_never_receives_content_leaves_no_stray_delimiters"):
     assert regression in rich, f"the {regression} regression must stay covered"
 PY6'
-check "unsafe-code exceptions are confined to the three audited platform modules" bash -c 'python3 - <<"PY4"
+check "unsafe-code exceptions are confined to the three audited platform modules" bash -c 'python3 -S - <<"PY4"
 from pathlib import Path
 
 # The workspace denies unsafe code. Exactly three modules opt back in, and all are pinned by path, so
@@ -1261,7 +1389,7 @@ check "settings open in a standalone GPUI window" bash -c 'gq -q "pub struct Set
 
 # Iteration 11: Git-history polish, shaped visual-row caret movement, GPUI platform input/IME,
 # source-only indentation guides, and persisted selection state.
-check "Git history icon follows back and forward controls" bash -c 'python3 - <<"PY2"
+check "Git history icon follows back and forward controls" bash -c 'python3 -S - <<"PY2"
 from pathlib import Path
 s=__import__("window_source").text()
 start=s.index("fn render_topbar")
@@ -1279,7 +1407,7 @@ check "editor command keys close transient IME marked state" bash -c 'gq -A28 "l
 check "IME intermediate text is excluded from autosave and session snapshots" bash -c 'gq -A25 "fn maybe_autosave" crates/app/src/ui/window | grep -q "self.ime_document != Some" && gq -A30 "fn capture_live_view_state_if_changed" crates/app/src/ui/window | grep -q "self.ime_document == Some"'
 check "editor indentation guides stop at the real source row" bash -c 'gq -A520 "fn render_editor_block" crates/app/src/ui/window | grep -q "source_line" && gq -A520 "fn render_editor_block" crates/app/src/ui/window | grep -q "line_height_px_for_mode(style, reading_mode).*font_scale"'
 check "session view state persists selection anchor with schema-1 compatibility" bash -c 'gq -q "selection_anchor_offset: Option<usize>" crates/core/src/session.rs && gq -q "legacy_view_state_without_selection_anchor_deserializes" crates/core/src/session.rs && gq -q "editor_selection_anchor_offset" crates/app/src/ui/window'
-check "shaped TextLayout cache is published only after GPUI prepaint" bash -c 'python3 - <<"PY2"
+check "shaped TextLayout cache is published only after GPUI prepaint" bash -c 'python3 -S - <<"PY2"
 from pathlib import Path
 s = __import__("window_source").text()
 start = s.index("impl Render for EditorSurface")
@@ -1292,7 +1420,7 @@ paint = Path("crates/app/src/ui/editor_viewport_paint.rs").read_text()
 assert "on_prepaint: Option<Rc<dyn Fn(Bounds<Pixels>)>>" not in paint
 assert ".filter(|prefix| layout.len()" not in chunk
 PY2'
-check "all cached TextLayout consumers are downstream of paint-ready cache publication" bash -c 'python3 - <<"PY2"
+check "all cached TextLayout consumers are downstream of paint-ready cache publication" bash -c 'python3 -S - <<"PY2"
 from pathlib import Path
 s = __import__("window_source").text()
 assert "capture_layouts.borrow_mut().push(EditorBlockLayout" in s
@@ -1314,7 +1442,7 @@ check "code block language and copy controls have one opening-surface owner" bas
 check "editor indentation guides use measured editor-font space advance exactly once" bash -c 'gq -q "pub fn indent_guide_step(space_advance: f32)" crates/app/src/ui/editor_block.rs && gq -q "advance(editor_font_id" crates/app/src/ui/window && gq -q "indent_space_advance" crates/app/src/ui/window && gq -q "indent_guide_step(indent_space_advance)" crates/app/src/ui/window && gq -q "indent_guide_step_is_exactly_four_measured_space_cells" crates/app/src/ui/editor_block.rs'
 check "minimap v2 research is bundled" bash -c 'test -f docs/architecture/inkvault-minimap-research-v2.md && gq -q "Window::paint_image" docs/architecture/inkvault-minimap-research-v2.md && gq -q "viewport thumb" docs/architecture/inkvault-minimap-research-v2.md'
 check "minimap rasterizes a revision/device-keyed bounded atlas into one retained RenderImage" bash -c 'gq -q "pub struct MinimapBitmap" crates/app/src/minimap/rasterizer.rs && gq -q "rasterize_sampled_atlas" crates/app/src/minimap/rasterizer.rs crates/app/src/ui/minimap.rs && gq -q "struct TextureIdentity" crates/app/src/ui/minimap.rs && gq -q "RenderImage::new" crates/app/src/ui/minimap.rs && gq -q "window.drop_image" crates/app/src/ui/minimap.rs && gq -q "window.paint_image" crates/app/src/ui/minimap.rs'
-check "minimap viewport highlight is not baked into cached pixels" bash -c 'python3 - <<"PY2"
+check "minimap viewport highlight is not baked into cached pixels" bash -c 'python3 -S - <<"PY2"
 from pathlib import Path
 s=Path("crates/app/src/ui/minimap.rs").read_text()
 assert s.index("window.paint_image") < s.rindex("window.paint_quad")
@@ -1335,7 +1463,7 @@ check "scoped FTS escapes SQL LIKE wildcard path characters" bash -c 'gq -q "esc
 check "Git history rows occupy the full list width" bash -c 'gq -A120 "fn render_git_history_popup" crates/app/src/ui/window | grep -A8 "git-history-row-" | grep -q "w_full()" && ! gq -A8 "git-history-row-" crates/app/src/ui/window | grep -q "mx_1()"'
 check "short minimap documents keep fixed visual-row pitch from the top" bash -c 'gq -q "MINIMAP_VISUAL_ROW_PITCH_PX" crates/app/src/minimap/rasterizer.rs && gq -q "short_documents_pack_visual_rows_at_the_top_without_vertical_stretch" crates/app/src/minimap/rasterizer.rs'
 check "long minimap sampling uses projected visual geometry rather than semantic prominence" bash -c 'gq -q "long_document_sampling_uses_geometric_representatives_including_blank_lines" crates/app/src/minimap/worker.rs && gq -q "visual_row_start" crates/app/src/minimap/model.rs && ! gq -q "existing_priority" crates/app/src/minimap/worker.rs'
-check "rich clipboard converter handles inline CSS and CF_HTML payload shapes in-process" bash -c 'python3 - <<"PY5"
+check "rich clipboard converter handles inline CSS and CF_HTML payload shapes in-process" bash -c 'python3 -S - <<"PY5"
 from pathlib import Path
 rich = Path("crates/app/src/rich_clipboard.rs").read_text()
 for regression in ("converts_inline_css_rich_text_markers", "ignores_cf_html_prefix_and_script_contents"):
@@ -1347,7 +1475,7 @@ assert "NSPasteboardTypeHTML" in rich and "NSPasteboardTypeRTF" in rich
 assert "decode_applescript_html_data" not in rich, "the AppleScript decoder was removed by ADR-0038"
 assert "Command::new(\"/usr/bin/osascript\")" not in rich, "the paste path must not spawn osascript"
 PY5'
-check "Spotlight placeholder is presentation-only and caret is zero-width" bash -c 'python3 - <<"PY2"
+check "Spotlight placeholder is presentation-only and caret is zero-width" bash -c 'python3 -S - <<"PY2"
 from pathlib import Path
 s = __import__("window_source").text()
 start = s.index("let placeholder = match scope.as_ref().map(|scope| scope.kind)")
@@ -1357,7 +1485,7 @@ assert "Placeholder is presentation only" in chunk
 assert ".w(px(0.0))" in chunk
 assert "prompt,\n                                        if self.caret_visible" not in chunk
 PY2'
-check "Spotlight uses GPUI platform UTF-16 input with marked-text state" bash -c 'python3 - <<"PY2"
+check "Spotlight uses GPUI platform UTF-16 input with marked-text state" bash -c 'python3 -S - <<"PY2"
 from pathlib import Path
 model = Path("crates/app/src/models/search_state.rs").read_text()
 window = __import__("window_source").text()
@@ -1375,7 +1503,7 @@ check "Iteration 13 report is bundled" test -f docs/iteration_reports/inkvault-i
 # Iteration 14: projection-faithful minimap, independent viewport/scrollbar geometry, stable thumb.
 check "minimap derives visible cells from DisplayMap and the editor 83ch budget" bash -c 'gq -q "build_display_map(source, revision, usize::MAX)" crates/app/src/minimap/worker.rs && gq -q "minimap_effective_max_columns" crates/app/src/ui/window && gq -q "EDITOR_READABLE_COLUMNS as usize" crates/app/src/ui/window'
 check "minimap represents wrapped visual rows and tiny character-cell patterns" bash -c 'gq -q "visible_text_wraps_to_the_editor_readable_column_budget" crates/app/src/minimap/worker.rs && gq -q "wrapped_single_source_line_occupies_multiple_minimap_rows" crates/app/src/minimap/rasterizer.rs && gq -q "glyph_pattern" crates/app/src/minimap/worker.rs'
-check "minimap viewport keeps stable source geometry while its viewport marker supports explicit dragging" bash -c 'python3 - <<"PY2"
+check "minimap viewport keeps stable source geometry while its viewport marker supports explicit dragging" bash -c 'python3 -S - <<"PY2"
 from pathlib import Path
 s = __import__("window_source").text()
 view = s[s.index("fn minimap_viewport_rows"):s.index("fn minimap_pointer_ratio")]
@@ -1387,7 +1515,7 @@ assert "scrollbar_drag_started" in gesture and "scrollbar_drag_ended" in gesture
 ui = Path("crates/app/src/ui/minimap.rs").read_text()
 assert ".max(2.0)" in ui and ".max(18.0)" not in ui
 PY2'
-check "editor scrollbar thumb fraction is stable across measured-row churn" bash -c 'python3 - <<"PY2"
+check "editor scrollbar thumb fraction is stable across measured-row churn" bash -c 'python3 -S - <<"PY2"
 from pathlib import Path
 s = __import__("window_source").text()
 units = s[s.index("fn editor_scrollbar_units"):s.index("/// Returns `(origin_y", s.index("fn editor_scrollbar_units"))]
@@ -1416,7 +1544,7 @@ check "rich clipboard preserves Obsidian-style marks brackets and list continuat
 check "embedded image cache identity is computed during DisplayMap projection" bash -c 'gq -q "EmbeddedImageContentKey" crates/core/src/display_map/model.rs && gq -q "content_key: embedded_image_content_key(target)" crates/core/src/display_map/builder.rs && gq -q "let key = source_of_bytes.cache_key(image.content_key)" crates/app/src/ui/window && ! gq -q "fn inline_image_key" crates/app/src/inline_image.rs && gq -q "Self::DataUri(_) => projected.unwrap_or_else(|| self.hash_identity())" crates/app/src/inline_image.rs'
 check "embedded data-image decoding is bounded coalesced and non-networked" bash -c 'gq -q "inkvault-inline-image" crates/app/src/inline_image.rs && gq -q "MAX_IMAGE_DIMENSION: u32 = 8192" crates/app/src/inline_image.rs && gq -q "MAX_DECODED_IMAGE_BYTES: usize = 64 \* 1024 \* 1024" crates/app/src/inline_image.rs && gq -q "INLINE_IMAGE_CACHE_MAX_BYTES: usize = 128 \* 1024 \* 1024" crates/app/src/inline_image.rs && gq -q "last_access" crates/app/src/inline_image.rs && gq -q "evict_ready_to_fit" crates/app/src/inline_image.rs && gq -q "one_content_key_coalesces_waiters_across_document_revisions" crates/app/src/inline_image.rs && gq -q "https://example.com/image.png" crates/app/src/inline_image.rs && gq -q "window.drop_image" crates/app/src/ui/window'
 check "minimap owns exact source-to-visual prefix and fixed-pitch sticky window" bash -c 'gq -q "source_visual_starts" crates/app/src/minimap/model.rs && gq -q "MINIMAP_VISUAL_ROW_PITCH_PX: u32 = 2" crates/app/src/minimap/model.rs && gq -q "minimap_scroll_geometry" crates/app/src/ui/minimap.rs && gq -q "minimap_map_offset" crates/app/src/ui/minimap.rs && gq -q "source_to_visual_mapping_remains_exact_when_raster_rows_are_sampled" crates/app/src/minimap/worker.rs'
-check "scrollbar extent is measured from the painted rows and no wrap model sizes it" bash -c 'python3 - <<"PY2"
+check "scrollbar extent is measured from the painted rows and no wrap model sizes it" bash -c 'python3 -S - <<"PY2"
 from pathlib import Path
 s = __import__("window_source").text()
 units = s[s.index("fn editor_scrollbar_units"):s.index("/// Returns `(origin_y", s.index("fn editor_scrollbar_units"))]
@@ -1435,7 +1563,7 @@ contrib = scroll[scroll.index("pub(super) fn observed_line_contribution"):scroll
 assert "line_source + hidden_above" in contrib, "the top is the line, not the block span"
 assert "span" not in contrib, "a block span may not multiply a line hidden fraction"
 PY2'
-check "the wrap model reads the width the editor shaped at" bash -c 'python3 - <<"PY2"
+check "the wrap model reads the width the editor shaped at" bash -c 'python3 -S - <<"PY2"
 from pathlib import Path
 s = __import__("window_source").text()
 model = s[s.index("fn minimap_effective_max_columns"):s.index("fn minimap_should_reserve")]
@@ -1468,7 +1596,7 @@ check "Iteration 16 report is bundled" test -f docs/iteration_reports/inkvault-i
 # Iteration 18 correction pass: measured scroll hot paths, minimap hit ownership/code surfaces,
 # and Editor block-focus discoverability after target-host testing.
 check "Iteration 18 keeps one source snapshot allocation per document revision" bash -c 'gq -q "struct SourceSnapshotCache" crates/app/src/models/editor_view_state.rs && gq -q "source_snapshot(document_id, revision" crates/app/src/ui/window && gq -q "source_snapshot_is_loaded_once_per_revision" crates/app/src/models/editor_view_state.rs'
-check "editor scroll root no longer rescans full document for status or source" bash -c 'python3 - <<"PY2"
+check "editor scroll root no longer rescans full document for status or source" bash -c 'python3 -S - <<"PY2"
 from pathlib import Path
 s = __import__("window_source").text()
 prepare = s[s.index("    fn prepare_editor_surface("):s.index("    fn render_editor(", s.index("    fn prepare_editor_surface("))]
@@ -1543,7 +1671,7 @@ check "editor font metrics are cached inside the isolated editor surface" bash -
 check "editor ListState scroll invalidates a child entity instead of WorkspaceWindow" bash -c 'gq -q "editor_surface: Entity<EditorSurface>" crates/app/src/ui/window && gq -q "cx.observe(&workspace, |_, _, cx| cx.notify())" crates/app/src/ui/window && gq -A320 "impl Render for EditorSurface" crates/app/src/ui/window | grep -q "let editor_list = list(workspace.editor_list.clone()" && gq -A90 "fn render_editor(&mut self" crates/app/src/ui/window | grep -q "child(editor_surface)" && ! gq -A90 "fn render_editor(&mut self" crates/app/src/ui/window | grep -q "let editor_list = list"'
 check "static editor row preparation uses a bounded generation-keyed cache" bash -c 'gq -q "EDITOR_PREPARED_BLOCK_CACHE_LIMIT: usize = 2048" crates/app/src/ui/window && gq -q "struct EditorPreparedBlockCache" crates/app/src/ui/window && gq -q "fn editor_block_has_dynamic_decorations" crates/app/src/ui/window && gq -q "projection_generation" crates/app/src/ui/window && gq -q "EDITOR_PREPARED_BLOCK_CACHE_LIMIT \* 4" crates/app/src/ui/window && gq -q "if self.entries.len() < EDITOR_PREPARED_BLOCK_CACHE_LIMIT" crates/app/src/ui/window'
 check "static single-line rows reuse bounded GPUI shaped lines and direct paint" bash -c 'gq -q "EDITOR_SHAPED_LINE_CACHE_LIMIT: usize = 1024" crates/app/src/ui/window && gq -q "struct EditorShapedLineCache" crates/app/src/ui/window && gq -q "fn editor_block_is_shaped_line_eligible" crates/app/src/ui/window && gq -q "shape_editor_static_line" crates/app/src/ui/window && gq -q "text_system().shape_line" crates/app/src/ui/window && gq -q "paint_line.paint_background" crates/app/src/ui/window && gq -q "paint_line.paint(canvas_bounds.origin" crates/app/src/ui/window && gq -q "EditorTextLayout::Rich" crates/app/src/ui/window'
-check "editor scroll prelude has no whole-projection sizing scan" bash -c 'python3 - <<"PY2"
+check "editor scroll prelude has no whole-projection sizing scan" bash -c 'python3 -S - <<"PY2"
 from pathlib import Path
 s = __import__("window_source").text()
 start = s.index("impl Render for EditorSurface")
@@ -1561,7 +1689,7 @@ check "Iteration 21 report is bundled" test -f docs/iteration_reports/inkvault-i
 
 # Iteration 22: viewport interaction consolidation, complete transform previews, large cleanup
 # batching, corrected dual line-number gutters, and persistent/default-aware font settings.
-check "Iteration 22 editor rows expose geometry but viewport owns pointer listeners" bash -c 'gq -q "struct EditorPointerRowLayout" crates/app/src/ui/window && gq -q "editor_pointer_rows" crates/app/src/ui/window && python3 - <<"PY2"
+check "Iteration 22 editor rows expose geometry but viewport owns pointer listeners" bash -c 'gq -q "struct EditorPointerRowLayout" crates/app/src/ui/window && gq -q "editor_pointer_rows" crates/app/src/ui/window && python3 -S - <<"PY2"
 from pathlib import Path
 s=__import__("window_source").text()
 a=s.index("let editor_list = list(workspace.editor_list.clone()")
@@ -1586,7 +1714,7 @@ check "Iteration 22 Settings remembers its last category across windows" bash -c
 check "Iteration 22 implementation note and report are bundled" bash -c 'test -f docs/architecture/inkvault-iteration-22-performance-settings-note.md && test -f docs/iteration_reports/inkvault-iteration-22-report.md && gq -q "35.2. Iteration 22" docs/architecture/inkvault-implementation-foundation-handbook-v1.md'
 check "Iteration 22 compile correction preserves weak handle after row closure and stateful picker scrolling" bash -c 'gq -q "let row_workspace_weak = workspace_weak.clone();" crates/app/src/ui/window && gq -A180 "let row_workspace_weak = workspace_weak.clone();" crates/app/src/ui/window | grep -q "row_workspace_weak.clone()" && gq -q "render_editor_surface_scrollbar(workspace, workspace_weak.clone())" crates/app/src/ui/window && gq -A8 "let mut commands = div()" crates/app/src/ui/window | grep -q "id(\"plugin-command-picker-scroll\")"'
 
-check "Iteration 25 bundled font payloads restore PT while retaining Inter/JetBrains alternatives" bash -c 'python3 - <<"PY2"
+check "Iteration 25 bundled font payloads restore PT while retaining Inter/JetBrains alternatives" bash -c 'python3 -S - <<"PY2"
 from pathlib import Path
 import hashlib, tomllib
 root=Path("crates/app/assets/fonts")
@@ -1607,7 +1735,7 @@ PY2
 check "Iteration 25 bundled PT families are defaults and both editor presets are exposed" bash -c 'gq -q "BUNDLED_FONT_FAMILIES:.*PT Sans.*PT Mono.*Inter.*JetBrains Mono" crates/app/src/assets.rs && gq -q "DEFAULT_UI_FONT_FAMILY: &str = \"PT Sans\"" crates/core/src/session.rs && gq -q "DEFAULT_CODE_FONT_FAMILY: &str = \"PT Mono\"" crates/core/src/session.rs && gq -q "Font presets" crates/app/src/ui/window && gq -q "apply_editor_font_preset" crates/app/src/ui/window'
 
 check "Iteration 22 wrapped continuations preserve list and leading-indent paragraph alignment" bash -c 'gq -q "leading_indent_prefix_byte" crates/app/src/ui/editor_block.rs && gq -q "plain_leading_tabs_and_spaces_form_a_hanging_wrap_prefix" crates/app/src/ui/editor_block.rs && gq -q "or_else(|| leading_indent_prefix_byte(&text))" crates/app/src/ui/editor_block.rs && gq -q "let prefix_layout = EditorTextLayout::Rich(prefix.layout().clone())" crates/app/src/ui/window && gq -q "plain_indented_continuations_keep_the_rendered_indent" crates/app/src/minimap/worker.rs'
-check "Iteration 22 small plugin command pickers fit complete cards without scrolling" bash -c 'gq -q "fn render_plugin_command_picker" crates/app/src/ui/window && python3 - <<"PY22A"
+check "Iteration 22 small plugin command pickers fit complete cards without scrolling" bash -c 'gq -q "fn render_plugin_command_picker" crates/app/src/ui/window && python3 -S - <<"PY22A"
 from pathlib import Path
 source = __import__("window_source").text()
 start = source.index(".id(\"plugin-command-picker-scroll\")")
@@ -1628,7 +1756,7 @@ assert ".flex_grow()" not in body, "a growing viewport adds empty scrollable spa
 # size the way the text it bounds does. See the chooser unit guard below for the rule.
 assert ".max_h(ui_px(&self.app.settings, 400.0))" in body, "a long list is bounded so the dialog never runs past the window"
 PY22A'
-check "Iteration 24 titlebar drag ownership stays on intentionally blank top-command/tab-bar regions" bash -c 'python3 - <<"PY2"
+check "Iteration 24 titlebar drag ownership stays on intentionally blank top-command/tab-bar regions" bash -c 'python3 -S - <<"PY2"
 from pathlib import Path
 s=__import__("window_source").text()
 a=s.index("fn render_topbar")
@@ -1647,7 +1775,7 @@ check "Iteration 22 tree row hover spans full sidebar width" bash -c 'gq -A14 "f
 # pinned plugin authoring preflight, local-link cleanup and managed external-file workspace.
 check "Iteration 25 inline filename title never mutates long names and rename reconciliation remaps scan-local FileIds" bash -c 'gq -q "fn render_inline_title_block" crates/app/src/ui/window && ! gq -q "INLINE_TITLE_MAX_CHARS" crates/app/src/ui/window && ! gq -q "Filename was truncated" crates/app/src/ui/window && gq -q "pub fn remap_file_identity" crates/app/src/models/vault_model.rs && gq -A75 "fn apply_reconciled_vault" crates/app/src/ui/window | grep -q "remap_file_identity" && gq -q "begin_rename_on(file_id, RenameSurface::Header)" crates/app/src/ui/window && gq -A40 "AppEvent::ItemCreated" crates/app/src/ui/window | grep -q "focus_editor_body_start()" && ! gq -A40 "AppEvent::ItemCreated" crates/app/src/ui/window | grep -q "begin_rename_on(file_id, RenameSurface::Header)"'
 check "Iteration 23 Spotlight current-file scope highlights without selectable navigation rows" bash -c 'gq -q "SearchCurrentFile" crates/app/src/spotlight/commands.rs && gq -q "CurrentFile" crates/app/src/spotlight/model.rs && gq -q "fn enter_current_file_spotlight_scope" crates/app/src/ui/window && gq -q "Type text to highlight matches in yellow. Enter does not navigate." crates/app/src/ui/window && gq -q "current_file_spotlight_scope_is_highlight_only_and_has_no_selectable_rows" crates/app/src/models/search_state.rs'
-check "Iteration 23 macOS packaging selects config explicitly and cross-platform release workflows stay manual" bash -c 'grep -q "scripts/package_macos.sh" Justfile .github/workflows/manual-packages.yml .github/workflows/release-macos.yml && grep -q "cargo packager --config" scripts/package_macos.sh && test -f scripts/package_portable.py && test -f scripts/install-portable.sh && test -f scripts/install-portable.ps1 && python3 - <<"PY2"
+check "Iteration 23 macOS packaging selects config explicitly and cross-platform release workflows stay manual" bash -c 'grep -q "scripts/package_macos.sh" Justfile .github/workflows/manual-packages.yml .github/workflows/release-macos.yml && grep -q "cargo packager --config" scripts/package_macos.sh && test -f scripts/package_portable.py && test -f scripts/install-portable.sh && test -f scripts/install-portable.ps1 && python3 -S - <<"PY2"
 from pathlib import Path
 import json
 config = json.loads(Path("packager.json").read_text())
@@ -1669,7 +1797,7 @@ for name in ("manual-packages.yml", "release-macos.yml"):
     for trigger in ("push:", "pull_request:", "schedule:"):
         assert trigger not in text, (path, trigger)
 PY2'
-check "Iteration 51 package config declares the Markdown association while cargo-packager formats stay APP-only" bash -c 'python3 - <<"PY2"
+check "Iteration 51 package config declares the Markdown association while cargo-packager formats stay APP-only" bash -c 'python3 -S - <<"PY2"
 import json
 from pathlib import Path
 c=json.loads(Path("packager.json").read_text())
@@ -1718,7 +1846,7 @@ check "Iteration 23 plugin authoring preflight pins rustup toolchain and WASI ta
 check "Iteration 23 cleanup keeps localhost and non-routable HTTP links inline as code" bash -c 'gq -q "fn is_local_or_non_routable_url" crates/markdown-cleanup/src/lib.rs && gq -q "fn local_link_replacement" crates/markdown-cleanup/src/lib.rs && gq -q "localhost_and_private_links_stay_inline_as_code_instead_of_annotations" crates/markdown-cleanup/src/lib.rs && gq -q "special_non_routable_ranges_are_not_moved_to_links_appendix" crates/markdown-cleanup/src/lib.rs && gq -q "public_links_keep_existing_numbered_annotation_behavior" crates/markdown-cleanup/src/lib.rs'
 check "Iteration 23 external workspace is marked private cached bounded and conflict checked" bash -c 'gq -q "EXTERNAL_FILE_MAX_BYTES: u64 = 64 \* 1024 \* 1024" crates/core/src/external_workspace.rs && gq -q "EXTERNAL_WORKSPACE_MARKER" crates/core/src/external_workspace.rs && gq -q "export_external_entry" crates/core/src/external_workspace.rs && gq -q "external file changed since it was imported; refusing to overwrite" crates/core/src/external_workspace.rs && gq -q "empty_dirty_cache_is_not_replaced_on_reimport" crates/core/src/external_workspace.rs && gq -q "is_external_workspace_root" crates/app/src/bootstrap.rs'
 check "Iteration 23 external workspace autosaves mirrors and explicit save alone exports original" bash -c 'gq -q "mark_cache_saved" crates/app/src/ui/window && gq -q "pending_external_exports" crates/app/src/ui/window && gq -q "pending_external_save_targets" crates/app/src/ui/window && gq -q "fn spawn_external_export" crates/app/src/ui/window && gq -q "export_external_entry_to" crates/app/src/ui/window && gq -q "SaveIntent::Explicit" crates/app/src/ui/window && gq -q "create_unsourced_mirror" crates/app/src/ui/window && gq -q "FileOperationKind::Move" crates/app/src/ui/window'
-check "Iteration 23 external bootstrap locks before shared-cache import and scans after import" bash -c 'python3 - <<"PY2"
+check "Iteration 23 external bootstrap locks before shared-cache import and scans after import" bash -c 'python3 -S - <<"PY2"
 from pathlib import Path
 s = Path("crates/app/src/bootstrap.rs").read_text()
 a = s.index("pub fn prepare_external_and_open")
@@ -1730,7 +1858,7 @@ check "Iteration 23 external cache enforces the 64 MiB guard again before outwar
 check "Iteration 23 follow-up exposes Temporary files without polluting remembered vaults" bash -c 'gq -q "vault-switcher-system-temporary" crates/app/src/ui/window && gq -q "landing-open-temporary-vault" crates/app/src/ui/window && gq -q "fn open_system_external_vault" crates/app/src/ui/window && gq -A14 "let external_workspace = init.external_session.clone" crates/app/src/ui/window | grep -q "if external_workspace.is_none()" && gq -A14 "let external_workspace = init.external_session.clone" crates/app/src/ui/window | grep -q "remember_vault"'
 check "Iteration 23/25 external mirrors retain stable identity through schema-3 language metadata and move repair" bash -c 'gq -q "const SESSION_VERSION: u32 = 3" crates/core/src/external_workspace.rs && gq -q "pub entry_id: String" crates/core/src/external_workspace.rs && gq -q "pub mirror_file_name: String" crates/core/src/external_workspace.rs && gq -q "pub original_path: Option<PathBuf>" crates/core/src/external_workspace.rs && gq -q "pub language: DocumentLanguage" crates/core/src/external_workspace.rs && gq -q "rewrite_cache_path_prefix" crates/core/src/external_workspace.rs && gq -q "legacy_v1_session_migrates_without_losing_original_or_mirror" crates/core/src/external_workspace.rs && gq -q "moved_mirror_repairs_path_without_losing_external_identity" crates/core/src/external_workspace.rs'
 check "Iteration 23 follow-up unsourced mirrors autosave locally and Save As attaches source" bash -c 'gq -q "create_unsourced_mirror_entry" crates/core/src/external_workspace.rs crates/app/src/ui/window && gq -q "display_name_from_source" crates/core/src/external_workspace.rs && gq -q "prompt_for_new_path" crates/app/src/ui/window && gq -q "unsourced_mirror_gets_title_from_content_and_can_attach_source" crates/core/src/external_workspace.rs && gq -q "unsourced_save_as_never_overwrites_existing_target" crates/core/src/external_workspace.rs'
-check "Iteration 23 follow-up never removes the only unsourced durable copy as history" bash -c 'python3 - <<"PY2"
+check "Iteration 23 follow-up never removes the only unsourced durable copy as history" bash -c 'python3 -S - <<"PY2"
 from pathlib import Path
 s=Path("crates/core/src/external_workspace.rs").read_text()
 a=s.index("pub fn remove_external_entry_if_safe")
@@ -1756,7 +1884,7 @@ check "Iteration 25 keeps PT bundle metadata while retaining Inter and JetBrains
 check "Iteration 24/25 left activity rail and tree share one vault-owned sidebar visibility" bash -c 'gq -q "!editor_focus_active && shell.sidebar_visible" crates/app/src/ui/window && gq -q "presentation.sidebar_visible = self.app.sidebar_visible" crates/app/src/ui/window && ! gq -q "normal_sidebar_visible" crates/app/src/ui/window'
 check "Iteration 24 tabs are optional and top command bar owns document controls" bash -c 'gq -q "show_tabs: false" crates/core/src/session.rs && gq -q "fn render_tabbar" crates/app/src/ui/window && gq -q "render_document_more_control" crates/app/src/ui/window && gq -q "ContextMenuTarget::Document" crates/app/src/ui/window && test -f docs/adr/0012-top-command-bar-optional-tab-strip.md'
 check "Iteration 24 managed search uses metadata display names instead of opaque mirror names" bash -c 'gq -q "refresh_external_quick_open_items" crates/app/src/ui/window && gq -q "external_index_names" crates/app/src/ui/window && gq -q "display_name_for_search_path" crates/app/src/ui/window && gq -q "title_override_is_the_match_surface_when_present" crates/core/src/quick_open.rs'
-check "Iteration 24 managed status dot is left of label and explicit discard never deletes original" bash -c 'python3 - <<"PY2"
+check "Iteration 24 managed status dot is left of label and explicit discard never deletes original" bash -c 'python3 -S - <<"PY2"
 from pathlib import Path
 s=__import__("window_source").text()
 # Re-pinned by ADR-0086: the mark is one shared control now. The tree still splices it into the row
@@ -1794,7 +1922,7 @@ check "Iteration 25 report is bundled" test -f docs/iteration_reports/inkvault-i
 # Iteration 26: pre-reserved minimap geometry, stable scrollbar, empty-surface double-clicks,
 # transactional Temporary close, opt-in multi-window vaults and non-blocking mirror switching.
 check "Iteration 26 minimap reserves its width before async raster publication" bash -c 'gq -q "fn minimap_should_reserve" crates/app/src/ui/window && gq -q "fn editor_auto_minimap_line_count" crates/app/src/ui/window && gq -A12 "fn editor_auto_minimap_line_count" crates/app/src/ui/window | grep -q "current_projection" && gq -A12 "fn editor_auto_minimap_line_count" crates/app/src/ui/window | grep -q "source_line_count" && gq -A20 "fn minimap_should_reserve" crates/app/src/ui/window | grep -q "MINIMAP_AUTO_LINE_THRESHOLD" && gq -A20 "fn minimap_should_reserve" crates/app/src/ui/window | grep -q "editor_auto_minimap_line_count()"'
-check "Iteration 26 editor scrollbar thumb geometry is independent from materialized row bounds" bash -c 'python3 - <<"PY2"
+check "Iteration 26 editor scrollbar thumb geometry is independent from materialized row bounds" bash -c 'python3 -S - <<"PY2"
 from pathlib import Path
 s=__import__("window_source").text()
 a=s.index("fn editor_scrollbar_units")
@@ -1807,7 +1935,7 @@ check "Iteration 26 virtual filename title is bold across editing states" bash -
 check "Iteration 26 empty tab strip and tree surfaces own double-click creation" bash -c 'gq -q "tab-strip-empty-area" crates/app/src/ui/window && gq -q "file-tree-empty-surface" crates/app/src/ui/window && gq -q "fn open_empty_tab" crates/app/src/models/vault_model.rs crates/app/src/ui/window && test "$(count_lines "click_count >= 2" crates/app/src/ui/window)" -ge 2'
 check "Iteration 26 tree empty-surface renderer keeps GPUI stateful return type" grep -r -Fq 'fn render_tree(&mut self, cx: &mut Context<Self>) -> gpui::Stateful<gpui::Div>' crates/app/src/ui/window
 check "Iteration 26 document menu is anchored below its topbar trigger" bash -c 'gq -A80 "fn render_context_menu" crates/app/src/ui/window | grep -q "NORMAL_TOPBAR_HEIGHT + EDITOR_TOOLBAR_CONTROL_GAP" && gq -A80 "fn render_context_menu" crates/app/src/ui/window | grep -q "desired_left.clamp(edge, max_left)"'
-check "Iteration 26 minimap viewport highlight keeps stable source-unit extent during selection repaint" bash -c 'python3 - <<"PY2"
+check "Iteration 26 minimap viewport highlight keeps stable source-unit extent during selection repaint" bash -c 'python3 -S - <<"PY2"
 from pathlib import Path
 s=__import__("window_source").text()
 a=s.index("fn minimap_viewport_rows")
@@ -1828,7 +1956,7 @@ assert "viewport_end_row" not in ui, (
 )
 PY2'
 check "Iteration 26 editor selection uses a dedicated persisted-theme semantic color" bash -c 'grep -q '"'"'"editor.selection.background": "#313F5CFF"'"'"' crates/app/assets/themes/inkvault-classic.json && grep -q '"'"'"editor.selection.background": "#344A68FF"'"'"' crates/app/assets/themes/inkvault-aurora.json && gq -q "EditorSelectionBackground" crates/app/src/theme/mod.rs && gq -q "EDITOR_SELECTION_BG" crates/app/src/ui/shell.rs crates/app/src/ui/editor_block.rs && gq -q "pub theme: ThemeSelection" crates/core/src/vault/metadata.rs'
-check "Iteration 26 context menus use an occluding backdrop so clicking a trigger again closes first" bash -c 'python3 - <<"PY2"
+check "Iteration 26 context menus use an occluding backdrop so clicking a trigger again closes first" bash -c 'python3 -S - <<"PY2"
 from pathlib import Path
 s=__import__("window_source").text()
 a=s.index("fn render_context_menu")
@@ -1840,7 +1968,7 @@ assert chunk.count("context_menu.take()") >= 2
 assert ".on_mouse_down(MouseButton::Left, close_left)" in chunk
 PY2'
 check "Iteration 26 tree rows expose the same context menu from a left-click ellipsis" bash -c 'grep -r -q '"'"'"tree-more-{}"'"'"' crates/app/src/ui/window && test "$(count_lines "open_tree_context_menu(" crates/app/src/ui/window)" -ge 4 && gq -q "SidebarFileView::Tree" crates/app/src/ui/window && grep -r -A38 '"'"'"tree-more-{}"'"'"' crates/app/src/ui/window | grep -q "icons::MORE"'
-check "Iteration 26 host-reported Rust 1.98 clippy sites are rewritten" bash -c 'python3 - <<"PY2"
+check "Iteration 26 host-reported Rust 1.98 clippy sites are rewritten" bash -c 'python3 -S - <<"PY2"
 from pathlib import Path
 bootstrap=Path("crates/app/src/bootstrap.rs").read_text()
 window=__import__("window_source").text()
@@ -1893,7 +2021,7 @@ check "Iteration 30 PCM alignment uses Rust is_multiple_of lint idiom" bash -c '
 check "Iteration 30 target-specific audio extension is explicitly consumed off Linux" bash -c 'gq -A5 "fn spawn_audio_player" crates/app/src/plugins/tts_host.rs | grep -q "cfg(not(target_os = \"linux\"))" && gq -A5 "fn spawn_audio_player" crates/app/src/plugins/tts_host.rs | grep -q "let _ = extension"'
 check "Iteration 30 Read Aloud restart keeps private audible state and empty-plan failure transactional" bash -c 'gq -q "ReadAloudState::with_follow(read_aloud_follow)" crates/app/src/ui/window && gq -q "failed_start_does_not_leave_session_stuck_preparing" crates/app/src/plugins/read_aloud.rs && gq -q "caret_after_trailing_blank_lines_falls_back_to_last_readable_segment" crates/core/src/speech.rs'
 check "Iteration 30 Read Aloud keeps bounded concurrent synthesis and a following prefetch path" bash -c 'gq -q "MAX_SYNTHESIS_IN_FLIGHT: usize = 3" crates/app/src/plugins/read_aloud.rs && gq -q "fn prefetch_read_aloud_following" crates/app/src/ui/window && gq -q "prefetch_read_aloud_following(self.read_aloud.generation)" crates/app/src/ui/window'
-check "Iteration 30 speech projection reuses Reading semantics and strips TTS formatting noise" bash -c 'gq -q "build_reading_display_map" crates/core/src/speech.rs && gq -q "list_content_start" crates/core/src/speech.rs && gq -q "list_items_keep_structural_pauses_while_sharing_provider_chunks" crates/core/src/speech.rs && python3 - <<"PY30X"
+check "Iteration 30 speech projection reuses Reading semantics and strips TTS formatting noise" bash -c 'gq -q "build_reading_display_map" crates/core/src/speech.rs && gq -q "list_content_start" crates/core/src/speech.rs && gq -q "list_items_keep_structural_pauses_while_sharing_provider_chunks" crates/core/src/speech.rs && python3 -S - <<"PY30X"
 from pathlib import Path
 text = Path("crates/core/src/speech.rs").read_text()
 q = chr(39)
@@ -1917,7 +2045,7 @@ colon_branch = (
 assert colon_branch in text, "the colon-to-period branch is gone"
 PY30X'
 check "Iteration 30 activity rail persists separate system and Community Plugin orders" bash -c 'gq -q "pub activity_rail_system_order" crates/core/src/session.rs && gq -q "pub activity_rail_plugin_order" crates/core/src/session.rs && gq -q "enum ActivityRailSection" crates/app/src/ui/window && gq -q "System and Community Plugin rail sections stay separate" crates/app/src/ui/window && gq -q "reordered_activity_rail_preference" crates/app/src/ui/window'
-check "Iteration 30 Community Plugin rail remains after a visible section separator" bash -c 'gq -q "const RAIL_SECTION_DIVIDER_ALPHA: f32 = 0.35;" crates/app/src/ui/window && gq -A50 "fn render_activity_rail" crates/app/src/ui/window | grep -q "rail_section_divider()" && gq -A55 "fn render_activity_rail" crates/app/src/ui/window | grep -q "rail_plugin_button" && python3 - <<"PY55C"
+check "Iteration 30 Community Plugin rail remains after a visible section separator" bash -c 'gq -q "const RAIL_SECTION_DIVIDER_ALPHA: f32 = 0.35;" crates/app/src/ui/window && gq -A50 "fn render_activity_rail" crates/app/src/ui/window | grep -q "rail_section_divider()" && gq -A55 "fn render_activity_rail" crates/app/src/ui/window | grep -q "rail_plugin_button" && python3 -S - <<"PY55C"
 from pathlib import Path
 source = __import__("window_source").text()
 def body(name):
@@ -1945,7 +2073,7 @@ check "Iteration 30 report is bundled" test -f docs/iteration_reports/inkvault-i
 # plus same-iteration minimap/TTS/search corrections after target-host testing.
 check "Iteration 31 speech projection keeps one centralized provider chunk policy and preserves caret start" bash -c 'gq -q "TARGET_SPEECH_SEGMENT_CHARS: usize = 1_000" crates/core/src/speech.rs && gq -q "MIN_SPEECH_SEGMENT_CHARS: usize = 800" crates/core/src/speech.rs && gq -q "MAX_SPEECH_SEGMENT_CHARS: usize = 1_200" crates/core/src/speech.rs && gq -q "configured_tts_chunk_policy_matches_iteration_target" crates/core/src/speech.rs && gq -q "short_sentences_are_coalesced_into_provider_sized_chunks" crates/core/src/speech.rs && gq -q "caret_sentence_starts_a_new_chunk_even_when_paragraph_is_batched" crates/core/src/speech.rs'
 check "Iteration 31 Read Aloud keeps adaptive buffer health and bounded retry" bash -c 'gq -q "READ_ALOUD_BASE_PREFETCH_AHEAD: usize = 2" crates/app/src/plugins/read_aloud.rs && gq -q "READ_ALOUD_SLOW_PREFETCH_AHEAD: usize = 3" crates/app/src/plugins/read_aloud.rs && gq -q "slow_provider_unlocks_third_slot_only_after_next_chunk_is_ready" crates/app/src/plugins/read_aloud.rs && gq -q "TTS_MAX_ATTEMPTS: u8 = 5" crates/app/src/plugins/tts_host.rs && gq -q "synthesize_with_retry" crates/app/src/plugins/tts_host.rs && gq -q "BUFFER DEBUG" crates/app/src/ui/window && gq -q "read_aloud_buffer_state_color" crates/app/src/ui/window'
-check "Iteration 31 Read Aloud waterfall starts current-only before admitting lookahead" bash -c 'python3 - <<"PY2"
+check "Iteration 31 Read Aloud waterfall starts current-only before admitting lookahead" bash -c 'python3 -S - <<"PY2"
 from pathlib import Path
 s=__import__("window_source").text()
 a=s.index("    fn queue_read_aloud_window")
@@ -1960,7 +2088,7 @@ check "Iteration 31 plugin manifests carry bounded SVG visual metadata and dist 
 check "Iteration 31 TTS transport assets remain bundled and health indicators stay intact" bash -c 'for f in tts-play tts-pause tts-retry tts-stop tts-previous tts-next tts-previous-paragraph tts-next-paragraph tts-follow tts-record; do test -f "crates/app/assets/icons/$f.svg" || exit 1; done && gq -q "for offset in 0..3" crates/app/src/ui/window'
 check "Iteration 31 Activity Rail still separates persisted System and Community ordering" bash -c 'gq -q "System and Community Plugin rail sections stay separate" crates/app/src/ui/window && gq -A45 "fn render_activity_rail" crates/app/src/ui/window | grep -q "ordered_activity_rail_system_keys" && gq -A55 "fn render_activity_rail" crates/app/src/ui/window | grep -q "ordered_activity_rail_plugin_commands" && gq -q "activity_rail_system_order" crates/core/src/session.rs && gq -q "activity_rail_plugin_order" crates/core/src/session.rs'
 check "Iteration 31 macOS release environment is job-scoped and normal CI has no push trigger" bash -c 'gq -A8 "^jobs:" .github/workflows/release-macos.yml | grep -q "environment: release" && ! gq -q "^environment:" .github/workflows/release-macos.yml && gq -q "workflow_dispatch:" .github/workflows/release-macos.yml && gq -q "pull_request:" .github/workflows/ci.yml && gq -q "workflow_dispatch:" .github/workflows/ci.yml && ! gq -q "^[[:space:]]*push:" .github/workflows/ci.yml'
-check "Iteration 31 correction restores conservative row prepaint and keeps frame-local editor bookkeeping compact" bash -c 'python3 - <<"PY2"
+check "Iteration 31 correction restores conservative row prepaint and keeps frame-local editor bookkeeping compact" bash -c 'python3 -S - <<"PY2"
 from pathlib import Path
 s = __import__("window_source").text()
 paint = Path("crates/app/src/ui/editor_viewport_paint.rs").read_text()
@@ -1975,7 +2103,7 @@ assert ".id((\"editor-block\", block.line_index))" in s
 assert "source_owner: &Arc<str>" in s
 assert s.index("let dynamic_decorations = editor_block_has_dynamic_decorations(") < s.index("if dynamic_decorations {") < s.index("let decorations = editor_block::BlockDecorations {")
 PY2'
-check "Iteration 31 correction keeps minimap scroll off raster and virtual-row measurement hot paths" bash -c 'gq -q "fn image_for_snapshot" crates/app/src/ui/minimap.rs && gq -q "rasterize_sampled_atlas" crates/app/src/minimap/rasterizer.rs crates/app/src/ui/minimap.rs && gq -q "sampled_atlas_keeps_late_geometric_samples_without_virtual_height_allocation" crates/app/src/minimap/rasterizer.rs && python3 - <<"PY2"
+check "Iteration 31 correction keeps minimap scroll off raster and virtual-row measurement hot paths" bash -c 'gq -q "fn image_for_snapshot" crates/app/src/ui/minimap.rs && gq -q "rasterize_sampled_atlas" crates/app/src/minimap/rasterizer.rs crates/app/src/ui/minimap.rs && gq -q "sampled_atlas_keeps_late_geometric_samples_without_virtual_height_allocation" crates/app/src/minimap/rasterizer.rs && python3 -S - <<"PY2"
 from pathlib import Path
 s = __import__("window_source").text()
 view = s[s.index("fn minimap_viewport_rows"):s.index("fn minimap_pointer_ratio")]
@@ -1989,14 +2117,14 @@ assert "MINIMAP_TILE_VISUAL_ROWS" not in ui
 assert "fill(bounds, BG_EDITOR)" not in ui
 assert "the_map_drifts_monotonically_with_the_scroll" in ui
 PY2'
-check "Iteration 31 target telemetry gates dead minimap raster helper and adds opt-in render diagnostics" bash -c 'test -f crates/app/src/render_telemetry.rs && gq -q "INKVAULT_RENDER_TELEMETRY" crates/app/src/render_telemetry.rs Justfile && gq -q "debug-dev \*args:" Justfile && gq -q "render_telemetry::init_from_env" crates/app/src/main.rs && gq -q "Stage::EditorRowMaterialize" crates/app/src/ui/window && gq -q "Stage::EditorViewportPaint" crates/app/src/ui/editor_viewport_paint.rs && gq -q "Stage::MinimapPaint" crates/app/src/ui/minimap.rs && gq -q "known_paint_ops" crates/app/src/render_telemetry.rs && python3 - <<"PY2"
+check "Iteration 31 target telemetry gates dead minimap raster helper and adds opt-in render diagnostics" bash -c 'test -f crates/app/src/render_telemetry.rs && gq -q "INKVAULT_RENDER_TELEMETRY" crates/app/src/render_telemetry.rs Justfile && gq -q "debug-dev \*args:" Justfile && gq -q "render_telemetry::init_from_env" crates/app/src/main.rs && gq -q "Stage::EditorRowMaterialize" crates/app/src/ui/window && gq -q "Stage::EditorViewportPaint" crates/app/src/ui/editor_viewport_paint.rs && gq -q "Stage::MinimapPaint" crates/app/src/ui/minimap.rs && gq -q "known_paint_ops" crates/app/src/render_telemetry.rs && python3 -S - <<"PY2"
 from pathlib import Path
 s = Path("crates/app/src/minimap/rasterizer.rs").read_text()
 assert "#[cfg(test)]\n#[must_use]\nfn rasterize(" in s
 assert "pub fn rasterize(" not in s
 PY2'
 check "Iteration 31 correction batches TTS across paragraphs while preserving hard exclusion boundaries" bash -c 'gq -q "source_ranges: Vec<Range<SourceOffset>>" crates/core/src/speech.rs && gq -q "paragraph_end: usize" crates/core/src/speech.rs && gq -Fq "let separator = if pending.paragraph_end == unit.paragraph {" crates/core/src/speech.rs && gq -Fq "pending.text.push_str(separator);" crates/core/src/speech.rs && gq -q "append_group" crates/core/src/speech.rs && gq -q "short_paragraphs_batch_across_block_boundaries_toward_provider_target" crates/core/src/speech.rs && gq -q "excluded_code_is_a_hard_batch_boundary_and_never_part_of_highlight_ranges" crates/core/src/speech.rs'
-check "Iteration 31 correction gives floating TTS traffic-light health without verbose preparing text" bash -c 'python3 - <<"PY2"
+check "Iteration 31 correction gives floating TTS traffic-light health without verbose preparing text" bash -c 'python3 -S - <<"PY2"
 from pathlib import Path
 s=__import__("window_source").text()
 color=s[s.index("fn read_aloud_buffer_state_color"):s.index("fn read_aloud_recording_debug_line", s.index("fn read_aloud_buffer_state_color"))]
@@ -2135,7 +2263,7 @@ check "Iteration 34 architecture decision and report are bundled" bash -c 'test 
 # Iteration 35: target compile repair, drag-hover safety, floating TTS launcher, chunk policy UI,
 # TTS seam diagnostics/retry hardening and realistic optimized render profiling.
 check "Iteration 35 repairs target compile surfaces and keeps one hover style per draggable row" bash -c 'gq -q "StatefulInteractiveElement" crates/app/src/ui/window && ! gq -q "tooltip_show_delay" crates/app/src/ui/window && gq -q "label: impl Into<SharedString>" crates/app/src/ui/window && ! gq -q "fn schedule_git_changes_refresh" crates/app/src/ui/window && ! gq -q "row = row.hover" crates/app/src/ui/window && ! gq -q "line = line.hover" crates/app/src/ui/window'
-check "Iteration 35 rail defaults are Tree Flat Search Git TTS with no create-note rail action" bash -c 'python3 - <<"PY2"
+check "Iteration 35 rail defaults are Tree Flat Search Git TTS with no create-note rail action" bash -c 'python3 -S - <<"PY2"
 from pathlib import Path
 s=__import__("window_source").text()
 a=s.index("const ACTIVITY_RAIL_SYSTEM_DEFAULT_ORDER")
@@ -2146,7 +2274,7 @@ pos=[block.index(f"\"{key}\"") for key in expected]
 assert pos == sorted(pos)
 assert "new-note" not in block
 PY2'
-check "Iteration 35 the Read Aloud player row owns provider start stop render and settings actions" bash -c 'python3 - <<"PY35"
+check "Iteration 35 the Read Aloud player row owns provider start stop render and settings actions" bash -c 'python3 -S - <<"PY35"
 from pathlib import Path
 w = __import__("window_source").text()
 def body(name, s=w):
@@ -2257,7 +2385,7 @@ check "Iteration 40 spelling discovers and intersects user/system dictionaries o
 check "Iteration 40 search health audit compares files, FTS and source metadata before targeted repair" bash -c 'gq -q "pub struct IndexExpectedDocument" crates/search-index/src/model.rs && gq -q "AuditDocuments" crates/search-index/src/model.rs crates/search-index/src/writer.rs && gq -q "document_audit_rows" crates/search-index/src/lib.rs && gq -q "fts_document_paths" crates/search-index/src/lib.rs && gq -q "outdated_paths" crates/search-index/src/model.rs crates/search-index/src/writer.rs && gq -q "health-audit expected=" crates/app/src/ui/window && gq -q "health-repair repaired=" crates/app/src/ui/window'
 check "Iteration 40 search diagnostics are guaranteed visible when render diagnostics are enabled" bash -c 'gq -q "console_diagnostics = enabled || env_enabled(\"INKVAULT_RENDER_TELEMETRY\")" crates/app/src/diagnostics.rs && test "$(count_lines "\[search-telemetry\]" crates/app/src/ui/window)" -ge 6'
 check "Iteration 40 sidebar follow has its own control and tree/flat top paths persist across sessions" bash -c 'gq -q "fn sidebar_follow_button" crates/app/src/ui/window && gq -q "pending_sidebar_reveal" crates/app/src/ui/window && gq -Fq "strategy: RevealStrategy::CentreIfOffscreen," crates/app/src/ui/window && gq -q "sidebar_tree_top_path" crates/core/src/session.rs crates/app/src/ui/window && gq -q "sidebar_flat_top_path" crates/core/src/session.rs crates/app/src/ui/window && gq -q "reveal_fixed_row_list_item" crates/app/src/ui/window && gq -q "center_fixed_row_list_item" crates/app/src/ui/window && gq -q "sidebar_tree_top_path, None" crates/core/src/session.rs && gq -q "archive/older.md" crates/core/src/session.rs'
-check "Iteration 40 tree disclosure uses the shared row click handler only" bash -c 'python3 - <<"PY2"
+check "Iteration 40 tree disclosure uses the shared row click handler only" bash -c 'python3 -S - <<"PY2"
 from pathlib import Path
 s=__import__("window_source").text()
 chunk=s[s.index("tree-disclosure-"):s.index("tree-disclosure-placeholder-")]
@@ -2335,7 +2463,7 @@ check "Iteration 46 architecture handbook and report are bundled" bash -c 'test 
 # and a one-frame-stale measurement on nearly every wheel frame; a drag past the viewport edge had
 # no scroll owner at all; the Read Aloud highlight gate rejected the plan the user explicitly chose
 # to keep; and the sidebar resize border was narrow enough that a press landed on a tree row.
-check "Iteration 47 editor scroll chrome resolves one authority per quantity" bash -c 'gq -q "struct EditorScrollbarFrameUnits" crates/app/src/ui/window && gq -q "fn editor_scrollbar_frame_units" crates/app/src/ui/window && gq -q "last_item_fully_visible && rows_are_current" crates/app/src/ui/window && ! gq -q "if !rows_are_current" crates/app/src/ui/window && gq -q "editor_scrollbar_frame_units_never_alternate_authorities_during_a_wheel_gesture" crates/app/src/ui/window && gq -q "editor_scrollbar_frame_units_withhold_a_stale_document_end_claim" crates/app/src/ui/window && python3 - <<"PY47"
+check "Iteration 47 editor scroll chrome resolves one authority per quantity" bash -c 'gq -q "struct EditorScrollbarFrameUnits" crates/app/src/ui/window && gq -q "fn editor_scrollbar_frame_units" crates/app/src/ui/window && gq -q "last_item_fully_visible && rows_are_current" crates/app/src/ui/window && ! gq -q "if !rows_are_current" crates/app/src/ui/window && gq -q "editor_scrollbar_frame_units_never_alternate_authorities_during_a_wheel_gesture" crates/app/src/ui/window && gq -q "editor_scrollbar_frame_units_withhold_a_stale_document_end_claim" crates/app/src/ui/window && python3 -S - <<"PY47"
 text = __import__("window_source").text()
 
 def body(name):
@@ -2362,7 +2490,7 @@ check "Iteration 47 drag selection owns a bounded self-stopping edge autoscroll"
 # substring of `fn read_aloud_highlight_for_revision_retired`, so a name-only guard stayed green
 # while the predicate's accepted-stale clause was deleted. The clause is the invariant, so slice the
 # predicate body and assert on the clause itself.
-check "Iteration 47 Read Aloud highlights the plan or an explicitly accepted stale revision" bash -c 'python3 - <<"PY4"
+check "Iteration 47 Read Aloud highlights the plan or an explicitly accepted stale revision" bash -c 'python3 -S - <<"PY4"
 from pathlib import Path
 text = __import__("window_source").text()
 def body(name):
@@ -2389,7 +2517,7 @@ check "Iteration 47 sidebar resize promotes the resize cursor past the editor te
 # Blocking hover for everything behind the band also blocks the root, whose `on_mouse_move` used to
 # drive the resize. The band has to drive it itself; the release needs no counterpart because the
 # root's `on_mouse_up_out` is a capture-phase listener gated on the hitbox NOT being hovered.
-check "Iteration 47 sidebar resize band is a hover dead zone for what it covers" bash -c 'python3 - <<"PY3"
+check "Iteration 47 sidebar resize band is a hover dead zone for what it covers" bash -c 'python3 -S - <<"PY3"
 from pathlib import Path
 text = __import__("window_source").text()
 # Slice the band element itself rather than a fixed number of lines after its id: the band carries
@@ -2405,7 +2533,7 @@ PY3'
 # A press on a sidebar row used to leave the row highlighted until the next press, because the row
 # background fell back to the functional `selected_node`. That selection is a rename/delete target,
 # not a visual state: only the active tab's file may carry a fixed background.
-check "Iteration 47 sidebar rows highlight only the active tab file" bash -c 'python3 - <<"PY2"
+check "Iteration 47 sidebar rows highlight only the active tab file" bash -c 'python3 -S - <<"PY2"
 from pathlib import Path
 text = __import__("window_source").text()
 def body(name):
@@ -2429,7 +2557,7 @@ check "Iteration 47 spoken text is finalized by one authority" bash -c 'gq -Fq "
 # closing quote without stepping over the whitespace in front of it. Every paragraph ending in a
 # dash, comma, ellipsis, bullet or `… »` therefore reached the provider with no terminal mark at all,
 # which is a paragraph the synthesizer runs straight into the next one.
-check "Iteration 47 a paragraph ending in a non-word still gets its sentence-final mark" bash -c 'python3 - <<"PY5"
+check "Iteration 47 a paragraph ending in a non-word still gets its sentence-final mark" bash -c 'python3 -S - <<"PY5"
 from pathlib import Path
 text = Path("crates/core/src/speech.rs").read_text(encoding="utf-8")
 start = text.index("fn finalize_spoken_unit(")
@@ -2442,7 +2570,7 @@ PY5'
 # The reading projection hides what the reading view renders. What the reading view shows literally
 # -- `##Heading`, `#tag`, `__strong__`, a thematic break, a setext underline -- used to be handed to
 # the synthesizer as symbols.
-check "Iteration 47 spoken text drops the markdown the reading projection shows literally" bash -c 'gq -q "fn strip_spoken_markdown" crates/core/src/speech.rs && gq -q "fn is_spoken_decoration" crates/core/src/speech.rs && gq -A3 "fn normalize_spoken_chars" crates/core/src/speech.rs | grep -q "strip_spoken_markdown(chars)" && python3 - <<"PY6"
+check "Iteration 47 spoken text drops the markdown the reading projection shows literally" bash -c 'gq -q "fn strip_spoken_markdown" crates/core/src/speech.rs && gq -q "fn is_spoken_decoration" crates/core/src/speech.rs && gq -A3 "fn normalize_spoken_chars" crates/core/src/speech.rs | grep -q "strip_spoken_markdown(chars)" && python3 -S - <<"PY6"
 from pathlib import Path
 text = Path("crates/core/src/speech.rs").read_text(encoding="utf-8")
 start = text.index("fn strip_spoken_markdown(")
@@ -2456,7 +2584,7 @@ PY6'
 # The paragraph counter used to advance only for blocks that produced characters, so a paragraph
 # that speaks nothing (an image-only line) handed the next paragraph the same index as the previous
 # one -- and the packer joins equal paragraphs with a single space. The break, and the pause, vanished.
-check "Iteration 47 a block with nothing to say still advances the paragraph boundary" bash -c 'python3 - <<"PY7"
+check "Iteration 47 a block with nothing to say still advances the paragraph boundary" bash -c 'python3 -S - <<"PY7"
 from pathlib import Path
 text = Path("crates/core/src/speech.rs").read_text(encoding="utf-8")
 start = text.index("if chars.is_empty() {")
@@ -2488,7 +2616,7 @@ check "macOS system spellcheck answers a whole-document request with ranges and 
 # identically -- and the rule is enforced here rather than left to review. Only lines that open a
 # guard are scanned: the helpers above discuss `\|` in prose and match it as a literal on purpose,
 # and `search_q` already normalises the idiom for guards written before this rule existed.
-check "audit guards spell alternation with repeated -e rather than a BRE backslash pipe" bash -c 'python3 - <<"PY2"
+check "audit guards spell alternation with repeated -e rather than a BRE backslash pipe" bash -c 'python3 -S - <<"PY2"
 from pathlib import Path
 import re
 helpers = ("tree_not_grep_q", "tree_grep_q", "grep_q", "gq", "not_grep", "search_q")
@@ -2513,7 +2641,7 @@ PY2'
 # folder that gets handed over. This guard pins that shape: the assertions below are the ones that
 # would have caught the duplication, and the negative ones stop a future revision from
 # reintroducing a staging copy.
-check "packaging writes one set of deliverables into the repository dist directory" bash -c 'python3 - <<"PY2"
+check "packaging writes one set of deliverables into the repository dist directory" bash -c 'python3 -S - <<"PY2"
 import json
 from pathlib import Path
 
@@ -2577,7 +2705,7 @@ PY2'
 # advances the document revision, the published Markdown whitespace rule set, and a height-bounded
 # plugin command chooser that names its target.
 check "Iteration 48 in-note find owns a replace field and both fields take platform input" bash -c 'gq -q "pub enum FindField" crates/app/src/models/find_state.rs && gq -q "pub fn insert_into_focused" crates/app/src/models/find_state.rs && gq -q "pub fn replace_in_focused" crates/app/src/models/find_state.rs && gq -q "fn render_find_field" crates/app/src/ui/window && gq -q "fn focus_find_field" crates/app/src/ui/window && gq -q "fn open_find_replace" crates/app/src/ui/window && gq -q "fn toggle_find_replace_row" crates/app/src/ui/window && gq -q "fn on_toggle_find_replace" crates/app/src/ui/window && gq -q "fn replace_active_find_match" crates/app/src/ui/window && gq -q "fn replace_all_find_matches" crates/app/src/ui/window && gq -q "ToggleFindReplace" crates/app/src/keymap.rs && gq -Fq "fn insertion_and_deletion_follow_the_focused_field(" crates/app/src/models/find_state.rs'
-check "Iteration 48 find paste is routed to the focused field instead of the editor" bash -c 'gq -q "fn find_accepts_platform_input" crates/app/src/ui/window && gq -q "fn paste_find_clipboard" crates/app/src/ui/window && python3 - <<"PY48A"
+check "Iteration 48 find paste is routed to the focused field instead of the editor" bash -c 'gq -q "fn find_accepts_platform_input" crates/app/src/ui/window && gq -q "fn paste_find_clipboard" crates/app/src/ui/window && python3 -S - <<"PY48A"
 from pathlib import Path
 source = __import__("window_source").text()
 for name in ("fn on_paste(", "fn on_paste_plain_text("):
@@ -2586,7 +2714,7 @@ for name in ("fn on_paste(", "fn on_paste_plain_text("):
     assert "find_accepts_platform_input()" in body, (name, "must ask the find surface first")
     assert "paste_find_clipboard" in body, (name, "must hand the paste to the focused find field")
 PY48A'
-check "Iteration 48 sidebar search results are virtualized over a prepared row snapshot" bash -c 'gq -q "pub struct SearchResultRow" crates/app/src/models/search_state.rs && gq -q "pub enum SearchResultRowKind" crates/app/src/models/search_state.rs && gq -q "pub struct PreparedSearchRows" crates/app/src/models/search_state.rs && gq -q "fn prepare_search_result_rows" crates/app/src/ui/window && gq -q "fn sync_search_results_list" crates/app/src/ui/window && gq -Fq "let results = list(" crates/app/src/ui/window && gq -Fq "self.search_results_list.clone()," crates/app/src/ui/window && python3 - <<"PY48B"
+check "Iteration 48 sidebar search results are virtualized over a prepared row snapshot" bash -c 'gq -q "pub struct SearchResultRow" crates/app/src/models/search_state.rs && gq -q "pub enum SearchResultRowKind" crates/app/src/models/search_state.rs && gq -q "pub struct PreparedSearchRows" crates/app/src/models/search_state.rs && gq -q "fn prepare_search_result_rows" crates/app/src/ui/window && gq -q "fn sync_search_results_list" crates/app/src/ui/window && gq -Fq "let results = list(" crates/app/src/ui/window && gq -Fq "self.search_results_list.clone()," crates/app/src/ui/window && python3 -S - <<"PY48B"
 from pathlib import Path
 source = __import__("window_source").text()
 start = source.index("fn render_global_search(")
@@ -2598,7 +2726,7 @@ assert "snippet_highlights(" not in body, "highlights belong to the prepared pag
 assert "rows.get(index)" in body, "a row must degrade instead of panicking on a stale index"
 PY48B'
 check "Iteration 48 the sidebar search load window grows one page at a time" bash -c 'gq -q "pub const SEARCH_RESULTS_PAGE" crates/app/src/models/search_state.rs && gq -q "pub fn reveal_next_result_page" crates/app/src/models/search_state.rs && gq -q "pub fn ensure_global_search_row_loaded" crates/app/src/models/search_state.rs && gq -q "pub fn global_search_total_rows" crates/app/src/models/search_state.rs && gq -q "pub fn rows_key" crates/app/src/models/search_state.rs && gq -q "fn reveal_search_results_page_when_visible" crates/app/src/ui/window && gq -q "fn move_global_search_selection" crates/app/src/ui/window && gq -Fq "fn the_load_window_grows_one_page_at_a_time_and_stops_at_the_last_hit(" crates/app/src/models/search_state.rs && gq -Fq "fn selection_far_past_the_loaded_page_extends_the_window_to_cover_it(" crates/app/src/models/search_state.rs && gq -Fq "fn navigation_rows_are_never_part_of_the_content_load_window(" crates/app/src/models/search_state.rs'
-check "Iteration 48 the zoom shortcuts resize the editor text rather than the interface" bash -c 'gq -q "const EDITOR_FONT_SIZE_STEP" crates/app/src/ui/window && gq -q "fn zoom_shortcut_targets_editor" crates/app/src/ui/window && gq -q "fn step_editor_font_size" crates/app/src/ui/window && gq -Fq "self.step_editor_font_size(EDITOR_FONT_SIZE_STEP, cx);" crates/app/src/ui/window && gq -Fq "self.step_editor_font_size(-EDITOR_FONT_SIZE_STEP, cx);" crates/app/src/ui/window && python3 - <<"PY48C"
+check "Iteration 48 the zoom shortcuts resize the editor text rather than the interface" bash -c 'gq -q "const EDITOR_FONT_SIZE_STEP" crates/app/src/ui/window && gq -q "fn zoom_shortcut_targets_editor" crates/app/src/ui/window && gq -q "fn step_editor_font_size" crates/app/src/ui/window && gq -Fq "self.step_editor_font_size(EDITOR_FONT_SIZE_STEP, cx);" crates/app/src/ui/window && gq -Fq "self.step_editor_font_size(-EDITOR_FONT_SIZE_STEP, cx);" crates/app/src/ui/window && python3 -S - <<"PY48C"
 from pathlib import Path
 source = __import__("window_source").text()
 start = source.index("fn on_zoom_in(")
@@ -2611,7 +2739,7 @@ PY48C'
 check "Iteration 48 an external reload advances the revision instead of reusing it" bash -c 'gq -q "pub fn reload_source" crates/core/src/document/editor_adapter.rs && gq -Fq "self.editor.reload_source(&decoded.text);" crates/core/src/document/model.rs && gq -Fq "fn reload_source_advances_the_revision_and_drops_history(" crates/core/src/document/editor_adapter.rs && gq -Fq "fn consecutive_reloads_keep_the_revision_monotonic(" crates/core/src/document/editor_adapter.rs'
 check "Iteration 48 the open document is revalidated on activation and a missing editor row degrades" bash -c 'gq -q "fn revalidate_active_document_on_activation" crates/app/src/ui/window && gq -Fq "cx.observe_window_activation(window" crates/app/src/ui/window && gq -Fq "let Some(block) = map_for_list.blocks.get(index) else {" crates/app/src/ui/window'
 check "Iteration 48 markdown cleanup implements the published whitespace rule set" bash -c 'gq -q "fn collect_trailing_whitespace_edits" crates/markdown-cleanup/src/lib.rs && gq -q "fn collect_blank_line_run_edits" crates/markdown-cleanup/src/lib.rs && gq -q "fn collect_empty_list_item_edits" crates/markdown-cleanup/src/lib.rs && gq -q "fn common_line_indentation" crates/markdown-cleanup/src/lib.rs && gq -q "fn last_content_line_end" crates/markdown-cleanup/src/lib.rs && gq -q "fn list_marker_padding_edit" crates/markdown-cleanup/src/lib.rs && gq -q "fn block_indentation" crates/markdown-cleanup/src/lib.rs && gq -q "fn bare_list_marker_len" crates/markdown-cleanup/src/lib.rs'
-check "Iteration 48 markdown cleanup keeps indentation structural and one owner per trailing run" bash -c 'python3 - <<"PY48D"
+check "Iteration 48 markdown cleanup keeps indentation structural and one owner per trailing run" bash -c 'python3 -S - <<"PY48D"
 from pathlib import Path
 source = Path("crates/markdown-cleanup/src/lib.rs").read_text(encoding="utf-8")
 assert "fn list_item_line_spans" in source, "the indentation rule must know which lines are lists"
@@ -2642,7 +2770,7 @@ check "Iteration 48 architecture decision handbook amendment and report are bund
 # Rewritten in Iteration 54 by ADR-0050: the single flag this guard pinned was split in two. The
 # Iteration 49 half is kept -- a result that arrives because the *document* changed moves nothing --
 # and the amended half is added: a *query* edit anchors the active match without revealing it.
-check "Iteration 54 a query edit anchors without revealing and only an explicit request scrolls" bash -c 'gq -q "pub anchor_on_result: bool" crates/app/src/models/find_state.rs && gq -q "pub reveal_on_result: bool" crates/app/src/models/find_state.rs && gq -q "anchor_on_result: false," crates/app/src/models/find_state.rs && gq -q "reveal_on_result: false," crates/app/src/models/find_state.rs && ! gq -q "navigate_on_result" crates/app/src/models/find_state.rs && ! gq -q "navigate_on_result" crates/app/src/ui/window && python3 - <<"PY54A"
+check "Iteration 54 a query edit anchors without revealing and only an explicit request scrolls" bash -c 'gq -q "pub anchor_on_result: bool" crates/app/src/models/find_state.rs && gq -q "pub reveal_on_result: bool" crates/app/src/models/find_state.rs && gq -q "anchor_on_result: false," crates/app/src/models/find_state.rs && gq -q "reveal_on_result: false," crates/app/src/models/find_state.rs && ! gq -q "navigate_on_result" crates/app/src/models/find_state.rs && ! gq -q "navigate_on_result" crates/app/src/ui/window && python3 -S - <<"PY54A"
 from pathlib import Path
 source = __import__("window_source").text()
 def body(name):
@@ -2665,7 +2793,7 @@ assert "self.find.anchor_on_result = true;" in mutated, mutated
 assert "self.find.reveal_on_result" not in mutated, "typing a query must not request a reveal"
 PY54A'
 check "Iteration 49 the cleanup preview pairs each change on one aligned row" bash -c 'gq -q "pub struct TransformPreviewRow" crates/app/src/plugins/transform.rs && gq -q "pub before: Option<TransformPreviewLine>," crates/app/src/plugins/transform.rs && gq -q "pub after: Option<TransformPreviewLine>," crates/app/src/plugins/transform.rs && gq -q "pub rows: Arc<\[TransformPreviewRow\]>" crates/app/src/plugins/transform.rs && gq -q "fn align_preview_rows" crates/app/src/plugins/transform.rs && gq -q "const PREVIEW_ALIGNMENT_CELL_LIMIT: usize = 250_000;" crates/app/src/plugins/transform.rs && ! gq -q "before_lines.get(index)" crates/app/src/ui/window && ! gq -q "after_lines.get(index)" crates/app/src/ui/window && gq -Fq "fn preview_diff_gives_a_deleted_line_its_own_row_instead_of_shifting_the_columns(" crates/app/src/plugins/transform.rs && gq -Fq "fn preview_diff_gives_an_inserted_block_rows_without_a_before_half(" crates/app/src/plugins/transform.rs && gq -Fq "fn preview_diff_alignment_is_bounded_on_a_document_wide_hunk(" crates/app/src/plugins/transform.rs'
-check "Iteration 49 the plugin command chooser keeps its last card fully visible" bash -c 'python3 - <<"PY49C"
+check "Iteration 49 the plugin command chooser keeps its last card fully visible" bash -c 'python3 -S - <<"PY49C"
 from pathlib import Path
 source = __import__("window_source").text()
 start = source.index(".id(\"plugin-command-picker-scroll\")")
@@ -2680,7 +2808,7 @@ check "Iteration 49 the separator command is bound and inserts a lone rule" bash
 check "Iteration 49 links are underlined and web destinations open in the system browser" bash -c 'gq -q "pub fn external_link_at" crates/core/src/links.rs && gq -q "fn is_external_target" crates/core/src/links.rs && gq -q "TextStyleId::Link" crates/app/src/ui/editor_block.rs && gq -q "wavy: false" crates/app/src/ui/editor_block.rs && gq -q "enum LinkDestination" crates/app/src/ui/window && gq -q "LinkDestination::External" crates/app/src/ui/window && gq -q "cx.open_url(&url)" crates/app/src/ui/window && ! gq -q "open_internal_link_at" crates/app/src/ui/window && gq -Fq "fn external_link_at_is_the_complement_of_the_vault_link_lookup(" crates/core/tests/link_resolution.rs && gq -Fq "fn external_link_at_refuses_schemes_that_are_not_web_destinations(" crates/core/tests/link_resolution.rs'
 check "Iteration 49 the sidebar search shows progress while a query is in flight" bash -c 'gq -q "pub search_in_flight: bool" crates/app/src/models/search_state.rs && gq -q "search_in_flight: false," crates/app/src/models/search_state.rs && gq -q "fn loading_spinner_glyph" crates/app/src/ui/window && gq -q "const SPINNER_GLYPH_STEP: Duration" crates/app/src/ui/window && gq -q "self.search.search_in_flight = true;" crates/app/src/ui/window && gq -q "self.search.search_in_flight = false;" crates/app/src/ui/window && gq -q "child(loading_spinner_glyph())" crates/app/src/ui/window && gq -A400 "fn render_global_search" crates/app/src/ui/window | grep -q "child(loading_spinner_glyph())" && gq -A4 "if self.search_is_busy()" crates/app/src/ui/window | grep -q "changed = true;"'
 check "Iteration 49 a search row keeps its match on screen and its hover card carries the note" bash -c 'gq -q "fn excerpt_around_ranges_to_width" crates/app/src/ui/window && gq -q "fn match_centred_char_window" crates/app/src/ui/window && gq -q "pub fn search_preview_excerpt" crates/app/src/ui/search_panel.rs && gq -q "pub const SEARCH_PREVIEW_CONTEXT_CHARS: usize = 200;" crates/app/src/ui/search_panel.rs && gq -q "pub const SEARCH_PREVIEW_CONTEXT_LINES: usize = 5;" crates/app/src/ui/search_panel.rs && gq -q "fn begin_search_result_tooltip" crates/app/src/ui/window && gq -q "fn attach_file_tooltip_preview" crates/app/src/ui/window && gq -q "file_tooltip_pending_preview" crates/app/src/ui/window && gq -q "const TOOLTIP_PREVIEW_LINE_CHARS: usize" crates/app/src/ui/window && gq -q "fn search_result_tooltip_key" crates/app/src/ui/window && gq -Fq "fn match_centred_window_never_clips_the_front_of_a_long_match(" crates/app/src/ui/window && gq -Fq "fn preview_caps_context_by_characters_as_well_as_lines(" crates/app/src/ui/search_panel.rs && gq -Fq "fn preview_centres_on_the_hint_and_reports_the_match_inside_it(" crates/app/src/ui/search_panel.rs'
-check "Iteration 49 both search fields use a UTF-16 selection model with word and line clicks" bash -c 'gq -q "pub query_anchor: usize" crates/app/src/models/find_state.rs && gq -q "pub replace_anchor: usize" crates/app/src/models/find_state.rs && gq -q "pub fn focused_selection" crates/app/src/models/find_state.rs && gq -q "pub fn focused_selection_text" crates/app/src/models/find_state.rs && gq -q "pub fn set_focused_selection" crates/app/src/models/find_state.rs && gq -q "pub fn select_all_focused" crates/app/src/models/find_state.rs && gq -q "fn search_input_word_utf16" crates/app/src/ui/window && gq -q "fn word_range_utf16" crates/app/src/ui/window && gq -Fq "fn select_all_copies_and_replaces_the_whole_field(" crates/app/src/models/find_state.rs && gq -Fq "fn the_two_fields_keep_independent_selections(" crates/app/src/models/find_state.rs && gq -Fq "fn word_range_utf16_counts_astral_characters_as_surrogate_pairs(" crates/app/src/ui/window && python3 - <<"PY49D"
+check "Iteration 49 both search fields use a UTF-16 selection model with word and line clicks" bash -c 'gq -q "pub query_anchor: usize" crates/app/src/models/find_state.rs && gq -q "pub replace_anchor: usize" crates/app/src/models/find_state.rs && gq -q "pub fn focused_selection" crates/app/src/models/find_state.rs && gq -q "pub fn focused_selection_text" crates/app/src/models/find_state.rs && gq -q "pub fn set_focused_selection" crates/app/src/models/find_state.rs && gq -q "pub fn select_all_focused" crates/app/src/models/find_state.rs && gq -q "fn search_input_word_utf16" crates/app/src/ui/window && gq -q "fn word_range_utf16" crates/app/src/ui/window && gq -Fq "fn select_all_copies_and_replaces_the_whole_field(" crates/app/src/models/find_state.rs && gq -Fq "fn the_two_fields_keep_independent_selections(" crates/app/src/models/find_state.rs && gq -Fq "fn word_range_utf16_counts_astral_characters_as_surrogate_pairs(" crates/app/src/ui/window && python3 -S - <<"PY49D"
 from pathlib import Path
 source = __import__("window_source").text()
 def body(name):
@@ -2697,7 +2825,7 @@ assert "self.find.select_all_focused();" in find, "the find field answers the th
 assert "rename_word_range(self.find_field_text(field), offset)" in find, "and shares the same segmenter"
 PY49D'
 check "Iteration 49 the sidebar resize handle hovers in a neutral chrome colour" bash -c 'gq -A12 "id(\"sidebar-resize-indicator\")" crates/app/src/ui/window | grep -q "bg(SCROLLBAR_THUMB)" && ! gq -A12 "id(\"sidebar-resize-indicator\")" crates/app/src/ui/window | grep -q "bg(ACCENT)" && gq -q "SIDEBAR_RESIZE_GRAB_GROUP" crates/app/src/ui/window && gq -q "CursorStyle::ResizeLeftRight" crates/app/src/ui/window'
-check "Iteration 49 the zoom chords can never rescale the interface" bash -c '! gq -q "set_ui_zoom" crates/app/src/ui/window && python3 - <<"PY49E"
+check "Iteration 49 the zoom chords can never rescale the interface" bash -c '! gq -q "set_ui_zoom" crates/app/src/ui/window && python3 -S - <<"PY49E"
 from pathlib import Path
 source = __import__("window_source").text()
 assert "set_ui_zoom" not in source, "the application-zoom fallback must be gone, not merely unused"
@@ -2714,7 +2842,7 @@ for name in ("on_zoom_in", "on_zoom_out", "on_zoom_reset"):
 target = body("zoom_shortcut_targets_editor")
 assert "editor_focus_mode" not in target, "focus mode must not change what the chord means"
 PY49E'
-check "Iteration 49 every editor scroll is animated from the frame pump" bash -c 'gq -q "fn editor_scroll_tween_line" crates/app/src/ui/window && gq -q "const EDITOR_SCROLL_TWEEN_FRAMES" crates/app/src/ui/window && gq -q "fn request_animated_editor_scroll" crates/app/src/ui/window && gq -q "fn start_pending_editor_scroll_tween" crates/app/src/ui/window && gq -q "fn cancel_editor_scroll_tween" crates/app/src/ui/window && gq -q "editor_scroll_tween_request" crates/app/src/ui/window && python3 - <<"PY49F"
+check "Iteration 49 every editor scroll is animated from the frame pump" bash -c 'gq -q "fn editor_scroll_tween_line" crates/app/src/ui/window && gq -q "const EDITOR_SCROLL_TWEEN_FRAMES" crates/app/src/ui/window && gq -q "fn request_animated_editor_scroll" crates/app/src/ui/window && gq -q "fn start_pending_editor_scroll_tween" crates/app/src/ui/window && gq -q "fn cancel_editor_scroll_tween" crates/app/src/ui/window && gq -q "editor_scroll_tween_request" crates/app/src/ui/window && python3 -S - <<"PY49F"
 from pathlib import Path
 source = __import__("window_source").text()
 def body(name):
@@ -2728,7 +2856,7 @@ assert "start_pending_editor_scroll_tween" not in prepare, "a tween must not be 
 assert "start_pending_editor_scroll_tween(cx)" in body("tick"), "the frame pump is what starts the queued tween"
 PY49F'
 check "Iteration 49 a new note opens with the caret in the body rather than the title" bash -c 'gq -q "fn focus_editor_body_start" crates/app/src/ui/window && gq -A40 "AppEvent::ItemCreated" crates/app/src/ui/window | grep -q "focus_editor_body_start()" && ! gq -q "focus_active_editor_start_after_rename" crates/app/src/ui/window'
-check "Iteration 49 a git worker result can never index a list past its snapshot" bash -c '! gq -q "rows\[index\]" crates/app/src/ui/window && ! gq -q "entries\[index\]" crates/app/src/ui/window && python3 - <<"PY49G"
+check "Iteration 49 a git worker result can never index a list past its snapshot" bash -c '! gq -q "rows\[index\]" crates/app/src/ui/window && ! gq -q "entries\[index\]" crates/app/src/ui/window && python3 -S - <<"PY49G"
 from pathlib import Path
 source = __import__("window_source").text()
 def body(name):
@@ -2739,7 +2867,7 @@ def body(name):
 assert "rows_for_list.get(index)" in body("render_git_changes_sidebar"), "the change list must degrade on a stale index"
 assert "entries.get(index).cloned()" in body("render_git_history_popup"), "the history list must degrade too"
 PY49G'
-check "Iteration 49 the standard editing chords follow the focused search field" bash -c 'gq -q "fn on_select_all" crates/app/src/ui/window && gq -q "fn select_all_search_input" crates/app/src/ui/window && gq -q "fn select_all_find" crates/app/src/ui/window && gq -q "fn copy_find_selection" crates/app/src/ui/window && gq -q "fn cut_find_selection" crates/app/src/ui/window && gq -q "fn paste_find_clipboard" crates/app/src/ui/window && gq -q "fn search_captures_keyboard" crates/app/src/ui/window && python3 - <<"PY49H"
+check "Iteration 49 the standard editing chords follow the focused search field" bash -c 'gq -q "fn on_select_all" crates/app/src/ui/window && gq -q "fn select_all_search_input" crates/app/src/ui/window && gq -q "fn select_all_find" crates/app/src/ui/window && gq -q "fn copy_find_selection" crates/app/src/ui/window && gq -q "fn cut_find_selection" crates/app/src/ui/window && gq -q "fn paste_find_clipboard" crates/app/src/ui/window && gq -q "fn search_captures_keyboard" crates/app/src/ui/window && python3 -S - <<"PY49H"
 from pathlib import Path
 source = __import__("window_source").text()
 def body(name):
@@ -2757,7 +2885,7 @@ check "Iteration 49 architecture decision handbook amendment and report are bund
 # Iteration 50: a host-owned OS media session that mirrors Read Aloud, tab locking with a
 # right-click menu, and spelling corrections above Cut/Copy/Paste. These are source-level
 # structural guards; the Cargo tests named in each guard remain authoritative.
-check "Iteration 50 the media-session platform handler only enqueues an event" bash -c 'python3 - <<"PY50A"
+check "Iteration 50 the media-session platform handler only enqueues an event" bash -c 'python3 -S - <<"PY50A"
 from pathlib import Path
 source = Path("crates/app/src/platform/media_session.rs").read_text(encoding="utf-8")
 # The whole module is GPUI-free. The handler runs on a thread this crate does not own, so any
@@ -2771,7 +2899,7 @@ for forbidden in ("cx.", "workspace.", "self.", "Context<", "Window"):
     assert forbidden not in handler, f"the handler must not touch UI state: {forbidden}"
 assert "events.try_send(event)" in handler, "the enqueue must be the whole handler body"
 PY50A'
-check "Iteration 50 the media-session capability constant is honest about the platform" bash -c 'tree_grep_q -u "pub enum MediaSessionEvent" crates/app/src/platform/media_session.rs && tree_grep_q -u "Toggle," crates/app/src/platform/media_session.rs && tree_grep_q -u "pub fn bounded_label" crates/app/src/platform/media_session.rs && tree_grep_q -u "pub const METADATA_LABEL_CHARS" crates/app/src/platform/media_session.rs && gq -q "objc2-media-player" crates/app/Cargo.toml && gq -q "pub mod media_session;" crates/app/src/platform/mod.rs && ! gq -q "^souvlaki" crates/app/Cargo.toml && python3 - <<"PY50G"
+check "Iteration 50 the media-session capability constant is honest about the platform" bash -c 'tree_grep_q -u "pub enum MediaSessionEvent" crates/app/src/platform/media_session.rs && tree_grep_q -u "Toggle," crates/app/src/platform/media_session.rs && tree_grep_q -u "pub fn bounded_label" crates/app/src/platform/media_session.rs && tree_grep_q -u "pub const METADATA_LABEL_CHARS" crates/app/src/platform/media_session.rs && gq -q "objc2-media-player" crates/app/Cargo.toml && gq -q "pub mod media_session;" crates/app/src/platform/mod.rs && ! gq -q "^souvlaki" crates/app/Cargo.toml && python3 -S - <<"PY50G"
 from pathlib import Path
 source = Path("crates/app/src/platform/media_session.rs").read_text(encoding="utf-8")
 # The constant is the only thing the rest of the app may consult about whether a real platform
@@ -2786,7 +2914,7 @@ assert "default-features = false" in entry, "the artwork and bitflags paths stay
 for feature in ("MPRemoteCommandCenter", "MPRemoteCommandEvent", "MPNowPlayingInfoCenter", "block2"):
     assert feature in entry, f"the manifest must enable {feature}"
 PY50G'
-check "Iteration 50 the media session mirrors Read Aloud instead of owning a second copy" bash -c 'python3 - <<"PY50B"
+check "Iteration 50 the media session mirrors Read Aloud instead of owning a second copy" bash -c 'python3 -S - <<"PY50B"
 from pathlib import Path
 source = __import__("window_source").text()
 def body(name):
@@ -2814,7 +2942,7 @@ sync = body("sync_media_session")
 assert "MEDIA_SESSION_IS_WIRED" in sync, "an unwired platform must not publish anything"
 assert "set_metadata" in sync and "set_playback" in sync, "both halves of the tile are derived"
 PY50B'
-check "Iteration 50 a tab lock constrains closing and content but never focus" bash -c 'python3 - <<"PY50C"
+check "Iteration 50 a tab lock constrains closing and content but never focus" bash -c 'python3 -S - <<"PY50C"
 from pathlib import Path
 source = Path("crates/app/src/models/vault_model.rs").read_text(encoding="utf-8")
 def body(name):
@@ -2846,7 +2974,7 @@ PY50C'
 # Iteration 73 removed the two Move rows from the menu in favour of dragging the tab, so the move
 # rows are asserted *absent* rather than present: the invariant is that the menu has no reorder
 # entry point, because reordering is the drag's job now.
-check "Iteration 50 the tab menu closes and locks without bypassing the save path" bash -c 'gq -q "Tab(TabId)," crates/app/src/ui/window && gq -q "context-tab-close\"" crates/app/src/ui/window && gq -q "context-tab-close-others\"" crates/app/src/ui/window && gq -q "context-tab-close-right\"" crates/app/src/ui/window && gq -q "context-tab-lock\"" crates/app/src/ui/window && ! gq -q "context-tab-move-left\"" crates/app/src/ui/window && ! gq -q "context-tab-move-right\"" crates/app/src/ui/window && python3 - <<"PY50D"
+check "Iteration 50 the tab menu closes and locks without bypassing the save path" bash -c 'gq -q "Tab(TabId)," crates/app/src/ui/window && gq -q "context-tab-close\"" crates/app/src/ui/window && gq -q "context-tab-close-others\"" crates/app/src/ui/window && gq -q "context-tab-close-right\"" crates/app/src/ui/window && gq -q "context-tab-lock\"" crates/app/src/ui/window && ! gq -q "context-tab-move-left\"" crates/app/src/ui/window && ! gq -q "context-tab-move-right\"" crates/app/src/ui/window && python3 -S - <<"PY50D"
 from pathlib import Path
 source = __import__("window_source").text()
 def body(name):
@@ -2873,7 +3001,7 @@ nav = body("navigate_to_file")
 assert "active_tab_is_locked" in nav and "show_notice" in nav, "a refused navigation must say why"
 assert "NavigationDisposition::CurrentTab" in nav, "opening a new tab is not blocked by a lock"
 PY50D'
-check "Iteration 50 spelling corrections lead the editor context menu" bash -c 'gq -q "struct ContextMenuSpelling" crates/app/src/ui/window && gq -q "const CONTEXT_MENU_SPELLING_ROWS: usize = 3;" crates/app/src/ui/window && gq -q "fn editor_offset_for_pointer" crates/app/src/ui/window && gq -q "fn request_context_menu_spelling" crates/app/src/ui/window && gq -q "fn apply_context_menu_spelling" crates/app/src/ui/window && gq -q "fn replace_spelling" crates/app/src/ui/window && gq -q "fn spell_suggestion_request_at" crates/app/src/ui/window && python3 - <<"PY50E"
+check "Iteration 50 spelling corrections lead the editor context menu" bash -c 'gq -q "struct ContextMenuSpelling" crates/app/src/ui/window && gq -q "const CONTEXT_MENU_SPELLING_ROWS: usize = 3;" crates/app/src/ui/window && gq -q "fn editor_offset_for_pointer" crates/app/src/ui/window && gq -q "fn request_context_menu_spelling" crates/app/src/ui/window && gq -q "fn apply_context_menu_spelling" crates/app/src/ui/window && gq -q "fn replace_spelling" crates/app/src/ui/window && gq -q "fn spell_suggestion_request_at" crates/app/src/ui/window && python3 -S - <<"PY50E"
 from pathlib import Path
 source = __import__("window_source").text()
 def body(name):
@@ -2951,7 +3079,7 @@ assert "!= Some(word)" in guard, "a range that no longer holds its word must be 
 assert "self.editor_is_read_only()" in guard, "a locked editor must refuse a spelling rewrite"
 assert "self.show_read_only_edit_notice();" in guard, "and say why"
 PY50E'
-check "Iteration 50 the tab strip shows the lock and offers both reorder entry points" bash -c 'gq -q "pub const LOCK: &str = \"icons/lock.svg\";" crates/app/src/ui/icons.rs && gq -q "icons/lock.svg" crates/app/src/assets.rs && test -f crates/app/assets/icons/lock.svg && gq -q "LOCK," crates/app/src/ui/icons.rs && gq -q "icons::LOCK" crates/app/src/ui/window && gq -q "NextTab," crates/app/src/commands.rs && gq -q "PreviousTab," crates/app/src/commands.rs && gq -q "KeyBinding::new(\"ctrl-tab\", NextTab" crates/app/src/keymap.rs && gq -q "KeyBinding::new(\"ctrl-shift-tab\", PreviousTab" crates/app/src/keymap.rs && gq -q "on_action(cx.listener(Self::on_next_tab))" crates/app/src/ui/window && gq -q "fn cycle_tab" crates/app/src/ui/window && gq -Fq "fn cycling_wraps_in_both_directions(" crates/app/src/models/vault_model.rs && gq -Fq "fn cycling_has_nowhere_to_go_in_a_strip_shorter_than_two(" crates/app/src/models/vault_model.rs && python3 - <<"PY50F"
+check "Iteration 50 the tab strip shows the lock and offers both reorder entry points" bash -c 'gq -q "pub const LOCK: &str = \"icons/lock.svg\";" crates/app/src/ui/icons.rs && gq -q "icons/lock.svg" crates/app/src/assets.rs && test -f crates/app/assets/icons/lock.svg && gq -q "LOCK," crates/app/src/ui/icons.rs && gq -q "icons::LOCK" crates/app/src/ui/window && gq -q "NextTab," crates/app/src/commands.rs && gq -q "PreviousTab," crates/app/src/commands.rs && gq -q "KeyBinding::new(\"ctrl-tab\", NextTab" crates/app/src/keymap.rs && gq -q "KeyBinding::new(\"ctrl-shift-tab\", PreviousTab" crates/app/src/keymap.rs && gq -q "on_action(cx.listener(Self::on_next_tab))" crates/app/src/ui/window && gq -q "fn cycle_tab" crates/app/src/ui/window && gq -Fq "fn cycling_wraps_in_both_directions(" crates/app/src/models/vault_model.rs && gq -Fq "fn cycling_has_nowhere_to_go_in_a_strip_shorter_than_two(" crates/app/src/models/vault_model.rs && python3 -S - <<"PY50F"
 from pathlib import Path
 source = __import__("window_source").text()
 tabbar = source[source.index("fn render_tabbar("):]
@@ -2967,7 +3095,7 @@ check "Iteration 50 architecture decision handbook amendment and report are bund
 # Iteration 51: caret-scrolled inline title, scrollbar-locked minimap drift with page navigation,
 # Read Aloud panel memory across editor fullscreen, the .md system association with external-open
 # routing, Read Aloud follow owning the caret, and the heuristic "line being spoken" highlight.
-check "Iteration 51 inline title scrolls with the caret and resets to the start of the name" bash -c 'gq -q "inline_title_bounds" crates/app/src/ui/window && gq -q "inline_title_rename_scroll_keeps_the_caret_inside_the_clipped_row" crates/app/src/ui/window && gq -q "short_inline_title_name_never_scrolls" crates/app/src/ui/window && python3 - <<"PY51A"
+check "Iteration 51 inline title scrolls with the caret and resets to the start of the name" bash -c 'gq -q "inline_title_bounds" crates/app/src/ui/window && gq -q "inline_title_rename_scroll_keeps_the_caret_inside_the_clipped_row" crates/app/src/ui/window && gq -q "short_inline_title_name_never_scrolls" crates/app/src/ui/window && python3 -S - <<"PY51A"
 from pathlib import Path
 s = __import__("window_source").text()
 title = s[s.index("fn render_inline_title_block"):s.index("#[allow(clippy::too_many_arguments)]", s.index("fn render_inline_title_block"))]
@@ -2978,7 +3106,7 @@ assert ".left(px(-rename_scroll))" in title, "the inline title text box must be 
 assert "inline_title_bounds" in title, "the offset must be computed against the painted row width"
 assert "bounds_capture" in title, "the row must capture its painted width"
 PY51A'
-check "Iteration 51 minimap drift locks to the scrollbar and pages on a track click" bash -c 'gq -q "the_map_drifts_by_the_documented_fraction_of_the_panel" crates/app/src/ui/minimap.rs && gq -q "minimap_band_geometry" crates/app/src/ui/window && gq -q "scrollbar_track_progress" crates/app/src/ui/window && gq -q "apply_scrollbar_progress" crates/app/src/ui/window && python3 - <<"PY51B"
+check "Iteration 51 minimap drift locks to the scrollbar and pages on a track click" bash -c 'gq -q "the_map_drifts_by_the_documented_fraction_of_the_panel" crates/app/src/ui/minimap.rs && gq -q "minimap_band_geometry" crates/app/src/ui/window && gq -q "scrollbar_track_progress" crates/app/src/ui/window && gq -q "apply_scrollbar_progress" crates/app/src/ui/window && python3 -S - <<"PY51B"
 from pathlib import Path
 ui = Path("crates/app/src/ui/minimap.rs").read_text()
 # The marker keeps being painted from the viewport rows; the lock is a placement, not a second
@@ -3000,7 +3128,7 @@ assert "page_editor_viewport" not in gesture, (
     "no paging either: one gesture, one answer, derived from the scroll position"
 )
 PY51B'
-check "Iteration 51 editor fullscreen remembers and restores the Read Aloud panel" bash -c 'gq -q "read_aloud_panel_was_open" crates/app/src/ui/window && gq -q "fn sync_editor_focus_mode_panels" crates/app/src/ui/window && gq -q "fn focus_mode_panel_transition" crates/app/src/ui/window && gq -q "editor_fullscreen_remembers_whether_read_aloud_was_visible" crates/app/src/ui/window && python3 - <<"PY51C"
+check "Iteration 51 editor fullscreen remembers and restores the Read Aloud panel" bash -c 'gq -q "read_aloud_panel_was_open" crates/app/src/ui/window && gq -q "fn sync_editor_focus_mode_panels" crates/app/src/ui/window && gq -q "fn focus_mode_panel_transition" crates/app/src/ui/window && gq -q "editor_fullscreen_remembers_whether_read_aloud_was_visible" crates/app/src/ui/window && python3 -S - <<"PY51C"
 from pathlib import Path
 s = __import__("window_source").text()
 # Focus mode can end without the toggle (last tab closed, empty-workspace repair), so every clear
@@ -3014,7 +3142,7 @@ close = close[:close.index("\n    fn ")]
 assert "sync_editor_focus_mode_panels(false)" in close
 PY51C'
 check "Iteration 51 .md association registers on all three platforms and routes a repeated open" bash -c 'gq -q "open_requests" crates/app/src/platform/mod.rs && gq -q "queue_open_paths" crates/app/src/main.rs && gq -q "file_urls_to_paths" crates/app/src/main.rs && gq -q "fn drain_open_requests" crates/app/src/ui/window && gq -q "fn spawn_import_external_paths" crates/app/src/ui/window && gq -q "ExternalWorkspaceReplaced" crates/app/src/app_events.rs && grep -q "pub fn queue_open_paths" crates/app/src/platform/open_requests.rs && grep -q "fn file_url_to_path" crates/app/src/platform/open_requests.rs && grep -q "file_urls_become_local_paths_and_plain_paths_pass_through" crates/app/src/platform/open_requests.rs && grep -q "non_local_file_urls_and_empty_values_are_refused" crates/app/src/platform/open_requests.rs'
-check "Iteration 51 Read Aloud follow owns the caret and any hand-made caret move ends it" bash -c 'gq -q "read_aloud_follow_caret" crates/app/src/ui/window && gq -q "fn disable_read_aloud_follow_for_manual_caret" crates/app/src/ui/window && python3 - <<"PY51D"
+check "Iteration 51 Read Aloud follow owns the caret and any hand-made caret move ends it" bash -c 'gq -q "read_aloud_follow_caret" crates/app/src/ui/window && gq -q "fn disable_read_aloud_follow_for_manual_caret" crates/app/src/ui/window && python3 -S - <<"PY51D"
 from pathlib import Path
 s = __import__("window_source").text()
 follow = s[s.index("fn ensure_current_read_aloud_visible"):s.index("fn read_aloud_targets_active_document")]
@@ -3034,7 +3162,7 @@ check "Iteration 52 spoken-line band is one visual row painted from the shaped l
   tree_grep_q -u "pub read_aloud_byte: Option<usize>" crates/app/src/ui/editor_block.rs &&
   tree_grep_q -u "read_aloud_estimate_maps_the_source_offset_onto_the_visible_row" crates/app/src/ui/editor_block.rs &&
   tree_not_grep_q -u "READ_ALOUD_LINE_ALPHA" crates/app/src/ui/editor_block.rs &&
-  python3 - <<"PY52A"
+  python3 -S - <<"PY52A"
 from pathlib import Path
 
 window = __import__("window_source").text()
@@ -3127,7 +3255,7 @@ check "Iteration 52 in-chunk position freezes on pause and resets at every chunk
   gq -q "fn pause_read_aloud_clock" crates/app/src/ui/window &&
   gq -q "fn reset_read_aloud_clock" crates/app/src/ui/window &&
   gq -q "paused_read_aloud_position_is_frozen_at_the_pause" crates/app/src/ui/window &&
-  python3 - <<"PY52B"
+  python3 -S - <<"PY52B"
 from pathlib import Path
 
 s = __import__("window_source").text()
@@ -3194,7 +3322,7 @@ check "Iteration 53 a pause takes the player and a resume queues the same chunk 
   ! gq -q "fn playback_ended_early" crates/app/src/plugins/read_aloud.rs &&
   ! gq -q "fn audible_elapsed" crates/app/src/plugins/read_aloud.rs &&
   ! gq -q "a_clean_exit_short_of_the_chunk_is_not_a_finished_chunk" crates/app/src/plugins/read_aloud.rs &&
-  python3 - <<"PY53A"
+  python3 -S - <<"PY53A"
 from pathlib import Path
 
 s = Path("crates/app/src/plugins/read_aloud.rs").read_text()
@@ -3253,7 +3381,7 @@ check "Iteration 53 the in-chunk estimate counts spoken characters, not source b
   gq -q "spoken_source: Vec<SourceOffset>" crates/core/src/speech.rs &&
   gq -q "spoken_projection_covers_the_spoken_text_with_source_bytes" crates/core/src/speech.rs &&
   gq -q "fn read_aloud_offset_in_chunk" crates/app/src/ui/window &&
-  python3 - <<"PY53B"
+  python3 -S - <<"PY53B"
 from pathlib import Path
 
 speech = Path("crates/core/src/speech.rs").read_text()
@@ -3316,7 +3444,7 @@ check "Iteration 53 a resume plays the paused position instead of the top of the
   gq -q "a_second_pause_keeps_the_position_the_first_resume_trimmed_to" crates/app/src/plugins/read_aloud.rs &&
   gq -q "a_resume_hands_the_player_a_file_trimmed_to_the_paused_position" crates/app/src/plugins/read_aloud.rs &&
   gq -q "SpeakEventKind::Started {" crates/app/src/ui/window &&
-  python3 - <<"PY53C"
+  python3 -S - <<"PY53C"
 from pathlib import Path
 
 s = Path("crates/app/src/plugins/read_aloud.rs").read_text()
@@ -3378,7 +3506,7 @@ check "Iteration 53 the artifact slicer cuts both PCM containers the application
   gq -q "a_resume_trims_a_wav_to_the_paused_frame" crates/app/src/plugins/tts_host.rs &&
   gq -q "a_resume_trims_a_big_endian_aiff_into_a_little_endian_wav" crates/app/src/plugins/tts_host.rs &&
   gq -q "an_artifact_the_host_cannot_cut_is_refused_rather_than_guessed" crates/app/src/plugins/tts_host.rs &&
-  python3 - <<"PY53D"
+  python3 -S - <<"PY53D"
 from pathlib import Path
 
 s = Path("crates/app/src/plugins/tts_host.rs").read_text()
@@ -3432,7 +3560,7 @@ check "Iteration 53 the artifact slicer also cuts an MPEG audio stream at a fram
   gq -q "a_resume_cuts_an_mp3_at_a_frame_boundary" crates/app/src/plugins/tts_host.rs &&
   gq -q "an_mp3_cut_measures_from_the_first_frame_past_the_id3_tag" crates/app/src/plugins/tts_host.rs &&
   gq -q "the_cut_follows_the_bytes_not_the_extension_the_render_was_filed_under" crates/app/src/plugins/tts_host.rs &&
-  python3 - <<"PY53F"
+  python3 -S - <<"PY53F"
 from pathlib import Path
 
 s = Path("crates/app/src/plugins/tts_host.rs").read_text()
@@ -3484,7 +3612,7 @@ check "Iteration 53 the band covers the row the character is painted on" bash -c
   gq -q "fn wrapped_row_index" crates/app/src/ui/window &&
   gq -q "fn starts_a_wrapped_row" crates/app/src/ui/window &&
   gq -q "a_wrap_boundary_byte_opens_the_row_below_it" crates/app/src/ui/window &&
-  python3 - <<"PY53E"
+  python3 -S - <<"PY53E"
 from pathlib import Path
 
 s = __import__("window_source").text()
@@ -3519,7 +3647,7 @@ assert "wrapped_row_index(" in extent, "the band width must use the same row ind
 PY53E'
 check "Iteration 52 tab lock menu names the state the tab is in" bash -c '
   gq -q "fn toggle_tab_lock" crates/app/src/ui/window &&
-  python3 - <<"PY52C"
+  python3 -S - <<"PY52C"
 from pathlib import Path
 
 s = __import__("window_source").text()
@@ -3556,7 +3684,7 @@ check "Iteration 52 right pane is resizable, host-shaped and outline-first" bash
   gq -q "icons/outline.svg" crates/app/src/assets.rs &&
   test -f crates/app/assets/icons/panel-right.svg &&
   test -f crates/app/assets/icons/outline.svg &&
-  python3 - <<"PY52D"
+  python3 -S - <<"PY52D"
 from pathlib import Path
 
 window = __import__("window_source").text()
@@ -3647,7 +3775,7 @@ check "Iteration 53 architecture decision handbook amendment and report are bund
 # `Find` control as the only wrapper, the bar has two widths off one column template, a regex
 # replacement expands its captures, and the regex toggle carries the syntax-error state. These are
 # source-level structural guards; the Cargo tests named in each guard remain authoritative.
-check "Iteration 54 a regex error is a state of the toggle, never text in the bar" bash -c 'gq -Fq "pub reported_error: Option<String>," crates/app/src/models/find_state.rs && python3 - <<"PY54B"
+check "Iteration 54 a regex error is a state of the toggle, never text in the bar" bash -c 'gq -Fq "pub reported_error: Option<String>," crates/app/src/models/find_state.rs && python3 -S - <<"PY54B"
 from pathlib import Path
 source = __import__("window_source").text()
 def body(name):
@@ -3663,7 +3791,7 @@ apply = body("apply_find_result")
 assert "format!(\"Regex: {}\"" in apply, "the message goes to the transient notice"
 assert "self.find.reported_error" in apply, "and fires once per distinct message"
 PY54B'
-check "Iteration 54 a regex replacement expands its captures and literal mode does not" bash -c 'gq -Fq "pub fn build_find_regex(query: &str, options: FindOptions) -> Result<Regex, String>" crates/app/src/find_in_file.rs && gq -Fq "pub fn expand_replacement(" crates/app/src/find_in_file.rs && gq -Fq "pub fn replacement_edits(" crates/app/src/find_in_file.rs && gq -Fq "fn regex_replacement_substitutes_capture_groups()" crates/app/src/find_in_file.rs && gq -Fq "fn regex_replacement_handles_nested_and_named_groups()" crates/app/src/find_in_file.rs && gq -Fq "fn literal_replacement_keeps_the_dollar_signs_the_writer_typed()" crates/app/src/find_in_file.rs && gq -Fq "fn a_range_the_regex_does_not_reproduce_falls_back_to_the_literal_template()" crates/app/src/find_in_file.rs && gq -Fq "fn whole_word_filtering_does_not_shift_the_expansion()" crates/app/src/find_in_file.rs && python3 - <<"PY54C"
+check "Iteration 54 a regex replacement expands its captures and literal mode does not" bash -c 'gq -Fq "pub fn build_find_regex(query: &str, options: FindOptions) -> Result<Regex, String>" crates/app/src/find_in_file.rs && gq -Fq "pub fn expand_replacement(" crates/app/src/find_in_file.rs && gq -Fq "pub fn replacement_edits(" crates/app/src/find_in_file.rs && gq -Fq "fn regex_replacement_substitutes_capture_groups()" crates/app/src/find_in_file.rs && gq -Fq "fn regex_replacement_handles_nested_and_named_groups()" crates/app/src/find_in_file.rs && gq -Fq "fn literal_replacement_keeps_the_dollar_signs_the_writer_typed()" crates/app/src/find_in_file.rs && gq -Fq "fn a_range_the_regex_does_not_reproduce_falls_back_to_the_literal_template()" crates/app/src/find_in_file.rs && gq -Fq "fn whole_word_filtering_does_not_shift_the_expansion()" crates/app/src/find_in_file.rs && python3 -S - <<"PY54C"
 from pathlib import Path
 source = Path("crates/app/src/find_in_file.rs").read_text(encoding="utf-8")
 def body(name):
@@ -3680,7 +3808,7 @@ assert "build_find_regex(query, options)" in matcher, "the matcher and the repla
 edits = body("replacement_edits")
 assert "if !options.regex {" in edits, "literal mode must never touch the template"
 PY54C'
-check "Iteration 54 the steppers clamp, Find only re-finds, and Replace stays put" bash -c 'gq -Fq "const FIND_END_OF_MATCHES_NOTICE" crates/app/src/ui/window && gq -Fq "const FIND_START_OF_MATCHES_NOTICE" crates/app/src/ui/window && gq -Fq "const FIND_NO_MORE_BELOW" crates/app/src/ui/window && gq -Fq "const FIND_NO_MORE_ABOVE" crates/app/src/ui/window && python3 - <<"PY54D"
+check "Iteration 54 the steppers clamp, Find only re-finds, and Replace stays put" bash -c 'gq -Fq "const FIND_END_OF_MATCHES_NOTICE" crates/app/src/ui/window && gq -Fq "const FIND_START_OF_MATCHES_NOTICE" crates/app/src/ui/window && gq -Fq "const FIND_NO_MORE_BELOW" crates/app/src/ui/window && gq -Fq "const FIND_NO_MORE_ABOVE" crates/app/src/ui/window && python3 -S - <<"PY54D"
 from pathlib import Path
 source = __import__("window_source").text()
 def body(name):
@@ -3717,7 +3845,7 @@ anchor = body("resolve_find_reveal_anchor")
 assert "% len" not in anchor, "resolving an offset must not wrap either"
 assert "unwrap_or(last)" in anchor and "unwrap_or(0)" in anchor, "each arm stays at the edge it ran into"
 PY54D'
-check "Iteration 54 the rows keep one column template for both, on the iteration-80 bottom panel" bash -c 'gq -Fq "const FIND_BAR_COLUMNS: [f32; 7] = [" crates/app/src/ui/window && gq -Fq "const FIND_BAR_FIELD_COLUMN: usize = 1;" crates/app/src/ui/window && gq -Fq "const FIND_BAR_ALL_WIDTH: f32 = FIND_BAR_COLUMNS[5] + FIND_BAR_GAP + FIND_BAR_COLUMNS[6];" crates/app/src/ui/window && gq -Fq "fn find_bar_columns_leave_a_usable_field_width_on_both_rows()" crates/app/src/ui/window && python3 - <<"PY54F"
+check "Iteration 54 the rows keep one column template for both, on the iteration-80 bottom panel" bash -c 'gq -Fq "const FIND_BAR_COLUMNS: [f32; 7] = [" crates/app/src/ui/window && gq -Fq "const FIND_BAR_FIELD_COLUMN: usize = 1;" crates/app/src/ui/window && gq -Fq "const FIND_BAR_ALL_WIDTH: f32 = FIND_BAR_COLUMNS[5] + FIND_BAR_GAP + FIND_BAR_COLUMNS[6];" crates/app/src/ui/window && gq -Fq "fn find_bar_columns_leave_a_usable_field_width_on_both_rows()" crates/app/src/ui/window && python3 -S - <<"PY54F"
 from pathlib import Path
 source = __import__("window_source").text()
 def body(name):
@@ -3755,7 +3883,7 @@ assert ".child(rows)" in render and ".child(counter)" in render, "the panel carr
 assert ".flex_1()\n            .min_w(rems(0.0 / 16.0))\n            .px_2()" in body("render_find_field"), "the field takes the leftover width, not 100 percent"
 assert render.count(".flex_none()") >= 9, "the fixed columns must not shrink"
 PY54F'
-check "Iteration 54 the mode toggles are smaller than the action controls" bash -c 'gq -Fq "const FIND_BAR_OPTION_SIZE: f32 = 20.0;" crates/app/src/ui/window && gq -Fq "const FIND_BAR_CONTROL_SIZE: f32 = 28.0;" crates/app/src/ui/window && python3 - <<"PY54M"
+check "Iteration 54 the mode toggles are smaller than the action controls" bash -c 'gq -Fq "const FIND_BAR_OPTION_SIZE: f32 = 20.0;" crates/app/src/ui/window && gq -Fq "const FIND_BAR_CONTROL_SIZE: f32 = 28.0;" crates/app/src/ui/window && python3 -S - <<"PY54M"
 from pathlib import Path
 source = __import__("window_source").text()
 def body(name):
@@ -3773,7 +3901,7 @@ assert ".size(px(control_size * zoom))" in render
 # The option column has to be one width on both rows even though the rows carry different toggles.
 assert "w(px(FIND_BAR_OPTIONS_WIDTH * zoom))" in render
 PY54M'
-check "Iteration 54 a wrapped match is one outline per visual row" bash -c 'gq -Fq "fn match_row_segments(" crates/app/src/ui/window && gq -Fq "fn a_match_is_split_into_one_segment_per_visual_row()" crates/app/src/ui/window && gq -Fq "fn a_rows_visible_text_never_contains_a_line_ending()" crates/app/src/ui/window && python3 - <<"PY54J"
+check "Iteration 54 a wrapped match is one outline per visual row" bash -c 'gq -Fq "fn match_row_segments(" crates/app/src/ui/window && gq -Fq "fn a_match_is_split_into_one_segment_per_visual_row()" crates/app/src/ui/window && gq -Fq "fn a_rows_visible_text_never_contains_a_line_ending()" crates/app/src/ui/window && python3 -S - <<"PY54J"
 from pathlib import Path
 source = __import__("window_source").text()
 def body(name):
@@ -3804,7 +3932,7 @@ assert "Point::new(bounds.left(), top)" in rects, "each row starts at the layout
 assert "bounds.left() + x0" not in rects, "the unwrapped x of the row first byte is not the row x"
 assert "size((x1 - x0)" in rects, "the width is the two glyph x values difference"
 PY54J'
-check "Iteration 54 the find bar own events cross-fade on the strip for three seconds" bash -c 'gq -Fq "pub struct FindEvent {" crates/app/src/models/find_state.rs && gq -Fq "pub event: Option<FindEvent>," crates/app/src/models/find_state.rs && gq -Fq "pub event_fade: f32," crates/app/src/models/find_state.rs && gq -Fq "pub use find_state::{FindEvent, FindField, FindOptions, FindRevealAnchor, FindState};" crates/app/src/models/mod.rs && gq -Fq "const FIND_EVENT_TTL: Duration = Duration::from_secs(3);" crates/app/src/ui/window && gq -Fq "const FIND_EVENT_FADE: Duration = Duration::from_millis(160);" crates/app/src/ui/window && gq -Fq "fn show_find_event(&mut self, message: impl Into<String>, is_error: bool)" crates/app/src/ui/window && gq -Fq "let (event_label, event_color) = match self.find.event.as_ref() {" crates/app/src/ui/window && python3 - <<"PY54K"
+check "Iteration 54 the find bar own events cross-fade on the strip for three seconds" bash -c 'gq -Fq "pub struct FindEvent {" crates/app/src/models/find_state.rs && gq -Fq "pub event: Option<FindEvent>," crates/app/src/models/find_state.rs && gq -Fq "pub event_fade: f32," crates/app/src/models/find_state.rs && gq -Fq "pub use find_state::{FindEvent, FindField, FindOptions, FindRevealAnchor, FindState};" crates/app/src/models/mod.rs && gq -Fq "const FIND_EVENT_TTL: Duration = Duration::from_secs(3);" crates/app/src/ui/window && gq -Fq "const FIND_EVENT_FADE: Duration = Duration::from_millis(160);" crates/app/src/ui/window && gq -Fq "fn show_find_event(&mut self, message: impl Into<String>, is_error: bool)" crates/app/src/ui/window && gq -Fq "let (event_label, event_color) = match self.find.event.as_ref() {" crates/app/src/ui/window && python3 -S - <<"PY54K"
 from pathlib import Path
 source = __import__("window_source").text()
 def body(name):
@@ -3837,7 +3965,7 @@ assert "self.next_caret_toggle = Instant::now() + CARET_BLINK;" in tick, "the ev
 # the counter back between the two.
 assert "self.find.event_fade =" not in body("show_find_event"), "a second message does not reset the cross-fade"
 PY54K'
-check "Iteration 54 the caret slot is always in the layout and only its colour changes" bash -c 'python3 - <<"PY54L"
+check "Iteration 54 the caret slot is always in the layout and only its colour changes" bash -c 'python3 -S - <<"PY54L"
 from pathlib import Path
 source = __import__("window_source").text()
 start = source.index("fn render_find_field(")
@@ -3853,7 +3981,7 @@ assert ".when(show_caret && selection.is_empty(), |caret| caret.bg(TEXT))" in fi
 assert "w(rems(1.0 / 16.0))" in field, "the slot has a fixed width in every state"
 assert field.index("w(rems(1.0 / 16.0))") < field.index("if empty { placeholder } else { &tail }"), "the slot precedes the placeholder"
 PY54L'
-check "Iteration 54 the find bar has its own outlined match colour role" bash -c 'gq -Fq "SearchMatchOutline," crates/app/src/theme/mod.rs && gq -Fq "pub search_match_outline: Rgba," crates/app/src/theme/model.rs && gq -Fq "pub const SEARCH_MATCH_OUTLINE" crates/app/src/ui/shell.rs && gq -Fq "pub find_matches: Arc<[Range<SourceOffset>]>," crates/app/src/ui/editor_block.rs && gq -Fq "pub find_match_ranges: Vec<Range<usize>>," crates/app/src/ui/editor_block.rs && gq -Fq "pub active_find_match: Option<Range<usize>>," crates/app/src/ui/editor_block.rs && gq -Fq "const FIND_MATCH_OUTLINE_WIDTH: f32 = 1.0;" crates/app/src/ui/window && gq -Fq "const FIND_MATCH_CORNER_RADIUS: f32 = 1.5;" crates/app/src/ui/window && python3 - <<"PY54G"
+check "Iteration 54 the find bar has its own outlined match colour role" bash -c 'gq -Fq "SearchMatchOutline," crates/app/src/theme/mod.rs && gq -Fq "pub search_match_outline: Rgba," crates/app/src/theme/model.rs && gq -Fq "pub const SEARCH_MATCH_OUTLINE" crates/app/src/ui/shell.rs && gq -Fq "pub find_matches: Arc<[Range<SourceOffset>]>," crates/app/src/ui/editor_block.rs && gq -Fq "pub find_match_ranges: Vec<Range<usize>>," crates/app/src/ui/editor_block.rs && gq -Fq "pub active_find_match: Option<Range<usize>>," crates/app/src/ui/editor_block.rs && gq -Fq "const FIND_MATCH_OUTLINE_WIDTH: f32 = 1.0;" crates/app/src/ui/window && gq -Fq "const FIND_MATCH_CORNER_RADIUS: f32 = 1.5;" crates/app/src/ui/window && python3 -S - <<"PY54G"
 from pathlib import Path
 block = Path("crates/app/src/ui/editor_block.rs").read_text(encoding="utf-8")
 window = __import__("window_source").text()
@@ -3870,7 +3998,7 @@ assert ".border_widths(Edges::all(px(FIND_MATCH_OUTLINE_WIDTH)))" in window
 # Outer stroke: gpui paints a border inside the quad, so an undilated quad shaves the glyphs.
 assert "rect.dilate(px(FIND_MATCH_OUTLINE_WIDTH))" in window
 PY54G'
-check "Iteration 54 a windowless app reopens its main window" bash -c 'gq -Fq "application.on_reopen(bootstrap::reopen_main_window);" crates/app/src/main.rs && gq -Fq "pub fn reopen_main_window(cx: &mut App) {" crates/app/src/bootstrap.rs && gq -Fq "fn open_main_window_with(" crates/app/src/bootstrap.rs && gq -Fq "static DIAGNOSTICS_ENABLED: OnceLock<bool> = OnceLock::new();" crates/app/src/bootstrap.rs && python3 - <<"PY54N"
+check "Iteration 54 a windowless app reopens its main window" bash -c 'gq -Fq "application.on_reopen(bootstrap::reopen_main_window);" crates/app/src/main.rs && gq -Fq "pub fn reopen_main_window(cx: &mut App) {" crates/app/src/bootstrap.rs && gq -Fq "fn open_main_window_with(" crates/app/src/bootstrap.rs && gq -Fq "static DIAGNOSTICS_ENABLED: OnceLock<bool> = OnceLock::new();" crates/app/src/bootstrap.rs && python3 -S - <<"PY54N"
 from pathlib import Path
 source = Path("crates/app/src/bootstrap.rs").read_text(encoding="utf-8")
 start = source.index("pub fn reopen_main_window(")
@@ -3886,7 +4014,7 @@ launch = source[source.index("pub fn launch("):]
 assert "open_main_window_with(" in launch, "the cold start shares the reopen path"
 assert "let _ = DIAGNOSTICS_ENABLED.set(options.diagnostics);" in launch
 PY54N'
-check "Iteration 54 the active find match has its own colour role under the selection" bash -c 'gq -Fq "ActiveSearchMatchBackground," crates/app/src/theme/mod.rs && gq -Fq "pub active_search_match_background: Rgba," crates/app/src/theme/model.rs && gq -Fq "pub const ACTIVE_SEARCH_MATCH_BG" crates/app/src/ui/shell.rs && gq -Fq "pub active_search_match: Option<Range<SourceOffset>>," crates/app/src/ui/editor_block.rs && gq -Fq "active_match: visible_active_match.as_ref()," crates/app/src/ui/editor_block.rs && python3 - <<"PY54E"
+check "Iteration 54 the active find match has its own colour role under the selection" bash -c 'gq -Fq "ActiveSearchMatchBackground," crates/app/src/theme/mod.rs && gq -Fq "pub active_search_match_background: Rgba," crates/app/src/theme/model.rs && gq -Fq "pub const ACTIVE_SEARCH_MATCH_BG" crates/app/src/ui/shell.rs && gq -Fq "pub active_search_match: Option<Range<SourceOffset>>," crates/app/src/ui/editor_block.rs && gq -Fq "active_match: visible_active_match.as_ref()," crates/app/src/ui/editor_block.rs && python3 -S - <<"PY54E"
 from pathlib import Path
 source = Path("crates/app/src/ui/editor_block.rs").read_text(encoding="utf-8")
 def body(name):
@@ -3900,7 +4028,7 @@ window = __import__("window_source").text()
 assert "let active_search_match = if find_ranges_live {" in window, "only the find bar owns a current match"
 PY54E'
 check "Iteration 54 the find-bar icons are declared and registered (the two width glyphs retired in iteration 80)" bash -c 'gq -Fq "pub const FIND_REPLACE_TOGGLE: &str = \"icons/find-replace-toggle.svg\";" crates/app/src/ui/icons.rs && gq -Fq "pub const FIND_REPLACE_UP: &str = \"icons/find-replace-up.svg\";" crates/app/src/ui/icons.rs && gq -Fq "pub const FIND_REPLACE_DOWN: &str = \"icons/find-replace-down.svg\";" crates/app/src/ui/icons.rs && gq -Fq "icons/find-replace-toggle.svg" crates/app/src/assets.rs && gq -Fq "icons/find-replace-up.svg" crates/app/src/assets.rs && gq -Fq "icons/find-replace-down.svg" crates/app/src/assets.rs && test ! -e crates/app/assets/icons/find-widen.svg && test ! -e crates/app/assets/icons/find-narrow.svg && for icon in find-replace-toggle find-replace-up find-replace-down; do test -f "crates/app/assets/icons/$icon.svg" || exit 1; done'
-check "Iteration 54 the regex syntax is shaded and an escape protects what follows" bash -c 'gq -Fq "const FIND_REGEX_METACHARACTERS: &[char]" crates/app/src/ui/window && gq -Fq "fn find_regex_shaded_ranges(text: &str) -> Vec<Range<usize>>" crates/app/src/ui/window && gq -Fq "fn find_field_text_run(text: &str, shade_pattern_syntax: bool) -> StyledText" crates/app/src/ui/window && gq -Fq "fn find_regex_shaded_ranges_cover_the_metacharacters_and_honour_an_escape()" crates/app/src/ui/window && python3 - <<"PY54H"
+check "Iteration 54 the regex syntax is shaded and an escape protects what follows" bash -c 'gq -Fq "const FIND_REGEX_METACHARACTERS: &[char]" crates/app/src/ui/window && gq -Fq "fn find_regex_shaded_ranges(text: &str) -> Vec<Range<usize>>" crates/app/src/ui/window && gq -Fq "fn find_field_text_run(text: &str, shade_pattern_syntax: bool) -> StyledText" crates/app/src/ui/window && gq -Fq "fn find_regex_shaded_ranges_cover_the_metacharacters_and_honour_an_escape()" crates/app/src/ui/window && python3 -S - <<"PY54H"
 from pathlib import Path
 source = __import__("window_source").text()
 def body(name):
@@ -3932,7 +4060,7 @@ assert "shade_pattern_syntax" in run, "shading is opt-in"
 field = body("render_find_field")
 assert "self.find.options.regex" in field, "the syntax is shaded only while regex is on"
 PY54H'
-check "Iteration 54 the pattern anchors to the start and end of every line" bash -c 'gq -Fq "fn regex_anchors_match_the_start_and_end_of_every_line()" crates/app/src/find_in_file.rs && gq -Fq "fn a_dot_does_not_match_the_line_ending()" crates/app/src/find_in_file.rs && python3 - <<"PY54O"
+check "Iteration 54 the pattern anchors to the start and end of every line" bash -c 'gq -Fq "fn regex_anchors_match_the_start_and_end_of_every_line()" crates/app/src/find_in_file.rs && gq -Fq "fn a_dot_does_not_match_the_line_ending()" crates/app/src/find_in_file.rs && python3 -S - <<"PY54O"
 from pathlib import Path
 source = Path("crates/app/src/find_in_file.rs").read_text(encoding="utf-8")
 start = source.index("pub fn build_find_regex(")
@@ -3959,7 +4087,7 @@ check "Iteration 54 third pass decision record handbook amendment and report are
 # selector moves to the top-left chrome, the tab strip belongs to the editor column, and the palette
 # answers a short query and a file-name match differently. These are source-level structural guards;
 # the Cargo tests named in each guard remain authoritative.
-check "Iteration 55 the mode rail is a horizontal strip inside the full-width bottom bar" bash -c 'gq -q "const STATUS_BAR_HEIGHT: f32 = 28.0;" crates/app/src/ui/window && gq -q "const RAIL_BUTTON_SIZE: f32 = 22.0;" crates/app/src/ui/window && gq -q "const RAIL_ICON_SIZE: f32 = 14.0;" crates/app/src/ui/window && ! gq -q "RAIL_WIDTH" crates/app/src/ui/window && python3 - <<"PY55D"
+check "Iteration 55 the mode rail is a horizontal strip inside the full-width bottom bar" bash -c 'gq -q "const STATUS_BAR_HEIGHT: f32 = 28.0;" crates/app/src/ui/window && gq -q "const RAIL_BUTTON_SIZE: f32 = 22.0;" crates/app/src/ui/window && gq -q "const RAIL_ICON_SIZE: f32 = 14.0;" crates/app/src/ui/window && ! gq -q "RAIL_WIDTH" crates/app/src/ui/window && python3 -S - <<"PY55D"
 from pathlib import Path
 source = __import__("window_source").text()
 def body(name):
@@ -3996,7 +4124,7 @@ assert "if active { ACCENT } else { ICON_MUTED }" in button, "the active treatme
 assert "border_l_1()" in button, "a horizontal rail inserts to the left"
 assert "border_t_1()" not in button, "a top border would draw a line across the bar"
 PY55D'
-check "Iteration 55 the bottom bar is a sibling of the body row and the rail leads it" bash -c 'python3 - <<"PY55E"
+check "Iteration 55 the bottom bar is a sibling of the body row and the rail leads it" bash -c 'python3 -S - <<"PY55E"
 from pathlib import Path
 source = __import__("window_source").text()
 def body(name):
@@ -4031,7 +4159,7 @@ assert assembly.index("when_some(right_pane, |body, pane| body.child(pane))") < 
 assert "when_some(tabbar, |column, tabbar| column.child(tabbar))" in assembly, "the tab strip belongs to the editor column"
 assert "bg(BG_SIDEBAR)" not in assembly, "the tab strip no longer stands in for the sidebar width"
 PY55E'
-check "Iteration 55 the search rail entry opens the command palette" bash -c 'python3 - <<"PY55F"
+check "Iteration 55 the search rail entry opens the command palette" bash -c 'python3 -S - <<"PY55F"
 from pathlib import Path
 source = __import__("window_source").text()
 keymap = Path("crates/app/src/keymap.rs").read_text(encoding="utf-8")
@@ -4056,7 +4184,7 @@ assert "fn activate_global_search" in source
 assert "fn on_search_all(" in source
 assert "KeyBinding::new(\"cmd-shift-f\", SearchAll, None)" in keymap
 PY55F'
-check "Iteration 55 the command palette shows a busy glyph while a query is outstanding" bash -c 'python3 - <<"PY55G"
+check "Iteration 55 the command palette shows a busy glyph while a query is outstanding" bash -c 'python3 -S - <<"PY55G"
 from pathlib import Path
 source = __import__("window_source").text()
 def body(name):
@@ -4109,7 +4237,7 @@ pump = (
 )
 assert pump in tick, "the pump turns the glyph for both surfaces that show it"
 PY55G'
-check "Iteration 55 the palette does not ask the indexed search below three characters" bash -c 'gq -q "const SEARCH_MIN_INDEXED_QUERY_CHARS: usize = 3;" crates/app/src/ui/window && python3 - <<"PY55H"
+check "Iteration 55 the palette does not ask the indexed search below three characters" bash -c 'gq -q "const SEARCH_MIN_INDEXED_QUERY_CHARS: usize = 3;" crates/app/src/ui/window && python3 -S - <<"PY55H"
 from pathlib import Path
 source = __import__("window_source").text()
 def body(name):
@@ -4164,7 +4292,7 @@ assert render.count("let hint = if indexed_query_ready {") == 2, (
 assert "Type at least three characters to search this scope" in render
 assert "Type at least three characters to search note content" in render
 PY55H'
-check "Iteration 55 the palette badge counts the matches a file has, not an ordinal" bash -c 'python3 - <<"PY55I"
+check "Iteration 55 the palette badge counts the matches a file has, not an ordinal" bash -c 'python3 -S - <<"PY55I"
 from pathlib import Path
 source = __import__("window_source").text()
 def body(name):
@@ -4188,7 +4316,7 @@ assert "match_index" not in code, "the ordinal is gone"
 assert "match_count" in code
 assert "if total == 1 { \"match\" } else { \"matches\" }" in row, "one match is not one matches"
 PY55I'
-check "Iteration 55 a palette row marks the part of a file name that matched" bash -c 'gq -q "fn spotlight_title_text" crates/app/src/ui/window && gq -q "fn spotlight_highlight_terms" crates/app/src/ui/window && python3 - <<"PY55J"
+check "Iteration 55 a palette row marks the part of a file name that matched" bash -c 'gq -q "fn spotlight_title_text" crates/app/src/ui/window && gq -q "fn spotlight_highlight_terms" crates/app/src/ui/window && python3 -S - <<"PY55J"
 from pathlib import Path
 source = __import__("window_source").text()
 def body(name):
@@ -4213,7 +4341,7 @@ assert "spotlight_title_text(&title, highlight_terms)" in body("render_spotlight
 render = body("render_spotlight")
 assert "spotlight_highlight_terms(&query, self.search.spotlight_navigation_layout.as_deref())" in render
 PY55J'
-check "Iteration 55 the spelling block is resolved before the menu is sized" bash -c 'gq -Fq "spellcheck_suggestions: HashMap<String, Arc<[String]>>," crates/app/src/ui/window && python3 - <<"PY55K"
+check "Iteration 55 the spelling block is resolved before the menu is sized" bash -c 'gq -Fq "spellcheck_suggestions: HashMap<String, Arc<[String]>>," crates/app/src/ui/window && python3 -S - <<"PY55K"
 from pathlib import Path
 source = __import__("window_source").text()
 def body(name):
@@ -4244,7 +4372,7 @@ assert "rows as f32 * 30.0 + 9.0" in height
 # A rebase moves the ranges and cannot invalidate a cache keyed by the word.
 assert "spellcheck_suggestions" not in body("rebase_spellcheck_cache_after_edit")
 PY55K'
-check "Iteration 55 the bottom bar carries no index readout and its readouts are right-aligned" bash -c 'python3 - <<"PY55L"
+check "Iteration 55 the bottom bar carries no index readout and its readouts are right-aligned" bash -c 'python3 -S - <<"PY55L"
 from pathlib import Path
 source = __import__("window_source").text()
 def body(name):
@@ -4276,7 +4404,7 @@ assert "format!(\"Indexed {indexed}/{total} notes\")" in events
 assert "self.show_notice(if failed == 0 {" in events, "the completion is an event, not a readout"
 assert "self.app.status_message = Some(if failed == 0 {" not in events
 PY55L'
-check "Iteration 55 the plugin modes are capped and the surplus lives behind one arrow" bash -c 'gq -q "const MAX_ACTIVITY_RAIL_PLUGIN_MODES: usize = 16;" crates/app/src/ui/window && gq -q "const ACTIVITY_RAIL_INLINE_PLUGIN_MODES: usize = 8;" crates/app/src/ui/window && python3 - <<"PY55M"
+check "Iteration 55 the plugin modes are capped and the surplus lives behind one arrow" bash -c 'gq -q "const MAX_ACTIVITY_RAIL_PLUGIN_MODES: usize = 16;" crates/app/src/ui/window && gq -q "const ACTIVITY_RAIL_INLINE_PLUGIN_MODES: usize = 8;" crates/app/src/ui/window && python3 -S - <<"PY55M"
 from pathlib import Path
 source = __import__("window_source").text()
 def body(name):
@@ -4320,7 +4448,7 @@ assert keydown.index("if self.activity_rail_plugin_overflow_open {") < keydown.i
 )
 assert "this.activity_rail_plugin_overflow_open = false;" in body("rail_plugin_button")
 PY55M'
-check "Iteration 55 the sidebar expand/collapse control shows the direction it will take" bash -c 'test -f crates/app/assets/icons/expand-all.svg && test -f crates/app/assets/icons/collapse-all.svg && python3 - <<"PY55N"
+check "Iteration 55 the sidebar expand/collapse control shows the direction it will take" bash -c 'test -f crates/app/assets/icons/expand-all.svg && test -f crates/app/assets/icons/collapse-all.svg && python3 -S - <<"PY55N"
 from pathlib import Path
 source = __import__("window_source").text()
 icons = Path("crates/app/src/ui/icons.rs").read_text(encoding="utf-8")
@@ -4354,7 +4482,7 @@ assert outward != inward, "the two states draw differently"
 assert "icons/expand-all.svg" in assets and "icons/collapse-all.svg" in assets
 assert "EXPAND_ALL" in icons and "COLLAPSE_ALL" in icons
 PY55N'
-check "Iteration 55 the vault switcher name filter is the menu header, not its footer" bash -c 'python3 - <<"PY55O"
+check "Iteration 55 the vault switcher name filter is the menu header, not its footer" bash -c 'python3 -S - <<"PY55O"
 from pathlib import Path
 source = __import__("window_source").text()
 def body(name):
@@ -4385,7 +4513,7 @@ assert ".mt_1()" not in field
 # Still a real text field, not a label: the platform input handler is installed on it.
 assert "ElementInputHandler::new(bounds, input_entity.clone())" in field
 PY55O'
-check "Iteration 55 the sidebar name filter is a real field over the names on screen" bash -c 'python3 - <<"PY55P"
+check "Iteration 55 the sidebar name filter is a real field over the names on screen" bash -c 'python3 -S - <<"PY55P"
 from pathlib import Path
 source = __import__("window_source").text()
 tree = Path("crates/app/src/ui/file_tree.rs").read_text(encoding="utf-8")
@@ -4511,7 +4639,7 @@ assert "sidebar_filter" not in body("maybe_dispatch_search"), (
     "a name filter never becomes a search request"
 )
 PY55P'
-check "Iteration 55 the sidebar name filter row is the tab bar's height and its clear control rides inside the field" bash -c 'gq -q "const SIDEBAR_FILTER_HEIGHT: f32 = TABBAR_HEIGHT;" crates/app/src/ui/window && gq -q "const SIDEBAR_FILTER_INPUT_HEIGHT: f32 = 26.0;" crates/app/src/ui/window && gq -q "const SIDEBAR_FILTER_CLEAR_RESERVE: f32 =" crates/app/src/ui/window && python3 - <<"PY55Q"
+check "Iteration 55 the sidebar name filter row is the tab bar's height and its clear control rides inside the field" bash -c 'gq -q "const SIDEBAR_FILTER_HEIGHT: f32 = TABBAR_HEIGHT;" crates/app/src/ui/window && gq -q "const SIDEBAR_FILTER_INPUT_HEIGHT: f32 = 26.0;" crates/app/src/ui/window && gq -q "const SIDEBAR_FILTER_CLEAR_RESERVE: f32 =" crates/app/src/ui/window && python3 -S - <<"PY55Q"
 from pathlib import Path
 source = __import__("window_source").text()
 def body(name):
@@ -4554,7 +4682,7 @@ assert "SIDEBAR_FILTER_CLEAR_RESERVE / 16.0" in field, "the text run gives up th
 sidebar_row = body("render_sidebar_filter")
 assert "FilterTarget::Sidebar" in sidebar_row and "SIDEBAR_FILTER_HEIGHT" in sidebar_row, sidebar_row
 PY55Q'
-check "Iteration 55 the plugin command chooser is bounded by the window and paints no scrim over the editor" bash -c 'python3 - <<"PY55R"
+check "Iteration 55 the plugin command chooser is bounded by the window and paints no scrim over the editor" bash -c 'python3 -S - <<"PY55R"
 from pathlib import Path
 source = __import__("window_source").text()
 def body(name):
@@ -4578,7 +4706,7 @@ assert ".mx(px(28.0))" not in picker and ".my(px(24.0))" not in picker, "the dia
 assert "rgba(0x00000088)" not in picker, "no scrim is painted over the workspace"
 assert ".occlude()" in picker, "the overlay still blocks the pointer"
 PY55R'
-check "Iteration 55 the chooser is a dialog over a live workspace and owns the keyboard while it is open" bash -c 'gq -q "let shell = if transform_preview_open {" crates/app/src/ui/window && ! gq -q "plugin_command_picker_open" crates/app/src/ui/window && gq -q "&& self.plugin_command_picker.is_none()" crates/app/src/ui/window && python3 - <<"PY55S"
+check "Iteration 55 the chooser is a dialog over a live workspace and owns the keyboard while it is open" bash -c 'gq -q "let shell = if transform_preview_open {" crates/app/src/ui/window && ! gq -q "plugin_command_picker_open" crates/app/src/ui/window && gq -q "&& self.plugin_command_picker.is_none()" crates/app/src/ui/window && python3 -S - <<"PY55S"
 from pathlib import Path
 source = __import__("window_source").text()
 def body(name):
@@ -4595,7 +4723,7 @@ assert "cx.stop_propagation();" in keys[swallow_at:swallow_at + 700], "and every
 # blocked by the overlay, and this is the keyboard half of the same rule.
 assert "&& self.plugin_command_picker.is_none()" in body("editor_accepts_platform_input"), "the editor yields the keyboard to the dialog"
 PY55S'
-check "Iteration 55 a find hit is centred on its own row and only scrolls when it is off screen" bash -c 'gq -q "pub pending_centred_scroll_offset: Option<usize>," crates/app/src/models/editor_view_state.rs && gq -q "struct EditorScrollRequest" crates/app/src/ui/window && gq -q "fn editor_source_line_is_on_screen" crates/app/src/ui/window && gq -q "fn request_animated_editor_scroll_centred" crates/app/src/ui/window && gq -q "fn scroll_editor_to_source_line_centred" crates/app/src/ui/window && gq -q "fn centre_editor_list_on_top" crates/app/src/ui/window && gq -q "fn centred_scroll_row_offset" crates/app/src/ui/window && gq -q "fn editor_row_offset_in_block" crates/app/src/ui/window && gq -q "fn editor_block_for_offset" crates/app/src/ui/window && python3 - <<"PY55T"
+check "Iteration 55 a find hit is centred on its own row and only scrolls when it is off screen" bash -c 'gq -q "pub pending_centred_scroll_offset: Option<usize>," crates/app/src/models/editor_view_state.rs && gq -q "struct EditorScrollRequest" crates/app/src/ui/window && gq -q "fn editor_source_line_is_on_screen" crates/app/src/ui/window && gq -q "fn request_animated_editor_scroll_centred" crates/app/src/ui/window && gq -q "fn scroll_editor_to_source_line_centred" crates/app/src/ui/window && gq -q "fn centre_editor_list_on_top" crates/app/src/ui/window && gq -q "fn centred_scroll_row_offset" crates/app/src/ui/window && gq -q "fn editor_row_offset_in_block" crates/app/src/ui/window && gq -q "fn editor_block_for_offset" crates/app/src/ui/window && python3 -S - <<"PY55T"
 from pathlib import Path
 source = __import__("window_source").text()
 def body(name):
@@ -4642,7 +4770,7 @@ assert "if request.centred {" in tween and "request.centre_offset," in tween
 request = body("request_editor_scroll_tween")
 assert "centre_offset," in request, "the byte and the line are one request, not two fields that can disagree"
 PY55T'
-check "Iteration 55 the find counter reads as a sentence and sits beside the rows, never in one" bash -c 'gq -Fq "fn find_count_label(active_index: usize, total: usize) -> String {" crates/app/src/ui/window && gq -Fq "fn find_counter_reads_as_a_sentence_and_clamps_a_stale_index()" crates/app/src/ui/window && gq -q "let count_label = if matches_live {" crates/app/src/ui/window && gq -q "find_count_label(self.find.active_index, total)" crates/app/src/ui/window && python3 - <<"PY55U"
+check "Iteration 55 the find counter reads as a sentence and sits beside the rows, never in one" bash -c 'gq -Fq "fn find_count_label(active_index: usize, total: usize) -> String {" crates/app/src/ui/window && gq -Fq "fn find_counter_reads_as_a_sentence_and_clamps_a_stale_index()" crates/app/src/ui/window && gq -q "let count_label = if matches_live {" crates/app/src/ui/window && gq -q "find_count_label(self.find.active_index, total)" crates/app/src/ui/window && python3 -S - <<"PY55U"
 from pathlib import Path
 source = __import__("window_source").text()
 label = source[source.index("fn find_count_label("):]
@@ -4669,7 +4797,7 @@ assert ".bg(BG_TAB)" in counter_block and ".rounded_md()" in counter_block, "it 
 assert ".invisible()" in counter_block, "an invisible copy of both readings is what sizes it"
 assert ".flex_col()" in counter_block, "so it does not resize when a message replaces the count"
 PY55U'
-check "Iteration 55 a command card is never the child that gives way" bash -c 'python3 - <<"PY55V"
+check "Iteration 55 a command card is never the child that gives way" bash -c 'python3 -S - <<"PY55V"
 from pathlib import Path
 source = __import__("window_source").text()
 def body(name):
@@ -4697,7 +4825,7 @@ assert ".overflow_y_scroll()" in viewport, "a list that does not fit scrolls as 
 assert ".p(ui_px(&self.app.settings, 16.0))" in picker and ".gap(ui_px(&self.app.settings, 12.0))" in picker, "the chrome is sized in the unit its text is measured in"
 assert ".max_h(relative(1.0))" in picker, "the cap is the overlay own box"
 PY55V'
-check "Iteration 64 the chooser is measured in the unit its text is measured in" bash -c 'python3 - <<"PY64F"
+check "Iteration 64 the chooser is measured in the unit its text is measured in" bash -c 'python3 -S - <<"PY64F"
 import re
 from pathlib import Path
 source = __import__("window_source").text()
@@ -4725,7 +4853,7 @@ for match in re.finditer(r"rems\(([^)]*)\)", picker):
 assert not re.search(r"\.(?:p|px|py|gap)_\d+\(\)", picker), "the chooser uses a fixed spacing step"
 assert ".max_w(ui_px(&self.app.settings, 560.0))" in picker, "the width that decides the wrap is scaled"
 PY64F'
-check "Iteration 55 a find outline is drawn in the layout that holds the range" bash -c 'gq -Fq "fn find_match_outline_overlay(" crates/app/src/ui/window && gq -Fq "fn a_collapsed_run_answers_with_its_label_only_when_the_match_covers_it()" crates/app/src/ui/editor_block.rs && python3 - <<"PY55W"
+check "Iteration 55 a find outline is drawn in the layout that holds the range" bash -c 'gq -Fq "fn find_match_outline_overlay(" crates/app/src/ui/window && gq -Fq "fn a_collapsed_run_answers_with_its_label_only_when_the_match_covers_it()" crates/app/src/ui/editor_block.rs && python3 -S - <<"PY55W"
 from pathlib import Path
 source = __import__("window_source").text()
 def body(name):
@@ -4898,7 +5026,7 @@ check "every window is clamped to the display it opens on" bash -c '
 # a text-sized vault selector; the bottom bar gained the sidebar toggle on its left and the right-pane
 # toggle on its right; the Auto minimap learned to yield to the right pane. These guards pin each of
 # those arrangements by extracting the renderer it lives in, not by grepping a bare name.
-check "the rail lights a mode icon only while the sidebar is on screen" bash -c 'python3 - <<"PY57E"
+check "the rail lights a mode icon only while the sidebar is on screen" bash -c 'python3 -S - <<"PY57E"
 from pathlib import Path
 source = __import__("window_source").text()
 def body(name):
@@ -4918,7 +5046,7 @@ for name, mode in (("rail_open_vault_button", "SidebarPanelMode::Tree"),
     wanted = "let active = self.app.sidebar_visible && self.sidebar_panel_mode == " + mode + ";"
     assert wanted in flat, name
 PY57E'
-check "the bottom bar reuses the rail section divider before the sidebar toggle" bash -c 'python3 - <<"PY57F"
+check "the bottom bar reuses the rail section divider before the sidebar toggle" bash -c 'python3 -S - <<"PY57F"
 from pathlib import Path
 source = __import__("window_source").text()
 def body(name):
@@ -4940,7 +5068,7 @@ assert "rail_section_divider()" in body("render_activity_rail"), "the rail draws
 flat = " ".join(source.split())
 assert flat.count("bg(BORDER.with_alpha(RAIL_SECTION_DIVIDER_ALPHA))") == 1, "the divider rule is spelled once"
 PY57F'
-check "the auto minimap yields to the right pane" bash -c 'python3 - <<"PY57G"
+check "the auto minimap yields to the right pane" bash -c 'python3 -S - <<"PY57G"
 from pathlib import Path
 source = __import__("window_source").text()
 def body(name):
@@ -4960,7 +5088,7 @@ assert reserve.index("MinimapMode::Always =>") < auto, "the arms are in their de
 assert "self.right_pane_visible()" in reserve[auto:], "the pane check belongs to the Auto arm"
 assert "self.right_pane_visible()" not in reserve[:auto], "Always keeps the minimap regardless of the pane"
 PY57G'
-check "the top command bar is shorter with one control box and one glyph size" bash -c 'python3 - <<"PY57H"
+check "the top command bar is shorter with one control box and one glyph size" bash -c 'python3 -S - <<"PY57H"
 from pathlib import Path
 source = __import__("window_source").text()
 assert "const NORMAL_TOPBAR_HEIGHT: f32 = 36.0;" in source, "the bar is 36 px"
@@ -4984,7 +5112,7 @@ check "Iteration 57 decision record and report are bundled" bash -c '
   grep -q "ADR-0058" docs/adr/README.md &&
   test -f docs/iteration_reports/inkvault-iteration-57-report.md
 '
-check "Iteration 58 the outline strip is a heading filter and not a label" bash -c 'python3 - <<"PY58A"
+check "Iteration 58 the outline strip is a heading filter and not a label" bash -c 'python3 -S - <<"PY58A"
 from pathlib import Path
 source = __import__("window_source").text()
 pane = Path("crates/app/src/ui/right_pane.rs").read_text(encoding="utf-8")
@@ -5009,7 +5137,7 @@ assert "right_pane::header(" not in source, "nothing calls the retired header la
 # No painted literal label either: the strip paints the field, not the word Outline.
 assert "\"Outline\"" not in header, "the strip paints a literal label"
 PY58A'
-check "Iteration 58 one filter builder serves both list surfaces with distinct ids and slots" bash -c 'python3 - <<"PY58B"
+check "Iteration 58 one filter builder serves both list surfaces with distinct ids and slots" bash -c 'python3 -S - <<"PY58B"
 from pathlib import Path
 source = __import__("window_source").text()
 module = Path("crates/app/src/ui/filter_field.rs").read_text(encoding="utf-8")
@@ -5043,7 +5171,7 @@ assert "pub enum FilterTarget {" in module
 assert "pub const ALL: [Self; 2] = [Self::Sidebar, Self::Outline];" in module
 assert "pub mod filter_field;" in mod_rs
 PY58B'
-check "Iteration 58 the heading filter narrows the outline and the active row is resolved in filtered space" bash -c 'python3 - <<"PY58C"
+check "Iteration 58 the heading filter narrows the outline and the active row is resolved in filtered space" bash -c 'python3 -S - <<"PY58C"
 from pathlib import Path
 source = __import__("window_source").text()
 def body(name):
@@ -5067,7 +5195,7 @@ filter_at = outline.index(".filter(|heading| self.outline_filter.matches(&headin
 position_at = outline.index(".position(|heading| heading.offset == active.offset)")
 assert filter_at < position_at, "the rows are filtered before the active row is resolved"
 PY58C'
-check "Iteration 58 the outline centre is a request consumed after the row splice" bash -c 'python3 - <<"PY58D"
+check "Iteration 58 the outline centre is a request consumed after the row splice" bash -c 'python3 -S - <<"PY58D"
 from pathlib import Path
 source = __import__("window_source").text()
 def body(name):
@@ -5099,7 +5227,7 @@ row = body("centre_outline_row")
 assert "offset_in_item: px(0.0)" in row, "the anchor stays a real row, so the offset is never negative"
 assert "rows_visible / 2" in row, "half a viewport of rows above the target is the whole arithmetic"
 PY58D'
-check "Iteration 58 every markdown command asks one shared formatting predicate" bash -c 'python3 - <<"PY58E"
+check "Iteration 58 every markdown command asks one shared formatting predicate" bash -c 'python3 -S - <<"PY58E"
 from pathlib import Path
 source = __import__("window_source").text()
 def body(name):
@@ -5123,7 +5251,7 @@ for command in (
 ):
     assert "self.markdown_formatting_document()" in body(command), command
 PY58E'
-check "Iteration 58 the two list filters are one control in one module" bash -c 'python3 - <<"PY58F"
+check "Iteration 58 the two list filters are one control in one module" bash -c 'python3 -S - <<"PY58F"
 from pathlib import Path
 module = Path("crates/app/src/ui/filter_field.rs").read_text(encoding="utf-8")
 mod_rs = Path("crates/app/src/ui/mod.rs").read_text(encoding="utf-8")
@@ -5134,7 +5262,7 @@ assert "pub const FILTER_TEXT_SIZE: f32 = 11.0;" in module, "one text size for b
 assert "pub fn matches(&self, text: &str) -> bool {" in module, "one matcher for both surfaces"
 assert "pub fn folded(&self) -> String {" in module, "one fold for both surfaces"
 PY58F'
-check "Iteration 58 the code block copy control confirms in place" bash -c 'python3 - <<"PY58H"
+check "Iteration 58 the code block copy control confirms in place" bash -c 'python3 -S - <<"PY58H"
 from pathlib import Path
 source = __import__("window_source").text()
 def body(name):
@@ -5174,7 +5302,7 @@ assert "Timer::after(CODE_COPY_CONFIRMATION_TTL).await;" in confirm, "the label 
 assert "confirmation.token == token" in confirm, "an older timer cannot clear a newer confirmation"
 assert "const CODE_COPY_CONFIRMATION_TTL: Duration = Duration::from_millis(3000);" in source
 PY58H'
-check "Iteration 58 the breadcrumb shows the speaker while the voice is on this note" bash -c 'python3 - <<"PY58I"
+check "Iteration 58 the breadcrumb shows the speaker while the voice is on this note" bash -c 'python3 -S - <<"PY58I"
 from pathlib import Path
 source = __import__("window_source").text()
 def body(name):
@@ -5204,7 +5332,7 @@ assert "PlaybackStatus::Idle | PlaybackStatus::Finished | PlaybackStatus::Error"
     "a paused session still counts; a stopped or failed one does not"
 )
 PY58I'
-check "Iteration 59 the bottom bar speaker is the live session and lights up while sound plays" bash -c 'python3 - <<"PY59B"
+check "Iteration 59 the bottom bar speaker is the live session and lights up while sound plays" bash -c 'python3 -S - <<"PY59B"
 from pathlib import Path
 source = __import__("window_source").text()
 def body(name):
@@ -5256,7 +5384,7 @@ assert "document.editor.set_cursor(placed, false).is_ok()" in follow, (
     "the click places the caret at the spoken chunk even when follow is off"
 )
 PY59B'
-check "Iteration 58 the filtered rows mark the text that matched" bash -c 'python3 - <<"PY58K"
+check "Iteration 58 the filtered rows mark the text that matched" bash -c 'python3 -S - <<"PY58K"
 from pathlib import Path
 field = Path("crates/app/src/ui/filter_field.rs").read_text(encoding="utf-8")
 window = __import__("window_source").text()
@@ -5310,7 +5438,7 @@ assert "let label_highlights = filter_match_highlights(&outline_filter, &label);
 assert "StyledText::new(display_name).with_highlights(highlights)" in window
 assert "StyledText::new(label).with_highlights(label_highlights)" in window
 PY58K'
-check "Iteration 58 the code block chord can name a key the command layout has no character for" bash -c 'python3 - <<"PY58L"
+check "Iteration 58 the code block chord can name a key the command layout has no character for" bash -c 'python3 -S - <<"PY58L"
 from pathlib import Path
 source = Path("crates/app/src/keymap.rs").read_text(encoding="utf-8")
 
@@ -5340,7 +5468,7 @@ flat = re.sub(r"\s+", " ", source)
 assert "assert_eq!( empty.key, \"\", \"the binding is on the empty key or it is on nothing\" );" in flat, \
     "the test must assert the empty key"
 PY58L'
-check "Iteration 59 the go-to-file control reuses a tab instead of clobbering one" bash -c 'python3 - <<"PY59A"
+check "Iteration 59 the go-to-file control reuses a tab instead of clobbering one" bash -c 'python3 -S - <<"PY59A"
 from pathlib import Path
 model = Path("crates/app/src/models/vault_model.rs").read_text(encoding="utf-8")
 window = __import__("window_source").text()
@@ -5420,7 +5548,7 @@ assert "self.navigate_to_file(file_id, NavigationDisposition::CurrentTab);" not 
     "the status speaker takes the same route as To file"
 )
 PY59A'
-check "Iteration 59 a manual scroll of the file list ends the follow" bash -c 'python3 - <<"PY59C"
+check "Iteration 59 a manual scroll of the file list ends the follow" bash -c 'python3 -S - <<"PY59C"
 from pathlib import Path
 import re
 source = __import__("window_source").text()
@@ -5481,7 +5609,7 @@ assert "self.disable_sidebar_follow_for_manual_scroll();" in arm, (
 )
 assert "self.tree_list.scrollbar_drag_started();" in arm, arm
 PY59C'
-check "Iteration 59 following centres the list and the reader own position survives it" bash -c 'python3 - <<"PY59D"
+check "Iteration 59 following centres the list and the reader own position survives it" bash -c 'python3 -S - <<"PY59D"
 from pathlib import Path
 import re
 source = __import__("window_source").text()
@@ -5545,7 +5673,7 @@ for name, list_field in (
         name + " must skip the scroll when the list already sits on the remembered row"
     )
 PY59D'
-check "Iteration 59 correction the sidebar scroll handler cannot re-enter the list it is scrolling" bash -c 'python3 - <<"PY59E"
+check "Iteration 59 correction the sidebar scroll handler cannot re-enter the list it is scrolling" bash -c 'python3 -S - <<"PY59E"
 from pathlib import Path
 source = __import__("window_source").text()
 def body(name):
@@ -5618,7 +5746,7 @@ check "Iteration 59 decision record and report are bundled" bash -c '
 
 # Iteration 60: the minimap marker extent, the link spell-check exclusion, the settings-change scroll
 # anchor, the undo-after-replace navigation and the read-only top bar tint.
-check "Iteration 60 the minimap marker extent is the viewport row count and not the wrapped source-unit span" bash -c 'python3 - <<"PY60A"
+check "Iteration 60 the minimap marker extent is the viewport row count and not the wrapped source-unit span" bash -c 'python3 -S - <<"PY60A"
 import re
 from pathlib import Path
 
@@ -5673,7 +5801,7 @@ assert "window_start_visual_row" not in tight_ui
 assert "follow_window_start" not in tight_ui
 assert "fn minimap_row_pitch" not in ui
 PY60A'
-check "Iteration 60 a link keeps its underline and is never waved as a misspelling" bash -c 'python3 - <<"PY60B"
+check "Iteration 60 a link keeps its underline and is never waved as a misspelling" bash -c 'python3 -S - <<"PY60B"
 from pathlib import Path
 
 s = Path("crates/app/src/ui/editor_block.rs").read_text(encoding="utf-8")
@@ -5692,7 +5820,7 @@ assert "a_link_keeps_its_underline_and_is_never_waved_as_a_misspelling" in s, (
     "the exclusion must carry its regression test"
 )
 PY60B'
-check "Iteration 60 a settings change keeps the editor top instead of snapping to the start" bash -c 'python3 - <<"PY60C"
+check "Iteration 60 a settings change keeps the editor top instead of snapping to the start" bash -c 'python3 -S - <<"PY60C"
 import re
 from pathlib import Path
 
@@ -5720,7 +5848,7 @@ assert "else if zoom_changed" not in flat, (
     "gating the anchor on zoom left the spell-check toggle with no anchor at all"
 )
 PY60C'
-check "Iteration 60 the undo after a single find-bar replacement returns to the change site" bash -c 'python3 - <<"PY60D"
+check "Iteration 60 the undo after a single find-bar replacement returns to the change site" bash -c 'python3 -S - <<"PY60D"
 import re
 from pathlib import Path
 
@@ -5774,7 +5902,7 @@ assert "self.editor.pending_centred_scroll_offset=Some(offset);" in tight_reveal
 )
 assert "ifself.editor_source_line_is_on_screen(line){return;}" in tight_reveal, reveal
 PY60D'
-check "Iteration 60 read-only mode tints the top bar" bash -c 'python3 - <<"PY60E"
+check "Iteration 60 read-only mode tints the top bar" bash -c 'python3 -S - <<"PY60E"
 import re
 from pathlib import Path
 
@@ -5824,7 +5952,7 @@ check "Iteration 60 decision record and report are bundled" bash -c '
 
 # Iteration 61: a scrollbar track press jumps the surface, the minimap takes the editor bottom padding
 # and centres on the thumb, and the scroll tween is shorter.
-check "Iteration 61 a scrollbar track press jumps to the clicked position and a drag is never smoothed" bash -c 'python3 - <<"PY61A"
+check "Iteration 61 a scrollbar track press jumps to the clicked position and a drag is never smoothed" bash -c 'python3 -S - <<"PY61A"
 import re
 from pathlib import Path
 
@@ -5962,7 +6090,7 @@ assert "workspace.begin_scrollbar_drag(ScrollbarKind::Editor,pointer_y,cx);" in 
 )
 assert ".child(thumb)" in editor, editor
 PY61A'
-check "Iteration 61 the minimap is a fixed-scale map translated by the scroll progress" bash -c 'python3 - <<"PY61B"
+check "Iteration 61 the minimap is a fixed-scale map translated by the scroll progress" bash -c 'python3 -S - <<"PY61B"
 import re
 from pathlib import Path
 
@@ -5997,7 +6125,7 @@ assert "letviewport_height=((slider_rows*pitch)/scale_factor)" in tight_ui, tigh
 # The pointer gestures go through the same geometry the painter uses.
 assert "pub fn minimap_scroll_geometry(" in ui and "pub fn minimap_map_offset(" in ui
 PY61B'
-check "Iteration 61 the minimap marker is anchored on the scrollbar thumb centre" bash -c 'python3 - <<"PY61C"
+check "Iteration 61 the minimap marker is anchored on the scrollbar thumb centre" bash -c 'python3 -S - <<"PY61C"
 import re
 from pathlib import Path
 
@@ -6025,7 +6153,7 @@ assert "self.scrollbar_metrics(ScrollbarKind::Editor)" in tight, (
     "the one progress is the editor scrollbar own, which is the source of truth"
 )
 PY61C'
-check "Iteration 61 the scroll tween keeps its length and the cadence is unchanged" bash -c 'python3 - <<"PY61D"
+check "Iteration 61 the scroll tween keeps its length and the cadence is unchanged" bash -c 'python3 -S - <<"PY61D"
 from pathlib import Path
 
 s = __import__("window_source").text()
@@ -6075,7 +6203,7 @@ check "Iteration 61 decision record and report are bundled" bash -c '
 # Iteration 62: the minimap band and the editor scrollbar thumb are placed by one progress, the drift is
 # measured from the row the viewport starts at, and a click travels through the editor own tween while
 # a drag stays a direct move.
-check "Iteration 62 the minimap band and the scrollbar thumb share one progress" bash -c 'python3 - <<"PY62A"
+check "Iteration 62 the minimap band and the scrollbar thumb share one progress" bash -c 'python3 -S - <<"PY62A"
 import re
 from pathlib import Path
 
@@ -6136,7 +6264,7 @@ offset = ui[ui.index("fn minimap_map_offset("):ui.index("\n}\n", ui.index("fn mi
 assert "let max_offset = (total_rows.max(1.0) - panel_rows.max(1.0)).max(0.0);" in offset, offset
 assert "(viewport_start_row - band_top_rows).clamp(0.0, max_offset)" in offset, offset
 PY62A'
-check "Iteration 62 a click travels through the editor tween and a drag stays a direct move" bash -c 'python3 - <<"PY62B"
+check "Iteration 62 a click travels through the editor tween and a drag stays a direct move" bash -c 'python3 -S - <<"PY62B"
 import re
 from pathlib import Path
 
@@ -6208,7 +6336,7 @@ check "Iteration 62 decision record and report are bundled" bash -c '
   grep -q "Supersedes:" docs/adr/0072-iteration-62-one-authority-for-the-band-an-honest-drift-and-a-click-that-travels.md &&
   test -f docs/iteration_reports/inkvault-iteration-62-report.md
 '
-check "Iteration 63 an editor drag names a source-line position and its round trip is the identity" bash -c 'python3 - <<"PY63A"
+check "Iteration 63 an editor drag names a source-line position and its round trip is the identity" bash -c 'python3 -S - <<"PY63A"
 from pathlib import Path
 import re
 window = __import__("window_source").text()
@@ -6382,7 +6510,7 @@ assert "set_offset_from_scrollbar" not in tween, (
     "the click travels rather than snapping, so it must not use a pixel-domain setter"
 )
 PY63A'
-check "Iteration 63 follow resolves and focuses the spoken note before it moves the reader" bash -c 'python3 - <<"PY63B"
+check "Iteration 63 follow resolves and focuses the spoken note before it moves the reader" bash -c 'python3 -S - <<"PY63B"
 from pathlib import Path
 window = __import__("window_source").text()
 
@@ -6464,7 +6592,7 @@ assert stop < change, (
     "the session is ended before the plan is asked for, or the same frame would act on a dead plan"
 )
 PY63B'
-check "Iteration 63 a table row draws its own highlights and answers the pointer per cell" bash -c 'python3 - <<"PY63C"
+check "Iteration 63 a table row draws its own highlights and answers the pointer per cell" bash -c 'python3 -S - <<"PY63C"
 from pathlib import Path
 import re
 model = Path("crates/core/src/display_map/model.rs").read_text(encoding="utf-8")
@@ -6552,7 +6680,7 @@ assert "fn a_table_row_answers_with_the_cell_under_the_pointer()" in window, (
     "the per-cell pointer choice must be a unit test"
 )
 PY63C'
-check "Iteration 63 the breadcrumb toggles reading mode and a locked tab wears the accent padlock" bash -c 'python3 - <<"PY63D"
+check "Iteration 63 the breadcrumb toggles reading mode and a locked tab wears the accent padlock" bash -c 'python3 -S - <<"PY63D"
 from pathlib import Path
 import re
 window = __import__("window_source").text()
@@ -6664,7 +6792,7 @@ assert "bar_surface(BG_TAB_BAR, read_only)" in flat(method("render_topbar")), (
     "the header must still carry the read-only tint, on its own surface, with no help from the tabs"
 )
 PY63D'
-check "Iteration 63 a hand drag is painted where it wrote and a block is as tall as it paints" bash -c 'python3 - <<"PY63E"
+check "Iteration 63 a hand drag is painted where it wrote and a block is as tall as it paints" bash -c 'python3 -S - <<"PY63E"
 from pathlib import Path
 import re
 window = __import__("window_source").text()
@@ -6787,7 +6915,7 @@ check "Iteration 63 decision record and report are bundled" bash -c '
 # Iteration 64: the Git family and the padlock take the theme accent, the read-only wash becomes a
 # theme role, a rename lane measures its own width, the filter fields paint their selection, a tab
 # carries a persisted colour label, and the code-copy control is hit at a size it is not drawn at.
-check "Iteration 64 the Git surfaces and the padlock take the accent and the wash is a theme role" bash -c 'python3 - <<"PY64A"
+check "Iteration 64 the Git surfaces and the padlock take the accent and the wash is a theme role" bash -c 'python3 -S - <<"PY64A"
 from pathlib import Path
 import re
 window = __import__("window_source").text()
@@ -6883,7 +7011,7 @@ assert "read_only.topbar_tint" not in classic, (
 )
 PY64A'
 
-check "Iteration 64 a rename lane measures its own width instead of estimating it" bash -c 'python3 - <<"PY64B"
+check "Iteration 64 a rename lane measures its own width instead of estimating it" bash -c 'python3 -S - <<"PY64B"
 from pathlib import Path
 import re
 window = __import__("window_source").text()
@@ -6922,7 +7050,7 @@ assert w.count("(sidebar_width - fixed_width).max(48.0),") >= 2, (
 assert "inline_title_bounds" in w, "the editor lane keeps its own measured seam"
 PY64B'
 
-check "Iteration 64 a filter field paints its selection" bash -c 'python3 - <<"PY64C"
+check "Iteration 64 a filter field paints its selection" bash -c 'python3 -S - <<"PY64C"
 from pathlib import Path
 import re
 window = __import__("window_source").text()
@@ -6971,7 +7099,7 @@ assert "a forward selection ends on the caret" in halves, (
 )
 PY64C'
 
-check "Iteration 64 a tab carries a persisted colour label and its ground is a wash of it" bash -c 'python3 - <<"PY64D"
+check "Iteration 64 a tab carries a persisted colour label and its ground is a wash of it" bash -c 'python3 -S - <<"PY64D"
 from pathlib import Path
 import re
 model_rs = re.sub(
@@ -7050,7 +7178,7 @@ assert "for color in TREE_LABEL_OPTIONS {" in menu, (
 )
 PY64D'
 
-check "Iteration 64 the code-copy control is hit at a size it is not drawn at" bash -c 'python3 - <<"PY64E"
+check "Iteration 64 the code-copy control is hit at a size it is not drawn at" bash -c 'python3 -S - <<"PY64E"
 from pathlib import Path
 import re
 window = __import__("window_source").text()
@@ -7109,7 +7237,7 @@ check "Iteration 64 decision record and report are bundled" bash -c '
 # editor's wrap; and the managed Temporary-files workspace maps virtual names, withholds its tree,
 # defaults to the flat list, closes a mirror from the row, and drops the path operations from its menu.
 check "Iteration 65 the Git-history popup starts at the top bar and overlaps the tab strip" bash -c '
-  python3 - <<"PY65A"
+  python3 -S - <<"PY65A"
 from pathlib import Path
 s = __import__("window_source").text()
 start = s.index("fn render_git_history_popup")
@@ -7128,7 +7256,7 @@ check "Iteration 65 a numbered-marker link label is annotated once" bash -c '
 '
 
 check "Iteration 65 the editor scrollbar extent accounts for the editor wrap factor" bash -c '
-  python3 - <<"PY65C"
+  python3 -S - <<"PY65C"
 from pathlib import Path
 s = __import__("window_source").text()
 # Iteration 81 (ADR-0104) superseded the wrap-aware extent: the factor is no longer modelled, it is
@@ -7151,7 +7279,7 @@ check "Iteration 65 the managed Temporary-files workspace maps virtual names and
 '
 
 check "Iteration 65 the tree context menu withholds folder rename move and trash in the managed workspace" bash -c '
-  python3 - <<"PY65D"
+  python3 -S - <<"PY65D"
 from pathlib import Path
 s = __import__("window_source").text()
 start = s.index("ContextMenuTarget::Tree(file_id, view) =>")
@@ -7168,7 +7296,7 @@ PY65D'
 # Item-created handler: the arm that destructures the event, not any of the three `send_blocking`
 # sites that construct it. Each guard below anchors on that arm's own text.
 check "Iteration 65 a created file is revealed in the sidebar list" bash -c '
-  python3 - <<"PY65E"
+  python3 -S - <<"PY65E"
 from pathlib import Path
 s = __import__("window_source").text()
 anchor = "AppEvent::ItemCreated {\n                relative_path,\n                open_note,\n                display_name,\n                begin_rename,"
@@ -7183,7 +7311,7 @@ assert "focus_editor_body_start()" in arm
 PY65E'
 
 check "Iteration 65 a context-menu create starts a preselected rename on the new item" bash -c '
-  python3 - <<"PY65F"
+  python3 -S - <<"PY65F"
 from pathlib import Path
 s = __import__("window_source").text()
 anchor = "AppEvent::ItemCreated {\n                relative_path,\n                open_note,\n                display_name,\n                begin_rename,"
@@ -7203,7 +7331,7 @@ assert "begin_rename: false," in s, "a global create and the import path keep th
 PY65F'
 
 check "Iteration 65 a tree drag onto a folder moves it, and only the flat list drag turns on Manual" bash -c '
-  python3 - <<"PY65G"
+  python3 -S - <<"PY65G"
 from pathlib import Path
 s = __import__("window_source").text()
 body = s[s.index("fn finish_tree_drag"):s.index("fn persist_vault_metadata")]
@@ -7224,7 +7352,7 @@ assert "flat_file_sort = TreeSortMode::Manual" not in tree
 PY65G'
 
 check "Iteration 65 a rename in flight keeps the new name on the row and the title" bash -c '
-  python3 - <<"PY65H"
+  python3 -S - <<"PY65H"
 from pathlib import Path
 s = __import__("window_source").text()
 assert "struct PendingRenamePreview" in s
@@ -7257,7 +7385,7 @@ check "Iteration 65 decision record and report are bundled" bash -c '
 # viewport to the source line under its top edge; a tab's context menu reveals its file; and the
 # outline follows the caret, on by default, moving only a row that is off screen.
 check "Iteration 66 the in-file find match set has one live authority" bash -c '
-  python3 - <<"PY66A"
+  python3 -S - <<"PY66A"
 from pathlib import Path
 s = __import__("window_source").text()
 # The split made this method `pub(super)`, and the longer signature wrapped.
@@ -7292,7 +7420,7 @@ PY66A'
 
 check "Iteration 66 the find counter names only a live set and says it is searching otherwise" bash -c '
   gq -Fq "const FIND_COUNT_PENDING_LABEL: &str = \"Searching…\";" crates/app/src/ui/window &&
-  python3 - <<"PY66B"
+  python3 -S - <<"PY66B"
 from pathlib import Path
 s = __import__("window_source").text()
 render = s[s.index("fn render_find_panel("):]
@@ -7304,7 +7432,7 @@ assert "FIND_COUNT_PENDING_LABEL.to_owned()" in render, "a set that is not live 
 PY66B'
 
 check "Iteration 66 the find stepper and both replace paths walk only the live set" bash -c '
-  python3 - <<"PY66C"
+  python3 -S - <<"PY66C"
 from pathlib import Path
 s = __import__("window_source").text()
 def body(name):
@@ -7335,7 +7463,7 @@ assert "!self.find_match_set_is_live_for(document_id, revision)" in guard, (
 PY66C'
 
 check "Iteration 66 an edit anchors the viewport to the content under its top edge" bash -c '
-  python3 - <<"PY66D"
+  python3 -S - <<"PY66D"
 from pathlib import Path
 s = __import__("window_source").text()
 assert "fn capture_edit_scroll_anchor(&mut self, document_id: DocumentId, revision: Revision) {" in s
@@ -7365,7 +7493,7 @@ assert "self.editor_list.scroll_to(restore);" in s
 PY66D'
 
 check "Iteration 66 the caret reveal never substitutes a source line for a row" bash -c '
-  python3 - <<"PY66E"
+  python3 -S - <<"PY66E"
 from pathlib import Path
 s = __import__("window_source").text()
 reveal = s[s.index("fn reveal_active_caret("):]
@@ -7390,7 +7518,7 @@ assert "if row_top < viewport_top" not in reveal, (
 PY66E'
 
 check "Iteration 66 a tab context menu reveals its file in the file manager" bash -c '
-  python3 - <<"PY66F"
+  python3 -S - <<"PY66F"
 from pathlib import Path
 s = __import__("window_source").text()
 start = s.index("ContextMenuTarget::Tab(tab_id) => {")
@@ -7404,7 +7532,7 @@ assert "ContextMenuTarget::Tab(_) => 316.0 * zoom," in s, "the menu grew by one 
 PY66F'
 
 check "Iteration 66 the outline follows the caret on by default and moves only an off-screen row" bash -c '
-  python3 - <<"PY66G"
+  python3 -S - <<"PY66G"
 from pathlib import Path
 s = __import__("window_source").text()
 assert "outline_last_active_row: Option<usize>," in s
@@ -7449,7 +7577,7 @@ check "Iteration 66 the sidebar search count belongs to the query it answered" b
 '
 
 check "Iteration 66 a Git operation announces itself through the notice channel" bash -c '
-  python3 - <<"PY66H"
+  python3 -S - <<"PY66H"
 from pathlib import Path
 s = __import__("window_source").text()
 # Positive: every Git progress message is an announcement on the notice channel.
@@ -7488,7 +7616,7 @@ for i, line in enumerate(lines):
 PY66H'
 
 check "Iteration 66 a status-bar message sits immediately left of the character counter" bash -c '
-  python3 - <<"PY66I"
+  python3 -S - <<"PY66I"
 from pathlib import Path
 s = __import__("window_source").text()
 render = s[s.index("fn render_status("):]
@@ -7507,7 +7635,7 @@ assert "unwrap_or_else(|| save.to_owned())" not in render, (
 PY66I'
 
 check "Iteration 66 a mirror shows its status as a dot that becomes the cross of its own colour" bash -c '
-  python3 - <<"PY66J"
+  python3 -S - <<"PY66J"
 from pathlib import Path
 s = __import__("window_source").text()
 
@@ -7566,7 +7694,7 @@ assert "ExternalFileStatus::Dirty | ExternalFileStatus::Unsourced => SUCCESS" no
 PY66J'
 
 check "Iteration 66 a deleted external source is noticed by a stat-only pass on a clock and on activation" bash -c '
-  python3 - <<"PY66K"
+  python3 -S - <<"PY66K"
 from pathlib import Path
 core = Path("crates/core/src/external_workspace.rs").read_text()
 app = __import__("window_source").text()
@@ -7618,7 +7746,7 @@ assert "revalidate_active_document_on_activation();" in app, (
 PY66K'
 
 check "Iteration 66 Save on a deleted source asks the system for a path and keeps the mirror if cancelled" bash -c '
-  python3 - <<"PY66L"
+  python3 -S - <<"PY66L"
 from pathlib import Path
 s = __import__("window_source").text()
 
@@ -7658,7 +7786,7 @@ assert "begin_external_remove_export(prompt.relative_path.clone(), Some(path))" 
 PY66L'
 
 check "Iteration 66 the close-mirror modal caps its height so its three buttons cannot escape" bash -c '
-  python3 - <<"PY66M"
+  python3 -S - <<"PY66M"
 from pathlib import Path
 s = __import__("window_source").text()
 
@@ -7719,7 +7847,7 @@ check "Iteration 67 a flat preview is one line, capped at 128 characters, and ma
   gq -Fq "fn a_flat_preview_collapses_line_breaks_to_single_spaces()" crates/app/src/ui/window &&
   gq -Fq "fn a_flat_preview_is_capped_at_128_characters_and_marks_the_cut()" crates/app/src/ui/window &&
   gq -Fq "fn a_flat_preview_window_is_clamped_to_the_rows_it_has()" crates/app/src/ui/window &&
-  python3 - <<"PY67A"
+  python3 -S - <<"PY67A"
 from pathlib import Path
 text = __import__("window_source").text()
 start = text.index("fn flat_row_preview(body: &str) -> String")
@@ -7735,7 +7863,7 @@ PY67A
 # than the vault, and is trusted only for the revision it was requested for. Every one of those is a
 # property of the request path, so they are asserted on that function and on the pump that calls it.
 check "Iteration 67 the preview reads happen on the pump, in one bounded batch, against the tree stamp" bash -c '
-  python3 - <<"PY67B"
+  python3 -S - <<"PY67B"
 from pathlib import Path
 text = __import__("window_source").text()
 
@@ -7786,7 +7914,7 @@ PY67B
 # The row itself: the mode picks the layout, the name is bold, the trailing control rides the first
 # line, and the separator is between items only -- and only in the mode.
 check "Iteration 67 the two-line row bolds the name, puts the control on the first line and separates items" bash -c '
-  python3 - <<"PY67C"
+  python3 -S - <<"PY67C"
 from pathlib import Path
 text = __import__("window_source").text()
 start = text.index("    fn render_flat_files(")
@@ -7824,7 +7952,7 @@ check "Iteration 67 the flat row height follows the mode in both places that rea
   gq -Fq "fn flat_row_height(&self) -> f32" crates/app/src/ui/window &&
   gq -Fq "pub const FLAT_TWO_LINE_ROW_HEIGHT: f32 = 54.0;" crates/app/src/ui/sidebar.rs &&
   gq -Fq "fn the_two_line_flat_row_matches_the_search_result_row()" crates/app/src/ui/sidebar.rs &&
-  python3 - <<"PY67D"
+  python3 -S - <<"PY67D"
 from pathlib import Path
 text = __import__("window_source").text()
 
@@ -7861,7 +7989,7 @@ check "Iteration 67 decision record, worklog and report are bundled" bash -c '
 check "Iteration 77 the preview read asks the surface the sidebar paints, not the runtime panel" bash -c '
   gq -Fq "pub(super) fn sidebar_paints_flat_files(&self) -> bool {" crates/app/src/ui/window &&
   gq -Fq "self.shell().resolved_surface(self.shell_surface()) == SidebarSurface::FlatFiles" crates/app/src/ui/window &&
-  python3 - <<"PY77A"
+  python3 -S - <<"PY77A"
 from pathlib import Path
 text = __import__("window_source").text()
 
@@ -7909,7 +8037,7 @@ PY77A
 # failing guards until iteration 77; the checker is what stops it coming back.
 check "Iteration 77 the audit harness cannot be closed early by an apostrophe" bash -c '
   test -f scripts/audit-quote-check.py &&
-  python3 scripts/audit-quote-check.py scripts/source-audit.sh
+  python3 -S scripts/audit-quote-check.py scripts/source-audit.sh
 '
 
 check "Iteration 77 decision record, worklog and report are bundled" bash -c '
@@ -7929,7 +8057,7 @@ check "Iteration 77 decision record, worklog and report are bundled" bash -c '
 check "Iteration 79 a single newline and a list marker open a block through one shared rule" bash -c '
   grep -qF "pub fn line_prefix_opens_block(line_prefix: &str) -> bool {" crates/core/src/spelling/case.rs &&
   grep -qF "pub use case::{case_correction, line_prefix_opens_block, starts_sentence};" crates/core/src/spelling/mod.rs &&
-  python3 - <<"PY79A"
+  python3 -S - <<"PY79A"
 from pathlib import Path
 
 case = Path("crates/core/src/spelling/case.rs").read_text()
@@ -7974,7 +8102,7 @@ PY79A
 '
 
 check "Iteration 79 the marker table covers bullets and ordered markers and nothing else" bash -c '
-  python3 - <<"PY79B"
+  python3 -S - <<"PY79B"
 from pathlib import Path
 
 case = Path("crates/core/src/spelling/case.rs").read_text()
@@ -7997,7 +8125,7 @@ PY79B
 '
 
 check "Iteration 79 the flat file list has a scrollbar of its own" bash -c '
-  python3 - <<"PY79C"
+  python3 -S - <<"PY79C"
 text = __import__("window_source").text()
 
 def body(name):
@@ -8025,7 +8153,7 @@ PY79C
 '
 
 check "Iteration 79 both file lists end on a stated inset instead of a symmetric padding" bash -c '
-  python3 - <<"PY79D"
+  python3 -S - <<"PY79D"
 text = __import__("window_source").text()
 
 def body(name):
@@ -8048,7 +8176,7 @@ PY79D
 '
 
 check "Iteration 79 a rename previews its new name from the moment it is dispatched" bash -c '
-  python3 - <<"PY79E"
+  python3 -S - <<"PY79E"
 text = __import__("window_source").text()
 
 def body(name):
@@ -8071,7 +8199,7 @@ PY79E
 '
 
 check "Iteration 79 a Settings shell row paints the value its own handler writes" bash -c '
-  python3 - <<"PY79F"
+  python3 -S - <<"PY79F"
 text = __import__("window_source").text()
 
 def body(name):
@@ -8111,7 +8239,7 @@ check "Iteration 79 the file hover card has exactly one gate" bash -c '
   grep -qF "pub file_tooltips: bool," crates/core/src/shell/resolver.rs &&
   grep -qF "let expected: [[KeyPolicy; 3]; 18] = [" crates/core/src/shell/tests.rs &&
   grep -qF "FileTooltips      */ [Soft, Soft, Soft]," crates/core/src/shell/tests.rs &&
-  python3 - <<"PY79G"
+  python3 -S - <<"PY79G"
 text = __import__("window_source").text()
 
 def body(name):
@@ -8147,7 +8275,7 @@ check "Iteration 79 pasted whitespace that the source marked as preserved surviv
   grep -qF "pre_style_depth: usize," crates/app/src/rich_clipboard.rs &&
   grep -qF "fn preserves_whitespace(&self) -> bool {" crates/app/src/rich_clipboard.rs &&
   grep -qF "fn block_boundary(&mut self) {" crates/app/src/rich_clipboard.rs &&
-  python3 - <<"PY79H"
+  python3 -S - <<"PY79H"
 from pathlib import Path
 
 source = Path("crates/app/src/rich_clipboard.rs").read_text()
@@ -8183,7 +8311,7 @@ check "Iteration 79 the flat list filter can also match the preview line" bash -
   grep -qF "const FLAT_FILTER_MATCHES_PREVIEW: bool = true;" crates/app/src/ui/window/mod.rs &&
   grep -qF "const FLAT_FILTER_PREVIEW_SWEEP_MAX: usize = 512;" crates/app/src/ui/window/mod.rs &&
   grep -qF "flat_unfiltered_ids: Vec<FileId>," crates/app/src/ui/window/mod.rs &&
-  python3 - <<"PY79I"
+  python3 -S - <<"PY79I"
 text = __import__("window_source").text()
 
 def body(name):
@@ -8234,7 +8362,7 @@ check "Iteration 79 four colour-scheme families ship as data and meet the contra
 '
 
 check "Iteration 79 the theme decision block carries Apply and Reset defaults in one row" bash -c '
-  python3 - <<"PY79J"
+  python3 -S - <<"PY79J"
 from pathlib import Path
 
 settings = Path("crates/app/src/ui/window/settings.rs").read_text()
@@ -8280,7 +8408,7 @@ check "Iteration 79 decision record, worklog and report are bundled" bash -c '
 # bottom panel, and the editor tail padding shrinks. The ADR-0094/0098 architectural rule is
 # untouched: the painted surface is still the resolved surface.
 check "Iteration 80 the font filter is the shared FilterField with the workspace field geometry" bash -c '
-  python3 - <<"PY80A"
+  python3 -S - <<"PY80A"
 from pathlib import Path
 s = Path("crates/app/src/ui/window/settings.rs").read_text()
 def body(source, name):
@@ -8330,7 +8458,7 @@ PY80A
 '
 
 check "Iteration 80 Enter inside a bullet closes the word before it" bash -c '
-  python3 - <<"PY80B"
+  python3 -S - <<"PY80B"
 from pathlib import Path
 spelling = Path("crates/app/src/ui/window/spelling.rs").read_text()
 start = spelling.index("pub(super) fn inserted_text_closes_a_word(")
@@ -8358,7 +8486,7 @@ check "Iteration 80 the three chrome rows are written, read and surfaced in both
   gq -Fq "self.app.settings.name_filters_visible = on;" crates/app/src/ui/window/shell_policy.rs &&
   gq -Fq "self.app.settings.sidebar_actions_visible = on;" crates/app/src/ui/window/shell_policy.rs &&
   gq -Fq "self.app.settings.status_bar_visible = on;" crates/app/src/ui/window/shell_policy.rs &&
-  python3 - <<"PY80C"
+  python3 -S - <<"PY80C"
 from pathlib import Path
 s = __import__("window_source").text()
 header = s[s.index("fn render_right_pane_header("):]
@@ -8388,7 +8516,7 @@ PY80C
 check "Iteration 80 every built-in family states the spoken band and keeps the red and blue apart" bash -c '
   gq -Fq "fn every_built_in_variant_has_a_translucent_spoken_row_wash()" crates/app/src/theme/loader.rs &&
   gq -Fq "fn diagnostic_roles_stay_red_and_blue_in_every_family()" crates/app/src/theme/loader.rs &&
-  python3 - <<"PY80D"
+  python3 -S - <<"PY80D"
 import json
 from pathlib import Path
 # The band is a colour the theme states, not a constant the painter falls back to. Every variant
@@ -8420,7 +8548,7 @@ check "Iteration 80 the Read Aloud player opens from a keystroke" bash -c '
   gq -Fq "KeyBinding::new(\"ctrl-alt-p\", ToggleReadAloudPanel, None)," crates/app/src/keymap.rs &&
   gq -Fq "ToggleReadAloudPanel," crates/app/src/commands.rs &&
   gq -Fq ".on_action(cx.listener(Self::on_toggle_read_aloud_panel))" crates/app/src/ui/window/mod.rs &&
-  python3 - <<"PY80E"
+  python3 -S - <<"PY80E"
 from pathlib import Path
 read_aloud = Path("crates/app/src/ui/window/read_aloud.rs").read_text()
 start = read_aloud.index("pub(super) fn on_toggle_read_aloud_panel(")
@@ -8436,7 +8564,7 @@ PY80E
 '
 
 check "Iteration 80 the find panel is a composition row and the width model is gone" bash -c '
-  python3 - <<"PY80F"
+  python3 -S - <<"PY80F"
 from pathlib import Path
 s = __import__("window_source").text()
 assert "let find_panel = self.find.open.then(|| self.render_find_panel(cx));" in s, (
@@ -8461,7 +8589,7 @@ PY80F
 
 check "Iteration 80 the editor tail padding is one shrunken constant feeding every subsystem" bash -c '
   gq -Fq "pub const EDITOR_BOTTOM_PADDING: f32 = 56.0;" crates/app/src/ui/editor.rs &&
-  python3 - <<"PY80G"
+  python3 -S - <<"PY80G"
 from pathlib import Path
 editor = Path("crates/app/src/ui/editor.rs").read_text()
 # The value is the decision; the authority rule from iteration 61 is unchanged: the minimap reads
@@ -8518,7 +8646,7 @@ check "Iteration 81 decision records, worklog and report are bundled" bash -c '
 # found immediately — a doubled source line in the scrollbar position, and a row lookup that never
 # matched, which turned every keystroke into a one-row nudge.
 check "Iteration 81 the scrollbar position reads the block first line and is never held" bash -c '
-  python3 - <<"PY81FU1"
+  python3 -S - <<"PY81FU1"
 from pathlib import Path
 s = __import__("window_source").text()
 start = s.index("fn editor_scrollbar_observed_units(")
@@ -8537,7 +8665,7 @@ assert "editor_scrollbar_extent" not in s
 PY81FU1'
 
 check "Iteration 81 a width change re-models the minimap in the same frame" bash -c '
-  python3 - <<"PY81FU2"
+  python3 -S - <<"PY81FU2"
 from pathlib import Path
 s = __import__("window_source").text()
 start = s.index("fn maybe_dispatch_minimap(")
@@ -8558,7 +8686,7 @@ assert "self.minimap_dispatch_due = Some(Instant::now());" in branch, (
 PY81FU2'
 
 check "Iteration 81 a width change re-measures the editor list in the same frame" bash -c '
-  python3 - <<"PY81FU2B"
+  python3 -S - <<"PY81FU2B"
 from pathlib import Path
 s = __import__("window_source").text()
 start = s.index("fn sync_editor_list(")
@@ -8574,7 +8702,7 @@ assert "self.editor_list.reset(block_count);" in branch, (
 PY81FU2B'
 
 check "Iteration 81 the correction popup does not claim keys while the palette is open" bash -c '
-  python3 - <<"PY81FU2C"
+  python3 -S - <<"PY81FU2C"
 from pathlib import Path
 body = Path("crates/app/src/ui/window/spelling.rs").read_text(encoding="utf-8")
 start = body.index("pub(super) fn spelling_keys_armed(&self) -> bool {")
@@ -8589,7 +8717,7 @@ assert "return false;" in disarm, "the context must be unarmed, not the dismissa
 PY81FU2C'
 
 check "Iteration 81 an edit does not re-pin the viewport while the caret is visible" bash -c '
-  python3 - <<"PY81FU2D"
+  python3 -S - <<"PY81FU2D"
 from pathlib import Path
 s = __import__("window_source").text()
 assert "fn active_caret_row_is_visible" in s
@@ -8612,7 +8740,7 @@ PY81FU2D'
 # deletion never moved the view — because printable characters arm two movers the backspace path
 # never arms, and both fired on a wrapped row the viewport cuts (ADR-0109).
 check "Iteration 81 a row the viewport cuts is not revealable by its edges" bash -c '
-  python3 - <<"PY81FU5"
+  python3 -S - <<"PY81FU5"
 from pathlib import Path
 s = Path("crates/app/src/ui/window/editor_scroll.rs").read_text(encoding="utf-8")
 start = s.index("pub(super) fn coarse_reveal_scroll_delta(")
@@ -8639,7 +8767,7 @@ assert "|| self.active_caret_row_is_visible()" in restore, (
 PY81FU5'
 
 check "Iteration 81 the command palette owns Escape while it is open" bash -c '
-  python3 - <<"PY81FU3"
+  python3 -S - <<"PY81FU3"
 from pathlib import Path
 s = __import__("window_source").text()
 start = s.index("fn on_key_down(")
@@ -8659,7 +8787,7 @@ assert "return;" in branch
 PY81FU3'
 
 check "Iteration 81 re-selecting the active file is not navigation" bash -c '
-  python3 - <<"PY81FU4"
+  python3 -S - <<"PY81FU4"
 from pathlib import Path
 s = __import__("window_source").text()
 start = s.index("fn navigate_to_file(")
@@ -8677,7 +8805,7 @@ assert "self.vault.active_document.is_some()" in branch, (
 assert "return;" in branch
 PY81FU4'
 
-check "Iteration 81 Horizon Bright keeps its chrome white" bash -c 'python3 - <<"PY81FU5"
+check "Iteration 81 Horizon Bright keeps its chrome white" bash -c 'python3 -S - <<"PY81FU5"
 import json
 from pathlib import Path
 data = json.loads(
@@ -8697,7 +8825,7 @@ PY81FU5'
 
 check "Iteration 80 correction the active find match is a colour every theme states" bash -c '
   gq -Fq "#[serde(rename = \"search.active_match_background\")]" crates/app/src/theme/model.rs &&
-  python3 - <<"PY80H"
+  python3 -S - <<"PY80H"
 import json
 from pathlib import Path
 model = Path("crates/app/src/theme/model.rs").read_text()
@@ -8736,7 +8864,7 @@ check "Iteration 80 second the profile chords are bound, dispatched and named in
   gq -Fq ".on_action(cx.listener(Self::on_select_standard_profile))" crates/app/src/ui/window/mod.rs &&
   gq -Fq ".on_action(cx.listener(Self::on_select_code_profile))" crates/app/src/ui/window/mod.rs &&
   gq -Fq ".on_action(cx.listener(Self::on_select_notes_profile))" crates/app/src/ui/window/mod.rs &&
-  python3 - <<"PY80I"
+  python3 -S - <<"PY80I"
 from pathlib import Path
 policy = Path("crates/app/src/ui/window/shell_policy.rs").read_text()
 # The handlers are thin on purpose: the refusal rules belong to select_profile, so a chord and a
@@ -8770,7 +8898,7 @@ PY80I
 # nothing a two-line row could say about it. The filter must therefore *name* Markdown, and the
 # older folder-negation spelling must not come back: `!Folder` is the shape that let images in.
 check "Iteration 82 correction the flat list is notes only and images live in the tree" bash -c '
-  python3 - <<"PY82F"
+  python3 -S - <<"PY82F"
 text = open("crates/app/src/ui/file_tree.rs").read()
 start = text.index("pub fn flat_files_with_manual_order(")
 body = text[start : text.index("\n}", start)]
@@ -8792,7 +8920,7 @@ PY82F
 # refuse a tab that does not show an image. The fit is a paint-time clamp, because any
 # render-time estimate of the pane size is one frame stale.
 check "Iteration 82 correction an image tab paints the preview and the tree opens it with one click" bash -c '
-  python3 - <<"PY82P"
+  python3 -S - <<"PY82P"
 text = open("crates/app/src/ui/window/mod.rs").read()
 start = text.index("    fn render_editor(")
 body = text[start : text.index("\n    fn ", start + 1)]
@@ -8823,7 +8951,7 @@ PY82P
 # every id the allocator can hand out -- or a finished preview could splice a row of whatever
 # note happens to be open.
 check "Iteration 82 correction the preview decode rides the shared worker under a synthetic owner" bash -c '
-  python3 - <<"PY82O"
+  python3 -S - <<"PY82O"
 text = open("crates/app/src/inline_image.rs").read()
 start = text.index("pub fn image_preview_owner()")
 body = text[start : text.index("\n}", start)]
@@ -8859,7 +8987,7 @@ PY82O
 '
 
 check "Iteration 83 an externally deleted tracked note is rescued into the trash before commit_all records the loss" bash -c '
-  python3 - <<"PY83R"
+  python3 -S - <<"PY83R"
 text = open("crates/app/src/git/trash.rs").read()
 start = text.index("pub fn rescue_deleted_into_trash(")
 body = text[start : text.index("\n}", start)]
@@ -8899,6 +9027,83 @@ PY83R
 '
 
 
+# --- Worker: report and stop -------------------------------------------------
+#
+# A worker has run its stripe and printed nothing. The sentinel carries the number of guards
+# this process walked, which is how the driver tells a worker that finished from one that
+# died: a stripe that aborted after guard 12 would otherwise look like a shorter audit rather
+# than a broken one, and the guards it never reached would silently not be checked.
+if (( audit_worker )); then
+  printf '#done\t%d\n' "$guard_seq" >>"$audit_results"
+  exit 0
+fi
+
+# --- Driver: run the guards in parallel, report them in file order -----------
+if (( audit_driver )); then
+  audit_results=$(mktemp "${TMPDIR:-/tmp}/inkvault-audit-results.XXXXXX")
+  audit_script="${BASH_SOURCE[0]:-$0}"
+  worker_pids=()
+  k=0
+  while (( k < audit_jobs )); do
+    INKVAULT_AUDIT_STRIPE="$k/$audit_jobs" \
+      INKVAULT_AUDIT_RESULTS="$audit_results" \
+      INKVAULT_AUDIT_GIT_GREP="$git_grep_ok" \
+      INKVAULT_AUDIT_JOBS="$audit_jobs" \
+      bash "$audit_script" &
+    worker_pids+=("$!")
+    k=$((k + 1))
+  done
+  workers_failed=0
+  for pid in "${worker_pids[@]}"; do
+    wait "$pid" || workers_failed=$((workers_failed + 1))
+  done
+
+  # The merged report is printed in guard order, so it reads exactly like a serial run --
+  # diffing two runs stays meaningful, which is how a change to the audit is checked.
+  guard_total=$(awk -F'\t' '$1 == "#done" { n = $2 } END { printf "%d", n + 0 }' "$audit_results")
+  guard_reported=$(awk -F'\t' '$1 != "#done" { n++ } END { printf "%d", n + 0 }' "$audit_results")
+
+  if (( workers_failed > 0 )); then
+    printf 'ERROR: %d of %d audit workers exited non-zero\n' "$workers_failed" "$audit_jobs" >&2
+  fi
+  if (( guard_total == 0 )); then
+    printf 'ERROR: no audit worker reported any guard; the parallel run produced nothing\n' >&2
+  elif (( guard_reported != guard_total )); then
+    printf 'ERROR: %d guards were walked but only %d reported a result\n' \
+      "$guard_total" "$guard_reported" >&2
+    awk -F'\t' -v n="$guard_total" '
+      $1 != "#done" { seen[$1] = 1 }
+      END {
+        for (i = 1; i <= n; i++) {
+          if (!(i in seen)) { printf "  guard #%d never reported\n", i; missing++ }
+        }
+        if (missing == 0) printf "  (no gap: a worker wrote a duplicate index)\n"
+      }' "$audit_results" >&2
+  fi
+  if (( workers_failed > 0 || guard_total == 0 || guard_reported != guard_total )); then
+    # A lost guard must never be indistinguishable from a passing one, so this exits non-zero with
+    # no verdict at all rather than a partial PASS/FAIL count that could be read as the whole run.
+    rm -f "$audit_results"
+    printf '\nSUMMARY: INCOMPLETE -- %d of %d guards reported, %d of %d workers failed; no verdict\n' \
+      "$guard_reported" "$guard_total" "$workers_failed" "$audit_jobs"
+    exit 1
+  fi
+
+  while IFS=$'\t' read -r idx status ms label; do
+    if [[ "$status" == "PASS" ]]; then
+      printf 'PASS: %s\n' "$label"
+      pass=$((pass + 1))
+    else
+      printf 'FAIL: %s\n' "$label"
+      fail=$((fail + 1))
+    fi
+    if (( timing_enabled )); then
+      printf '%s\t%s\n' "$ms" "$label" >>"$timings_file"
+    fi
+  done < <(awk -F'\t' '$1 != "#done"' "$audit_results" | sort -t $'\t' -k1,1n)
+  rm -f "$audit_results"
+fi
+
 audit_end_ms=$(date +%s)
 audit_end_ms=$((audit_end_ms * 1000))
 total_ms=$((audit_end_ms - audit_start_ms))
@@ -8913,8 +9118,17 @@ if (( timing_enabled )) && [[ -s "$timings_file" ]]; then
   read -r checks_ms guard_count < <(
     awk -F'\t' '{ sum += $1 } END { printf "%d %d\n", sum, NR }' "$timings_file"
   )
-  printf 'TIMING: total=%dms guards=%d checks=%dms overhead=%dms\n' \
-    "$total_ms" "$guard_count" "$checks_ms" "$(( total_ms - checks_ms ))"
+  if (( audit_jobs > 1 )); then
+    # A striped run overlaps its guards, so the sum of their durations exceeds the wall clock
+    # by design and `overhead` would print as a large negative number. The useful figure there
+    # is how much guard time the stripes absorbed. The per-guard numbers below are wall time
+    # under contention, so they are comparable between guards in *this* run, not to a serial one.
+    printf 'TIMING: total=%dms guards=%d jobs=%d summed-guard-time=%dms\n' \
+      "$total_ms" "$guard_count" "$audit_jobs" "$checks_ms"
+  else
+    printf 'TIMING: total=%dms guards=%d checks=%dms overhead=%dms\n' \
+      "$total_ms" "$guard_count" "$checks_ms" "$(( total_ms - checks_ms ))"
+  fi
 
   printf '\nSLOWEST GUARDS (top 15):\n'
   sort -rn "$timings_file" | sed -n '1,15p' | while IFS=$'\t' read -r ms label; do

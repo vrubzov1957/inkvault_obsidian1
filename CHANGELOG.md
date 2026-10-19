@@ -62,6 +62,23 @@
   *doc comment*, which is why it now pins the construction. Ten new tests (597 app tests). The
   audit's failure set is byte-identical to the iteration-83 baseline (890 PASS / 14 FAIL, all
   pre-existing).
+- **The source audit runs its guards in stripes: 119 s → 28 s, same report.** Nothing in it was slow
+  — the slowest guard was 2.3 s — but 904 guards make ~2704 searches and each one is a `git grep`
+  process, so `checks` accounted for 116 s of a 119 s run. It is ~5000 process launches, and launch
+  cost is the whole cost. Three changes, none of them to a guard:
+  (1) the script now drives itself — the top-level process starts N copies with
+  `INKVAULT_AUDIT_STRIPE=k/n`, each runs the guards whose index `% n == k` and appends
+  `index ⇥ status ⇥ ms ⇥ label` to a shared file, and the driver prints them sorted by index, so the
+  report is the same 904 lines in the same order, verified by `diff` against a serial run;
+  (2) all 219 python heredocs run `python3 -S -`, because 62 ms of every launch was `site` doing
+  nothing the guards use (79 ms → 17 ms measured, ~13.6 s of the run);
+  (3) four workers by default rather than eight, because eight buys 8% and costs 50% more energy.
+  **No guard was removed and no assertion weakened.** A worker that dies cannot be mistaken for a
+  shorter audit: each appends `#done ⇥ <guards walked>`, and a shortfall makes the driver name the
+  missing guards and exit 1 with `SUMMARY: INCOMPLETE` — probed by making one worker `exit 7` on
+  guard 5. Measured on an 8-core host: 80.3 s at one worker, 28.2 s at four (3.4 cores, 1.22× the
+  energy), 26.1 s at eight (4.5 cores, 1.48×). `INKVAULT_AUDIT_JOBS=2` is the cool setting (~45 s,
+  ~1.9 cores); `INKVAULT_AUDIT_SERIAL=1` restores one process.
 
 ## Iteration 83 — the trash catches deletions made outside the app, and the player row loses its duplicate — 2026-10-19
 

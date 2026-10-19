@@ -59,6 +59,7 @@ fmt:
 fmt-check:
     cargo fmt --all --check
 
+# The ~900 guards run in parallel; INKVAULT_AUDIT_SERIAL=1 runs them one at a time.
 audit-source:
     bash ./scripts/source-audit.sh
 

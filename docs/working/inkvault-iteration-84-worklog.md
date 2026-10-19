@@ -202,6 +202,103 @@ another profile recompiles the dependency graph, so the script says so instead o
 Windows a non-debug build is a GUI-subsystem program with no console at all (`main.rs` sets
 `windows_subsystem = "windows"`), so `--profile dev` is the only mode that prints a backtrace there.
 
+## 7. The audit in stripes (added on the reader's request)
+
+`bash scripts/source-audit.sh` took about two minutes. **No single guard was slow** — the slowest was
+2.3 s and the tenth was 1.0 s — so the cost was the *number* of processes. Measured composition:
+
+| | |
+|---|---|
+| guards | 904 |
+| searches | ~2704 (`2134` `gq`, `129` `grep_q`, `441` plain `grep`) |
+| cost of one search | **35 ms** for `git grep` on the window module; **260 ms** for `grep -R` (this host shims `grep`) |
+| forks per guard | one `bash -c`, two `date` (the clock) |
+| `TIMING` | `checks=115834ms` of `total=119000ms` |
+
+So ~95 s of the 119 s was searches, ~10 s was the two clock forks, and the rest was `bash -c`
+startup. Making any individual guard smarter cannot help; dividing the guards can.
+
+**Second measurement, same day, quieter host** — the primitives are load-sensitive, which is why the
+first table overstates them: `git grep` on the window module was 35 ms under load average 53 and
+**13 ms** when the host settled. Per-process costs measured directly:
+
+| launch | cost |
+|---|---|
+| `date +%s%N` (the clock, ×2 per guard) | **6 ms** |
+| `bash -c true` (the guard body) | **9 ms** |
+| `git grep -q` on the window module | 13 ms |
+| `git grep -q` on one file | 11 ms |
+| `python3 -c pass` | **79 ms** |
+| `python3 -S -c pass` | **17 ms** |
+| `grep -qE` one 1.4 MB file (this host shims `grep`) | 104 ms |
+
+Two things fall out of that table. The audit is ~5000 process launches, so it is bound by launch
+cost, not by any guard's logic. And **62 ms of every python guard was `site`**: 219 guards × 62 ms is
+~13.6 s of the run spent importing nothing.
+
+**What changed.** Three things.
+
+1. **Stripes.** The script is now its own driver. The top-level process runs the preamble once,
+   starts N copies of itself with `INKVAULT_AUDIT_STRIPE=k/n`, and each copy runs the guards whose
+   index `% n == k`. A worker appends `index ⇥ status ⇥ ms ⇥ label` to a shared results file instead
+   of printing; the driver waits for all of them and prints the results **sorted by guard index**, so
+   the report is the same 904 lines in the same order as a serial run.
+2. **`python3 -S -`** in all 219 heredocs. The guards import only the standard library
+   (`pathlib`, `re`, `json`, `hashlib`, `tomllib`, `importlib.util`) and `window_source`; `site`
+   contributes nothing they use, and `PYTHONPATH` is on `sys.path` either way. ~13.6 s of the serial
+   run, for one flag. Verified by diffing the report: identical.
+3. **Four workers by default, not eight** — see the thermal table below. `INKVAULT_AUDIT_JOBS=N`
+   overrides, `INKVAULT_AUDIT_SERIAL=1` is the old single-process behaviour.
+
+Nothing was removed — every guard still runs, and the per-guard timing is preserved.
+
+**Why it is safe to run at once.** Every guard only reads. The nine guards whose text contains a
+write token (`add`, `commit`, `mv`) contain it inside an assertion *string*; the audit's own
+`GIT_OPTIONAL_LOCKS=0` already guarantees it cannot take the index lock. Guard membership is decided
+by position in the file, and all 904 `check` calls are unconditional and at column 0, so the index
+is the same in every worker.
+
+**A lost guard must not look like a passing one.** Each worker ends by appending `#done ⇥ <count>`,
+the number of guards it walked. If a worker dies, the driver sees a non-zero `wait` status *and* a
+shortfall between guards walked and guards reported, prints which indices never reported, and exits
+1 with `SUMMARY: INCOMPLETE` — no PASS/FAIL count at all. Probed, not assumed: a copy of the script
+with `exit 7` inserted on guard 5 (one worker, one stripe) produced
+`ERROR: 1 of 4 audit workers exited non-zero`, `ERROR: 904 guards were walked but only 679 reported a
+result`, 225 named missing guards, exit 1.
+
+**Measured, same conditions, with `-S`** (this host, 8 cores, one after another in a quiet window):
+
+| workers | wall | CPU (user+sys) | cores busy | energy vs 1 worker |
+|---|---|---|---|---|
+| 1 | 80.3 s | 79.1 s | 0.98 | 1.00× |
+| 4 | 28.2 s | 96.2 s | 3.41 | **1.22×** |
+| 8 | 26.1 s | 117.2 s | 4.50 | 1.48× |
+
+**That table is the answer to "why is the laptop at 90 °C".** Parallelism divides the *time*, not the
+*work*. Eight workers buy 3.1× the wall clock for 1.48× the energy — a good trade in joules — but the
+temperature follows **watts**, and 8 workers mean ~4.5 cores boosting at once against ~1 before.
+Eight workers also buy only 8% over four, because this host hands out ~4.2 cores (a CPU probe at the
+same moment measured exactly that). So four is where the curve stops paying: 3.4 cores, 2.85× the
+speed of serial, 1.22× the energy. Two workers (`INKVAULT_AUDIT_JOBS=2`) is the cool setting: ~45 s,
+~1.9 cores, which is the closest thing to the old 65–70 °C profile.
+
+An earlier measurement set (load average 53, before `-S`) gave 120.2 / 67.5 / 51.5 / 44.8 s for
+1 / 2 / 4 / 8 workers, with the summed guard time rising 116 s → 324 s. The rise is the workers
+queueing for CPU, not serialising on a lock.
+
+**Not cut, and three ideas rejected.** Nothing in the audit was removed.
+
+* **An in-process search server** would answer a pattern in ~0.1 ms instead of 13 ms and take the run
+  to a few seconds. Rejected: it moves 2700 assertions from `git grep`'s `regcomp` to Python's `re`,
+  and the two disagree on exactly the edge cases these guards are written against.
+* **Caching repeated searches** is pointless here — measured: 1927 literal helper calls contain only
+  1877 distinct `(pattern, path)` pairs. A 2.6% hit rate is not worth a cache that could go stale.
+* **`eval` instead of `bash -c` per guard** would save 904 forks (~8 s). Rejected: one guard that
+  calls `exit` or `cd` would take the whole audit with it, and that failure is silent until it is not.
+* **One clock read per guard instead of two** (~5 s) needs a state machine that can attribute a
+  duration to the wrong guard. Timings are diagnostics, not verdicts; `INKVAULT_AUDIT_TIMING=0`
+  already removes both forks for a run that does not need them.
+
 ## Check log
 
 | Gate | Result |
@@ -209,7 +306,7 @@ Windows a non-debug build is a GUI-subsystem program with no console at all (`ma
 | `cargo fmt --all --check` | green |
 | `cargo clippy --workspace --all-targets --all-features --locked -- -D warnings` | green (only the two future-incompat notices for `block`/`proc-macro-error2`, which are not ours) |
 | `cargo test --workspace --locked` | **1001 passed, 0 failed** — 597 app + 208 core + the rest; 12 s wall with a warm target dir |
-| `bash scripts/source-audit.sh` | **890 PASS / 14 FAIL**; the sorted FAIL list `diff`s empty against a worktree at `b971290` |
+| `bash scripts/source-audit.sh` | **890 PASS / 14 FAIL** in **28 s** (4 workers, `python3 -S`; 80 s at one worker, 26 s at eight); the sorted FAIL list `diff`s empty against a worktree at `b971290`, and the parallel report is `diff`-identical to a serial run, 904 lines in order |
 | `cargo deny` | **not-run** — not installed on this machine |
 
 **Why one run took seven minutes.** The gates do not share a feature set: clippy is
@@ -225,3 +322,7 @@ the rename preflight (the predicate call renamed), the iteration-40 follow guard
 strategy), and the flat-reveal guard (`reveal.strategy`). The follow guard **passed while mutated on
 the first attempt** — it matched a doc comment in `editor_scroll.rs` — and was re-pinned to the
 construction before it was accepted.
+
+**Probe of the new driver** (§7): a copy of the script with `exit 7` on guard 5 kills exactly one
+worker of four. The driver must notice, name the guards it never saw, and refuse to print a verdict.
+It did: exit 1, `SUMMARY: INCOMPLETE`, 225 named guards.

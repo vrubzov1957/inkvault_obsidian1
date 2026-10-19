@@ -16,6 +16,7 @@ incremental spell-check pass added two iterations earlier.
 | Rename with uncommitted changes | `Git rename failed`, rename lost | rename happens, notice names the reason history was not kept |
 | Follow-the-file | re-centres on every activation | centres only a row the viewport does not hold |
 | Auto-commit periods | 15 min … 6 h | 5 min … once a day, both labelled |
+| The source audit | 119–175 s, serial | **28 s**, four stripes + `python3 -S`, byte-identical report (§10) |
 
 **Gates:** `cargo fmt --check` green; `cargo clippy --workspace --all-targets --all-features
 --locked -- -D warnings` green; `cargo test --workspace --locked` green — **1001 passed, 0 failed**
@@ -227,3 +228,79 @@ it did not test.
   toolbar reveal).
 * The spell checker's debounce floor (140 ms) is unchanged. With the launch gone, the next visible
   latency is the pass itself on a long note, which the incremental window already bounds.
+
+## 10. The audit runs in stripes
+
+Added on the reader's request after the commit: the audit took about two minutes and the ask was
+15–30 s *without* cutting what it checks.
+
+**Where the time went.** Not in any guard — the slowest was 2.3 s. The run is 904 guards making
+~2704 searches, and one search is a `git grep` process at 13–35 ms depending on what else the host is
+doing (the system `grep` here is shimmed and costs 104–260 ms, which is why the index-backed backend
+was chosen in an earlier iteration). `TIMING` said `checks=115834ms` of `total=119000ms`: ~95 s of
+searches, ~10 s of clock forks, the rest `bash -c` startup. The audit is ~5000 process launches, so it
+is bound by launch cost, not by any guard's logic.
+
+**What changed.** Three things, none of them a guard.
+
+1. **Stripes.** The script drives itself: the top-level process runs the preamble once and starts N
+   copies with `INKVAULT_AUDIT_STRIPE=k/n`; a worker runs the guards whose index `% n == k` and
+   appends `index ⇥ status ⇥ ms ⇥ label` to a shared results file; the driver prints them sorted by
+   index, so the report is the same 904 lines in the same order.
+2. **`python3 -S -`** in all 219 heredocs — 62 ms of every python guard was `site` (79 ms → 17 ms
+   measured), ~13.6 s of the serial run for one flag.
+3. **Four workers by default, not eight**, because eight buys 8% and costs 50% more energy (table
+   below). `INKVAULT_AUDIT_JOBS` overrides, `INKVAULT_AUDIT_SERIAL=1` restores one process.
+
+**No guard was removed and no assertion weakened.**
+
+**Two properties that had to be proven, not asserted.**
+
+1. *Same verdicts.* The parallel report is `diff`-identical to a serial run — 904 lines, same order,
+   same 890/14.
+2. *A lost guard cannot pass.* Each worker appends `#done ⇥ <guards walked>`; a shortfall against the
+   guards reported makes the driver name the missing indices and exit 1 with
+   `SUMMARY: INCOMPLETE` instead of printing a PASS/FAIL count. Probed with a copy whose guard 5 does
+   `exit 7`: `1 of 4 audit workers exited non-zero`, `904 walked but only 679 reported`, 225 named
+   guards, exit 1.
+
+**Measured, same conditions, with `-S`** (8 cores, runs back to back in a quiet window):
+
+| workers | wall | CPU (user+sys) | cores busy | energy vs 1 worker |
+|---|---|---|---|---|
+| 1 | 80.3 s | 79.1 s | 0.98 | 1.00× |
+| 4 | 28.2 s | 96.2 s | 3.41 | **1.22×** |
+| 8 | 26.1 s | 117.2 s | 4.50 | 1.48× |
+
+An earlier set, taken at load average 53 and before `-S`, gave 120.2 / 67.5 / 51.5 / 44.8 s for
+1 / 2 / 4 / 8 workers, with summed guard time rising 116 s → 324 s — the workers queueing for CPU,
+not a lock.
+
+**Why the machine now runs hot.** Parallelism divides the *time*, not the *work*. Eight workers buy
+3.1× the wall clock for 1.48× the energy — a good trade in joules — but temperature follows **watts**,
+and eight workers mean ~4.5 cores boosting at once against ~1 before. That is the 70 °C → 90 °C. It
+is also invisible in a task manager because the load is ~5000 processes that each live 10–30 ms: the
+aggregate CPU graph shows it, the per-process list never will. Eight workers also buy only 8% over
+four, because this host hands out ~4.2 cores, so **four is the default** (`INKVAULT_AUDIT_JOBS=2` is
+the cool setting at ~45 s and ~1.9 cores; `=8` is for a machine with headroom).
+
+**Second change: `python3 -S`.** 62 ms of every python guard was `site` doing nothing the guards use
+(79 ms → 17 ms per launch, measured), and there are 219 of them: ~13.6 s of the serial run for one
+flag. The guards import only `pathlib`, `re`, `json`, `hashlib`, `tomllib`, `importlib.util` and
+`window_source`; `PYTHONPATH` is on `sys.path` either way. Verified by diffing the report against the
+run before it: identical.
+
+**Not cut, and three ideas rejected.**
+
+* **Caching repeated searches** — 1927 literal helper calls hold only 1877 distinct
+  `(pattern, path)` pairs (2.6%); not worth a cache that could go stale.
+* **`eval` instead of `bash -c` per guard** would save 904 forks (~8 s), but one guard calling `exit`
+  or `cd` would take the whole audit with it.
+* **One clock read per guard instead of two** (~5 s) needs a state machine that can attribute a
+  duration to the wrong guard; timings are diagnostics, and `INKVAULT_AUDIT_TIMING=0` already removes
+  both forks.
+
+And the one still on the table if it ever matters: an in-process search server (~0.1 ms per query
+instead of 13 ms) would take the run to a few seconds, but it moves 2700 assertions from `git grep`'s
+`regcomp` to Python's `re`. A gate that is fast because it answers a slightly different question is
+worse than one that takes 28 s.
