@@ -116,6 +116,10 @@ pub enum GitRequest {
     CommitAll {
         generation: u64,
         message: String,
+        /// Whether this tick may also record media (iteration 85). Read from
+        /// `AppSettings::git_auto_commit_media` at dispatch time, so the reader's choice and the
+        /// running timer cannot disagree.
+        scope: command::AutoCommitScope,
     },
     /// The InkVault trash (iteration 82, item 81.12).
     TrashList {
@@ -437,12 +441,10 @@ fn process_request(root: &std::path::Path, request: GitRequest, tx: &Sender<GitR
         GitRequest::CommitAll {
             generation,
             message,
+            scope,
         } => {
-            let (result, notice) = match command::commit_all(root, &message) {
-                Ok(committed) => (
-                    command::status_all(root),
-                    committed.then(|| "Committed all Git changes".into()),
-                ),
+            let (result, notice) = match command::commit_all(root, &message, scope) {
+                Ok(outcome) => (command::status_all(root), outcome.notice()),
                 Err(message) => (Err(message), None),
             };
             GitResult::Changes {

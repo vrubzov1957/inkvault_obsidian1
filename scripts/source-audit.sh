@@ -1301,10 +1301,12 @@ assert "self.flush_pending_space();\n        self.write_emphasis_openers();" in 
     "the held-back space must be placed before the deferred delimiter, not after it"
 
 # Every emphasis tag has to go through the deferred path instead of writing its delimiter inline.
-for opening in ("\"mark\" => self.open_emphasis(\"==\", \"==\")",
-                "\"strong\" | \"b\" => self.open_emphasis(\"**\", \"**\")",
-                "\"em\" | \"i\" => self.open_emphasis(\"*\", \"*\")",
-                "\"del\" | \"s\" | \"strike\" => self.open_emphasis(\"~~\", \"~~\")"):
+# Iteration 85 moved the four tags onto the resolved-style model, so the pinned construct is now the
+# whole arm -- a prefix pin would still pass if one tag were rewired to a different style.
+for opening in ("\"mark\" => self.open_emphasis(InlineStyle::highlight()),",
+                "\"strong\" | \"b\" => self.open_emphasis(InlineStyle::bold()),",
+                "\"em\" | \"i\" => self.open_emphasis(InlineStyle::italic()),",
+                "\"del\" | \"s\" | \"strike\" => self.open_emphasis(InlineStyle::strike()),"):
     assert opening in rich, f"this emphasis tag must defer its delimiter: {opening}"
 for closing in ("\"mark\" => self.close_emphasis()",
                 "\"strong\" | \"b\" => self.close_emphasis()",
@@ -9025,6 +9027,243 @@ assert "if rescued > 0 {" in body and body.count("status_all(root)?") >= 2, (
 )
 PY83R
 '
+
+# Iteration 85, item 1: the reader pasted the same rich clipboard into Obsidian and into InkVault and
+# got `****bold****` and `[******label](url)******` where Obsidian writes `**bold**` and
+# `**[label](url)**`. The converter opened one delimiter per element, so a `strong` wrapping a span
+# that restates the weight wrote two. An emphasis now writes only the part of its style that is not
+# already in force, and closing restores the style the parent established.
+check "Iteration 85 a pasted emphasis writes only the style that is not already in force" bash -c 'python3 -S - <<"PY85A"
+text = open("crates/app/src/rich_clipboard.rs").read()
+start = text.index("fn open_emphasis(&mut self, style: InlineStyle) {")
+body = text[start : text.index("\n    }", start)]
+assert "style.added_over(self.resolved)" in body, (
+    "the element must contribute only what the document does not already carry"
+)
+assert "style.resolved_over(previous)" in body, (
+    "the resolved style has to advance with the element"
+)
+assert "if added.is_plain() {" in body and "written: true," in body, (
+    "an element that adds nothing still pushes a frame, so open and close stay paired"
+)
+assert "self.push_emphasis_frame(&added.opening_marker(), &added.closing_marker(), previous)" in body
+close = text[text.index("fn close_emphasis(&mut self) {") :]
+close = close[: close.index("\n    }")]
+assert "self.resolved = frame.previous;" in close, (
+    "closing must restore the style the parent established"
+)
+frame = text[text.index("struct EmphasisFrame {") :]
+frame = frame[: frame.index("}")]
+assert "previous: InlineStyle," in frame, "the frame must remember what to restore"
+for tag in (
+    "\"mark\" => self.open_emphasis(InlineStyle::highlight()),",
+    "\"strong\" | \"b\" => self.open_emphasis(InlineStyle::bold()),",
+    "\"em\" | \"i\" => self.open_emphasis(InlineStyle::italic()),",
+    "\"del\" | \"s\" | \"strike\" => self.open_emphasis(InlineStyle::strike()),",
+):
+    assert tag in text, "the element must go through the resolved-style model: " + tag
+for keeper in (
+    "fn a_restated_bold_writes_one_delimiter",
+    "fn a_restated_style_between_two_runs_collapses_instead_of_nesting",
+    "fn emphasis_inside_a_link_label_stays_inside_it",
+):
+    assert keeper in text, "the keeper test must stay: " + keeper
+PY85A'
+
+# The delimiter belongs outside the label. Written eagerly at the anchor, every opener still pending
+# landed inside the label and closed after the destination, which is not valid Markdown at all.
+check "Iteration 85 a bold link opens its delimiter outside the label" bash -c 'python3 -S - <<"PY85B"
+text = open("crates/app/src/rich_clipboard.rs").read()
+start = text.index("            \"a\" => {")
+arm = text[start : text.index("            }", start)]
+space = arm.index("self.flush_pending_space();")
+openers = arm.index("self.write_emphasis_openers();")
+bracket = arm.index("self.push_raw(\"[\");")
+assert space < openers < bracket, (
+    "the held-back space and the pending delimiters must both precede the bracket"
+)
+assert "self.links.push(attr_value(attrs, \"href\"));" in arm
+assert "fn a_bold_link_opens_its_delimiter_before_the_bracket" in text
+assert "fn a_space_before_a_bold_link_stays_outside_the_delimiter" in text
+PY85B'
+
+# `Godot_(game_engine)` ends the destination at the first closing parenthesis, so the link points at
+# a truncated URL and the rest becomes text. Obsidian escapes both, and that was the last difference
+# between the two conversions of the captured payload.
+check "Iteration 85 a link destination escapes its parentheses" bash -c 'python3 -S - <<"PY85C"
+text = open("crates/app/src/rich_clipboard.rs").read()
+start = text.index("fn escape_link_destination(target: &str) -> String {")
+body = text[start : text.index("\n}", start)]
+q = chr(39)
+needle = "matches!(ch, " + q + "(" + q + " | " + q + ")" + q + ")"
+assert needle in body, "the destination escaper must escape both parentheses"
+assert "self.push_raw(&format!(\"]({})\", escape_link_destination(&href)));" in text, (
+    "a link destination must go through the escaper"
+)
+assert "escape_link_destination(&src)" in text, "an image destination must too"
+assert "fn parentheses_in_a_link_destination_are_escaped" in text
+assert "fn parentheses_in_an_image_destination_are_escaped_too" in text
+PY85C'
+
+# Iteration 85, item 2: `[[1](url)]` was painted with the link style starting at the outer bracket,
+# so the closing one fell outside it. CommonMark opens the link at the innermost unmatched bracket,
+# which is what the scanner now does.
+check "Iteration 85 a link opens at the innermost unmatched bracket" bash -c 'python3 -S - <<"PY85D"
+text = open("crates/core/src/display_map/builder.rs").read()
+start = text.index("fn label_brackets_are_balanced(label: &str) -> bool {")
+body = text[start : text.index("\n}", start)]
+assert "depth += 1" in body and "return false" in body and "depth == 0" in body, (
+    "an unmatched closing bracket and an unclosed opener must both disqualify the label"
+)
+scan = text.index("fn project_markdown_link_or_image(")
+scan_body = text[scan : text.index("\nfn project_highlight(", scan)]
+check_at = scan_body.index("label_brackets_are_balanced(&text[open..label_close])")
+target_at = scan_body.index("let target_start = label_close + 2;")
+assert check_at < target_at, (
+    "the label has to be rejected before the destination is measured from it"
+)
+golden = open("crates/core/tests/display_map_golden.rs").read()
+for keeper in (
+    "fn a_link_inside_literal_brackets_paints_only_its_label",
+    "fn two_links_inside_one_literal_bracket_pair_paint_both_labels_only",
+    "fn a_balanced_bracket_inside_link_text_is_still_a_link",
+):
+    assert keeper in golden, "the keeper test must stay: " + keeper
+PY85D'
+
+# The reader's vault held fifteen commits that contain no note — a `.DS_Store` from the Finder, and
+# a vault config written by a sidebar toggle. The timer now records notes and the vault config by
+# default, media only on request, and the trash always: a filter that skipped everything under
+# `.inkvault/` would undo iteration 83's rescued deletion.
+check "Iteration 85 the timed auto-commit commits notes and config, media only on request" bash -c 'python3 -S - <<"PY85E"
+text = open("crates/app/src/git/command.rs").read()
+start = text.index("fn auto_commit_keeps(path: &str, scope: AutoCommitScope) -> bool {")
+body = text[start : text.index("\n}", start)]
+junk = body.index("OS_JUNK_FILES.contains")
+config = body.index("path == VAULT_CONFIG_PATH")
+trash = body.index("path.starts_with(\".inkvault/trash/\")")
+note = body.index("is_note_path(path)")
+scope = body.index("scope == AutoCommitScope::NotesConfigAndMedia")
+assert junk < config < note < scope, (
+    "the rule must answer junk first, then the always-committed paths, then the scope"
+)
+assert "return false" in body, "OS junk is the one unconditional refusal"
+assert body.rstrip().endswith("scope == AutoCommitScope::NotesConfigAndMedia"), (
+    "the scope comparison must be the final answer"
+)
+assert body.count("return true;") == 2, (
+    "only the vault config/trash branch and the note branch may answer early: a third early answer "
+    "is exactly the mutation the media tests were written to catch"
+)
+assert trash < note, "a rescued copy is content whatever its extension"
+listing = text[text.index("const OS_JUNK_FILES"):]
+listing = listing[: listing.index(";")]
+for name in (".DS_Store", "Thumbs.db", "desktop.ini"):
+    assert chr(34) + name + chr(34) in listing, "the junk list must name " + name
+assert "const VAULT_CONFIG_PATH: &str = \".inkvault/vault.json\";" in text
+scan = text.index("pub fn commit_all(")
+commit = text[scan : text.index("\npub fn commit_file", scan)]
+filter_at = commit.index(".filter(|change| auto_commit_keeps(&change.path, scope))")
+add_at = commit.index("add.args([\"add\", \"-A\", \"--\"])")
+assert filter_at < add_at, "the scope has to be applied before anything is staged"
+assert "if changes.is_empty() {" in commit, "an out-of-scope snapshot alone must end the tick"
+for keeper in (
+    "fn auto_commit_never_records_the_finders_own_files",
+    "fn auto_commit_records_the_vault_config_and_nothing_on_an_idle_tick",
+    "fn auto_commit_leaves_media_alone_until_the_reader_asks_for_it",
+    "fn auto_commit_still_commits_a_copy_that_lives_in_the_trash",
+):
+    assert keeper in text, "the keeper test must stay: " + keeper
+PY85E'
+
+# A status row need not stage anything — a file rewritten byte for byte leaves the index equal to
+# HEAD — and the old path turned that into "There are no staged changes to commit", an error the
+# reader did nothing to earn. An idle tick must also say nothing at all.
+check "Iteration 85 an auto-commit that stages nothing makes no commit and no notice" bash -c 'python3 -S - <<"PY85F"
+text = open("crates/app/src/git/command.rs").read()
+scan = text.index("pub fn commit_all(")
+commit = text[scan : text.index("\npub fn commit_file", scan)]
+probe = commit.index("if !staged_changes_exist(root)? {")
+commit_at = commit.index("commit_staged(root, message)?;")
+assert probe < commit_at, "the index must be asked before the commit is made"
+helper = text[text.index("fn staged_changes_exist(root: &Path) -> Result<bool, String> {"):]
+helper = helper[: helper.index("\n}")]
+assert "Some(1) => Ok(true)" in helper and "Some(0) => Ok(false)" in helper, (
+    "the probe must answer on the index, not on the status snapshot"
+)
+notice = text[text.index("impl CommitOutcome {"):]
+notice = notice[: notice.index("\n}")]
+assert "(false, _) => None" in notice, (
+    "a tick that committed nothing must not produce a notice the reader has to dismiss"
+)
+for keeper in (
+    "fn staged_changes_exist_answers_false_when_the_index_matches_head",
+):
+    assert keeper in text, "the keeper test must stay: " + keeper
+PY85F'
+
+# Media in history is a settings decision, not a constant: the row exists in both settings surfaces
+# and the tick reads it at dispatch time, so a choice made while the timer waits applies to the tick
+# that fires next.
+check "Iteration 85 media in automatic commits is a settings row on both surfaces" bash -c 'python3 -S - <<"PY85G"
+core = open("crates/core/src/session.rs").read()
+assert "pub git_auto_commit_media: bool," in core, "the preference must be a settings field"
+assert "git_auto_commit_media: false," in core, "and it must default to off"
+assert "fn git_auto_commit_media_is_off_by_default_and_absent_from_an_older_file" in core
+standalone = open("crates/app/src/ui/window/settings.rs").read()
+assert "settings-window-git-auto-commit-media" in standalone, (
+    "the settings window must offer the row"
+)
+assert "!this.settings.git_auto_commit_media" in standalone, (
+    "the row must toggle the preference rather than set it"
+)
+overlay = open("crates/app/src/ui/window/mod.rs").read()
+assert "settings-git-auto-commit-media" in overlay, "the in-window settings must offer it too"
+assert "!this.app.settings.git_auto_commit_media" in overlay, (
+    "the in-window row must toggle the same preference"
+)
+tick = open("crates/app/src/ui/window/git.rs").read()
+start = tick.index("fn maybe_auto_commit_git(&mut self) -> bool {")
+body = tick[start : tick.index("\n    }", start)]
+assert "scope: if self.app.settings.git_auto_commit_media {" in body, (
+    "the request must be built from the setting, not from a constant"
+)
+assert "GitRequest::CommitAll" in body
+assert "AutoCommitScope::NotesConfigAndMedia" in body and "AutoCommitScope::NotesAndConfig" in body
+PY85G'
+
+# Media is routed through Git LFS when the reader asks for it in history: the mapping is written once,
+# into the repository config and the file Git actually reads, and it never touches the global config.
+check "Iteration 85 media in history goes through Git LFS when it is installed" bash -c 'python3 -S - <<"PY85H"
+text = open("crates/app/src/git/command.rs").read()
+start = text.index("fn ensure_media_lfs(root: &Path) -> Result<bool, String> {")
+body = text[start : text.index("\n}\n", start)]
+assert "\"lfs\", \"install\", \"--local\"" in body, (
+    "LFS must be configured per repository, never globally"
+)
+assert "media_lfs_configured(root)" in body and "return Ok(false)" in body, (
+    "a configured repository must not be rewritten"
+)
+assert "MEDIA_LFS_MARKER" in body, "the managed block must be recognisable"
+assert "filter=lfs diff=lfs merge=lfs -text" in body, (
+    "the attribute line is what makes Git route media to the filter"
+)
+scan = text.index("pub fn commit_all(")
+commit = text[scan : text.index("\npub fn commit_file", scan)]
+available = commit.index("git_lfs_available()")
+setup = commit.index("ensure_media_lfs(root)")
+staged = commit.index("add.args([\"add\", \"-A\", \"--\"])")
+assert available < setup < staged, "the mapping has to exist before the media is staged"
+assert "is_media_path(&change.path)" in commit, (
+    "only media routes to LFS: a script committed under the same scope must not configure it"
+)
+assert "fn media_scope_configures_lfs_only_when_the_commit_holds_media" in text
+assert "extra_paths.push(GIT_ATTRIBUTES_PATH)" in commit, (
+    "the mapping itself belongs in the same commit as the media it routes"
+)
+assert "fn media_lfs_is_configured_once_and_only_when_git_lfs_answers" in text
+PY85H'
+
 
 
 # --- Worker: report and stop -------------------------------------------------

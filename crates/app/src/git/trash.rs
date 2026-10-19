@@ -1254,9 +1254,16 @@ mod tests {
         // gesture ran, so the rescue at the top of `commit_all` is the only chance to catch it.
         fs::remove_file(root.join("note.md")).expect("delete the note externally");
 
-        let committed = super::super::command::commit_all(&root, "InkVault automatic commit")
-            .expect("commit_all");
-        assert!(committed, "the rescue itself is something to commit");
+        let committed = super::super::command::commit_all(
+            &root,
+            "InkVault automatic commit",
+            super::super::command::AutoCommitScope::NotesAndConfig,
+        )
+        .expect("commit_all");
+        assert!(
+            committed.committed,
+            "the rescue itself is something to commit"
+        );
 
         let listed = list_trash(&root).expect("list the trash");
         assert_eq!(
@@ -1319,8 +1326,12 @@ mod tests {
         fs::remove_file(root.join("keep.md")).expect("delete the tracked note");
         fs::remove_file(root.join("fresh.md")).expect("delete the untracked note");
 
-        super::super::command::commit_all(&root, "InkVault automatic commit")
-            .expect("both deletions commit");
+        super::super::command::commit_all(
+            &root,
+            "InkVault automatic commit",
+            super::super::command::AutoCommitScope::NotesAndConfig,
+        )
+        .expect("both deletions commit");
 
         let listed = list_trash(&root).expect("list the trash");
         let originals: Vec<String> = listed.iter().map(|entry| entry.original.clone()).collect();
@@ -1352,8 +1363,12 @@ mod tests {
         // break.
         fs::remove_file(root.join(TRASH_DIR).join(&entries[0].name))
             .expect("delete the copy externally");
-        super::super::command::commit_all(&root, "InkVault automatic commit")
-            .expect("the copy's deletion commits");
+        super::super::command::commit_all(
+            &root,
+            "InkVault automatic commit",
+            super::super::command::AutoCommitScope::NotesAndConfig,
+        )
+        .expect("the copy's deletion commits");
         assert!(
             list_trash(&root).expect("list the trash").is_empty(),
             "a deleted copy must not reappear as a rescue of itself"

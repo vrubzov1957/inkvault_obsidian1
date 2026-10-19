@@ -3109,6 +3109,31 @@ impl SettingsWindow {
                                 cx.notify();
                             }),
                         )),
+                    )
+                    .child(div().h(px(1.0)).bg(BORDER))
+                    .child(
+                        Self::setting_row(
+                            &self.settings,
+                            "Media in automatic commits",
+                            "Off by default. Notes and the vault file are always committed; with this \
+                             on, pictures, PDFs and other attachments join them. Git LFS is \
+                             configured for media when it is installed.",
+                        )
+                        .child(Self::control_button(
+                            &self.settings,
+                            "settings-window-git-auto-commit-media",
+                            if self.settings.git_auto_commit_media {
+                                "On"
+                            } else {
+                                "Off"
+                            },
+                            cx.listener(|this, _, _, cx| {
+                                this.settings.git_auto_commit_media =
+                                    !this.settings.git_auto_commit_media;
+                                this.apply_to_workspace(cx);
+                                cx.notify();
+                            }),
+                        )),
                     );
                 // The repository-size note is the one row in this section that is measured rather
                 // than configured, so it is appended only once the worker has answered — an empty

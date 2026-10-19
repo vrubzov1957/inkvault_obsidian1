@@ -23067,7 +23067,8 @@ impl WorkspaceWindow {
                             Self::settings_row(
                                 &self.app.settings,
                                 "Automatic Git commits",
-                                "Off by default. Uses only paths reported by Git status for the current vault.",
+                                "Off by default. Commits the vault's notes and its own config; a \
+                                 tick with nothing changed writes no commit at all.",
                             )
                             .child(Self::settings_button(
                                 &self.app.settings,
@@ -23079,6 +23080,30 @@ impl WorkspaceWindow {
                                             this.app.settings.git_auto_commit_interval_minutes,
                                         );
                                     this.git.next_auto_commit_due = None;
+                                    this.persist_app_settings();
+                                    cx.notify();
+                                }),
+                            )),
+                        )
+                        .child(div().h(rems(1.0 / 16.0)).bg(BORDER))
+                        .child(
+                            Self::settings_row(
+                                &self.app.settings,
+                                "Media in automatic commits",
+                                "Off by default. With this on, pictures, PDFs and other attachments \
+                                 are committed too, through Git LFS when it is installed.",
+                            )
+                            .child(Self::settings_button(
+                                &self.app.settings,
+                                if self.app.settings.git_auto_commit_media {
+                                    "On"
+                                } else {
+                                    "Off"
+                                },
+                                "settings-git-auto-commit-media",
+                                cx.listener(|this, _, _, cx| {
+                                    this.app.settings.git_auto_commit_media =
+                                        !this.app.settings.git_auto_commit_media;
                                     this.persist_app_settings();
                                     cx.notify();
                                 }),

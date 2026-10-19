@@ -383,7 +383,20 @@ pub struct AppSettings {
     /// Automatically commit all Git-reported changes in the active vault. Zero disables it.
     /// The worker uses only `git status` output; InkVault never scans arbitrary files to infer
     /// changes for this feature.
+    ///
+    /// Since iteration 85 the timer no longer commits *everything* Git reports: notes and the
+    /// vault's own `.inkvault/vault.json` always travel, a rescued copy in `.inkvault/trash/`
+    /// always travels, and media is opted into with [`Self::git_auto_commit_media`].
     pub git_auto_commit_interval_minutes: u32,
+    /// Whether the timed auto-commit also records media — pictures, audio, video, PDFs and the other
+    /// non-note files the vault holds.
+    ///
+    /// Off by default, and deliberately a plain `bool` with a serde default, so an older settings
+    /// file reads as "off" without a schema migration. Notes and the vault config are committed
+    /// either way, so the default keeps the history about the reader's writing; a reader who wants
+    /// their attachments in history says so once, and Git LFS is configured for them when it is
+    /// available.
+    pub git_auto_commit_media: bool,
     /// Show physical source-line numbers in the editor gutter.
     pub show_line_numbers: bool,
     /// Keep the editor content centered at the readable-column cap instead of filling the viewport.
@@ -455,6 +468,7 @@ impl Default for AppSettings {
             activity_rail_system_order: Vec::new(),
             activity_rail_plugin_order: Vec::new(),
             git_auto_commit_interval_minutes: 0,
+            git_auto_commit_media: false,
             show_line_numbers: false,
             limit_editor_width: true,
             show_markdown_source: true,
@@ -1412,6 +1426,21 @@ mod tests {
         settings.git_auto_commit_interval_minutes = 10_000;
         settings.normalize();
         assert_eq!(settings.git_auto_commit_interval_minutes, 24 * 60);
+    }
+
+    /// Media in the history is opted into, and a settings file written before the field existed
+    /// reads as "off" without a migration — the same additive-bool rule the other post-schema
+    /// preferences use.
+    #[test]
+    fn git_auto_commit_media_is_off_by_default_and_absent_from_an_older_file() {
+        assert!(!AppSettings::default().git_auto_commit_media);
+        let older = r#"{"schema": 1, "git_auto_commit_interval_minutes": 15}"#;
+        let settings: AppSettings = serde_json::from_str(older).expect("older settings parse");
+        assert_eq!(settings.git_auto_commit_interval_minutes, 15);
+        assert!(!settings.git_auto_commit_media);
+        let explicit = r#"{"schema": 1, "git_auto_commit_media": true}"#;
+        let settings: AppSettings = serde_json::from_str(explicit).expect("explicit setting");
+        assert!(settings.git_auto_commit_media);
     }
 
     #[test]

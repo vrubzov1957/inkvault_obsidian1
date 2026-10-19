@@ -123,3 +123,7 @@ Changes to the architectural rules in the implementation handbook require an ADR
 - [ADR-0117: Iteration 84 third — a rename never depends on Git](0117-iteration-84-a-rename-never-depends-on-git.md)
 - [ADR-0118: Iteration 84 fourth — following the active file reveals, and only centres what is off screen](0118-iteration-84-following-reveals-and-only-centres-what-is-off-screen.md)
 - [ADR-0119: Iteration 84 fifth — the auto-commit ladder starts at five minutes and ends at a day, named once](0119-iteration-84-the-auto-commit-ladder-ends-at-a-day-named-once.md)
+- [ADR-0120: Iteration 85 — a pasted emphasis writes only what the text does not already carry](0120-iteration-85-a-pasted-emphasis-writes-only-what-is-not-already-there.md)
+- [ADR-0121: Iteration 85 second — a link opens at the innermost unmatched bracket](0121-iteration-85-a-link-opens-at-the-innermost-unmatched-bracket.md)
+- [ADR-0122: Iteration 85 third — the timed auto-commit commits content, and asks before it commits media](0122-iteration-85-third-the-timed-auto-commit-commits-content-not-bookkeeping.md)
+- [ADR-0123: Iteration 85 fourth — media in history goes through Git LFS, configured once and locally](0123-iteration-85-fourth-media-in-history-goes-through-git-lfs.md)

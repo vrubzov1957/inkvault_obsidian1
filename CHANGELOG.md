@@ -1,5 +1,103 @@
 # Changelog
 
+## Iteration 85 — the paste matches Obsidian, a bracket stays inside its link, and the timer asks before it commits — 2026-10-20
+
+- **The rich paste now produces what Obsidian produces, byte for byte.** The reader pasted the same
+  clipboard into Obsidian, into InkVault and into bare Sublime Text and supplied all three files; the
+  payload happened to still be on the pasteboard, so the exact 62 480-byte HTML was captured rather
+  than reconstructed, and `diff -u ins-obsidian.md ins-ink.md` turned "Obsidian is smarter" into
+  **three** hunks — everything else, including lists, rules, blockquotes, the fenced block with its
+  column padding, and the `[[1](url), [2](url)]` citation lists, already matched. The captured payload
+  now converts to a file `diff`-identical to Obsidian's, 46 lines from 62 480 bytes.
+- **`****bold****` is `**bold**`: an emphasis writes only what the text does not already carry.**
+  Google Docs and several other editors publish `<strong><span style="font-weight: 700">…</span></strong>`,
+  and the converter opened one delimiter per *element*, so the two sources made two pairs. The
+  converter now carries the style actually in force, an element contributes only
+  `InlineStyle::added_over(outer)`, and each frame remembers the style from before it opened so
+  closing restores what the parent established. An element that adds nothing still pushes a frame —
+  otherwise open and close desynchronise for every ancestor — but that frame writes no delimiter. `==`
+  joined the same model, because `<mark><strong>` is a real nesting; inline code stayed a literal
+  marker, since no publisher restates `` ` `` in CSS.
+- **A bold link is `**[label](url)**`, not `[******label](url)******`.** Delimiters are held back
+  until there is text to hug (the whitespace rule from iteration 15), but the anchor's `[` was written
+  eagerly, so every pending opener landed *inside* the label and closed after the destination — not
+  merely ugly, invalid Markdown, so the bold was lost as well. The anchor arm now places the
+  held-back space and flushes the pending openers **before** the bracket, which is also why
+  `one / **[B](url)**` no longer becomes `one /** [B](url)**`.
+- **A destination escapes its parentheses.** `[x](…/Godot_(game_engine))` ends at the first `)`: the
+  link points at a truncated URL and the remainder becomes text. `escape_link_destination` escapes
+  `(` and `)` in the destination only — parentheses in the label are ordinary text — and images go
+  through the same escaper.
+- **A link now opens at the innermost unmatched bracket.** `[[1](url)]` displayed as `[1]` with the
+  closing bracket in body colour, because the display map's hand-written scanner took the first `[`
+  as the opener and painted `[1` as the link. CommonMark opens at the inner one — a `tree-sitter-md`
+  dump of the same text agrees — so `label_brackets_are_balanced` disqualifies an opener whose label
+  leaves a `[` unclosed and the scan advances one byte. The rule is a property of the label, not of
+  the neighbouring character, so a balanced `[a [b] c](url)` keeps working. The visible text is
+  `[1]` either way, which is why the defect survived review; the regression tests therefore assert
+  the **runs** — the link-styled run must spell exactly the label and the leading bracket must be
+  `Body` — and a test on `visible_text()` alone would have passed before the fix.
+- **Eleven tests, and a fix that is told apart from an over-fix.** Eight
+  (`rich_clipboard::obsidian_parity_tests`) pin one paste shape each, including the two that must not
+  change: emphasis opening *inside* a label stays inside it, and a `<pre>` block keeps its padding and
+  its line count. Three display-map golden tests cover the single link inside literal brackets, the
+  `[[1](url), [2](url)]` shape (the link runs spell `12`), and a balanced-bracket label that must
+  still be a link. Each fix was reverted alone as a probe and turned exactly its own test red; the
+  bracket probe leaves the balanced case green, so the check is not an over-fix. Gates: fmt and
+  clippy green; **1020 passed, 0 failed** (612 app — was 597; 209 core — was 208; 38 display-map
+  golden — was 35); the source audit is **898 PASS / 14 FAIL**, eight new guards over the
+  iteration-84 baseline of 890, with the sorted FAIL list `diff`-identical to it. `cargo deny` is not
+  installed here → **not-run**, not passing.
+- Four decision records (ADR-0120…0123). One existing guard was re-pinned rather than deleted:
+  "emphasis delimiters are written only once they have text to hug" asserted the old
+  `open_emphasis("**", "**")` arms, so it now pins each whole new arm — a prefix pin would still pass
+  if one tag were rewired to a different style, which is the vacuity trap two iterations in a row
+  have already caught. Not changed, and named because the reader asked about escaping in general:
+  `escape_markdown_text` still escapes only backslashes — escaping literal `*`, `_`, `#` and brackets
+  in copied prose would break the browser citation lists the payload is full of, and Obsidian does
+  not escape them either.
+- **The timed auto-commit records the reader's writing, not every path Git noticed.** The reader's
+  vault settled it: fifteen commits whose entire content was bookkeeping — fourteen
+  `InkVault automatic commit` and one `InkVault staged changes` — a `.DS_Store` from the Finder, and
+  a single line of `.inkvault/vault.json` rewritten by a sidebar toggle. Two faults, two answers
+  (ADR-0122). First, `commit_all` staged **every** row `git status` reported, and the snapshot holds
+  the app's own state because it is a path like any other. Second, a status row is not a change:
+  `git status` says a path *may* differ, the index says whether it does, and a byte-identical rewrite
+  used to surface as `There are no staged changes to commit` — an error for a timer the reader never
+  started. The policy now ships as a table: **`.md` notes, `.inkvault/vault.json` and
+  `.inkvault/trash/**` are always committed** — the trash because a rescued deletion is the pairing
+  iteration 83 promises, and a trashed picture travels whatever its extension — **`.DS_Store`,
+  `Thumbs.db` and `desktop.ini` never are** (by whole file name, so a note named `desktop.ini` is
+  still a note), and **everything else waits for the reader**: with `AutoCommitScope::NotesAndConfig`
+  a pasted picture stays in the Source Control panel until it is committed by hand, because a
+  15-minute timer must not fold a 40 MB video into history on its own. After `git add`,
+  `staged_changes_exist` asks the **index**; nothing staged means no commit and, through
+  `CommitOutcome::notice()`, no notice either. Skipped rows are never hidden — the timer loses the
+  authority to decide what history is, the reader does not.
+- **Media in history is one settings row away, and it goes through Git LFS** (ADR-0123). *Media in
+  automatic commits — Off/On* sits directly under the interval on both settings surfaces, and the
+  tick reads it when it fires, so a choice made while the timer waits applies to the next tick. With
+  it on, the first media commit configures the repository once: `git lfs install --local` (the
+  repository's config, never the reader's global one) plus a managed `.gitattributes` block marked
+  `# InkVault: media through Git LFS`, covering `png jpg jpeg webp gif bmp tiff tif svg mp3 m4a wav
+  mp4 mov webm pdf`. The marker is the idempotence key, so a second media commit rewrites nothing and
+  a `.gitattributes` the reader wrote for their own patterns is appended to, never replaced; the
+  mapping is staged **in the same commit as the first media it routes**, so one commit explains
+  itself. It runs only when a media commit is actually about to happen and only when `git lfs version`
+  answers — without LFS the same commit happens against ordinary blobs, because the reader asked for
+  media in history and the smaller promise is the one that cannot break a clone. Measured: `git show
+  HEAD:media/pic.png` returns a blob starting `version https://git-lfs` (git-lfs 3.8.0 on this host),
+  and a second tick rewrites nothing.
+- **Seven tests in the app crate and one in core, with four new guards**, each guard probed by
+  mutation: an early `return true` in the scope rule, the index probe removed, the settings row id
+  changed, and the `.gitattributes` staging removed — each turns exactly its own guard red. The core
+  test pins that the preference defaults off and reads as off from a settings file written before the
+  field existed. The existing trash tests, which drive `commit_all` end to end, stayed green: the
+  filter did not swallow the rescue. Gates: fmt and clippy green; **1020 passed, 0 failed** (612 app
+  — was 597; 209 core — was 208; 38 display-map golden — was 35); the source audit is **898 PASS /
+  14 FAIL**, eight new guards over the iteration-84 baseline of 890, with the sorted FAIL list
+  `diff`-identical to it. `cargo deny` is not installed here → **not-run**, not passing.
+
 ## Iteration 84 — deleting text no longer aborts the app, the spell checker stops paying a 331 ms launch, and a rename never depends on Git — 2026-10-19
 
 - **The crash on deleting text was ours, and it is fixed.** The reader's report — "каждый раз

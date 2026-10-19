@@ -346,14 +346,137 @@ pub fn revert_change(root: &Path, path: &str) -> Result<(), String> {
     std::fs::write(root.join(path), b"").map_err(|error| error.to_string())
 }
 
-fn ensure_staged_changes(root: &Path) -> Result<(), String> {
+/// What the timed auto-commit is allowed to record.
+///
+/// The reader's rule, in their words: "по умолчанию коммитим md и центральный json", plus media when
+/// they say so. The scope is a parameter rather than a constant because the choice lives in Settings
+/// (`git_auto_commit_media`), and a typed enum keeps the two call sites from disagreeing about which
+/// boolean means what.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AutoCommitScope {
+    /// Notes (`.md`) and the vault's own configuration (`.inkvault/vault.json`).
+    NotesAndConfig,
+    /// The same, plus media and every other non-note file the vault holds.
+    NotesConfigAndMedia,
+}
+
+/// Files the timed auto-commit never commits on its own, whatever the scope: the Finder's and
+/// Windows' own bookkeeping. The vault scanner already refuses to list these as files.
+const OS_JUNK_FILES: &[&str] = &[".DS_Store", "Thumbs.db", "desktop.ini"];
+
+/// The vault's own configuration file, relative to the vault root.
+const VAULT_CONFIG_PATH: &str = ".inkvault/vault.json";
+
+/// The file Git reads to decide which paths go to LFS.
+pub const GIT_ATTRIBUTES_PATH: &str = ".gitattributes";
+
+/// The line that marks the block InkVault wrote, so a second pass never duplicates it.
+const MEDIA_LFS_MARKER: &str = "# InkVault: media through Git LFS";
+
+/// The extensions routed to Git LFS when the reader asks for media in history.
+///
+/// The vault's four image kinds come first, because those are the ones InkVault itself creates when
+/// an image is pasted; the rest are the media a reader drops into a vault. A format outside this
+/// list is still committed — it is simply stored in history rather than in the LFS store, which is
+/// the smaller decision of the two and the one that cannot break a clone.
+const MEDIA_LFS_EXTENSIONS: &[&str] = &[
+    "png", "jpg", "jpeg", "webp", "gif", "bmp", "tiff", "tif", "svg", "mp3", "m4a", "wav", "mp4",
+    "mov", "webm", "pdf",
+];
+
+/// What one timed auto-commit ended up doing.
+///
+/// The notice is built from this rather than from a bare boolean, so "committed" and "committed, and
+/// the media went to the LFS store" can never be the same sentence.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CommitOutcome {
+    /// Whether a commit was actually made.
+    pub committed: bool,
+    /// Whether this commit's media travelled through Git LFS.
+    pub media_via_lfs: bool,
+}
+
+impl CommitOutcome {
+    /// The sentence the reader sees, or `None` when there is nothing to say.
+    ///
+    /// A tick that committed nothing produces no notice at all: the timer fired on its own, and a
+    /// message about work the reader never asked for is noise. That is the reader's "не создавать
+    /// коммит, если изменений нет", stated where the notice is built.
+    #[must_use]
+    pub fn notice(self) -> Option<String> {
+        match (self.committed, self.media_via_lfs) {
+            (true, true) => Some("Committed, media via Git LFS".into()),
+            (true, false) => Some("Committed all Git changes".into()),
+            (false, _) => None,
+        }
+    }
+}
+
+/// Whether a status row is a note the timer always records.
+fn is_note_path(path: &str) -> bool {
+    path.rsplit_once('.')
+        .is_some_and(|(_, extension)| extension.eq_ignore_ascii_case("md"))
+}
+
+/// Whether a status row is media the LFS mapping covers.
+///
+/// The same list the mapping is written from, so "is this worth configuring LFS for" and "is this
+/// routed to the filter" can never disagree.
+fn is_media_path(path: &str) -> bool {
+    path.rsplit_once('.').is_some_and(|(_, extension)| {
+        MEDIA_LFS_EXTENSIONS
+            .iter()
+            .any(|media| extension.eq_ignore_ascii_case(media))
+    })
+}
+
+/// Whether the timed auto-commit must leave this path alone.
+///
+/// Three answers, in order:
+///
+/// 1. **OS junk is never committed.** A whole-name comparison, so a note that happens to be called
+///    `desktop.ini` is still a note.
+/// 2. **Notes, the vault config and the trash are always committed.** The trash is the important one:
+///    a rescued deletion pairs a note's last version with its removal (iteration 83), and a filter
+///    that skipped `.inkvault/` wholesale would quietly undo it.
+/// 3. **Everything else follows the scope.** With [`AutoCommitScope::NotesAndConfig`] the timer
+///    leaves media — and the imported `.obsidian/*.json`, a helper script, anything else that is not
+///    a note — in the panel for the reader to commit deliberately. This is the rule that stops a
+///    15-minute timer from folding a 40 MB picture into history on its own.
+fn auto_commit_keeps(path: &str, scope: AutoCommitScope) -> bool {
+    if path
+        .rsplit('/')
+        .next()
+        .is_some_and(|name| OS_JUNK_FILES.contains(&name))
+    {
+        return false;
+    }
+    if path == VAULT_CONFIG_PATH || path.starts_with(".inkvault/trash/") {
+        return true;
+    }
+    if is_note_path(path) {
+        return true;
+    }
+    scope == AutoCommitScope::NotesConfigAndMedia
+}
+
+/// Whether the index holds anything a commit would record.
+fn staged_changes_exist(root: &Path) -> Result<bool, String> {
     let mut command = git_command(root);
     command.args(["diff", "--cached", "--quiet", "--exit-code"]);
     let output = run(command)?;
     match output.status.code() {
-        Some(1) => Ok(()),
-        Some(0) => Err("There are no staged changes to commit".into()),
+        Some(1) => Ok(true),
+        Some(0) => Ok(false),
         _ => Err(stderr_message(&output)),
+    }
+}
+
+fn ensure_staged_changes(root: &Path) -> Result<(), String> {
+    if staged_changes_exist(root)? {
+        Ok(())
+    } else {
+        Err("There are no staged changes to commit".into())
     }
 }
 
@@ -370,7 +493,22 @@ pub fn commit_staged(root: &Path, message: &str) -> Result<(), String> {
     }
 }
 
-pub fn commit_all(root: &Path, message: &str) -> Result<bool, String> {
+/// The timed auto-commit, end to end: rescue, scope, index probe, commit.
+///
+/// Returns whether a commit was actually made. `false` is the ordinary answer for a tick that found
+/// nothing to record — a status snapshot holding only the app's own bookkeeping, or rows that stage
+/// nothing because their bytes already match `HEAD` — and it is a success, not a failure: the reader
+/// should not see "nothing to commit" for a timer they did not ask to fire.
+///
+/// The rescue runs first, because a file deleted outside the app reaches this commit as a plain
+/// `Deleted` row and iteration 83 promises it the same outcome an in-app delete gets — its last
+/// version extracted into the trash under a reversible name, with the pairing committed so
+/// `git log --follow` links the history.
+pub fn commit_all(
+    root: &Path,
+    message: &str,
+    scope: AutoCommitScope,
+) -> Result<CommitOutcome, String> {
     let changes = status_all(root)?;
     // A file deleted outside the app reaches this commit as a plain `Deleted` row. Rescuing it
     // into the trash first (iteration 83) gives the deletion the same outcome an in-app delete
@@ -385,8 +523,40 @@ pub fn commit_all(root: &Path, message: &str) -> Result<bool, String> {
     } else {
         changes
     };
+    // The scope decides what the timer may record: notes and the vault config by default, media on
+    // request, the trash either way. A snapshot whose every row is out of scope is a tick with
+    // nothing to do, and it passes without a commit — the reader's "коммиты у файлов даже когда 0
+    // изменений было".
+    let changes: Vec<GitChange> = changes
+        .into_iter()
+        .filter(|change| auto_commit_keeps(&change.path, scope))
+        .collect();
     if changes.is_empty() {
-        return Ok(rescued > 0);
+        return Ok(CommitOutcome {
+            committed: rescued > 0,
+            media_via_lfs: false,
+        });
+    }
+    // Media is the one thing the timer commits only on request, so it is also the one thing worth
+    // putting behind Git LFS: with the mapping in place `git add` stores a pointer and the bytes go
+    // to the LFS store, which is what keeps a picture-heavy vault's history small. Attempted once,
+    // when a media commit is actually about to happen — never at startup, never for notes, and never
+    // because some other attachment (a script, an imported settings file) happens to be in scope.
+    let media = scope == AutoCommitScope::NotesConfigAndMedia
+        && changes.iter().any(|change| is_media_path(&change.path));
+    let mut extra_paths: Vec<&str> = Vec::new();
+    let mut media_via_lfs = false;
+    if media && git_lfs_available() {
+        match ensure_media_lfs(root) {
+            Ok(true) => {
+                media_via_lfs = true;
+                extra_paths.push(GIT_ATTRIBUTES_PATH);
+            }
+            Ok(false) => media_via_lfs = true,
+            // LFS unavailable or refusing is not a reason to refuse the commit: the reader asked for
+            // media in history and gets it, in history, without the pointer indirection.
+            Err(_) => media_via_lfs = false,
+        }
     }
     let mut add = git_command(root);
     add.args(["add", "-A", "--"]);
@@ -396,11 +566,89 @@ pub fn commit_all(root: &Path, message: &str) -> Result<bool, String> {
             add.arg(original);
         }
     }
+    for path in &extra_paths {
+        add.arg(path);
+    }
     let output = run(add)?;
     if !output.status.success() {
         return Err(stderr_message(&output));
     }
+    // A row Git reported can still stage nothing — a file rewritten byte for byte, a mode-only
+    // difference this platform does not record. Committing then is an empty commit at best and an
+    // error the reader did nothing to earn at worst, so the tick ends without one. This is the
+    // reader's "файлы, у которых точно нет изменений": `git status` says a path may have changed,
+    // the index is the authority on whether it did.
+    if !staged_changes_exist(root)? {
+        return Ok(CommitOutcome {
+            committed: rescued > 0,
+            media_via_lfs,
+        });
+    }
     commit_staged(root, message)?;
+    Ok(CommitOutcome {
+        committed: true,
+        media_via_lfs,
+    })
+}
+
+/// Whether the repository already maps media through Git LFS.
+///
+/// The authority is `.gitattributes`, because that is what Git itself reads: a filter configured in
+/// `.git/config` without the attribute does nothing, and an attribute without the filter makes every
+/// `git add` fail. The marker line is the app's own, so a `.gitattributes` the reader wrote for their
+/// own patterns is never rewritten or duplicated.
+fn media_lfs_configured(root: &Path) -> bool {
+    std::fs::read_to_string(root.join(GIT_ATTRIBUTES_PATH))
+        .is_ok_and(|text| text.contains(MEDIA_LFS_MARKER))
+}
+
+/// Whether `git-lfs` is installed and answers.
+pub fn git_lfs_available() -> bool {
+    Command::new("git")
+        .args(["lfs", "version"])
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .is_ok_and(|output| output.status.success())
+}
+
+/// Makes the repository store media through Git LFS, once.
+///
+/// `git lfs install --local` writes the clean/smudge filters into the repository's own config (never
+/// the reader's global one), and the managed block in `.gitattributes` is what makes Git route those
+/// extensions to the filter. Returns whether anything was written: `false` means the repository was
+/// already configured, which is the ordinary answer on the second media commit.
+fn ensure_media_lfs(root: &Path) -> Result<bool, String> {
+    if media_lfs_configured(root) {
+        return Ok(false);
+    }
+    let mut install = git_command(root);
+    install.args(["lfs", "install", "--local"]);
+    let output = run(install)?;
+    if !output.status.success() {
+        return Err(stderr_message(&output));
+    }
+    let mut block = String::new();
+    if std::fs::read_to_string(root.join(GIT_ATTRIBUTES_PATH))
+        .is_ok_and(|existing| !existing.is_empty() && !existing.ends_with('\n'))
+    {
+        block.push('\n');
+    }
+    block.push_str(MEDIA_LFS_MARKER);
+    block.push('\n');
+    for extension in MEDIA_LFS_EXTENSIONS {
+        block.push_str(&format!(
+            "*.{extension} filter=lfs diff=lfs merge=lfs -text\n"
+        ));
+    }
+    let mut attributes = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(root.join(GIT_ATTRIBUTES_PATH))
+        .map_err(|error| error.to_string())?;
+    std::io::Write::write_all(&mut attributes, block.as_bytes())
+        .map_err(|error| error.to_string())?;
     Ok(true)
 }
 
@@ -970,6 +1218,291 @@ mod tests {
                 .expect("historical old path"),
             "historical body\n"
         );
+
+        let _ = fs::remove_dir_all(root);
+    }
+
+    fn commit_count(root: &Path) -> usize {
+        let count =
+            String::from_utf8_lossy(&assert_git_ok(root, &["rev-list", "--count", "HEAD"]).stdout)
+                .trim()
+                .to_owned();
+        count.parse().expect("commit count")
+    }
+
+    /// One timed tick, with the message the timer uses.
+    fn auto_commit(root: &Path, scope: AutoCommitScope) -> CommitOutcome {
+        commit_all(root, "InkVault automatic commit", scope).expect("auto-commit")
+    }
+
+    /// The reader's report: the timed auto-commit produced commits that contained no note — a
+    /// `.DS_Store` left by the Finder was enough to fire one.
+    #[test]
+    fn auto_commit_never_records_the_finders_own_files() {
+        if !git_available() {
+            return;
+        }
+        let root = temp_repo();
+        init_repo(&root);
+
+        fs::write(root.join("note.md"), "content\n").expect("write note");
+        fs::write(root.join(".DS_Store"), b"finder").expect("write finder file");
+        // `-f` because a host's global ignore file very often lists `.DS_Store`, and this test is
+        // about the app's rule rather than about the reader's ignore file.
+        assert_git_ok(&root, &["add", "-A", "-f", "--", "."]);
+        assert_git_ok(&root, &["commit", "-m", "baseline"]);
+        let baseline = commit_count(&root);
+
+        fs::write(root.join(".DS_Store"), b"finder again").expect("rewrite finder file");
+        assert!(
+            !auto_commit(&root, AutoCommitScope::NotesAndConfig).committed,
+            "a tick whose only change is the Finder's bookkeeping must not commit"
+        );
+        assert_eq!(
+            commit_count(&root),
+            baseline,
+            "the tick must not create a commit at all"
+        );
+        let still_dirty = String::from_utf8_lossy(
+            &assert_git_ok(
+                &root,
+                &["status", "--porcelain=v2", "--untracked-files=all"],
+            )
+            .stdout,
+        )
+        .to_string();
+        assert!(
+            still_dirty.contains(".DS_Store"),
+            "the skipped row must stay in the panel, not vanish: {still_dirty:?}"
+        );
+
+        let _ = fs::remove_dir_all(root);
+    }
+
+    /// The vault config is content the reader wants in history, and it is also the file the app
+    /// rewrites most often — so it has to be committed when it really changed and **not** committed
+    /// when the tick finds nothing at all.
+    #[test]
+    fn auto_commit_records_the_vault_config_and_nothing_on_an_idle_tick() {
+        if !git_available() {
+            return;
+        }
+        let root = temp_repo();
+        init_repo(&root);
+        fs::create_dir_all(root.join(".inkvault")).expect("create metadata dir");
+        fs::write(root.join("note.md"), "content\n").expect("write note");
+        fs::write(
+            root.join(".inkvault/vault.json"),
+            "{\"sidebar_visible\":true}\n",
+        )
+        .expect("write metadata");
+        assert_git_ok(&root, &["add", "-A", "-f", "--", "."]);
+        assert_git_ok(&root, &["commit", "-m", "baseline"]);
+        let baseline = commit_count(&root);
+
+        assert!(
+            !auto_commit(&root, AutoCommitScope::NotesAndConfig).committed,
+            "an idle tick has nothing to record"
+        );
+        assert_eq!(commit_count(&root), baseline);
+
+        fs::write(
+            root.join(".inkvault/vault.json"),
+            "{\"sidebar_visible\":false}\n",
+        )
+        .expect("rewrite metadata");
+        assert!(
+            auto_commit(&root, AutoCommitScope::NotesAndConfig).committed,
+            "the vault config is content and is committed when it changes"
+        );
+        assert_eq!(commit_count(&root), baseline + 1);
+        let committed = String::from_utf8_lossy(
+            &assert_git_ok(&root, &["show", "--format=", "--name-only", "HEAD"]).stdout,
+        )
+        .to_string();
+        assert_eq!(committed.trim(), ".inkvault/vault.json");
+
+        let _ = fs::remove_dir_all(root);
+    }
+
+    /// Media is the reader's call, and the setting is the only thing that changes it: the same
+    /// picture change is left alone under the default scope and committed under the media scope.
+    #[test]
+    fn auto_commit_leaves_media_alone_until_the_reader_asks_for_it() {
+        if !git_available() {
+            return;
+        }
+        let root = temp_repo();
+        init_repo(&root);
+        fs::create_dir_all(root.join("media")).expect("create media dir");
+        fs::write(root.join("note.md"), "content\n").expect("write note");
+        fs::write(root.join("media/pic.png"), b"first bytes").expect("write picture");
+        assert_git_ok(&root, &["add", "-A", "-f", "--", "."]);
+        assert_git_ok(&root, &["commit", "-m", "baseline"]);
+        let baseline = commit_count(&root);
+
+        fs::write(root.join("media/pic.png"), b"second bytes").expect("rewrite picture");
+        assert!(
+            !auto_commit(&root, AutoCommitScope::NotesAndConfig).committed,
+            "the default scope must leave media for the reader"
+        );
+        assert_eq!(commit_count(&root), baseline);
+        let still_dirty = String::from_utf8_lossy(
+            &assert_git_ok(
+                &root,
+                &["status", "--porcelain=v2", "--untracked-files=all"],
+            )
+            .stdout,
+        )
+        .to_string();
+        assert!(still_dirty.contains("media/pic.png"));
+
+        assert!(
+            auto_commit(&root, AutoCommitScope::NotesConfigAndMedia).committed,
+            "the media scope commits the picture"
+        );
+        assert_eq!(commit_count(&root), baseline + 1);
+        let committed = String::from_utf8_lossy(
+            &assert_git_ok(&root, &["show", "--format=", "--name-only", "HEAD"]).stdout,
+        )
+        .to_string();
+        assert!(committed.contains("media/pic.png"));
+
+        let _ = fs::remove_dir_all(root);
+    }
+
+    /// The mapping is written once, and it is written where Git reads it: the marker in
+    /// `.gitattributes` plus `git lfs install --local` in the repository's own config.
+    #[test]
+    fn media_lfs_is_configured_once_and_only_when_git_lfs_answers() {
+        if !git_available() || !git_lfs_available() {
+            return;
+        }
+        let root = temp_repo();
+        init_repo(&root);
+        assert!(!media_lfs_configured(&root));
+
+        assert!(
+            ensure_media_lfs(&root).expect("first setup"),
+            "first pass writes"
+        );
+        assert!(media_lfs_configured(&root));
+        assert!(
+            !ensure_media_lfs(&root).expect("second setup"),
+            "a configured repository is not rewritten"
+        );
+        let attributes = fs::read_to_string(root.join(GIT_ATTRIBUTES_PATH)).expect("read mapping");
+        assert_eq!(
+            attributes.matches(MEDIA_LFS_MARKER).count(),
+            1,
+            "the managed block must not be duplicated: {attributes:?}"
+        );
+        assert!(attributes.contains("*.png filter=lfs diff=lfs merge=lfs -text"));
+
+        // A commit of media through the mapping stores a pointer, not the bytes.
+        fs::create_dir_all(root.join("media")).expect("create media dir");
+        fs::write(root.join("media/pic.png"), b"picture bytes").expect("write picture");
+        assert!(
+            auto_commit(&root, AutoCommitScope::NotesConfigAndMedia).committed,
+            "the picture is committed"
+        );
+        let stored =
+            String::from_utf8_lossy(&assert_git_ok(&root, &["show", "HEAD:media/pic.png"]).stdout)
+                .to_string();
+        assert!(
+            stored.starts_with("version https://git-lfs"),
+            "the blob in history must be an LFS pointer: {stored:?}"
+        );
+
+        let _ = fs::remove_dir_all(root);
+    }
+
+    /// LFS is about media, not about "anything that is not a note": a script the reader keeps in the
+    /// vault is committed under the media scope, and no mapping is written for it.
+    #[test]
+    fn media_scope_configures_lfs_only_when_the_commit_holds_media() {
+        if !git_available() {
+            return;
+        }
+        let root = temp_repo();
+        init_repo(&root);
+        fs::write(root.join("helper.py"), "print(1)\n").expect("write script");
+        assert_git_ok(&root, &["add", "--", "helper.py"]);
+        assert_git_ok(&root, &["commit", "-m", "baseline"]);
+
+        fs::write(root.join("helper.py"), "print(2)\n").expect("edit script");
+        assert!(
+            auto_commit(&root, AutoCommitScope::NotesConfigAndMedia).committed,
+            "the script is committed under the media scope"
+        );
+        assert!(
+            !root.join(GIT_ATTRIBUTES_PATH).exists(),
+            "a non-media attachment must not configure the LFS mapping"
+        );
+
+        let _ = fs::remove_dir_all(root);
+    }
+
+    /// The trash is content, not bookkeeping: iteration 83 promised that a rescued deletion lands in
+    /// the history, and a filter that skipped everything under `.inkvault/` would quietly undo it.
+    /// A rescued *picture* is the case that makes "notes only" wrong — the copy travels whatever its
+    /// extension, because the reader chose to delete it and the version has to survive.
+    #[test]
+    fn auto_commit_still_commits_a_copy_that_lives_in_the_trash() {
+        if !git_available() {
+            return;
+        }
+        let root = temp_repo();
+        init_repo(&root);
+        fs::write(root.join("note.md"), "content\n").expect("write note");
+        assert_git_ok(&root, &["add", "--", "note.md"]);
+        assert_git_ok(&root, &["commit", "-m", "baseline"]);
+
+        fs::create_dir_all(root.join(".inkvault/trash")).expect("create trash");
+        fs::write(
+            root.join(".inkvault/trash/00000001790000000000-note.md"),
+            "content\n",
+        )
+        .expect("write trashed note copy");
+        fs::write(
+            root.join(".inkvault/trash/00000001790000000001-pic.png"),
+            b"picture bytes",
+        )
+        .expect("write trashed picture copy");
+        assert!(
+            auto_commit(&root, AutoCommitScope::NotesAndConfig).committed,
+            "the copies are committed even with media out of scope"
+        );
+        let committed = String::from_utf8_lossy(
+            &assert_git_ok(&root, &["show", "--format=", "--name-only", "HEAD"]).stdout,
+        )
+        .to_string();
+        assert_eq!(
+            committed.lines().collect::<Vec<_>>(),
+            vec![
+                ".inkvault/trash/00000001790000000000-note.md",
+                ".inkvault/trash/00000001790000000001-pic.png",
+            ]
+        );
+
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn staged_changes_exist_answers_false_when_the_index_matches_head() {
+        if !git_available() {
+            return;
+        }
+        let root = temp_repo();
+        init_repo(&root);
+        fs::write(root.join("note.md"), "content\n").expect("write note");
+        assert_git_ok(&root, &["add", "--", "note.md"]);
+        assert_git_ok(&root, &["commit", "-m", "baseline"]);
+        assert!(!staged_changes_exist(&root).expect("probe index"));
+
+        fs::write(root.join("note.md"), "changed\n").expect("edit note");
+        assert_git_ok(&root, &["add", "--", "note.md"]);
+        assert!(staged_changes_exist(&root).expect("probe staged index"));
 
         let _ = fs::remove_dir_all(root);
     }

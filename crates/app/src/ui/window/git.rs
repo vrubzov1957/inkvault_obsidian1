@@ -4,6 +4,7 @@
 //! `mod.rs` is still callable from here; only what the parent calls back carries `pub(super)`.
 
 use super::*;
+use crate::git::AutoCommitScope;
 use crate::git::GitChange;
 use crate::git::TrashAction;
 
@@ -185,6 +186,13 @@ impl WorkspaceWindow {
         let request = GitRequest::CommitAll {
             generation,
             message: "InkVault automatic commit".into(),
+            // Read here, at the moment the tick fires, so a setting changed while the timer was
+            // waiting takes effect on this tick rather than the next one.
+            scope: if self.app.settings.git_auto_commit_media {
+                AutoCommitScope::NotesConfigAndMedia
+            } else {
+                AutoCommitScope::NotesAndConfig
+            },
         };
         if self.git_worker.requests.try_send(request).is_ok() {
             self.git.operation_generation = generation;

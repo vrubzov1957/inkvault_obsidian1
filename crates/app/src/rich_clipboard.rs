@@ -208,22 +208,79 @@ struct ListState {
     next: usize,
 }
 
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct InlineStyle {
+    highlight: bool,
+    strike: bool,
     bold: bool,
     italic: bool,
-    strike: bool,
 }
 
 impl InlineStyle {
-    /// Whether this style contributes any Markdown delimiter at all.
-    fn is_plain(self) -> bool {
-        !(self.strike || self.bold || self.italic)
+    fn bold() -> Self {
+        Self {
+            bold: true,
+            ..Self::default()
+        }
     }
 
-    /// The delimiter this style opens with, outermost first (`~~**` for strike + bold).
+    fn italic() -> Self {
+        Self {
+            italic: true,
+            ..Self::default()
+        }
+    }
+
+    fn strike() -> Self {
+        Self {
+            strike: true,
+            ..Self::default()
+        }
+    }
+
+    fn highlight() -> Self {
+        Self {
+            highlight: true,
+            ..Self::default()
+        }
+    }
+
+    /// Whether this style contributes any Markdown delimiter at all.
+    fn is_plain(self) -> bool {
+        !(self.highlight || self.strike || self.bold || self.italic)
+    }
+
+    /// The style that is in force once this one is added to `outer`.
+    fn resolved_over(self, outer: Self) -> Self {
+        Self {
+            highlight: self.highlight || outer.highlight,
+            strike: self.strike || outer.strike,
+            bold: self.bold || outer.bold,
+            italic: self.italic || outer.italic,
+        }
+    }
+
+    /// The part of this style that `outer` does not already carry -- what an element actually
+    /// *adds* at this point in the document.
+    ///
+    /// This is the whole reason `<strong><span style="font-weight: 700">text</span></strong>` no
+    /// longer pastes as `****text****`: the span restates bold that the `strong` already opened, so
+    /// it adds nothing and writes no delimiter of its own.
+    fn added_over(self, outer: Self) -> Self {
+        Self {
+            highlight: self.highlight && !outer.highlight,
+            strike: self.strike && !outer.strike,
+            bold: self.bold && !outer.bold,
+            italic: self.italic && !outer.italic,
+        }
+    }
+
+    /// The delimiter this style opens with, outermost first (`==~~**` for highlight + strike + bold).
     fn opening_marker(self) -> String {
         let mut marker = String::new();
+        if self.highlight {
+            marker.push_str("==");
+        }
         if self.strike {
             marker.push_str("~~");
         }
@@ -248,6 +305,9 @@ impl InlineStyle {
         if self.strike {
             marker.push_str("~~");
         }
+        if self.highlight {
+            marker.push_str("==");
+        }
         marker
     }
 }
@@ -259,10 +319,15 @@ impl InlineStyle {
 /// while the delimiters touch the text, so `<strong> bold </strong>` has to become `**bold**` --
 /// emitting `** bold **` instead leaves the reader unable to tell whether the bold starts at the
 /// opening delimiter or ends at the closing one, and renders as literal asterisks.
+///
+/// `previous` is the resolved style from before this element opened. Closing restores it, which is
+/// what lets an element that added nothing (a redundant `<span>` inside `<strong>`) still be popped
+/// without disturbing the style its parent established.
 struct EmphasisFrame {
     opening: String,
     closing: String,
     written: bool,
+    previous: InlineStyle,
 }
 
 #[derive(Default)]
@@ -272,6 +337,8 @@ struct HtmlMarkdown {
     list_item_content: Vec<bool>,
     links: Vec<Option<String>>,
     inline_styles: Vec<InlineStyle>,
+    /// The style actually in force at the cursor, after every enclosing element has been applied.
+    resolved: InlineStyle,
     /// Every emphasis element currently open, outermost first. Delimiters are written from here
     /// once there is content for them to hug.
     emphasis: Vec<EmphasisFrame>,
@@ -352,7 +419,38 @@ impl HtmlMarkdown {
 
     /// Opens an emphasis element. Nothing is written yet; [`Self::write_emphasis_openers`] emits
     /// the delimiter once there is content for it to hug.
-    fn open_emphasis(&mut self, opening: &str, closing: &str) {
+    ///
+    /// Only the part of `style` that is not already in force is written. That is what keeps a
+    /// redundant restatement of the same style -- `<strong><span style="font-weight: 700">`, which
+    /// is exactly what Google Docs and several other editors put on the clipboard -- from producing
+    /// `****text****` instead of `**text**`.
+    fn open_emphasis(&mut self, style: InlineStyle) {
+        let added = style.added_over(self.resolved);
+        let previous = self.resolved;
+        self.resolved = style.resolved_over(previous);
+        if style.is_plain() {
+            return;
+        }
+        if added.is_plain() {
+            // Still a frame, so the matching close pops in order, but it writes no delimiter.
+            self.emphasis.push(EmphasisFrame {
+                opening: String::new(),
+                closing: String::new(),
+                written: true,
+                previous,
+            });
+            return;
+        }
+        self.push_emphasis_frame(&added.opening_marker(), &added.closing_marker(), previous);
+    }
+
+    /// Opens an element whose delimiters are not one of the four inline styles -- inline code.
+    fn open_literal_emphasis(&mut self, opening: &str, closing: &str) {
+        let previous = self.resolved;
+        self.push_emphasis_frame(opening, closing, previous);
+    }
+
+    fn push_emphasis_frame(&mut self, opening: &str, closing: &str, previous: InlineStyle) {
         if opening.is_empty() {
             return;
         }
@@ -372,6 +470,7 @@ impl HtmlMarkdown {
             opening: opening.to_owned(),
             closing: closing.to_owned(),
             written: false,
+            previous,
         });
     }
 
@@ -396,6 +495,7 @@ impl HtmlMarkdown {
         if frame.written {
             self.push_marker(&frame.closing);
         }
+        self.resolved = frame.previous;
     }
 
     fn newline(&mut self) {
@@ -562,9 +662,7 @@ impl HtmlMarkdown {
             }
             "span" => {
                 let style = inline_style_from_attrs(attrs);
-                if !style.is_plain() {
-                    self.open_emphasis(&style.opening_marker(), &style.closing_marker());
-                }
+                self.open_emphasis(style);
                 self.inline_styles.push(style);
             }
             "br" => {
@@ -580,13 +678,13 @@ impl HtmlMarkdown {
                 self.push_raw(&"#".repeat(level.clamp(1, 6)));
                 self.push_raw(" ");
             }
-            "mark" => self.open_emphasis("==", "=="),
-            "strong" | "b" => self.open_emphasis("**", "**"),
-            "em" | "i" => self.open_emphasis("*", "*"),
-            "del" | "s" | "strike" => self.open_emphasis("~~", "~~"),
+            "mark" => self.open_emphasis(InlineStyle::highlight()),
+            "strong" | "b" => self.open_emphasis(InlineStyle::bold()),
+            "em" | "i" => self.open_emphasis(InlineStyle::italic()),
+            "del" | "s" | "strike" => self.open_emphasis(InlineStyle::strike()),
             "code" if self.pre_depth == 0 => {
                 self.code_depth += 1;
-                self.open_emphasis("`", "`");
+                self.open_literal_emphasis("`", "`");
             }
             "pre" => {
                 self.paragraph_break();
@@ -633,6 +731,14 @@ impl HtmlMarkdown {
                 self.list_item_content.push(false);
             }
             "a" => {
+                // An emphasis that is already open around the anchor has to open *before* the
+                // bracket, or its delimiter lands inside the link label and closes after the
+                // destination -- `[**text](url)**`, which is not even valid Markdown. Obsidian
+                // writes `**[text](url)**`, and so does this now. The held-back space is placed
+                // first, so ` / <strong><a>text</a></strong>` keeps the space outside the
+                // delimiter instead of starting the bold with it.
+                self.flush_pending_space();
+                self.write_emphasis_openers();
                 self.push_raw("[");
                 self.links.push(attr_value(attrs, "href"));
             }
@@ -641,7 +747,11 @@ impl HtmlMarkdown {
                 let alt = attr_value(attrs, "alt").unwrap_or_default();
                 if !src.is_empty() {
                     self.mark_list_item_content();
-                    self.push_raw(&format!("![{}]({})", escape_markdown_text(&alt), src));
+                    self.push_raw(&format!(
+                        "![{}]({})",
+                        escape_markdown_text(&alt),
+                        escape_link_destination(&src)
+                    ));
                 }
             }
             "hr" => {
@@ -725,7 +835,7 @@ impl HtmlMarkdown {
                 if href.is_empty() {
                     self.push_raw("]");
                 } else {
-                    self.push_raw(&format!("]({href})"));
+                    self.push_raw(&format!("]({})", escape_link_destination(&href)));
                 }
                 self.mark_list_item_content();
             }
@@ -1004,6 +1114,25 @@ fn escape_markdown_text(text: &str) -> String {
     text.replace('\\', "\\\\")
 }
 
+/// Escapes a link destination so that its own parentheses cannot end the link early.
+///
+/// `[x](https://en.wikipedia.org/wiki/Godot_(game_engine))` is broken Markdown: the destination
+/// ends at the first `)`, the second one is left as text, and the link goes to
+/// `https://en.wikipedia.org/wiki/Godot_(game_engine`. Obsidian writes the parentheses escaped --
+/// `Godot_\(game_engine\)` -- and that is the only difference between the two outputs for the
+/// captured payload. Only the destination is escaped; parentheses in the link *label* are ordinary
+/// text and stay as they are.
+fn escape_link_destination(target: &str) -> String {
+    let mut escaped = String::with_capacity(target.len());
+    for ch in target.chars() {
+        if matches!(ch, '(' | ')') {
+            escaped.push('\\');
+        }
+        escaped.push(ch);
+    }
+    escaped
+}
+
 #[cfg(test)]
 mod tests {
     use super::{html_to_markdown, markdown_replacement};
@@ -1259,5 +1388,98 @@ mod preserved_whitespace_tests {
             "<div>quoted</div><script>alert(1)</script></div></blockquote>",
         );
         assert_eq!(html_to_markdown(html), "> quoted");
+    }
+}
+
+/// The reader's own payload, in the shapes that broke.
+///
+/// `ins-obsidian.md`, `ins-ink.md` and `ins-sublime.md` in the repository root are the same rich
+/// clipboard converted by Obsidian, by InkVault and by bare Sublime Text. Before this iteration the
+/// InkVault file differed from Obsidian's in exactly three ways, all of them inline emphasis: bold
+/// came out as `****`, a bold link came out as `[******label](url)******`, and a destination
+/// containing parentheses was not escaped. Everything else -- lists, rules, the fenced block and its
+/// indentation, the `[[1](url), [2](url)]` citation lists -- already matched.
+#[cfg(test)]
+mod obsidian_parity_tests {
+    use super::html_to_markdown;
+
+    /// What Google Docs, Chrome and several other editors publish for bold text: a `strong` wrapping
+    /// a span that restates the weight. Two frames used to mean two delimiters.
+    #[test]
+    fn a_restated_bold_writes_one_delimiter() {
+        let html = r#"<p><strong><span style="font-family: Arial; font-weight: 700">Bold once</span></strong></p>"#;
+        assert_eq!(html_to_markdown(html), "**Bold once**");
+    }
+
+    #[test]
+    fn a_restated_style_between_two_runs_collapses_instead_of_nesting() {
+        let html = concat!(
+            r#"<p><strong>a<span style="font-weight: 700">b</span>"#,
+            r#"<strong>c</strong></span>d</strong></p>"#,
+        );
+        assert_eq!(html_to_markdown(html), "**abcd**");
+    }
+
+    /// The delimiter belongs outside the label, or the label swallows it and the line stops being
+    /// valid Markdown at all.
+    #[test]
+    fn a_bold_link_opens_its_delimiter_before_the_bracket() {
+        let html = r#"<p><span style="font-weight: 700"><a href="https://example.test/a">Godot AI</a></span> tail</p>"#;
+        assert_eq!(
+            html_to_markdown(html),
+            "**[Godot AI](https://example.test/a)** tail"
+        );
+    }
+
+    #[test]
+    fn a_space_before_a_bold_link_stays_outside_the_delimiter() {
+        let html = r#"<p>one / <span style="font-weight: 700"><a href="https://example.test/b">B</a></span></p>"#;
+        assert_eq!(
+            html_to_markdown(html),
+            "one / **[B](https://example.test/b)**"
+        );
+    }
+
+    /// A bold that opens *inside* the label stays inside it: the fix must not push every emphasis
+    /// out of every link.
+    #[test]
+    fn emphasis_inside_a_link_label_stays_inside_it() {
+        let html = r#"<p><a href="https://example.test/c"><strong>C</strong></a></p>"#;
+        assert_eq!(html_to_markdown(html), "[**C**](https://example.test/c)");
+    }
+
+    /// `Godot_(game_engine)` ends the destination at the first `)`, so the link points somewhere
+    /// else entirely and the rest of the URL becomes text. Obsidian escapes both parentheses.
+    #[test]
+    fn parentheses_in_a_link_destination_are_escaped() {
+        let html =
+            r#"<p><a href="https://en.wikipedia.org/wiki/Godot_(game_engine)">Godot</a></p>"#;
+        assert_eq!(
+            html_to_markdown(html),
+            "[Godot](https://en.wikipedia.org/wiki/Godot_\\(game_engine\\))"
+        );
+    }
+
+    #[test]
+    fn parentheses_in_an_image_destination_are_escaped_too() {
+        let html = r#"<p><img src="https://example.test/a_(b).png" alt="A"></p>"#;
+        assert_eq!(
+            html_to_markdown(html),
+            "![A](https://example.test/a_\\(b\\).png)"
+        );
+    }
+
+    /// The code block of the payload: two lines, one of them padded to align a diagram. The paste
+    /// must neither lose that padding nor add a line.
+    #[test]
+    fn a_pre_block_keeps_its_padding_and_its_line_count() {
+        let html = concat!(
+            "<pre><code><span>[ A ] &lt;---&gt; [ B ]\n",
+            "(Cursor / Claude Code)                (Godot AI)\n</span></code></pre>",
+        );
+        assert_eq!(
+            html_to_markdown(html),
+            "```\n[ A ] <---> [ B ]\n(Cursor / Claude Code)                (Godot AI)\n```"
+        );
     }
 }

@@ -1447,6 +1447,15 @@ fn project_markdown_link_or_image(
         return None;
     };
     let label_close = open + text[open..].find("](")?;
+    // CommonMark opens a link at the *innermost* unmatched bracket, so `[[1](url)]` is a literal
+    // `[`, a link labelled `1`, and a literal `]`. Taking the outer bracket as the opener instead
+    // paints `[1` as the link and leaves the closing `]` outside it -- the reader's "the second
+    // square bracket is not link-coloured" defect, visible in every `[[1](url), [2](url)]`
+    // citation block. A label carrying an unmatched `[` of its own therefore means this bracket
+    // is not the opener; the scan advances one byte and finds the right one.
+    if !label_brackets_are_balanced(&text[open..label_close]) {
+        return None;
+    }
     let target_start = label_close + 2;
     let target_close = target_start + text[target_start..].find(')')?;
     let end = target_close + 1;
@@ -1495,6 +1504,28 @@ fn project_markdown_link_or_image(
         });
     }
     Some(end)
+}
+
+/// Whether every `[` in a link label is closed inside that label.
+///
+/// CommonMark allows balanced brackets in link text (`[a [b] c](url)`) and refuses an opener whose
+/// label leaves one open, because the `]` that follows closes that inner bracket instead of the
+/// outer one.
+fn label_brackets_are_balanced(label: &str) -> bool {
+    let mut depth = 0usize;
+    for ch in label.chars() {
+        match ch {
+            '[' => depth += 1,
+            ']' => {
+                if depth == 0 {
+                    return false;
+                }
+                depth -= 1;
+            }
+            _ => {}
+        }
+    }
+    depth == 0
 }
 
 fn project_highlight(

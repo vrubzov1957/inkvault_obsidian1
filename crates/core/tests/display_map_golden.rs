@@ -49,6 +49,78 @@ fn inactive_links_hide_markers_and_embeds_become_replacements() {
 }
 
 #[test]
+fn a_link_inside_literal_brackets_paints_only_its_label() {
+    // `[[1](url)]` is a literal bracket, a link labelled `1`, and a literal bracket: CommonMark
+    // opens the link at the second bracket. Taking the outer one painted `[1` as the link and left
+    // the closing `]` outside it -- the "second square bracket is not link-coloured" defect that
+    // every `[[1](url), [2](url)]` citation block showed.
+    let map = build_display_map("[[1](https://example.com)]", Revision(6), 99);
+    let block = &map.blocks[0];
+    assert_eq!(block.visible_text(), "[1]");
+    let link_text: String = block
+        .runs
+        .iter()
+        .filter_map(|run| match run {
+            VisualRun::Text {
+                style: TextStyleId::Link,
+                text,
+                ..
+            } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(link_text, "1", "only the label may carry the link style");
+    assert!(
+        block.runs.iter().any(|run| matches!(
+            run,
+            VisualRun::Text {
+                style: TextStyleId::Body,
+                text,
+                ..
+            } if text == "["
+        )),
+        "the leading bracket must stay plain text"
+    );
+}
+
+#[test]
+fn two_links_inside_one_literal_bracket_pair_paint_both_labels_only() {
+    // The shape a browser emits for a citation list: `[[1](a), [2](b)]`. Both labels are links and
+    // both bracket pairs are text, so nothing is left half-coloured.
+    let map = build_display_map("[[1](https://a), [2](https://b)]", Revision(7), 99);
+    let block = &map.blocks[0];
+    assert_eq!(block.visible_text(), "[1, 2]");
+    let link_text: String = block
+        .runs
+        .iter()
+        .filter_map(|run| match run {
+            VisualRun::Text {
+                style: TextStyleId::Link,
+                text,
+                ..
+            } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(link_text, "12");
+}
+
+#[test]
+fn a_balanced_bracket_inside_link_text_is_still_a_link() {
+    // CommonMark allows balanced brackets in the label, so this one must keep working.
+    let map = build_display_map("[a [b] c](https://example.com)", Revision(8), 99);
+    let block = &map.blocks[0];
+    assert_eq!(block.visible_text(), "a [b] c");
+    assert!(block.runs.iter().any(|run| matches!(
+        run,
+        VisualRun::Text {
+            style: TextStyleId::Link,
+            ..
+        }
+    )));
+}
+
+#[test]
 fn active_inline_markdown_reveals_markers_and_keeps_styles() {
     let source = "See **bold**, [guide](docs/guide.md), and [[Note|alias]].";
     let map = build_display_map(source, Revision(5), 0);
