@@ -2171,7 +2171,9 @@ check "Iteration 35 report is bundled" test -f docs/iteration_reports/inkvault-i
 # committed FTS delta visibility and the requested breadcrumb/tree icon chrome.
 check "Iteration 36 removes unsupported delayed-tooltip calls and stale TTS icon constants" bash -c '! gq -q "tooltip_show_delay" crates/app/src/ui/window && ! gq -q "pub const TTS_STOP" crates/app/src/ui/icons.rs && ! gq -q "pub const TTS_RECORD" crates/app/src/ui/icons.rs && gq -q "soft_wrap_filename" crates/app/src/ui/window'
 check "Iteration 36 top chrome uses breadcrumbs and the shared Git branch SVG" bash -c 'test -f crates/app/assets/icons/git-branch.svg && gq -q "GIT_BRANCH" crates/app/src/ui/icons.rs && gq -q "fn render_document_breadcrumbs" crates/app/src/ui/window && gq -q "relative_modified_label" crates/app/src/ui/window && test "$(count_lines "icons::GIT_BRANCH" crates/app/src/ui/window)" -ge 2'
-check "Iteration 36 Read Aloud is one explicit-close lower surface and pre-renders macOS system speech" bash -c 'gq -q "fn close_read_aloud_panel" crates/app/src/ui/window && gq -q "read-aloud-player-to-file" crates/app/src/ui/window && ! gq -q "fn render_read_aloud_overlay" crates/app/src/ui/window && gq -q "pub fn prepare_system_audio" crates/app/src/plugins/tts_host.rs && gq -q '"'"'"/usr/bin/say"'"'"' crates/app/src/plugins/tts_host.rs && gq -q "mode={}" crates/app/src/plugins/read_aloud.rs'
+# Iteration 83 folded the player separate "To file" button (id read-aloud-player-to-file) into
+# the follow toggle, so the pinned id is the surviving carrier of the same explicit-close surface.
+check "Iteration 36 Read Aloud is one explicit-close lower surface and pre-renders macOS system speech" bash -c 'gq -q "fn close_read_aloud_panel" crates/app/src/ui/window && gq -q "read-aloud-player-follow" crates/app/src/ui/window && ! gq -q "fn render_read_aloud_overlay" crates/app/src/ui/window && gq -q "pub fn prepare_system_audio" crates/app/src/plugins/tts_host.rs && gq -q '"'"'"/usr/bin/say"'"'"' crates/app/src/plugins/tts_host.rs && gq -q "mode={}" crates/app/src/plugins/read_aloud.rs'
 check "Iteration 36 watcher index deltas publish only after a writer flush barrier" bash -c 'gq -q "Flush(std::sync::mpsc::SyncSender" crates/search-index/src/model.rs && gq -q "pub fn flush(&self)" crates/search-index/src/writer.rs && gq -q "flush_makes_new_body_visible_to_a_fresh_reader" crates/search-index/src/writer.rs && gq -q "AppEvent::IndexChanged" crates/app/src/ui/window && gq -q "match index_writer.flush()" crates/app/src/ui/window'
 check "Iteration 36 tree/flat chrome and source default match the target request" bash -c 'for f in files-flat tree-file tree-folder triangle-down triangle-right; do test -f "crates/app/assets/icons/$f.svg" || exit 1; done && gq -q "icons::TREE_FOLDER" crates/app/src/ui/window && gq -q "icons::TRIANGLE_DOWN" crates/app/src/ui/window && gq -A30 "fn on_tree_click" crates/app/src/ui/window | grep -q "toggle_tree_folder" && gq -q "show_markdown_source: true" crates/core/src/session.rs'
 check "Iteration 36 architecture decision and report are bundled" bash -c 'test -f docs/adr/0027-iteration-36-continuity-search-and-workspace-chrome.md && gq -q "ADR-0027" docs/adr/README.md && gq -q "35.14. Iteration 36" docs/architecture/inkvault-implementation-foundation-handbook-v1.md && test -f docs/iteration_reports/inkvault-iteration-36-report.md'
@@ -5380,10 +5382,18 @@ assert "self.vault.active_document == Some(document_id)" in spoken, (
     "the caller is told whether the spoken note ended up on screen, so a caret is only written when "
     "it did"
 )
-jump = method(window, "jump_to_current_read_aloud_chunk")
+# Iteration 83 folded the separate "go to the spoken position" button into the follow
+# toggle (enabling follow is itself the jump), so the jump method is gone and the door that must
+# still carry the reveal is `set_read_aloud_follow`: resolve and focus the file, then let the
+# position follow from it. The rule the old assertions pinned -- reveal through the one helper,
+# never a direct navigation that would clobber a tab -- holds on the new carrier.
+jump = method(window, "set_read_aloud_follow")
 assert "self.reveal_spoken_document();" in jump, jump
+assert "self.ensure_current_read_aloud_visible();" in jump, (
+    "enabling follow must also bring the spoken chunk into view, like the old To file did"
+)
 assert "self.navigate_to_file(file_id, NavigationDisposition::CurrentTab);" not in jump, (
-    "To file must not go straight to the current tab any more"
+    "follow must not go straight to the current tab any more"
 )
 follow = method(window, "follow_read_aloud_position")
 assert "self.reveal_spoken_document();" in follow, follow
@@ -6400,15 +6410,16 @@ assert "document.editor.set_cursor(placed, false).is_ok()" in follow, (
     "the click still places the caret at the spoken chunk"
 )
 
-# To file takes the same route as the speaker, and neither goes straight to the current tab.
-jump = method("jump_to_current_read_aloud_chunk")
-assert "self.reveal_spoken_document();" in jump, jump
-assert "self.ensure_current_read_aloud_visible();" in jump, jump
-assert "self.navigate_to_file(file_id, NavigationDisposition::CurrentTab);" not in jump, (
-    "To file must not go straight to the current tab any more"
+# To file took the same route as the speaker. Iteration 83 folded the button into the follow
+# toggle (enabling follow is itself the jump): the jump method and its row control are gone, and
+# the route -- reveal through the one helper, then bring the chunk into view, never a direct
+# navigation that clobbers a tab -- lives on the toggle alone. The retired control must stay
+# retired; a second door would drift from this route the way the first one did.
+assert "read-aloud-player-to-file" not in window, (
+    "the separate To-file button must stay folded into the follow toggle"
 )
 
-# Turning follow on is the third door, and it is the reported one: follow is a promise to keep the
+# Turning follow on is the reported door: follow is a promise to keep the
 # reader in front of the spoken note, so it resolves the file too rather than scrolling whichever
 # note was already on screen to a line that belongs to another document.
 toggle = method("set_read_aloud_follow")
@@ -8824,6 +8835,46 @@ assert "borrow_mut" not in body, (
     "the render path must not borrow the image cache itself any more"
 )
 PY82O
+'
+
+check "Iteration 83 an externally deleted tracked note is rescued into the trash before commit_all records the loss" bash -c '
+  python3 - <<"PY83R"
+text = open("crates/app/src/git/trash.rs").read()
+start = text.index("pub fn rescue_deleted_into_trash(")
+body = text[start : text.index("\n}", start)]
+# The extraction is one `ls-tree` of HEAD plus `git cat-file blob HEAD:<path>` per row,
+# and every copy is written under the reversible flat trash name before it is staged.
+assert "ls-tree" in body, "the rescue must read HEAD as one tree listing"
+assert "cat-file" in body and "blob" in body, (
+    "the last committed version must be extracted from HEAD"
+)
+assert "trash_name(" in body, "the copy must carry the reversible trash name"
+assert "add\", \"-f\", \"--" in body, "the copy must be staged with -f like every trash entry"
+assert "commit\", \"--only" in body, "the rescue must commit --only on the paths it touched"
+assert "METADATA_DIR" in body, (
+    "a copy deleted from inside .inkvault must never be rescued back"
+)
+# A failed commit rolls its own copies back, so a retry re-rescues once instead of
+# stacking a duplicate per timer tick.
+assert body.count("discard_rescued_copies(root, &plans)") == 2, (
+    "both the staging failure and the commit failure must discard the written copies"
+)
+for keeper in (
+    "fn an_externally_deleted_note_is_rescued_by_commit_all",
+    "fn an_untracked_externally_deleted_file_is_skipped_but_a_tracked_one_is_rescued",
+    "fn a_copy_deleted_from_the_trash_folder_itself_is_never_rescued_again",
+):
+    assert keeper in text, "the keeper test must stay: " + keeper
+command = open("crates/app/src/git/command.rs").read()
+start = command.index("pub fn commit_all(")
+body = command[start : command.index("\npub fn commit_file", start)]
+rescue = body.index("rescue_deleted_into_trash(")
+bulk = body.index("add\", \"-A")
+assert rescue < bulk, "the rescue must run before the bulk add records the deletion"
+assert "if rescued > 0 {" in body and body.count("status_all(root)?") >= 2, (
+    "after a rescue the held status is stale and must be refreshed"
+)
+PY83R
 '
 
 

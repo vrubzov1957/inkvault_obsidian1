@@ -429,18 +429,6 @@ impl WorkspaceWindow {
         cx.notify();
     }
 
-    fn jump_to_current_read_aloud_chunk(&mut self, cx: &mut Context<Self>) {
-        // "To file" is a request to be put in front of the spoken note, so it takes the same route
-        // the status-bar speaker takes. One helper, so the doors cannot disagree about what "go to
-        // the file being read" means — and so the follow toggle, which is the third door, cannot
-        // stay behind on a route of its own.
-        self.reveal_spoken_document();
-        if self.read_aloud.current().is_some() {
-            self.ensure_current_read_aloud_visible();
-            cx.notify();
-        }
-    }
-
     fn open_read_aloud_settings(&mut self, cx: &mut Context<Self>) {
         self.search.mode = SearchMode::None;
         self.read_aloud_panel_open = true;
@@ -2012,7 +2000,10 @@ impl WorkspaceWindow {
         let preview = self
             .read_aloud
             .current()
-            .map(|segment| compact_single_line_preview(&segment.text, 400))
+            // At most eight characters of the spoken text (iteration 83): the row is a transport,
+            // not a transcript, and a long preview spent width the follow and close controls
+            // needed. `compact_single_line_preview` appends the ellipsis itself when it cuts.
+            .map(|segment| compact_single_line_preview(&segment.text, 8))
             .filter(|text| !text.is_empty())
             .unwrap_or_else(|| {
                 "Start reads the selection, or continues from the caret.".to_owned()
@@ -2054,7 +2045,14 @@ impl WorkspaceWindow {
         // immutably there, and asking the settings for a size inside it would need a second
         // borrow of the same field while the row is being assembled.
         let file_text_size = ui_text_px(&self.app.settings, 10.0);
-        let icon_button = |id: &'static str, path: &'static str, tooltip: &'static str| {
+        // The colour is a parameter because a stateful icon has to paint its own state: the SVG
+        // element sets its own `text_color`, so a colour placed on the wrapping div is never
+        // inherited — `.text_color(ACCENT)` on the button would silently do nothing. The token
+        // type is what the theme constants are; `icons::icon` converts it.
+        let icon_button = |id: &'static str,
+                           path: &'static str,
+                           tooltip: &'static str,
+                           color: crate::theme::ThemeColorToken| {
             div()
                 .id(id)
                 .size(rems(26.0 / 16.0))
@@ -2070,7 +2068,19 @@ impl WorkspaceWindow {
                     })
                     .into()
                 })
-                .child(icons::icon(path, 15.0, ICON_MUTED))
+                .child(icons::icon(path, 15.0, color))
+        };
+        // The follow button carries two signals at once: accent while follow is on, and the
+        // spoken-document mismatch warning when the note being read is not the note in front of
+        // the reader. The old jump button used to carry that warning; enabling follow is itself
+        // the jump (`set_read_aloud_follow` reveals the spoken position), so iteration 83 folded
+        // the jump into this toggle and retired the duplicate.
+        let follow_color = if self.read_aloud.follow {
+            ACCENT
+        } else if spoken_doc_mismatch {
+            WARNING
+        } else {
+            ICON_MUTED
         };
         // The transport is one cluster, and the primary control is the same button in every state:
         // an idle session starts, a playing one pauses, a paused one resumes, a failed chunk
@@ -2110,14 +2120,25 @@ impl WorkspaceWindow {
                     this.toggle_read_aloud(cx);
                 }
             }));
-        // A compact timeline: the same buckets the floating card drew, at a width that fits a row.
-        // Fewer buckets rather than narrower ones — a 1 px cell is a tooltip target nobody can hit.
-        const PLAYER_TIMELINE_BUCKETS: usize = 44;
+        // A compact timeline: the same buckets the floating card drew. Fewer buckets rather than
+        // narrower ones — a 1 px cell is a tooltip target nobody can hit. The cells fill the
+        // strip's full height (iteration 83): a 7 px bar inside an 18 px strip was a seek target
+        // the reader's mouse kept missing, and the bar being tall is not a regression — the strip
+        // *is* the scrubber.
+        //
+        // The strip is the row's only growing element and never shrinks. Every other width on the
+        // row is a constant (the identity slot, the preview and the counter below are all fixed),
+        // so `basis + leftover` makes the strip's width a function of the row's width alone: what
+        // is being read, how long the preview runs, which buttons change state — none of it may
+        // nudge the scrubber the reader is about to press. Only the row's own width (a resized
+        // window, a sidebar) moves it.
+        const PLAYER_TIMELINE_BUCKETS: usize = 36;
         let bucket_count = count.clamp(1, PLAYER_TIMELINE_BUCKETS);
         let mut timeline = div()
-            .flex_none()
-            .w(rems(150.0 / 16.0))
-            .h(rems(14.0 / 16.0))
+            .flex_grow()
+            .flex_shrink_0()
+            .flex_basis(rems(168.0 / 16.0))
+            .h(rems(18.0 / 16.0))
             .flex()
             .items_center()
             .gap(rems(1.0 / 16.0));
@@ -2141,7 +2162,7 @@ impl WorkspaceWindow {
                         .id(("read-aloud-player-bucket", bucket_index))
                         .min_w(rems(1.0 / 16.0))
                         .flex_1()
-                        .h(rems(7.0 / 16.0))
+                        .h_full()
                         .rounded_sm()
                         .bg(color)
                         .when(contains_current, |cell| {
@@ -2254,6 +2275,7 @@ impl WorkspaceWindow {
                                     "read-aloud-previous-paragraph",
                                     icons::TTS_PREVIOUS_PARAGRAPH,
                                     "Previous paragraph",
+                                    ICON_MUTED,
                                 )
                                 .on_click(
                                     cx.listener(|this, _, _, cx| {
@@ -2266,6 +2288,7 @@ impl WorkspaceWindow {
                                     "read-aloud-previous",
                                     icons::TTS_PREVIOUS,
                                     "Previous chunk",
+                                    ICON_MUTED,
                                 )
                                 .on_click(
                                     cx.listener(|this, _, _, cx| {
@@ -2275,100 +2298,107 @@ impl WorkspaceWindow {
                             )
                             .child(primary)
                             .child(
-                                icon_button("read-aloud-next", icons::TTS_NEXT, "Next chunk")
-                                    .on_click(cx.listener(|this, _, _, cx| {
+                                icon_button(
+                                    "read-aloud-next",
+                                    icons::TTS_NEXT,
+                                    "Next chunk",
+                                    ICON_MUTED,
+                                )
+                                .on_click(
+                                    cx.listener(|this, _, _, cx| {
                                         this.move_read_aloud(1, false, cx)
-                                    })),
+                                    }),
+                                ),
                             )
                             .child(
                                 icon_button(
                                     "read-aloud-next-paragraph",
                                     icons::TTS_NEXT_PARAGRAPH,
                                     "Next paragraph",
+                                    ICON_MUTED,
                                 )
                                 .on_click(
                                     cx.listener(|this, _, _, cx| this.move_read_aloud(1, true, cx)),
                                 ),
                             ),
                     )
-                    // The file being read, before the provider: the reader asked for the row to be
-                    // tied to a note, and this is the only thing in it that answers "which note".
-                    // Muted when it is the note in front of the reader, a warning when it is not —
-                    // the same signal `spoken_doc_mismatch` carries to the stop control.
-                    //
-                    // The chip is the row's *first* consumer of width, and the only one allowed
-                    // to collapse: on a narrow window the transport, the timeline and the six
-                    // right-hand icons are all inflexible, so a name that refused to shrink
-                    // pushed the close and minimise buttons off the row. It shrinks before
-                    // anything else and may go all the way to zero — the tab still names the
-                    // note, and the mismatch warning rides the jump icon.
-                    .when_some(spoken_file, |row, name| {
-                        row.child(
-                            div()
-                                .id("read-aloud-spoken-file")
-                                .min_w(rems(0.0 / 16.0))
-                                .max_w(rems(140.0 / 16.0))
-                                .overflow_hidden()
-                                .whitespace_nowrap()
-                                .text_size(file_text_size)
-                                .text_color(if spoken_doc_mismatch {
-                                    WARNING
-                                } else {
-                                    TEXT_MUTED
-                                })
-                                .child(name),
-                        )
-                    })
-                    // The provider chip answers "whose voice is this" and is the control that
-                    // cycles it. It belongs to the *planning* stage: once the plan is running
-                    // the choice is made and the width is worth more than the label, so the
-                    // chip leaves the row and comes back when playback ends.
-                    .when(!active, |row| {
-                        row.child(
-                            div()
-                                .id("read-aloud-player-provider")
-                                .min_w(rems(0.0 / 16.0))
-                                .h(rems(24.0 / 16.0))
-                                .px_2()
-                                .rounded_sm()
-                                .border_1()
-                                .border_color(BORDER)
-                                .cursor_pointer()
-                                .hover(|style| style.bg(BG_HOVER))
-                                .flex()
-                                .items_center()
-                                .gap_1()
-                                .tooltip({
-                                    let provider_name = provider_name.clone();
-                                    move |_, app| {
-                                        app.new(|_| ControlTooltip {
-                                            text: SharedString::from(format!(
-                                                "{provider_name} — click to cycle the TTS provider"
-                                            )),
-                                        })
-                                        .into()
-                                    }
-                                })
-                                .on_click(
-                                    cx.listener(|this, _, _, cx| {
-                                        this.cycle_read_aloud_provider(cx)
-                                    }),
-                                )
-                                .child(
-                                    div()
-                                        .max_w(rems(130.0 / 16.0))
-                                        .overflow_hidden()
-                                        .whitespace_nowrap()
-                                        .text_size(ui_text_px(&self.app.settings, 10.0))
-                                        .text_color(TEXT_CHROME)
-                                        .child(provider_name),
-                                ),
-                        )
-                    })
+                    // The identity slot holds whichever name the row owes right now — the file
+                    // being read while a session runs, or (while idle) the provider that will
+                    // read it — and holds it at a **fixed** width, so neither a long note name,
+                    // a cycled provider nor the idle↔playing swap can move anything to the right
+                    // of it. The slot, not the scrubber, is the row's one shrinkable element:
+                    // on a narrow window it collapses to zero before anything else moves,
+                    // exactly as the bare chip did in iteration 82.
                     .child(
                         div()
+                            .w(rems(140.0 / 16.0))
                             .min_w(rems(0.0 / 16.0))
-                            .flex_1()
+                            .overflow_hidden()
+                            .when_some(spoken_file.clone(), |slot, name| {
+                                slot.child(
+                                    div()
+                                        .id("read-aloud-spoken-file")
+                                        .min_w(rems(0.0 / 16.0))
+                                        .overflow_hidden()
+                                        .whitespace_nowrap()
+                                        .text_size(file_text_size)
+                                        .text_color(if spoken_doc_mismatch {
+                                            WARNING
+                                        } else {
+                                            TEXT_MUTED
+                                        })
+                                        .child(name),
+                                )
+                            })
+                            .when(spoken_file.is_none() && !active, |slot| {
+                                slot.child(
+                                    div()
+                                        .id("read-aloud-player-provider")
+                                        .min_w(rems(0.0 / 16.0))
+                                        .h(rems(24.0 / 16.0))
+                                        .px_2()
+                                        .rounded_sm()
+                                        .border_1()
+                                        .border_color(BORDER)
+                                        .cursor_pointer()
+                                        .hover(|style| style.bg(BG_HOVER))
+                                        .flex()
+                                        .items_center()
+                                        .gap_1()
+                                        .tooltip({
+                                            let provider_name = provider_name.clone();
+                                            move |_, app| {
+                                                app.new(|_| ControlTooltip {
+                                                    text: SharedString::from(format!(
+                                                        "{provider_name} — click to cycle the TTS provider"
+                                                    )),
+                                                })
+                                                .into()
+                                            }
+                                        })
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.cycle_read_aloud_provider(cx)
+                                        }))
+                                        .child(
+                                            div()
+                                                .min_w(rems(0.0 / 16.0))
+                                                .flex_1()
+                                                .overflow_hidden()
+                                                .whitespace_nowrap()
+                                                .text_size(ui_text_px(&self.app.settings, 10.0))
+                                                .text_color(TEXT_CHROME)
+                                                .child(provider_name),
+                                        ),
+                                )
+                            }),
+                    )
+                    // The preview is a fixed-width window onto the spoken text: the eight
+                    // characters already truncate it, and the constant width keeps the scrubber
+                    // still while the text under it changes.
+                    .child(
+                        div()
+                            .flex_none()
+                            .w(rems(64.0 / 16.0))
                             .overflow_hidden()
                             .whitespace_nowrap()
                             .text_size(ui_text_px(&self.app.settings, 10.5))
@@ -2377,8 +2407,14 @@ impl WorkspaceWindow {
                     )
                     .child(timeline)
                     .child(
+                        // The counter is fixed-width too: "9/48" and "10/48" must not rock the
+                        // scrubber as the session advances.
                         div()
                             .flex_none()
+                            .w(rems(48.0 / 16.0))
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_right()
                             .text_size(ui_text_px(&self.app.settings, 10.0))
                             .text_color(TEXT_MUTED)
                             .child(if count > 0 {
@@ -2393,8 +2429,8 @@ impl WorkspaceWindow {
                             "read-aloud-player-follow",
                             icons::TTS_FOLLOW,
                             "Follow the voice",
+                            follow_color,
                         )
-                        .when(self.read_aloud.follow, |button| button.text_color(ACCENT))
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.set_read_aloud_follow(!this.read_aloud.follow, cx)
                         })),
@@ -2402,12 +2438,14 @@ impl WorkspaceWindow {
                     .child(
                         icon_button(
                             "read-aloud-player-render",
-                            icons::TTS_SPEAKER,
+                            icons::TTS_DOWNLOAD,
                             "Render this note to an audio file",
+                            if render_jobs > 0 || render_active {
+                                LINK
+                            } else {
+                                ICON_MUTED
+                            },
                         )
-                        .when(render_jobs > 0 || render_active, |button| {
-                            button.text_color(LINK)
-                        })
                         .tooltip(move |_, app| {
                             app.new(|_| TtsRenderQueueTooltip {
                                 lines: render_queue_lines.clone(),
@@ -2420,20 +2458,10 @@ impl WorkspaceWindow {
                     )
                     .child(
                         icon_button(
-                            "read-aloud-player-to-file",
-                            icons::TTS_FOLLOW,
-                            "Go to the spoken position",
-                        )
-                        .when(spoken_doc_mismatch, |button| button.text_color(LINK))
-                        .on_click(
-                            cx.listener(|this, _, _, cx| this.jump_to_current_read_aloud_chunk(cx)),
-                        ),
-                    )
-                    .child(
-                        icon_button(
                             "read-aloud-player-settings",
                             icons::SETTINGS,
                             "Read Aloud settings",
+                            ICON_MUTED,
                         )
                         .on_click(cx.listener(|this, _, _, cx| this.open_read_aloud_settings(cx))),
                     )
@@ -2444,6 +2472,7 @@ impl WorkspaceWindow {
                             "read-aloud-player-minimize",
                             icons::READ_ALOUD_MINIMIZE,
                             "Minimise — keep playing",
+                            ICON_MUTED,
                         )
                         .on_click(cx.listener(|this, _, _, cx| this.minimize_read_aloud_panel(cx))),
                     )
@@ -2452,6 +2481,7 @@ impl WorkspaceWindow {
                             "read-aloud-player-close",
                             icons::CLOSE,
                             "Stop and remove the player",
+                            ICON_MUTED,
                         )
                         .on_click(cx.listener(|this, _, _, cx| this.close_read_aloud_panel(cx))),
                     ),

@@ -1,5 +1,34 @@
 # Changelog
 
+## Iteration 83 — the trash catches deletions made outside the app, and the player row loses its duplicate — 2026-10-19
+
+- **A file deleted in Finder or another editor is now rescued into the git trash.** Until now only
+  an in-app delete reached `.inkvault/trash/`; the auto-commit recorded an external deletion as a
+  plain loss whose only copy hid in history. The commit-all path (auto-commit timer and the manual
+  button) now extracts every externally deleted tracked file's last committed version into the
+  trash under the same reversible name and commits the pairing with the usual `InkVault-Trash:`
+  trailers, so `git log --follow` links the history and the last version lives in the trash forever.
+  Deletions of files Git never committed have no version to extract and are skipped; a copy deleted
+  from the trash folder itself is never rescued back; a failed rescue commit rolls its copies back
+  so a retry never stacks duplicates.
+- **TTS player row, corrected** (reader report against `tts10.png`): the spoken-text preview is cut
+  to at most eight characters with an ellipsis; the duplicate "go to the spoken position" button —
+  same glyph as the follow toggle, which itself jumps when enabled — is retired, and follow's icon
+  now actually paints its state (accent while following, warning when the spoken note is not the
+  one on screen — the colour previously sat on the wrapper div and never reached the SVG glyph);
+  the render-to-file control wears a proper download icon (down arrow onto a line) instead of a
+  speaker; and the seek timeline's click targets grew from a 7 px sliver to full-height cells
+  (≈4.6×18 px each) that a mouse can reliably hit. The scrubber is now the row's only growing
+  element and never shrinks: the file/provider identity slot, the preview and the counter are all
+  fixed widths, so the timeline's width is a function of the row's width alone — what is being
+  read, how long the preview is, which buttons change state cannot nudge it; only a resized window
+  or a sidebar can. The identity slot is also the row's one shrinkable element, collapsing to zero
+  on a narrow window before anything else moves (the iteration-82 rule, kept).
+- Three audit guards re-pinned onto the folded player shape (iterations 36, 59, 63); the audit's
+  failure set is byte-identical to the iteration-82 baseline (14, all pre-existing). Keeper tests:
+  three new trash-rescue tests (587 app tests). Guards: one new "rescued before the loss is
+  recorded" guard, mutation-probed non-vacuous.
+
 ## Iteration 82 — seven reports: a delete is a commit, images render, the player is a row, and the reveal belongs to a hidden panel — 2026-10-18
 
 - Second correction (same day, from the reader): the **flat list is notes only** — image files

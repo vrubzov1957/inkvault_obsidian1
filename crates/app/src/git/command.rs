@@ -372,8 +372,21 @@ pub fn commit_staged(root: &Path, message: &str) -> Result<(), String> {
 
 pub fn commit_all(root: &Path, message: &str) -> Result<bool, String> {
     let changes = status_all(root)?;
+    // A file deleted outside the app reaches this commit as a plain `Deleted` row. Rescuing it
+    // into the trash first (iteration 83) gives the deletion the same outcome an in-app delete
+    // gets — the last committed version lands in `.inkvault/trash/` and the history follows —
+    // instead of recording a loss whose only copy hides in `git log`.
+    let rescued =
+        super::trash::rescue_deleted_into_trash(root, &changes, super::trash::now_unix_ms())?;
+    // The rescue committed the deletions it handled, so the status this function computed no
+    // longer describes the index; refresh it rather than `add`-ing paths that are already gone.
+    let changes = if rescued > 0 {
+        status_all(root)?
+    } else {
+        changes
+    };
     if changes.is_empty() {
-        return Ok(false);
+        return Ok(rescued > 0);
     }
     let mut add = git_command(root);
     add.args(["add", "-A", "--"]);

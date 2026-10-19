@@ -23,6 +23,7 @@
 //! be a delete the reader cannot find.
 
 use super::command::{git_command, run, stderr_message};
+use super::worker::GitChange;
 use std::{
     collections::HashSet,
     path::Path,
@@ -204,6 +205,179 @@ pub fn trash_paths_with_commit(
         Err(rollback_error) => Err(format!(
             "{commit_error}\nTrash rollback also failed: {rollback_error}. Inspect `git status` before continuing."
         )),
+    }
+}
+
+/// The app's hidden metadata directory, excluded from the rescue by its prefix.
+///
+/// A copy that lives under here is already a rescued copy: if the reader deletes one from the trash
+/// folder itself, rescuing *it* would turn every external delete inside the metadata into a new
+/// trash entry forever. The whole directory is excluded, not just the trash, because nothing under
+/// it is vault content the reader would restore.
+const METADATA_DIR: &str = ".inkvault";
+
+/// Rescue notes deleted **outside** the app into the trash, and commit the rescue (iteration 83).
+///
+/// The in-app delete gesture ([`trash_paths_with_commit`]) moves a file that still exists; a delete
+/// made in Finder or another editor leaves only the `Deleted` row the watcher reports. Before
+/// iteration 83 a plain commit recorded that row as a plain loss — the version survived in history
+/// where nothing in the app can find it. This function runs at the top of `commit_all` (so both the
+/// auto-commit timer and the manual "commit all" reach it) and gives such a deletion the same
+/// outcome an in-app delete gets: the last committed version lands in `.inkvault/trash/` and the
+/// commit pairs the deletion with the identical copy, so `git log --follow` walks from the trash
+/// copy back through the note's life.
+///
+/// Three things are deliberately **skipped**, each because rescuing it would be wrong rather than
+/// impossible:
+///
+/// * a path Git never committed — there is no version to extract; the deletion still commits;
+/// * a rename Git already detected (`renamed_from`) — nothing was lost, and a trash copy of a file
+///   that exists under its new name would be a duplicate;
+/// * anything under [`METADATA_DIR`] — see the const's note.
+///
+/// A file whose blob cannot be read or whose copy cannot be written is skipped rather than fatal:
+/// the deletion still commits and the version still lives in history, so failing the reader's whole
+/// commit over one unreadable blob would trade a degradation for an outage. Only a failure of the
+/// *commit itself* is an error, and it rolls the written copies back so the next attempt starts
+/// clean instead of stacking a duplicate copy per timer tick.
+///
+/// Returns how many files were rescued, so the caller knows whether the status it holds is stale.
+pub fn rescue_deleted_into_trash(
+    root: &Path,
+    changes: &[GitChange],
+    now_ms: u128,
+) -> Result<usize, String> {
+    let candidates: Vec<&str> = changes
+        .iter()
+        .filter(|change| {
+            !change.untracked
+                && change.renamed_from.is_none()
+                && !(change.path == METADATA_DIR
+                    || change.path.starts_with(&format!("{METADATA_DIR}/")))
+                && !root.join(&change.path).exists()
+        })
+        .map(|change| change.path.as_str())
+        .collect();
+    if candidates.is_empty() {
+        return Ok(0);
+    }
+
+    // What HEAD holds, in one `ls-tree` for the whole gesture rather than one probe per path —
+    // an externally deleted folder is one gesture and many rows. A repository without a commit
+    // yet has no HEAD and therefore nothing to extract; `ls-tree` failing for that reason must
+    // not fail the commit that follows.
+    let mut tree = git_command(root);
+    tree.args([
+        "--no-optional-locks",
+        "ls-tree",
+        "-r",
+        "-z",
+        "--name-only",
+        "HEAD",
+    ]);
+    let listed = run(tree)?;
+    let committed: HashSet<String> = if listed.status.success() {
+        listed
+            .stdout
+            .split(|byte| *byte == 0)
+            .filter(|record| !record.is_empty())
+            .map(|record| String::from_utf8_lossy(record).into_owned())
+            .collect()
+    } else {
+        HashSet::new()
+    };
+
+    let rescuable: Vec<&str> = candidates
+        .into_iter()
+        .filter(|path| committed.contains(*path))
+        .collect();
+    if rescuable.is_empty() {
+        return Ok(0);
+    }
+    ensure_trash_dir(root)?;
+
+    let mut entries = Vec::with_capacity(rescuable.len());
+    let mut plans: Vec<(String, String)> = Vec::with_capacity(rescuable.len());
+    for (index, original) in rescuable.iter().enumerate() {
+        // The same stamp trick as `trash_paths_with_commit`: the index keeps two files rescued in
+        // the same gesture from sharing a name, since the flattening alone would.
+        let name = trash_name(original, now_ms + index as u128);
+        let destination = format!("{TRASH_DIR}/{name}");
+        let mut blob = git_command(root);
+        blob.args(["--no-optional-locks", "cat-file", "blob"]);
+        blob.arg(format!("HEAD:{original}"));
+        let output = run(blob)?;
+        if !output.status.success() {
+            continue;
+        }
+        if std::fs::write(root.join(&destination), &output.stdout).is_err() {
+            continue;
+        }
+        entries.push(TrashEntry {
+            name: name.clone(),
+            original: (*original).to_owned(),
+            trashed_at_ms: now_ms,
+            bytes: output.stdout.len() as u64,
+        });
+        plans.push(((*original).to_owned(), destination));
+    }
+    if entries.is_empty() {
+        return Ok(0);
+    }
+
+    let mut add = git_command(root);
+    add.args(["add", "-f", "--"]);
+    for (_, destination) in &plans {
+        add.arg(destination);
+    }
+    let added = run(add)?;
+    if !added.status.success() {
+        let error = stderr_message(&added);
+        discard_rescued_copies(root, &plans);
+        return Err(error);
+    }
+
+    let mut message = String::from("Trash (deleted outside InkVault)\n\n");
+    for entry in &entries {
+        message.push_str(&format!(
+            "InkVault-Trash: {}\nInkVault-Trash-At: {}\nInkVault-Trash-Name: {}\n",
+            entry.original, entry.trashed_at_ms, entry.name
+        ));
+    }
+    let mut commit = git_command(root);
+    commit.args(["commit", "--only", "-m"]);
+    commit.arg(message);
+    commit.arg("--");
+    for (original, destination) in &plans {
+        commit.arg(original);
+        commit.arg(destination);
+    }
+    let committed = run(commit)?;
+    if committed.status.success() {
+        return Ok(entries.len());
+    }
+
+    let commit_error = stderr_message(&committed);
+    // Undo only what this function wrote: the copies leave both the index and the trash, and the
+    // deletion stays exactly as the reader or watcher left it, so the next attempt re-rescues the
+    // same file once instead of stacking a copy per failed tick.
+    discard_rescued_copies(root, &plans);
+    Err(commit_error)
+}
+
+/// Remove the copies a failed rescue wrote: unstaged, then deleted from the trash folder.
+///
+/// Best effort in both steps, because this runs on the error path — a rollback that cannot run must
+/// not replace the error the reader needs to see with its own.
+fn discard_rescued_copies(root: &Path, plans: &[(String, String)]) {
+    let mut drop = git_command(root);
+    drop.args(["rm", "--cached", "-f", "--ignore-unmatch", "--quiet", "--"]);
+    for (_, destination) in plans {
+        drop.arg(destination);
+    }
+    let _ = run(drop);
+    for (_, destination) in plans {
+        let _ = std::fs::remove_file(root.join(destination));
     }
 }
 
@@ -1061,6 +1235,130 @@ mod tests {
             "a trash inside the cap must not lose anything"
         );
         assert_eq!(list_trash(&root).expect("list the trash").len(), 1);
+
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn an_externally_deleted_note_is_rescued_by_commit_all() {
+        if !git_available() {
+            return;
+        }
+        let root = temp_repo();
+        init_repo(&root);
+        fs::write(root.join("note.md"), "body\n").expect("write note");
+        assert_git_ok(&root, &["add", "--", "note.md"]);
+        assert_git_ok(&root, &["commit", "-m", "baseline"]);
+
+        // The deletion happens in Finder, not in the app: only the file disappears. No trash
+        // gesture ran, so the rescue at the top of `commit_all` is the only chance to catch it.
+        fs::remove_file(root.join("note.md")).expect("delete the note externally");
+
+        let committed = super::super::command::commit_all(&root, "InkVault automatic commit")
+            .expect("commit_all");
+        assert!(committed, "the rescue itself is something to commit");
+
+        let listed = list_trash(&root).expect("list the trash");
+        assert_eq!(
+            listed.len(),
+            1,
+            "the externally deleted note must be in the trash: {listed:?}"
+        );
+        assert_eq!(listed[0].original, "note.md");
+        assert_eq!(
+            fs::read_to_string(root.join(TRASH_DIR).join(&listed[0].name)).expect("read the copy"),
+            "body\n",
+            "the copy must be the last committed version"
+        );
+
+        // The same property the in-app gesture guarantees: `--follow` walks the note's life from
+        // inside the trash, because the commit pairs the deletion with an identical copy.
+        let trash_rel = trash_relative(&listed[0]);
+        let followed = String::from_utf8_lossy(
+            &assert_git_ok(
+                &root,
+                &["log", "--follow", "--format=%s", "--", trash_rel.as_str()],
+            )
+            .stdout,
+        )
+        .to_string();
+        assert!(
+            followed.lines().any(|line| line == "baseline"),
+            "history must follow the externally deleted note into the trash: {followed:?}"
+        );
+        assert!(
+            followed
+                .lines()
+                .any(|line| line == "Trash (deleted outside InkVault)")
+        );
+
+        let body = last_commit_body(&root);
+        assert!(
+            body.contains("InkVault-Trash: note.md"),
+            "the rescue must be recorded like any other trash gesture: {body:?}"
+        );
+        assert_repository_is_clean(&root);
+
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn an_untracked_externally_deleted_file_is_skipped_but_a_tracked_one_is_rescued() {
+        if !git_available() {
+            return;
+        }
+        let root = temp_repo();
+        init_repo(&root);
+        fs::write(root.join("keep.md"), "keep\n").expect("write tracked note");
+        assert_git_ok(&root, &["add", "--", "keep.md"]);
+        assert_git_ok(&root, &["commit", "-m", "baseline"]);
+        // Never committed: the ordinary state of a note created minutes before an external
+        // delete. There is no version anywhere to extract, and inventing an empty one would be
+        // a lie about what was lost.
+        fs::write(root.join("fresh.md"), "fresh\n").expect("write untracked note");
+        fs::remove_file(root.join("keep.md")).expect("delete the tracked note");
+        fs::remove_file(root.join("fresh.md")).expect("delete the untracked note");
+
+        super::super::command::commit_all(&root, "InkVault automatic commit")
+            .expect("both deletions commit");
+
+        let listed = list_trash(&root).expect("list the trash");
+        let originals: Vec<String> = listed.iter().map(|entry| entry.original.clone()).collect();
+        assert_eq!(
+            originals,
+            vec!["keep.md".to_owned()],
+            "only the tracked deletion may be rescued: {originals:?}"
+        );
+        assert_repository_is_clean(&root);
+
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn a_copy_deleted_from_the_trash_folder_itself_is_never_rescued_again() {
+        if !git_available() {
+            return;
+        }
+        let root = temp_repo();
+        init_repo(&root);
+        fs::write(root.join("note.md"), "body\n").expect("write note");
+        assert_git_ok(&root, &["add", "--", "note.md"]);
+        assert_git_ok(&root, &["commit", "-m", "baseline"]);
+        let entries = trash_paths_with_commit(&root, &["note.md".to_owned()], 1_700_000_000_000)
+            .expect("trash the note");
+
+        // The reader deletes the *copy* in Finder. Rescuing it would grow a fresh trash entry on
+        // every commit until the cap purged the lot — a loop the metadata exclusion exists to
+        // break.
+        fs::remove_file(root.join(TRASH_DIR).join(&entries[0].name))
+            .expect("delete the copy externally");
+        super::super::command::commit_all(&root, "InkVault automatic commit")
+            .expect("the copy's deletion commits");
+        assert!(
+            list_trash(&root).expect("list the trash").is_empty(),
+            "a deleted copy must not reappear as a rescue of itself"
+        );
+        assert_repository_is_clean(&root);
 
         let _ = fs::remove_dir_all(root);
     }

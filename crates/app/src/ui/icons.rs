@@ -58,6 +58,10 @@ pub const TTS_PREVIOUS_PARAGRAPH: &str = "icons/tts-previous-paragraph.svg";
 pub const TTS_NEXT_PARAGRAPH: &str = "icons/tts-next-paragraph.svg";
 pub const TTS_FOLLOW: &str = "icons/tts-follow.svg";
 pub const TTS_SPEAKER: &str = "icons/tts-speaker.svg";
+/// Render-to-file: a down arrow onto a line — the browser's "download" shape. The control saves
+/// the spoken note as an audio file, and a speaker glyph (its predecessor) read as "playback
+/// volume" next to a row that is already full of playback controls.
+pub const TTS_DOWNLOAD: &str = "icons/tts-download.svg";
 pub const READ_ALOUD_MINIMIZE: &str = "icons/read-aloud-minimize.svg";
 pub const FOCUS_EXPAND: &str = "icons/focus-expand.svg";
 pub const MORE: &str = "icons/more.svg";
@@ -134,6 +138,7 @@ pub const ALL: &[&str] = &[
     TTS_NEXT_PARAGRAPH,
     TTS_FOLLOW,
     TTS_SPEAKER,
+    TTS_DOWNLOAD,
     READ_ALOUD_MINIMIZE,
     FOCUS_EXPAND,
     MORE,

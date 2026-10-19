@@ -121,6 +121,7 @@ impl AssetSource for Assets {
             "icons/plus.svg" => Some(include_bytes!("../assets/icons/plus.svg")),
             "icons/book-open.svg" => Some(include_bytes!("../assets/icons/book-open.svg")),
             "icons/tts-speaker.svg" => Some(include_bytes!("../assets/icons/tts-speaker.svg")),
+            "icons/tts-download.svg" => Some(include_bytes!("../assets/icons/tts-download.svg")),
             "icons/read-aloud-minimize.svg" => {
                 Some(include_bytes!("../assets/icons/read-aloud-minimize.svg"))
             }
