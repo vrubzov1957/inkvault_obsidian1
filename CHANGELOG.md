@@ -1,5 +1,87 @@
 # Changelog
 
+## Iteration 86 — the line stops moving under the cursor, a table scrolls instead of squeezing, and the bar stops carrying news — 2026-10-20
+
+- **Selecting text no longer changes the line's width.** The reader reported a one-or-two-pixel shift
+  that *alternated* as the selection grew, and a wave at the start of a line shifting the whole line.
+  Both were one mechanism: every decoration was a `HighlightStyle`, a highlight range becomes a
+  `TextRun`, and gpui's `layout_line` inserts a zero-width non-joiner between two consecutive runs of
+  the same font so CoreText cannot form a ligature across them. The ZWNJ is zero *width* but it is a
+  character the shaper sees, and it changes the advance of the space before it. Measured with CoreText
+  on the reader's own sentence at PT Sans 17 px: the whole string puts the space before `но` at
+  x=494.547, the same string split there with a ZWNJ puts it at 495.907 — **+1.36 px**, and the sign
+  depends on which side of a space the boundary falls, which is the alternation. The fix is not a
+  measurement correction: **every decoration the reader causes is now a paint layer over a fixed
+  layout.** `PreparedBlock` grew `paint: Vec<(Range<usize>, DecorationKind)>` in layering order,
+  `push_composed_highlights` became `push_syntax_highlights` (syntax spans only), and the palette and
+  the underline geometry moved into `decoration_background` / `decoration_underline`. The painted wave
+  reproduces gpui's own underline line exactly — `padding_top + ascent + descent * 0.618` — so a waved
+  link does not show two lines a pixel apart. `decorations_do_not_change_the_shaped_run_set` asserts
+  `decorated.highlights == bare.highlights`, so the claim is checked rather than assumed. (ADR-0126)
+- **A table too wide for the column now slides instead of being cut off, and one gesture moves one
+  scroller.** The columns were never squeezed: `distribute_table_column_widths` implements CSS 2.1's
+  automatic layout and refuses to go below min-content, so the row was already wider than the readable
+  column — and was painted past the frame's right edge and clipped by the window, which is
+  indistinguishable from squeezing. The frame now clips, the cells live in a strip laid out at
+  `max(natural_width, readable_width)`, and the strip is shifted by one offset **per table** — keyed by
+  the projection's `table.group`, not by row, because a per-row offset shears the columns apart at
+  whichever row boundary the reader is looking at. The wheel needed a second pass: the reader found
+  that on a trackpad one swipe moved *both* the note and the table. Two reasons, and the second is
+  structural — a trackpad gesture is never one axis, so "does the delta have an x" is true for a swipe
+  meant to go down; and `List::paint` registers its own wheel listener *after* painting its items,
+  while the bubble phase runs in reverse registration order, so **no row handler can outrank the list
+  that contains it**. The table therefore claims the gesture in the **capture** phase — the only phase
+  that runs before the bubble phase and can suppress it — and only when the horizontal component
+  dominates (`|dx| > |dy|`, ties to the page) *and* the table can still move that way; at either edge
+  the gesture falls through so the note stays scrollable over a wide table. A `Lines` delta is
+  converted with the window line height instead of `px(0.0)`, which multiplied it by zero.
+  (ADR-0127, ADR-0129)
+- **The status bar carries state, not news.** `AppModel::status_message` is deleted. It was a slot
+  nothing reliably cleared — "Moved X to the InkVault trash", "Saved original file", "Reloaded from
+  disk" sat under the editor for the rest of the session — and ADR-0085's partial fix had only moved
+  Git's messages off it. The remaining writers now go through `show_notice`, whose `TransientNotice`
+  carries `expires_at`, so "does it go away" is a property of the type rather than of every writer
+  remembering. Thirty-six `show_notice` call sites replace fifty `status_message` writes; the bar's
+  message slot is removed from the render, not emptied — the bar shows the save state and the
+  document's own numbers, both derived per frame from current state. (ADR-0125)
+- **The red wave lands under a whole word.** The incremental spell-check window applied its 96-byte
+  margin *after* snapping to a word boundary, which undoes the snap: the margin lands inside whatever
+  word sits there and the checker judges that fragment — `Подсветка` arrived as `етка`, `Механизме` as
+  `ханизме`. The order is now margin → character boundary → word boundary, and the invariant is
+  tested at the boundary for the first time: a space inserted every 11 bytes of a 13 141-byte note,
+  both edges asserted to be word edges for every window the shortcut produces, plus the same claim
+  through the real system checker. (ADR-0128)
+- **A list marker is the text the note contains.** `- item` used to display `• item` on an inactive
+  line, through a `VisualRun::Replacement` — one visible token standing for two source bytes. That is
+  also why **text at the start of a bullet could not be selected**: a drag whose anchor lands on a
+  collapsed token has no byte to grow from. The substitution is now `LIST_BULLET_SUBSTITUTION`, a
+  **compile-time constant, off** — the reader asked for a code constant rather than a setting, so
+  flipping it is one line and every consumer follows. The two marker arms are merged; the marker is
+  ordinary text carrying `TextStyleId::ListMarker`, accented exactly as the bullet was. (ADR-0124)
+- **A ` ```markdown ` fence is highlighted as Markdown.** `markdown` was mapped to `Family::Markup`,
+  which knows only comments, strings and numbers — so a Markdown sample had nothing a Markdown reader
+  would recognise coloured, and worse, its `"quotes"` and `42` were coloured as if the sample were
+  JavaScript. `Family::Markdown` now has its own scanners — comments, inline code, headings, quote and
+  list markers, links, strong, emphasis and strikethrough — drawn in the editor's own Markdown palette
+  so the fence looks like the note it demonstrates, and `markdown_prose_keeps_its_quotes_and_numbers_
+  plain` keeps the set from swallowing text that is not syntax.
+- **Answering the network-image prompt no longer jumps to the top of the note.** The dismissal path
+  cleared `editor_list_document`, and `sync_editor_list` treats an unknown document as a document
+  change: it drops the scroll anchor and rebuilds from the top. Only the projection had actually
+  changed, so only the projection is dropped now; the rows are rebuilt from the new answer while the
+  reader keeps their place.
+- **Fourteen audit guards repaired, and nine proved non-vacuous.** Three named tests this iteration
+  renamed, two read deleted functions, one read a `wavy: true` that moved, one sliced past the code it
+  asserted on, and one asserted the status-bar slot that item 4 removed — that one now asserts the
+  opposite, and the iteration-66 Git guard keeps its own half. The `code-block spacing` guard had
+  silently rotted further: its needle was a bare `if is_code`, and the function contains five other
+  `if is_code` expressions, the first 11 kB earlier, so it was satisfied by the wrong text and could
+  not have failed. It now anchors on the dispatch arm (`} else if is_code {`) and on the hidden arm's
+  height constant. Every guard this iteration authored or rewrote was proved non-vacuous by mutation —
+  fifteen probes, each mutating one source file the way a regression would and restoring it
+  byte-for-byte. The audit reports **PASS=904 FAIL=14** against a `git worktree` baseline at `HEAD` of
+  **PASS=898 FAIL=14** — the same fourteen pre-existing failures, and six net new guards.
+
 ## Iteration 85 — the paste matches Obsidian, a bracket stays inside its link, and the timer asks before it commits — 2026-10-20
 
 - **The rich paste now produces what Obsidian produces, byte for byte.** The reader pasted the same

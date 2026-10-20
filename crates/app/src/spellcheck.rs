@@ -247,10 +247,21 @@ impl SpellcheckMemory {
     /// The byte span a pass has to re-scan, or `None` when the whole document should be scanned.
     ///
     /// The span is the difference between the remembered text and the new one — common prefix and
-    /// common suffix — widened to word boundaries and by [`WINDOW_MARGIN_BYTES`], because a window
-    /// that cuts a word in half asks the checker about a word that does not exist. Widening is what
-    /// keeps the *language-run* logic honest too: a run is a stretch of one script, and a window
-    /// that starts inside a Cyrillic word would present a truncated token to a Latin dictionary.
+    /// common suffix — widened by [`WINDOW_MARGIN_BYTES`] and then **out to word boundaries**, in
+    /// that order, because a window that cuts a word in half asks the checker about a word that does
+    /// not exist.
+    ///
+    /// The order is the whole point and iteration 86 got it wrong the other way round: expanding to
+    /// a word boundary first and subtracting the margin afterwards undoes the expansion, because the
+    /// margin lands inside whatever word sits 96 bytes before the edit. The checker then judges that
+    /// fragment — `Подсветка` arrives as `етка`, `Механизме` as `ханизме` — and reports it as a
+    /// misspelling of a word the reader never typed. That is the reader's report of a red wave on
+    /// "part of a word, ten words back, seemingly at random": the cut moves with every keystroke and
+    /// only the fragments that are not themselves words are flagged.
+    ///
+    /// Widening is what keeps the *language-run* logic honest too: a run is a stretch of one script,
+    /// and a window that starts inside a Cyrillic word would present a truncated token to a Latin
+    /// dictionary.
     ///
     /// `None` is the honest answer for everything the shortcut cannot improve: no memory, another
     /// document, a small note, an unchanged text, or an edit so large that scanning it whole is
@@ -261,16 +272,23 @@ impl SpellcheckMemory {
             return None;
         }
         let (prefix, suffix) = common_affixes(old, new);
-        let mut start = expand_left_to_word(new, prefix);
-        let mut end = expand_right_to_word(new, new.len() - suffix);
-        start = start.saturating_sub(WINDOW_MARGIN_BYTES);
+        let mut start = expand_left_to_word(new, prefix).saturating_sub(WINDOW_MARGIN_BYTES);
+        let mut end = expand_right_to_word(new, new.len() - suffix)
+            .saturating_add(WINDOW_MARGIN_BYTES)
+            .min(new.len());
+        // The margin is a byte count, so it can land inside a character. Step to the nearest
+        // boundary *before* asking for a word boundary, because `expand_*_to_word` slices the text
+        // at that index and a non-boundary index is a panic rather than a wrong answer.
         while start > 0 && !new.is_char_boundary(start) {
             start -= 1;
         }
-        end = end.saturating_add(WINDOW_MARGIN_BYTES).min(new.len());
         while end < new.len() && !new.is_char_boundary(end) {
             end += 1;
         }
+        // And now the invariant the doc comment above states: the window begins and ends where a
+        // word begins and ends, so every token the checker sees is a token of the note.
+        start = expand_left_to_word(new, start);
+        end = expand_right_to_word(new, end);
         if end <= start {
             return None;
         }
@@ -781,6 +799,110 @@ mod incremental_tests {
         assert_eq!(
             crate::ui::window::rebase_ranges_for_tests("abcd", "abcd", &ranges),
             ranges
+        );
+    }
+}
+
+#[cfg(test)]
+mod window_boundary_tests {
+    use super::*;
+
+    /// A long note in the reader's own language and vocabulary: the fragments they reported
+    /// (`етка`, `ханизме`, `прос`, `ть`) are exactly the suffixes a mid-word cut produces.
+    fn note() -> String {
+        "Подсветка механизме буллета кружок вопрос рандомно добавляет подсветку текста можно \
+         зашить протягивает подсвечивает, и ещё немного связного текста для длины. "
+            .repeat(30)
+    }
+
+    /// Not *inside* a word: an index with a word character on both sides is the middle of a token,
+    /// which is the only thing the checker must never be handed.
+    fn is_word_edge(text: &str, index: usize) -> bool {
+        let before = text[..index].chars().next_back();
+        let after = text[index..].chars().next();
+        !(before.is_some_and(is_word_char) && after.is_some_and(is_word_char))
+    }
+
+    fn memory(source: &str, ranges: Vec<Range<SourceOffset>>) -> SpellcheckMemory {
+        SpellcheckMemory {
+            document_id: Some(DocumentId(1)),
+            source: Some(Arc::from(source)),
+            ranges,
+            suggestions: Vec::new(),
+        }
+    }
+
+    /// The window is the only thing that decides which tokens the checker ever sees, so its two
+    /// edges have to be word edges. Iteration 86 measured the opposite: a space inserted at the
+    /// midpoint of a 13 141-byte note produced a window starting inside `Подсветка`, and the
+    /// checker was handed `ветку`.
+    #[test]
+    fn an_incremental_window_starts_and_ends_on_word_boundaries() {
+        let old = note();
+        let mut checked = 0;
+        for position in (0..old.len()).step_by(11) {
+            if !old.is_char_boundary(position) {
+                continue;
+            }
+            let mut new = old.clone();
+            new.insert(position, ' ');
+            let memory = memory(&old, Vec::new());
+            let Some(window) = memory.changed_window(&new) else {
+                continue;
+            };
+            assert!(
+                is_word_edge(&new, window.start),
+                "window starts inside a word at {position}: {:?}|{:?}",
+                &new[window.start.saturating_sub(8)..window.start],
+                &new[window.start..new.ceil_char_boundary((window.start + 8).min(new.len()))]
+            );
+            assert!(
+                is_word_edge(&new, window.end),
+                "window ends inside a word at {position}: {:?} | {:?} ({}..{})",
+                &new[window.end.saturating_sub(8)..window.end],
+                &new[window.end..new.ceil_char_boundary((window.end + 8).min(new.len()))],
+                window.start,
+                window.end
+            );
+            checked += 1;
+        }
+        assert!(
+            checked > 100,
+            "the probe must actually exercise windows: {checked}"
+        );
+    }
+
+    /// The same invariant one level up, through the real checker: no range the app can hold is a
+    /// fragment of a word. Before the fix this fails on the first edit whose 96-byte margin lands
+    /// inside a word whose suffix is not itself a word.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_window_pass_never_reports_a_fragment_of_a_word() {
+        let old = note();
+        let mut fragments = Vec::new();
+        for position in (600..old.len() - 600).step_by(97) {
+            if !old.is_char_boundary(position) {
+                continue;
+            }
+            let mut new = old.clone();
+            new.insert(position, ' ');
+            let mut memory = memory(&old, Vec::new());
+            let result = memory.scan(&SpellcheckRequest {
+                document_id: DocumentId(1),
+                revision: Revision(2),
+                source: Arc::from(new.as_str()),
+                claimed: Arc::new(BTreeSet::new()),
+            });
+            for range in result.ranges.iter() {
+                let text = &new[range.start.0..range.end.0];
+                if !is_word_edge(&new, range.start.0) || !is_word_edge(&new, range.end.0) {
+                    fragments.push((position, text.to_owned()));
+                }
+            }
+        }
+        assert!(
+            fragments.is_empty(),
+            "fragments of words were judged: {fragments:?}"
         );
     }
 }

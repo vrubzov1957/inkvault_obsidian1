@@ -692,7 +692,7 @@ impl WorkspaceWindow {
                 format!("Could not add “{word}”: {error}")
             }
         };
-        self.app.status_message = Some(message);
+        self.show_notice(message);
         cx.notify();
     }
 
@@ -901,8 +901,7 @@ impl WorkspaceWindow {
             }
             AcceptRefusal::Document => {}
             AcceptRefusal::Stale => {
-                self.app.status_message =
-                    Some("The text changed before the correction was applied".into());
+                self.show_notice("The text changed before the correction was applied");
             }
             AcceptRefusal::Internal(error) => {
                 tracing::error!(
@@ -910,7 +909,7 @@ impl WorkspaceWindow {
                     %error,
                     "the correction transaction was refused"
                 );
-                self.app.status_message = Some("The correction could not be applied".into());
+                self.show_notice("The correction could not be applied");
             }
         }
     }

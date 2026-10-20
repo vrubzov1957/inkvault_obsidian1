@@ -2272,7 +2272,7 @@ impl WorkspaceWindow {
                                         this.pending_git_rename = None;
                                         // Cancelled before dispatch: drop the optimistic name too.
                                         this.pending_rename_preview = None;
-                                        this.app.status_message = Some("Rename cancelled".into());
+                                        this.show_notice("Rename cancelled");
                                         cx.notify();
                                     }))
                                     .child("Cancel"),

@@ -646,8 +646,7 @@ impl WorkspaceWindow {
             if let Some(active) = self.external_close_prompt.as_mut() {
                 active.waiting = true;
             }
-            self.app.status_message =
-                Some("Waiting for the current Temporary mirror write before discarding…".into());
+            self.show_notice("Waiting for the current Temporary mirror write before discarding…");
             cx.notify();
             return;
         }

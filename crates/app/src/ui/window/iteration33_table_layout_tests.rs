@@ -162,3 +162,190 @@ fn table_column_metrics_are_cached_per_table_and_typography() {
     // A different table is never served the first table's widths.
     assert!(cache.get(&second, 1).is_none());
 }
+
+/// A table that fits has nothing to scroll, and one that does not has exactly its surplus.
+///
+/// The reader's report (iteration 86, item 3) was a table squeezed into the readable column with its
+/// last column running off the right edge: the CSS distribution had already refused to go below
+/// min-content, so the row was *wider* than the column and simply clipped. The travel is that
+/// surplus and nothing else — a row given more travel than it needs can be scrolled into empty
+/// space, and a row given less hides the very column the reader is trying to reach.
+#[test]
+fn table_horizontal_travel_is_exactly_the_surplus_over_the_readable_column() {
+    // Fits: the distribution spreads the surplus, so the row is exactly the column and travel is 0.
+    for readable in [240.0f32, 400.0, 700.0, 1200.0] {
+        let widths = table_cell_box_widths(
+            &[40.0, 60.0],
+            &[120.0, 200.0],
+            readable,
+            TABLE_CELL_PADDING_X,
+        );
+        assert!(
+            close(
+                table_horizontal_overflow(&widths, readable, TABLE_ROW_EDGE_WIDTH),
+                0.0
+            ),
+            "readable={readable} widths={widths:?} must not scroll"
+        );
+    }
+    // Does not fit: min-content is 400 + 300 of text, which no 300 px column can hold.
+    let widths = table_cell_box_widths(
+        &[400.0, 300.0],
+        &[400.0, 300.0],
+        300.0,
+        TABLE_CELL_PADDING_X,
+    );
+    let natural = table_row_natural_width(&widths, TABLE_ROW_EDGE_WIDTH);
+    let travel = table_horizontal_overflow(&widths, 300.0, TABLE_ROW_EDGE_WIDTH);
+    assert!(close(travel, natural - 300.0), "{travel} vs {natural}");
+    assert!(travel > 300.0, "the whole second column is off-screen");
+    // The last column is reachable at the end of the travel and nowhere before it.
+    assert!(close(natural - travel, 300.0));
+}
+
+/// The stored offset is clamped on **read**, so a table that stops overflowing draws at zero.
+///
+/// The offset outlives the layout that produced it — the window grows, the note is edited, the table
+/// loses a column — and a number that is still "valid" in the sense of being finite would draw the
+/// table shifted into empty space with its first column hidden. Clamping on read is what makes the
+/// stored value a hint rather than a claim.
+#[test]
+fn a_stored_table_offset_is_clamped_to_the_layout_that_reads_it() {
+    assert!(close(clamp_table_scroll(80.0, 100.0), 80.0));
+    assert!(close(clamp_table_scroll(180.0, 100.0), 100.0));
+    assert!(close(clamp_table_scroll(-40.0, 100.0), 0.0));
+    // Nothing to scroll: every offset collapses to zero.
+    assert!(close(clamp_table_scroll(80.0, 0.0), 0.0));
+    // A NaN offset is answered as zero, not propagated into a paint position.
+    assert!(close(clamp_table_scroll(f32::NAN, 100.0), 0.0));
+    assert!(close(clamp_table_scroll(80.0, f32::NAN), 0.0));
+    assert!(close(clamp_table_scroll(f32::INFINITY, 100.0), 0.0));
+}
+
+/// Every row of one table is drawn at the *same* offset, which is the whole point of keying it by
+/// the table's group rather than keeping it in the row.
+///
+/// The row that is scrolled is not necessarily the row the reader is looking at, and a table whose
+/// rows disagreed would shear at the boundary between two of them — the columns would stop lining up
+/// exactly where the reader is reading. This asserts the shape of the lookup: one key per table,
+/// shared by every row, and no key at all for a table that fits.
+#[test]
+fn a_table_offset_is_keyed_by_the_table_not_by_the_row() {
+    use inkvault_core::display_map::MarkdownTableRowKind;
+
+    let map = inkvault_core::display_map::build_display_map(
+        "| a | b |\n| --- | --- |\n| 1 | 2 |\n",
+        inkvault_core::Revision(1),
+        usize::MAX,
+    );
+    let rows = map
+        .blocks
+        .iter()
+        .filter_map(|block| block.table_row.as_ref())
+        .collect::<Vec<_>>();
+    assert_eq!(rows.len(), 3, "header, separator and one body row");
+    // The separator carries no cells to draw, but it still belongs to the table -- and it still has
+    // to answer with the table's group, or the two rows around it would scroll by different keys.
+    assert_eq!(rows[0].kind, MarkdownTableRowKind::Header);
+    assert!(rows.iter().all(|row| row.group == rows[0].group));
+    // A second table in the same note is a different group, so its offset is its own.
+    let two = inkvault_core::display_map::build_display_map(
+        "| a |\n| --- |\n| 1 |\n\ntext\n\n| b |\n| --- |\n| 2 |\n",
+        inkvault_core::Revision(1),
+        usize::MAX,
+    );
+    let groups = two
+        .blocks
+        .iter()
+        .filter_map(|block| block.table_row.as_ref())
+        .map(|row| row.group)
+        .collect::<std::collections::BTreeSet<_>>();
+    assert_eq!(groups.len(), 2, "two tables, two offsets: {groups:?}");
+}
+
+/// A two-finger gesture on a trackpad is never one axis, so the table must not take a gesture whose
+/// vertical component is the larger one.
+///
+/// This is the reader's report in its smallest form: with a "did the delta have an x" test, a swipe
+/// meant to scroll the note moved the table sideways by the few pixels of horizontal noise the
+/// gesture carried, while the note also scrolled — so both moved and neither answer was predictable.
+#[test]
+fn a_vertical_gesture_with_horizontal_noise_belongs_to_the_page() {
+    // The shape of a real swipe down: 40 px of vertical travel, 2 px of the horizontal wobble every
+    // trackpad produces.
+    assert_eq!(
+        table_wheel_claim(2.0, 40.0, 0.0, 300.0),
+        TableWheelClaim::Leave
+    );
+    assert_eq!(
+        table_wheel_claim(-2.0, 40.0, 100.0, 300.0),
+        TableWheelClaim::Leave
+    );
+    // And a swipe sideways with a little vertical: the table takes it whole.
+    assert_eq!(
+        table_wheel_claim(40.0, 2.0, 0.0, 300.0),
+        TableWheelClaim::Take(40.0)
+    );
+}
+
+/// A gesture with no direction is the page's, and so is one the table cannot obey.
+///
+/// The tie rule keeps a 45-degree swipe from moving the table on a coin toss. The edge rule is the
+/// one that matters in use: parked at the left edge of a wide table, a further leftward swipe must
+/// fall through to the note, or the reader cannot scroll the note at all while the pointer is over
+/// the table.
+#[test]
+fn a_table_leaves_the_gesture_alone_when_it_has_nowhere_to_go() {
+    // Equal magnitudes: no direction, so the page keeps it.
+    assert_eq!(
+        table_wheel_claim(30.0, 30.0, 0.0, 300.0),
+        TableWheelClaim::Leave
+    );
+    assert_eq!(
+        table_wheel_claim(-30.0, 30.0, 100.0, 300.0),
+        TableWheelClaim::Leave
+    );
+    // At the left edge and asked to go further left.
+    assert_eq!(
+        table_wheel_claim(-20.0, 0.0, 0.0, 300.0),
+        TableWheelClaim::Leave
+    );
+    // At the right edge and asked to go further right.
+    assert_eq!(
+        table_wheel_claim(20.0, 0.0, 300.0, 300.0),
+        TableWheelClaim::Leave
+    );
+    // A table that does not overflow at all never takes the gesture, whatever the offset says.
+    assert_eq!(
+        table_wheel_claim(20.0, 0.0, 0.0, 0.0),
+        TableWheelClaim::Leave
+    );
+    // A pure vertical wheel is the page's even in the middle of a wide table.
+    assert_eq!(
+        table_wheel_claim(0.0, -50.0, 150.0, 300.0),
+        TableWheelClaim::Leave
+    );
+}
+
+/// The table takes the gesture *and clamps it*, so a fast swipe cannot park the row past its own
+/// last column and leave it there.
+#[test]
+fn a_claimed_gesture_is_clamped_to_the_travel_that_is_left() {
+    assert_eq!(
+        table_wheel_claim(500.0, 0.0, 0.0, 300.0),
+        TableWheelClaim::Take(300.0)
+    );
+    assert_eq!(
+        table_wheel_claim(-500.0, 0.0, 120.0, 300.0),
+        TableWheelClaim::Take(0.0)
+    );
+    // A NaN delta is not a gesture; answering `Take` here would move the row to a NaN offset.
+    assert_eq!(
+        table_wheel_claim(f32::NAN, 0.0, 10.0, 300.0),
+        TableWheelClaim::Leave
+    );
+    assert_eq!(
+        table_wheel_claim(20.0, f32::INFINITY, 10.0, 300.0),
+        TableWheelClaim::Leave
+    );
+}

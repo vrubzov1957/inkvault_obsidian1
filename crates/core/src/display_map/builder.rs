@@ -1223,43 +1223,31 @@ fn project_line_with_reveal(line: &str, base: usize, reveal: RevealMode) -> Vec<
         ));
         return runs;
     }
-    if !reveal.line_active
-        && let Some((marker_start, marker_end)) = unordered_list_marker(line)
-    {
+    // The marker is always split out of the inline projection so it can carry the accent style on
+    // its own — otherwise the whole line, marker included, is body-coloured (iteration 73). Whether
+    // it is *substituted* is [`super::LIST_BULLET_SUBSTITUTION`], a compile-time choice: with it on,
+    // an inactive line's marker collapses to `• `; with it off (iteration 86) the literal `-`/`*`/`+`
+    // stays as ordinary text, which is what lets a drag starting on the marker select it.
+    if let Some((marker_start, marker_end)) = unordered_list_marker(line) {
         let mut runs = Vec::new();
         if marker_start > 0 {
             push_text(&mut runs, line, 0, marker_start, base, style);
         }
-        runs.push(VisualRun::Replacement {
-            source: SourceOffset(base + marker_start)..SourceOffset(base + marker_end),
-            label: super::LIST_BULLET_LABEL.to_owned(),
-        });
-        runs.extend(project_inline(
-            &line[marker_end..],
-            base + marker_end,
-            style,
-            reveal,
-        ));
-        return runs;
-    }
-    // The active line keeps its literal marker (`*`, `-` or `+`) instead of the substituted bullet,
-    // so the marker has to be split out of the inline projection to carry the accent style on its
-    // own — otherwise the whole line, marker included, is body-coloured (iteration 73).
-    if reveal.line_active
-        && let Some((marker_start, marker_end)) = unordered_list_marker(line)
-    {
-        let mut runs = Vec::new();
-        if marker_start > 0 {
-            push_text(&mut runs, line, 0, marker_start, base, style);
+        if !reveal.line_active && super::LIST_BULLET_SUBSTITUTION {
+            runs.push(VisualRun::Replacement {
+                source: SourceOffset(base + marker_start)..SourceOffset(base + marker_end),
+                label: super::LIST_BULLET_LABEL.to_owned(),
+            });
+        } else {
+            push_text(
+                &mut runs,
+                line,
+                marker_start,
+                marker_end,
+                base,
+                TextStyleId::ListMarker,
+            );
         }
-        push_text(
-            &mut runs,
-            line,
-            marker_start,
-            marker_end,
-            base,
-            TextStyleId::ListMarker,
-        );
         runs.extend(project_inline(
             &line[marker_end..],
             base + marker_end,

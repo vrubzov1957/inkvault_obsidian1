@@ -10,8 +10,9 @@ pub use builder::{
 };
 pub use hit_test::visible_byte_to_source;
 pub use model::{
-    CodeBlockPart, DisplayMap, EmbeddedImageContentKey, LIST_BULLET_LABEL, MarkdownTableAlignment,
-    MarkdownTableCell, MarkdownTableColumn, MarkdownTableColumns, MarkdownTableRow,
-    MarkdownTableRowKind, TextStyleId, VisualBlock, VisualRun, image_content_key,
+    CodeBlockPart, DisplayMap, EmbeddedImageContentKey, LIST_BULLET_LABEL,
+    LIST_BULLET_SUBSTITUTION, MarkdownTableAlignment, MarkdownTableCell, MarkdownTableColumn,
+    MarkdownTableColumns, MarkdownTableRow, MarkdownTableRowKind, TextStyleId, VisualBlock,
+    VisualRun, image_content_key,
 };
 pub use table::{display_width_proxy, distribute_table_column_widths, longest_unbreakable_token};

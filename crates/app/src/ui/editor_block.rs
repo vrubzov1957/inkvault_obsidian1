@@ -65,9 +65,74 @@ pub struct PreparedImage {
     pub content_key: Option<EmbeddedImageContentKey>,
 }
 
+/// What a painted decoration *says*. The colour is the theme's, so this names the statement and not
+/// the paint: the same kind is the same meaning in every palette.
+///
+/// These are the decorations that come and go while the reader works — and the reason they are a
+/// separate vocabulary from [`TextStyleId`] at all is that they must **not** be part of the shaped
+/// run set (iteration 86, item 5; ADR-0126). A `HighlightStyle` range is a `TextRun`, a `TextRun`
+/// boundary is a zero-width non-joiner in gpui's macOS shaper, and a ZWNJ changes the advance of the
+/// space before it: expressed as runs, a selection or a spell-check wave moved the glyphs by a pixel
+/// or two, which is exactly what the reader reported. Painted, they cannot, because the run set is
+/// the same whether they are there or not.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DecorationKind {
+    /// The chip behind an inline code span.
+    CodeSpan,
+    /// `==highlight==`, which the projection marks with a `HiddenHighlight` toggle.
+    MarkdownHighlight,
+    /// One of the search / Read Aloud chunk backgrounds.
+    SearchMatch,
+    /// The one match the find bar is on.
+    ActiveSearchMatch,
+    /// The writer's own selection.
+    Selection,
+    /// The spell-check wave.
+    Misspelling,
+    /// The straight underline under a word an autocorrection replaced (ADR-0090).
+    Correction,
+}
+
+impl DecorationKind {
+    /// Whether this decoration is a filled rectangle **behind** the glyphs, rather than a line
+    /// **under** them.
+    ///
+    /// The distinction decides paint order, not appearance: a background has to be painted before
+    /// the text element (so the glyphs land on top of it) and an underline after it (so the wave is
+    /// not buried under the descenders). A renderer that put them in one layer would either hide
+    /// the selection under the text or draw the wave through it.
+    #[must_use]
+    pub fn is_background(self) -> bool {
+        matches!(
+            self,
+            Self::CodeSpan
+                | Self::MarkdownHighlight
+                | Self::SearchMatch
+                | Self::ActiveSearchMatch
+                | Self::Selection
+        )
+    }
+}
+
 pub struct PreparedBlock {
     pub text: String,
+    /// The **runs** of the row: what shapes a glyph or changes how it is drawn as text — colour,
+    /// weight, italic, the link's own underline. Everything here is a property of the *content*,
+    /// so it is the same set with a selection open as without one.
+    ///
+    /// What is deliberately absent is every decoration the reader causes: backgrounds and the
+    /// misspelling/correction underlines live in [`Self::paint`] instead. See [`DecorationKind`].
     pub highlights: Vec<(Range<usize>, HighlightStyle)>,
+    /// The decorations, as visible byte ranges of [`Self::text`], **in the order they must be
+    /// painted**.
+    ///
+    /// Order is the layering rule and nothing else: a background paints over the one before it, so
+    /// the writer's own selection outranks a search match, and the match the find bar is on
+    /// outranks the rest of the match set. The static chips (inline code, `==highlight==`) come
+    /// first because they are the text's own background — the relationship `::selection` has with an
+    /// element background in CSS, and the reason a selection over inline code still reads as a
+    /// selection rather than as a hole.
+    pub paint: Vec<(Range<usize>, DecorationKind)>,
     pub caret_byte: Option<usize>,
     pub hanging_prefix_byte: Option<usize>,
     pub primary_style: TextStyleId,
@@ -118,6 +183,57 @@ pub fn color(style: TextStyleId) -> Rgba {
         TextStyleId::Strong | TextStyleId::Strike => MARKDOWN_STRONG.into(),
         TextStyleId::Emphasis => MARKDOWN_EMPHASIS.into(),
         TextStyleId::Body => EDITOR_TEXT.into(),
+    }
+}
+
+/// The colour a painted decoration wears.
+///
+/// The palette decisions stay in this file, next to [`color`], so the *role* each decoration takes
+/// is stated once — a renderer that picked the colour itself would be a second place for
+/// "a corrected word must not wear the colour of a rejected one" to be decided.
+#[must_use]
+pub fn decoration_background(kind: DecorationKind) -> Rgba {
+    match kind {
+        DecorationKind::CodeSpan => BG_CODE.into(),
+        DecorationKind::MarkdownHighlight => MARKDOWN_HIGHLIGHT_BG.into(),
+        DecorationKind::SearchMatch => SEARCH_MATCH_BG.into(),
+        DecorationKind::ActiveSearchMatch => ACTIVE_SEARCH_MATCH_BG.into(),
+        DecorationKind::Selection => EDITOR_SELECTION_BG.into(),
+        // Not a background: these two are lines under the glyphs, and a caller that asked for a
+        // background of them has asked the wrong question. Answering the misspelling red is the
+        // least surprising thing to paint, and it is visible in a debug frame rather than silently
+        // invisible.
+        DecorationKind::Misspelling => ERROR.into(),
+        DecorationKind::Correction => CORRECTION_UNDERLINE.into(),
+    }
+}
+
+/// The line a painted decoration is drawn with, or `None` when it is a background.
+///
+/// The correction's underline is **straight** and takes the theme's own correction role
+/// (ADR-0090; the role became its own in iteration 81, item 11). Straight because the wave is
+/// already spoken for: a wavy red line means "the engine rejects this word", and a word the engine
+/// just fixed is the opposite statement.
+///
+/// It borrowed `LINK` until iteration 81 (ADR-0106). That was right in the default palette — a cool
+/// blue that reads as "informational" — and wrong in every palette whose link is warm: Horizon's
+/// link is `#E95378`, so a corrected word there wore the colour of a rejected one. The role is now
+/// stated per theme as a neutral, which is the one cast that cannot be mistaken for a diagnosis in
+/// any palette.
+#[must_use]
+pub fn decoration_underline(kind: DecorationKind) -> Option<UnderlineStyle> {
+    match kind {
+        DecorationKind::Misspelling => Some(UnderlineStyle {
+            thickness: px(1.0),
+            color: Some(Hsla::from(ERROR)),
+            wavy: true,
+        }),
+        DecorationKind::Correction => Some(UnderlineStyle {
+            thickness: px(1.0),
+            color: Some(Hsla::from(CORRECTION_UNDERLINE)),
+            wavy: false,
+        }),
+        _ => None,
     }
 }
 
@@ -201,6 +317,7 @@ pub fn prepare_with_document_language(
 
     let mut text = String::new();
     let mut highlights = Vec::new();
+    let mut paint: Vec<(Range<usize>, DecorationKind)> = Vec::new();
     let mut caret_byte = None;
     let mut read_aloud_byte = None;
     let mut find_match_ranges: Vec<Range<usize>> = Vec::new();
@@ -424,24 +541,48 @@ pub fn prepare_with_document_language(
             })
         };
 
-        let mut base = base_highlight(style, all_visible_text_is_code);
-        if markdown_highlight_active {
-            base.background_color = Some(Hsla::from(MARKDOWN_HIGHLIGHT_BG));
+        let base = base_highlight(style);
+        push_syntax_highlights(&mut highlights, start, value, base, &syntax_spans);
+
+        // The decorations the reader causes, as paint layers. The order is the layering order —
+        // see `PreparedBlock::paint` — and it is built per run because the source→visible mapping
+        // above is per run; the runs are byte-disjoint, so grouping by run cannot reorder two
+        // decorations that overlap each other.
+        let mut layers: Vec<(Range<usize>, DecorationKind)> = Vec::with_capacity(7);
+        if style == TextStyleId::Code && !all_visible_text_is_code {
+            // The chip behind an inline code span. Painted rather than worn by the glyphs so that a
+            // selection over it is *drawn over it*: the text element paints its own run
+            // backgrounds after any sibling placed behind it, so a chip left in the run set is a
+            // hole in every selection that crosses it.
+            layers.push((0..value.len(), DecorationKind::CodeSpan));
         }
-        push_composed_highlights(
-            &mut highlights,
-            start,
-            value,
-            base,
-            HighlightOverlays {
-                syntax_spans: &syntax_spans,
-                search_matches: &visible_search_matches,
-                active_match: visible_active_match.as_ref(),
-                misspellings: &visible_misspellings,
-                corrections: &visible_corrections,
-                selection: visible_selection.as_ref(),
-            },
-        );
+        if markdown_highlight_active {
+            layers.push((0..value.len(), DecorationKind::MarkdownHighlight));
+        }
+        for range in &visible_search_matches {
+            layers.push((range.clone(), DecorationKind::SearchMatch));
+        }
+        if let Some(range) = &visible_active_match {
+            layers.push((range.clone(), DecorationKind::ActiveSearchMatch));
+        }
+        if let Some(range) = &visible_selection {
+            layers.push((range.clone(), DecorationKind::Selection));
+        }
+        for range in &visible_misspellings {
+            layers.push((range.clone(), DecorationKind::Misspelling));
+        }
+        for range in &visible_corrections {
+            layers.push((range.clone(), DecorationKind::Correction));
+        }
+        paint.extend(layers.into_iter().filter_map(|(range, kind)| {
+            // The same boundary snap the run ranges get, for a different reason: a painted range
+            // becomes an argument to `x_for_index`, and half a Cyrillic letter has no x. A
+            // decoration that lands mid-character is widened to the character it touched rather
+            // than dropped — a word is either marked or not.
+            let from = boundary_start(value, range.start);
+            let to = boundary_end(value, range.end);
+            (from < to).then_some((start + from..start + to, kind))
+        }));
 
         if let Some(source_range) = source_range
             && caret_byte.is_none()
@@ -484,6 +625,7 @@ pub fn prepare_with_document_language(
         use_code_font: block.code_block.is_some() || document_code_like,
         text,
         highlights,
+        paint,
         caret_byte: decorations.caret_visible.then_some(caret_byte).flatten(),
         hanging_prefix_byte,
         primary_style,
@@ -598,7 +740,13 @@ pub fn source_to_visible_byte(block: &VisualBlock, target: SourceOffset) -> Opti
     Some(visible)
 }
 
-fn base_highlight(style: TextStyleId, all_visible_text_is_code: bool) -> HighlightStyle {
+/// The run style a text style always carries, independent of any decoration.
+///
+/// Colour, weight, italic and the link's own underline — nothing that appears or disappears while
+/// the reader works. The inline code chip is *not* here even though it looks like a property of the
+/// text: it is a background, and a background has to be painted behind the glyphs so that a
+/// selection can be painted over it ([`DecorationKind`]).
+fn base_highlight(style: TextStyleId) -> HighlightStyle {
     let mut highlight = HighlightStyle {
         color: Some(Hsla::from(color(style))),
         ..Default::default()
@@ -608,9 +756,6 @@ fn base_highlight(style: TextStyleId, all_visible_text_is_code: bool) -> Highlig
     }
     if matches!(style, TextStyleId::Emphasis) {
         highlight.font_style = Some(FontStyle::Italic);
-    }
-    if style == TextStyleId::Code && !all_visible_text_is_code {
-        highlight.background_color = Some(Hsla::from(BG_CODE));
     }
     // A link is marked by an underline as well as by colour. Colour alone is not a signal every
     // reader can see, and it is the only cue that survives a light-on-light theme; the underline
@@ -637,19 +782,6 @@ fn base_highlight(style: TextStyleId, all_visible_text_is_code: bool) -> Highlig
     highlight
 }
 
-/// Overlay inputs composed on top of one base text style. Grouped so the composition helper takes
-/// one overlay value instead of five parallel slice arguments that callers could transpose.
-struct HighlightOverlays<'a> {
-    syntax_spans: &'a [syntax::SyntaxHighlight],
-    search_matches: &'a [Range<usize>],
-    /// The one match the find bar is on, if this block holds it.
-    active_match: Option<&'a Range<usize>>,
-    misspellings: &'a [Range<usize>],
-    /// The words an autocorrection just replaced (ADR-0090).
-    corrections: &'a [Range<usize>],
-    selection: Option<&'a Range<usize>>,
-}
-
 /// A decoration's start, rounded down to a character boundary of `text`.
 fn boundary_start(text: &str, offset: usize) -> usize {
     text.floor_char_boundary(offset.min(text.len()))
@@ -660,81 +792,50 @@ fn boundary_end(text: &str, offset: usize) -> usize {
     text.ceil_char_boundary(offset.min(text.len()))
 }
 
-/// Compose one run's base style with the overlays that fall inside it.
+/// Compose one run's base style with its **syntax** spans, and nothing else.
 ///
-/// `text` is the run's own text, not its length, because the boundary set is built from byte
-/// offsets that arrive from elsewhere — a decoration rebased after an edit, a syntax span, a
-/// selection — and an offset is only meaningful if the text agrees it is a character boundary.
-/// Snapping here is the last place where a range can be corrected without losing the decoration:
-/// downstream, the highlight ranges become GPUI `TextRun` lengths, and a length that ends inside a
-/// character makes the platform text system abort the process.
-fn push_composed_highlights(
+/// This used to fold five overlay sets in — the selection, the search matches, the active match, the
+/// misspelling wave and the correction underline — and each of them split the run. On macOS a run
+/// boundary between two same-font runs inserts a zero-width non-joiner, which changes the advance of
+/// the space before it: the reader saw the line widen by a pixel or two as a selection grew, and the
+/// line shift when a wave landed on its first word. Those five are paint layers now
+/// ([`DecorationKind`]); what is left is the one set that is a property of the content, so the run
+/// set no longer depends on what the reader is doing.
+///
+/// `text` is the run's own text, not its length, because the boundary set is built from byte offsets
+/// that arrive from elsewhere — a syntax span is computed over the run's text but an offset is only
+/// meaningful if the text agrees it is a character boundary. Snapping here is the last place where a
+/// range can be corrected without losing the highlight: downstream, the highlight ranges become GPUI
+/// `TextRun` lengths, and a length that ends inside a character makes the platform text system abort
+/// the process.
+fn push_syntax_highlights(
     output: &mut Vec<(Range<usize>, HighlightStyle)>,
     global_start: usize,
     text: &str,
     base: HighlightStyle,
-    overlays: HighlightOverlays<'_>,
+    syntax_spans: &[syntax::SyntaxHighlight],
 ) {
     let len = text.len();
-    let HighlightOverlays {
-        syntax_spans,
-        search_matches,
-        active_match,
-        misspellings,
-        corrections,
-        selection,
-    } = overlays;
     // Snap **once**, up front, and use the snapped ranges for both jobs: the boundary set and the
-    // "is this slice inside that decoration" test. Doing one and not the other is how a snapped
-    // range loses its own style — the boundary lands at 4 while the containment test still asks
-    // whether 0..4 fits inside 0..3, which it does not, so the decoration silently disappears.
-    let snap =
-        |range: &Range<usize>| boundary_start(text, range.start)..boundary_end(text, range.end);
+    // "is this slice inside that span" test. Doing one and not the other is how a snapped range
+    // loses its own colour — the boundary lands at 4 while the containment test still asks whether
+    // 0..4 fits inside 0..3, which it does not, so the span silently disappears.
     let syntax_spans = syntax_spans
         .iter()
-        .map(|syntax| (snap(&syntax.range), syntax.color))
+        .map(|syntax| {
+            (
+                boundary_start(text, syntax.range.start)..boundary_end(text, syntax.range.end),
+                syntax.color,
+            )
+        })
         .collect::<Vec<_>>();
-    let search_matches = search_matches.iter().map(snap).collect::<Vec<_>>();
-    let active_match = active_match.map(snap);
-    let misspellings = misspellings.iter().map(snap).collect::<Vec<_>>();
-    let corrections = corrections.iter().map(snap).collect::<Vec<_>>();
-    let selection = selection.map(snap);
 
-    let selection_boundary_count = if selection.is_some() { 2 } else { 0 };
-    let active_boundary_count = if active_match.is_some() { 2 } else { 0 };
-    let mut boundaries = Vec::with_capacity(
-        2 + syntax_spans.len() * 2
-            + search_matches.len() * 2
-            + active_boundary_count
-            + misspellings.len() * 2
-            + corrections.len() * 2
-            + selection_boundary_count,
-    );
+    let mut boundaries = Vec::with_capacity(2 + syntax_spans.len() * 2);
     boundaries.push(0);
     boundaries.push(len);
     for (range, _) in &syntax_spans {
         boundaries.push(range.start);
         boundaries.push(range.end);
-    }
-    for search in &search_matches {
-        boundaries.push(search.start);
-        boundaries.push(search.end);
-    }
-    if let Some(active_match) = &active_match {
-        boundaries.push(active_match.start);
-        boundaries.push(active_match.end);
-    }
-    for misspelling in &misspellings {
-        boundaries.push(misspelling.start);
-        boundaries.push(misspelling.end);
-    }
-    for correction in &corrections {
-        boundaries.push(correction.start);
-        boundaries.push(correction.end);
-    }
-    if let Some(selection) = &selection {
-        boundaries.push(selection.start);
-        boundaries.push(selection.end);
     }
     boundaries.sort_unstable();
     boundaries.dedup();
@@ -752,56 +853,6 @@ fn push_composed_highlights(
         {
             highlight.color = Some(Hsla::from(*color));
         }
-        if search_matches
-            .iter()
-            .any(|search| search.start <= start && end <= search.end)
-        {
-            highlight.background_color = Some(Hsla::from(SEARCH_MATCH_BG));
-        }
-        // After the match background and before the selection, so the active match reads as "this
-        // match, specifically" without overruling the writer's own selection.
-        if active_match
-            .as_ref()
-            .is_some_and(|active| active.start <= start && end <= active.end)
-        {
-            highlight.background_color = Some(Hsla::from(ACTIVE_SEARCH_MATCH_BG));
-        }
-        if misspellings
-            .iter()
-            .any(|misspelling| misspelling.start <= start && end <= misspelling.end)
-        {
-            highlight.underline = Some(UnderlineStyle {
-                thickness: px(1.0),
-                color: Some(Hsla::from(ERROR)),
-                wavy: true,
-            });
-        }
-        // The correction's underline, in the theme's own **correction** colour and straight
-        // (ADR-0090; the colour became its own role in iteration 81, item 11). Straight because the
-        // wave is already spoken for: a wavy red line means "the engine rejects this word", and a
-        // word the engine just fixed is the opposite statement.
-        //
-        // It borrowed `LINK` until iteration 81 (ADR-0106). That was right in the default palette —
-        // a cool blue that reads as "informational" — and wrong in every palette whose link is warm:
-        // Horizon's link is `#E95378`, so a corrected word there wore the colour of a rejected one.
-        // The role is now stated per theme as a neutral, which is the one cast that cannot be
-        // mistaken for a diagnosis in any palette.
-        if corrections
-            .iter()
-            .any(|correction| correction.start <= start && end <= correction.end)
-        {
-            highlight.underline = Some(UnderlineStyle {
-                thickness: px(1.0),
-                color: Some(Hsla::from(CORRECTION_UNDERLINE)),
-                wavy: false,
-            });
-        }
-        if selection
-            .as_ref()
-            .is_some_and(|selection| selection.start <= start && end <= selection.end)
-        {
-            highlight.background_color = Some(Hsla::from(EDITOR_SELECTION_BG));
-        }
         output.push((global_start + start..global_start + end, highlight));
     }
 }
@@ -811,6 +862,13 @@ mod tests {
     use super::*;
     use inkvault_core::display_map::{CodeBlockPart, VisualBlock};
 
+    /// The hanging prefix of a list row is the marker **and** the task box, whatever the marker is
+    /// drawn as.
+    ///
+    /// Since iteration 86 the marker is the literal `- ` unless
+    /// [`inkvault_core::display_map::LIST_BULLET_SUBSTITUTION`] is on, so the expected prefix is
+    /// derived from that constant rather than hard-coded: the invariant under test is "the wrap
+    /// indent starts at the content", not "the marker is a bullet".
     #[test]
     fn list_projection_exposes_hanging_indent_after_task_marker() {
         let map = inkvault_core::display_map::build_display_map(
@@ -820,7 +878,12 @@ mod tests {
         );
         let prepared = prepare(&map.blocks[0], &BlockDecorations::default());
         let prefix = prepared.hanging_prefix_byte.expect("list prefix");
-        assert_eq!(&prepared.text[..prefix], "• [ ] ");
+        let marker = if inkvault_core::display_map::LIST_BULLET_SUBSTITUTION {
+            inkvault_core::display_map::LIST_BULLET_LABEL
+        } else {
+            "- "
+        };
+        assert_eq!(&prepared.text[..prefix], format!("{marker}[ ] "));
         assert_eq!(&prepared.text[prefix..], "a long task body");
         assert_eq!(
             map.blocks[0].task_marker,
@@ -863,6 +926,23 @@ mod tests {
         let prepared = prepare(&block, &BlockDecorations::default());
         assert_eq!(prepared.primary_style, TextStyleId::Body);
         assert!(!prepared.is_code);
+        // The chip is a *background*, so it is painted behind the glyphs rather than worn by the
+        // run. That is what lets a selection be painted over it: the text element paints its own
+        // run backgrounds after any sibling placed behind it, so a chip left in the run set would
+        // be a hole in every selection that crosses it.
+        assert_eq!(
+            prepared.paint,
+            vec![(4..10, DecorationKind::CodeSpan)],
+            "the chip behind `export` is paint, not a run background"
+        );
+        assert!(
+            prepared
+                .highlights
+                .iter()
+                .all(|(_, style)| style.background_color.is_none()),
+            "{:?}",
+            prepared.highlights
+        );
     }
 
     #[test]
@@ -954,21 +1034,77 @@ mod tests {
         let prepared = prepare(&block, &decorations);
         assert_eq!(prepared.text, "hello");
         assert_eq!(prepared.caret_byte, Some(4));
-        assert!(
-            prepared
-                .highlights
-                .iter()
-                .any(|(_, style)| style.background_color.is_some())
+        assert_eq!(
+            prepared.paint,
+            vec![(1..4, DecorationKind::Selection)],
+            "the selection is a paint layer, not a run"
         );
     }
 
-    /// A decoration that does not land on a character boundary still yields runs GPUI can slice.
+    /// The invariant the reader's report is about: **a decoration must not change the run set.**
+    ///
+    /// A `HighlightStyle` range becomes a GPUI `TextRun`, a `TextRun` boundary between two same-font
+    /// runs inserts a zero-width non-joiner, and a ZWNJ changes the advance of the space before it.
+    /// Measured with CoreText on the reader's own sentence (PT Sans 17 px, `… Или как компромисс -
+    /// но`): splitting before `но` moved the space from x=494.547 to x=495.907, and the same split
+    /// without the ZWNJ was byte-identical to the whole string. That is the "couple of pixels" the
+    /// reader saw as the selection grew, and the reason a wave landing on a line's first word moved
+    /// the whole line.
+    ///
+    /// So this test pins the shape of the fix rather than a rendering: with a selection, a search
+    /// match and a wave all over the row, the runs must be exactly what they are with nothing on it.
+    #[test]
+    fn decorations_do_not_change_the_shaped_run_set() {
+        let map = inkvault_core::display_map::build_display_map(
+            "Подсветка текста и ещё немного текста",
+            inkvault_core::Revision(1),
+            usize::MAX,
+        );
+        let bare = prepare(&map.blocks[0], &BlockDecorations::default());
+        let decorated = prepare(
+            &map.blocks[0],
+            &BlockDecorations {
+                selection: Some(SourceOffset(0)..SourceOffset(16)),
+                caret: Some(SourceOffset(16)),
+                caret_visible: true,
+                search_matches: Arc::from([SourceOffset(18)..SourceOffset(24)]),
+                active_search_match: Some(SourceOffset(18)..SourceOffset(24)),
+                find_matches: Arc::from([]),
+                misspellings: Arc::from([SourceOffset(0)..SourceOffset(9)]),
+                corrections: Arc::from([]),
+                read_aloud_offset: None,
+            },
+        );
+        assert_eq!(decorated.text, bare.text);
+        assert_eq!(
+            decorated.highlights, bare.highlights,
+            "a decoration must not add, remove or move a shaped run"
+        );
+        assert!(
+            !decorated.paint.is_empty(),
+            "the decorations have to be somewhere, and that somewhere is the paint layer"
+        );
+        // Everything the reader caused is paint; nothing that is left in the runs is a background
+        // or a wavy line, because both of those are decorations by definition.
+        assert!(
+            decorated
+                .highlights
+                .iter()
+                .all(|(_, style)| style.background_color.is_none()
+                    && style.underline.is_none_or(|underline| !underline.wavy)),
+            "{:?}",
+            decorated.highlights
+        );
+    }
+
+    /// A decoration that does not land on a character boundary is still paint GPUI can measure.
     ///
     /// The misspelling set is rebased after every edit, and a rebase that is off by one byte
     /// produces exactly this: an end inside `р`. Before iteration 84 those offsets became
     /// `TextRun` lengths verbatim, and GPUI's macOS `layout_line` sliced the row with one and
-    /// aborted the process. The decoration is widened to the character it touched, not dropped —
-    /// a word is either underlined or not, and half of a Cyrillic letter has no meaning.
+    /// aborted the process. Since iteration 86 they are paint ranges instead, where the same offset
+    /// reaches `x_for_index` — so they are widened to the character they touched, not dropped: a
+    /// word is either marked or not, and half of a Cyrillic letter has no meaning.
     #[test]
     fn a_decoration_that_splits_a_character_is_snapped_to_it() {
         let text = "привет";
@@ -996,20 +1132,22 @@ mod tests {
         };
         let prepared = prepare(&block, &decorations);
         assert_eq!(prepared.text, text);
-        for (range, _) in &prepared.highlights {
+        for range in prepared
+            .highlights
+            .iter()
+            .map(|(range, _)| range)
+            .chain(prepared.paint.iter().map(|(range, _)| range))
+        {
             assert!(
                 prepared.text.is_char_boundary(range.start)
                     && prepared.text.is_char_boundary(range.end),
                 "{range:?} is not on a character boundary"
             );
         }
-        assert!(
-            prepared
-                .highlights
-                .iter()
-                .any(|(range, style)| style.underline.is_some() && *range == (0..4)),
-            "the wave must cover the whole character it touched: {:?}",
-            prepared.highlights
+        assert_eq!(
+            prepared.paint,
+            vec![(0..4, DecorationKind::Misspelling)],
+            "the wave must cover the whole character it touched"
         );
     }
 
@@ -1066,8 +1204,13 @@ mod tests {
         assert!(prepared.highlights.len() > 1);
     }
 
+    /// The runs must cover the row exactly, with no gap and no overlap — GPUI slices the line with
+    /// them, and a gap would be a byte of text with no font run.
+    ///
+    /// A selection is present in this test on purpose: since iteration 86 it must not appear in the
+    /// partition at all, which is what makes the partition the *same* partition with or without one.
     #[test]
-    fn syntax_and_selection_highlights_form_a_non_overlapping_partition() {
+    fn syntax_highlights_form_a_non_overlapping_partition() {
         let block = VisualBlock {
             source: SourceOffset(0)..SourceOffset(19),
             line_index: 1,
@@ -1106,9 +1249,15 @@ mod tests {
             cursor = range.end;
         }
         assert_eq!(cursor, prepared.text.len());
+        assert_eq!(prepared.paint, vec![(4..10, DecorationKind::Selection)]);
     }
+    /// The two backgrounds a row can carry at once are *layered*, in a stated order.
+    ///
+    /// They are painted, so the order is the list's order — later over earlier. A renderer that
+    /// sorted or grouped them would put the match colour over the writer's own selection, and a
+    /// selection the app repaints is a selection that is not the writer's.
     #[test]
-    fn search_background_is_composed_under_selection() {
+    fn a_search_match_and_a_selection_are_both_painted_in_that_order() {
         let block = VisualBlock {
             source: SourceOffset(0)..SourceOffset(11),
             line_index: 0,
@@ -1140,12 +1289,13 @@ mod tests {
                 read_aloud_offset: None,
             },
         );
-        assert!(prepared.highlights.iter().any(|(range, style)| {
-            range == &(0..5) && style.background_color == Some(Hsla::from(SEARCH_MATCH_BG))
-        }));
-        assert!(prepared.highlights.iter().any(|(range, style)| {
-            range == &(6..11) && style.background_color == Some(Hsla::from(EDITOR_SELECTION_BG))
-        }));
+        assert_eq!(
+            prepared.paint,
+            vec![
+                (0..5, DecorationKind::SearchMatch),
+                (6..11, DecorationKind::Selection),
+            ]
+        );
     }
 
     /// A collapsed run answers with its label only when the match covers the whole source token.
@@ -1220,8 +1370,15 @@ mod tests {
         );
     }
 
+    /// A wave and a selection are two layers, not one style: the wave is a line *under* the glyphs
+    /// and the selection is a rectangle *behind* them, so they cannot replace each other.
+    ///
+    /// Before iteration 86 both were `HighlightStyle` fields on the same run, and the wave's
+    /// `underline` coexisted with the selection's `background_color` only because the two fields
+    /// happen to be different. Splitting them by *when* they are painted is what makes a wave
+    /// landing on the first word of a line unable to move the line: neither of them is a run.
     #[test]
-    fn misspelling_uses_wavy_system_style_without_replacing_selection_background() {
+    fn a_wave_and_a_selection_are_separate_layers() {
         let block = VisualBlock {
             source: SourceOffset(0)..SourceOffset(11),
             line_index: 0,
@@ -1253,11 +1410,18 @@ mod tests {
                 read_aloud_offset: None,
             },
         );
-        assert!(prepared.highlights.iter().any(|(range, style)| {
-            range == &(6..11)
-                && style.underline.is_some_and(|underline| underline.wavy)
-                && style.background_color == Some(Hsla::from(EDITOR_SELECTION_BG))
-        }));
+        assert_eq!(
+            prepared.paint,
+            vec![
+                (6..11, DecorationKind::Selection),
+                (6..11, DecorationKind::Misspelling),
+            ]
+        );
+        assert!(DecorationKind::Selection.is_background());
+        assert!(!DecorationKind::Misspelling.is_background());
+        let wave = decoration_underline(DecorationKind::Misspelling).expect("the wave is a line");
+        assert!(wave.wavy);
+        assert_eq!(wave.color, Some(Hsla::from(ERROR)));
     }
 
     /// ADR-0090: the applied correction's underline is **straight** and takes the correction role.
@@ -1301,15 +1465,22 @@ mod tests {
                 read_aloud_offset: None,
             },
         );
-        assert!(
-            prepared.highlights.iter().any(|(range, style)| {
-                range == &(6..13)
-                    && style.underline.is_some_and(|underline| {
-                        !underline.wavy && underline.color == Some(Hsla::from(CORRECTION_UNDERLINE))
-                    })
-            }),
+        assert_eq!(
+            prepared.paint,
+            vec![(6..13, DecorationKind::Correction)],
             "{:?}",
-            prepared.highlights
+            prepared.paint
+        );
+        let underline =
+            decoration_underline(DecorationKind::Correction).expect("the correction is a line");
+        assert!(
+            !underline.wavy,
+            "a word the engine fixed must not wear the wave that means it was rejected"
+        );
+        assert_eq!(
+            underline.color,
+            Some(Hsla::from(CORRECTION_UNDERLINE)),
+            "the correction takes the theme's correction role, not the link's"
         );
     }
 
@@ -1349,19 +1520,20 @@ mod tests {
             },
         );
         assert!(
-            prepared
-                .highlights
-                .iter()
-                .all(|(range, style)| style.underline.is_none() || range.start >= 6),
+            prepared.paint.iter().all(|(range, _)| range.start >= 6),
             "{:?}",
-            prepared.highlights
+            prepared.paint
         );
+        assert_eq!(prepared.paint.len(), 1, "{:?}", prepared.paint);
     }
 
-    /// A link is identified by its underline, so the misspelling overlay must not replace that
-    /// underline with the red wave: a flagged word inside a link would lose the only cue that says it
-    /// is a link at all. The platform scan flags the whole source and knows no Markdown structure, so
-    /// the exclusion has to happen where the run's own style is known.
+    /// A link is identified by its underline, so a flagged word inside it must not be waved: it
+    /// would lose the only cue that says it is a link at all. The platform scan flags the whole
+    /// source and knows no Markdown structure, so the exclusion has to happen where the run's own
+    /// style is known.
+    ///
+    /// The link's underline is a **run**, not paint — it is what the text *is*, and it is the one
+    /// underline that is still allowed to split a run. Only the wave and the correction moved.
     #[test]
     fn a_link_keeps_its_underline_and_is_never_waved_as_a_misspelling() {
         let block = VisualBlock {
@@ -1397,11 +1569,9 @@ mod tests {
             },
         );
         assert!(
-            prepared
-                .highlights
-                .iter()
-                .all(|(_, style)| style.underline.is_none_or(|underline| !underline.wavy)),
-            "a link must never carry the red misspelling wave"
+            prepared.paint.is_empty(),
+            "a link must never carry the red misspelling wave: {:?}",
+            prepared.paint
         );
         assert!(
             prepared
@@ -1434,12 +1604,6 @@ mod tests {
                 style: TextStyleId::Body,
             }],
         };
-        let background_of = |highlights: &[(Range<usize>, HighlightStyle)], span: Range<usize>| {
-            highlights
-                .iter()
-                .find(|(range, _)| range == &span)
-                .and_then(|(_, style)| style.background_color)
-        };
         let prepared = prepare(
             &block,
             &BlockDecorations {
@@ -1457,14 +1621,24 @@ mod tests {
                 read_aloud_offset: None,
             },
         );
+        // Both matches are in the list; the active one is *after* the plain one, so it paints over
+        // it wherever the two overlap. That is the whole layering rule, expressed as order.
         assert_eq!(
-            background_of(&prepared.highlights, 0..5),
-            Some(Hsla::from(ACTIVE_SEARCH_MATCH_BG)),
-            "the match the bar is on must be the active one"
+            prepared.paint,
+            vec![
+                (0..5, DecorationKind::SearchMatch),
+                (12..17, DecorationKind::SearchMatch),
+                (0..5, DecorationKind::ActiveSearchMatch),
+            ]
         );
         assert_eq!(
-            background_of(&prepared.highlights, 12..17),
-            Some(Hsla::from(SEARCH_MATCH_BG)),
+            decoration_background(DecorationKind::ActiveSearchMatch),
+            ACTIVE_SEARCH_MATCH_BG.into(),
+            "the match the bar is on must wear the active colour"
+        );
+        assert_eq!(
+            decoration_background(DecorationKind::SearchMatch),
+            SEARCH_MATCH_BG.into(),
             "the other matches keep the plain match colour"
         );
 
@@ -1485,8 +1659,12 @@ mod tests {
             },
         );
         assert_eq!(
-            background_of(&prepared.highlights, 12..17),
-            Some(Hsla::from(EDITOR_SELECTION_BG))
+            prepared.paint,
+            vec![
+                (12..17, DecorationKind::SearchMatch),
+                (12..17, DecorationKind::ActiveSearchMatch),
+                (12..17, DecorationKind::Selection),
+            ]
         );
     }
 
@@ -1600,10 +1778,26 @@ mod tests {
         );
         let prepared = prepare(&map.blocks[0], &BlockDecorations::default());
         assert_eq!(prepared.text, "important text");
-        assert!(prepared.highlights.iter().any(|(range, style)| {
-            range.start < range.end
-                && style.background_color == Some(Hsla::from(MARKDOWN_HIGHLIGHT_BG))
-        }));
+        assert!(
+            prepared
+                .paint
+                .iter()
+                .any(|(range, kind)| range.start < range.end
+                    && *kind == DecorationKind::MarkdownHighlight),
+            "{:?}",
+            prepared.paint
+        );
+        // The nested bold is a run, and the highlight is paint, so the two no longer compete for the
+        // same `HighlightStyle`: before iteration 86 the highlight's background was written onto the
+        // base style and a later overlay could only replace it.
+        assert!(
+            prepared
+                .highlights
+                .iter()
+                .any(|(_, style)| style.font_weight == Some(FontWeight::BOLD)),
+            "{:?}",
+            prepared.highlights
+        );
     }
 
     #[test]

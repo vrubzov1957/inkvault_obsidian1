@@ -312,17 +312,41 @@ fn fenced_code_accepts_indented_fences_but_rejects_backticks_in_info_string() {
     assert_eq!(map.blocks[7].code_block, None);
 }
 
+/// The marker of an inactive list line always addresses its own two source bytes, whether it is
+/// drawn as the literal `- ` or collapsed to the typographic bullet (ADR-0124, iteration 86).
+///
+/// This used to pin the `Replacement` alone. The invariant it names is "source addressable", and a
+/// `Replacement` is only one of the two ways to satisfy it: with substitution off the marker is a
+/// `Text` run over the same bytes, which is *more* addressable, not less. Pinning the run kind
+/// instead of the address made the constant unflippable.
 #[test]
-fn inactive_unordered_list_marker_is_typographic_bullet_but_source_addressable() {
+fn inactive_unordered_list_marker_keeps_its_source_range() {
     let source = "  - item\n";
     let map = build_display_map(source, Revision(20), 99);
-    assert!(map.blocks[0].runs.iter().any(|run| matches!(
-        run,
-        VisualRun::Replacement { source, label }
-            if source.start == SourceOffset(2)
-                && source.end == SourceOffset(4)
-                && label == "• "
-    )));
+    let marker = map.blocks[0]
+        .runs
+        .iter()
+        .find(|run| match run {
+            VisualRun::Replacement { label, .. } => {
+                label.as_str() == inkvault_core::display_map::LIST_BULLET_LABEL
+            }
+            VisualRun::Text {
+                style: TextStyleId::ListMarker,
+                ..
+            } => true,
+            _ => false,
+        })
+        .expect("the marker is split out of the line so it can carry the accent");
+    let range = match marker {
+        VisualRun::Replacement { source, .. } | VisualRun::Text { source, .. } => source,
+        _ => unreachable!("filtered above"),
+    };
+    assert_eq!(
+        range.start,
+        SourceOffset(2),
+        "the marker starts after the indentation"
+    );
+    assert_eq!(range.end, SourceOffset(4), "and covers `- `");
 }
 
 #[test]
@@ -361,13 +385,20 @@ fn reading_mode_keeps_blank_and_block_starts_as_visual_boundaries() {
         .iter()
         .map(|block| block.visible_text())
         .collect::<Vec<_>>();
+    // The list marker is whichever of the two spellings the projection constant asks for; the
+    // boundaries themselves are what this test is about (ADR-0124).
+    let list = if inkvault_core::display_map::LIST_BULLET_SUBSTITUTION {
+        "• item continuation"
+    } else {
+        "- item continuation"
+    };
     assert_eq!(
         visible,
         vec![
             "alpha",
             "",
             "beta",
-            "• item continuation",
+            list,
             "heading",
             "quote continued lazy quote continuation"
         ]
@@ -714,4 +745,51 @@ fn reading_mode_tables_carry_the_same_column_metrics() {
     );
     let body = map.blocks[2].table_row.as_ref().expect("rendered body");
     assert!(std::sync::Arc::ptr_eq(&header.columns, &body.columns));
+}
+
+/// A collapsed list marker is either the literal `-`/`*`/`+` or the typographic bullet, and exactly
+/// one compile-time constant decides which (iteration 86, item 2).
+///
+/// The test states the invariant both ways round, so it is not a second place that has to be edited
+/// when the constant is flipped: with substitution on the marker is a `Replacement` labelled `• `,
+/// with it off the marker is ordinary `Text` carrying `TextStyleId::ListMarker`. What must never
+/// happen is neither — a marker that is body-coloured, or one that is both a replacement and text.
+#[test]
+fn a_collapsed_list_marker_follows_the_substitution_constant() {
+    let map = build_display_map("- item\n", Revision(11), 99);
+    let block = &map.blocks[0];
+    let marker_runs = block
+        .runs
+        .iter()
+        .filter(|run| match run {
+            VisualRun::Replacement { label, .. } => {
+                label.as_str() == inkvault_core::display_map::LIST_BULLET_LABEL
+            }
+            VisualRun::Text {
+                style: TextStyleId::ListMarker,
+                ..
+            } => true,
+            _ => false,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        marker_runs.len(),
+        1,
+        "exactly one run carries the marker: {:?}",
+        block.runs
+    );
+    if inkvault_core::display_map::LIST_BULLET_SUBSTITUTION {
+        assert!(matches!(marker_runs[0], VisualRun::Replacement { .. }));
+        assert_eq!(block.visible_text(), "• item");
+    } else {
+        assert!(matches!(
+            marker_runs[0],
+            VisualRun::Text {
+                style: TextStyleId::ListMarker,
+                text,
+                ..
+            } if text == "- "
+        ));
+        assert_eq!(block.visible_text(), "- item");
+    }
 }

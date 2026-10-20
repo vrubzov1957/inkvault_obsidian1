@@ -5,6 +5,116 @@
 
 use super::*;
 
+/// Which side of the glyphs a decoration layer is painted on.
+///
+/// Two layers, not one, because the two kinds of decoration cannot share a paint order: a filled
+/// background has to be painted **before** the text element (so the glyphs land on top of it), and a
+/// line under the glyphs has to be painted **after** it (so the wave is not buried under the
+/// descenders of the very word it flags). A renderer that put them in one list would either hide the
+/// selection under the text or draw the wave through it.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum DecorationLayer {
+    Behind,
+    Front,
+}
+
+/// The decoration paint layer for one shaped layout, or `None` when there is nothing to draw.
+///
+/// The decorations are painted rather than expressed as `HighlightStyle` runs (iteration 86,
+/// item 5), because a run boundary is not free: GPUI's macOS shaper inserts a zero-width non-joiner
+/// between two consecutive same-font runs, and a ZWNJ changes the advance of the space before it. As
+/// runs, a selection moved the glyphs by a pixel or two and a wave landing on a line's first word
+/// moved the whole line; as paint, the run set is the same whether they are there or not.
+///
+/// `visible_offset` is the row-relative byte at which `layout` begins — the same rebasing rule
+/// [`find_match_outline_overlay`] documents, and for the same reason: a row whose Markdown marker
+/// hangs is shaped as **two** layouts, and a table cell is shaped as one layout per cell, so a range
+/// is only drawable in the layout whose byte space contains it. Ranges are clamped rather than
+/// trusted, so a range can never name bytes this layout does not hold.
+///
+/// The layout's length is read **inside** the paint closure, never here: `TextLayout::len` unwraps
+/// the shaped inner and panics before prepaint, and this function is called while the row is being
+/// built.
+pub(super) fn decoration_paint_overlay(
+    layout: EditorTextLayout,
+    visible_offset: usize,
+    paint: &[(Range<usize>, editor_block::DecorationKind)],
+    layer: DecorationLayer,
+) -> Option<AnyElement> {
+    let ranges = paint
+        .iter()
+        .filter(|(_, kind)| {
+            let is_background = kind.is_background();
+            (layer == DecorationLayer::Behind) == is_background
+        })
+        .map(|(range, kind)| (range.clone(), *kind))
+        .collect::<Vec<_>>();
+    if ranges.is_empty() {
+        return None;
+    }
+    Some(
+        canvas(
+            |_, _, _| (),
+            move |_, _, window, _| {
+                let span = visible_offset..visible_offset.saturating_add(layout.len());
+                // The underline line is resolved once per row: it is a property of the layout's own
+                // metrics, so every mark on the row sits on it.
+                let underline_top = layout.underline_offset();
+                for (range, kind) in &ranges {
+                    let start = range.start.max(span.start);
+                    let end = range.end.min(span.end);
+                    if start >= end {
+                        continue;
+                    }
+                    for rect in layout.range_row_rects(start - span.start..end - span.start) {
+                        if let Some(underline) = editor_block::decoration_underline(*kind) {
+                            window.paint_underline(
+                                Point::new(rect.left(), rect.top() + underline_top),
+                                rect.size.width,
+                                &underline,
+                            );
+                        } else {
+                            window
+                                .paint_quad(fill(rect, editor_block::decoration_background(*kind)));
+                        }
+                    }
+                }
+            },
+        )
+        .absolute()
+        .top(rems(0.0 / 16.0))
+        .left(rems(0.0 / 16.0))
+        .size_full()
+        .into_any_element(),
+    )
+}
+
+/// The two decoration layers for one shaped layout, as `(behind, front)`.
+///
+/// Returned together rather than asked for twice so that a caller cannot add one and forget the
+/// other: a row that paints its selection but not its wave is a row whose wave vanished in an edit
+/// that looked local, and the pair is the only thing that makes the two halves of one feature.
+pub(super) fn decoration_layers(
+    layout: &EditorTextLayout,
+    visible_offset: usize,
+    paint: &[(Range<usize>, editor_block::DecorationKind)],
+) -> (Option<AnyElement>, Option<AnyElement>) {
+    (
+        decoration_paint_overlay(
+            layout.clone(),
+            visible_offset,
+            paint,
+            DecorationLayer::Behind,
+        ),
+        decoration_paint_overlay(
+            layout.clone(),
+            visible_offset,
+            paint,
+            DecorationLayer::Front,
+        ),
+    )
+}
+
 pub(super) fn editor_shaped_number_canvas(
     line: Arc<ShapedLine>,
     line_height: Pixels,
@@ -464,6 +574,10 @@ pub(super) fn render_editor_block(
     indent_space_advance: f32,
     readable_width: f32,
     table_metrics: &Rc<RefCell<EditorTableMetricsCache>>,
+    // The horizontal offset of every rendered table this frame, keyed by document and table group.
+    // Passed by reference from the frame's snapshot so the row closure never has to borrow the
+    // workspace during prepaint.
+    table_scroll_x: &HashMap<(DocumentId, usize), f32>,
     typography_generation: u64,
     inline_title: Option<gpui::Stateful<gpui::Div>>,
     document_id: DocumentId,
@@ -555,7 +669,11 @@ pub(super) fn render_editor_block(
                     inkvault_core::display_map::TextStyleId::Body,
                     reading_mode,
                 ) * font_scale))
-                .flex()
+                // The frame clips; the cells inside it slide. A table whose min-content widths do
+                // not fit is *not* squeezed below them (CSS stops there) — it scrolls (iteration
+                // 86, item 3), and the clipping has to happen on the frame so that the row's own
+                // borders stay put while its content moves under them.
+                .overflow_hidden()
                 .border_l_1()
                 .border_r_1()
                 .border_b_1()
@@ -593,10 +711,37 @@ pub(super) fn render_editor_block(
             // Only what is left of the row after its own edge and every cell's chrome can hold text.
             let box_widths =
                 table_cell_box_widths(&metrics.min, &metrics.max, readable_width, cell_padding);
+            // The width the cells actually need: their border boxes plus the row's own two edges.
+            // When the content fits, `table_cell_box_widths` has already made this exactly
+            // `readable_width`, so the two agree and nothing scrolls; when it does not, this is
+            // *wider*, and that surplus is what the row is allowed to slide.
+            let natural_width =
+                table_row_natural_width(&box_widths, TABLE_ROW_EDGE_WIDTH * ui_zoom);
+            let strip_width = natural_width.max(readable_width);
+            let table_overflow = table_horizontal_overflow(
+                &box_widths,
+                readable_width,
+                TABLE_ROW_EDGE_WIDTH * ui_zoom,
+            );
+            // Read through the clamp rather than trusting the stored number: a table that used to
+            // overflow and now fits must draw at zero, not at a stale offset only its own content
+            // can explain.
+            let table_offset = clamp_table_scroll(
+                table_scroll_x
+                    .get(&(document_id, table.group))
+                    .copied()
+                    .unwrap_or(0.0),
+                table_overflow,
+            );
             // One geometry per cell, filled in by the cell itself at prepaint. The row carries them
             // rather than a layout of its own, because the table places the cells and there is no
             // single layout whose x-coordinates describe the row.
             let cell_geometries = Rc::new(RefCell::new(Vec::new()));
+            let mut strip = div()
+                .relative()
+                .left(px(-table_offset))
+                .w(px(strip_width))
+                .flex();
             for (cell_index, cell) in table.cells.iter().enumerate() {
                 // Text now wraps instead of being clipped, so alignment has to be expressed on the
                 // text itself: `justify_*` can only place the whole text block, which would leave
@@ -643,32 +788,107 @@ pub(super) fn render_editor_block(
                 let content = StyledText::new(slice.to_owned()).with_highlights(highlights);
                 let layout = EditorTextLayout::Rich(content.layout().clone());
                 let visible_offset = cell.visible.start;
+                // The row's own paint ranges, against this cell's layout. The ranges are
+                // row-relative and each overlay clamps to its own byte space, so the cell never has
+                // to clip them -- it only has to say where its slice begins.
+                let (behind, front) = decoration_layers(&layout, visible_offset, &prepared.paint);
                 let cell_capture = cell_geometries.clone();
-                cell_view = cell_view.child(content).child(
-                    canvas(
-                        move |bounds, _, _| {
-                            cell_capture.borrow_mut().push(EditorPointerCellLayout {
-                                bounds,
-                                layout: layout.clone(),
-                                visible_offset,
-                            });
-                        },
-                        |_, _, _, _| {},
-                    )
-                    .absolute()
-                    .top(rems(0.0 / 16.0))
-                    .right(rems(0.0 / 16.0))
-                    .bottom(rems(0.0 / 16.0))
-                    .left(rems(0.0 / 16.0)),
-                );
-                row = row.child(cell_view);
+                cell_view = cell_view
+                    .when_some(behind, |cell, layer| cell.child(layer))
+                    .child(content)
+                    .when_some(front, |cell, layer| cell.child(layer))
+                    .child(
+                        canvas(
+                            move |bounds, _, _| {
+                                cell_capture.borrow_mut().push(EditorPointerCellLayout {
+                                    bounds,
+                                    layout: layout.clone(),
+                                    visible_offset,
+                                });
+                            },
+                            |_, _, _, _| {},
+                        )
+                        .absolute()
+                        .top(rems(0.0 / 16.0))
+                        .right(rems(0.0 / 16.0))
+                        .bottom(rems(0.0 / 16.0))
+                        .left(rems(0.0 / 16.0)),
+                    );
+                strip = strip.child(cell_view);
             }
             text_layout = Some(PendingEditorBlockLayout {
                 layout: None,
                 visible_offset: 0,
                 cells: cell_geometries,
             });
-            row
+            // The strip is the scroll surface: it is the one element whose bounds are the table's
+            // *content* width, so a wheel over any visible part of the row lands on it, and the
+            // offset it writes is read back by every other row of the same table (keyed by
+            // `table.group`) — which is what keeps the columns from shearing.
+            //
+            // The wheel is claimed in the **capture** phase, and that is the whole fix for the
+            // reader's report (ADR-0129). `List::paint` paints its items *first* and registers its
+            // own wheel listener *afterwards*, and `Window::dispatch_mouse_event` runs the bubble
+            // phase in reverse registration order — so the editor's virtual list scrolls the note
+            // before any row inside it ever sees the event, and a `stop_propagation` from a row's
+            // `on_scroll_wheel` is always too late. The capture phase runs forwards, before the
+            // bubble phase begins, and a capture handler that stops propagation prevents the bubble
+            // phase from running at all. That is the only phase in which a list row can outrank the
+            // list that contains it.
+            let strip: AnyElement = if table_overflow > 0.0 {
+                let scroll_weak = (*weak).clone();
+                let scroll_key = (document_id, table.group);
+                strip
+                    .child(
+                        canvas(
+                            |_, _, _| (),
+                            move |bounds, _, window, _| {
+                                let weak = scroll_weak.clone();
+                                window.on_mouse_event(
+                                    move |event: &ScrollWheelEvent, phase, window, cx: &mut App| {
+                                        // Capture only: the bubble pass would be the one the list
+                                        // already wins.
+                                        if phase != DispatchPhase::Capture
+                                            || !bounds.contains(&event.position)
+                                        {
+                                            return;
+                                        }
+                                        // `line_height` is what gpui's own scroll listener passes,
+                                        // so a line-based delta from a tilting wheel converts the
+                                        // same way it would in an `overflow_*_scroll` container.
+                                        // The previous code passed `px(0.0)`, which multiplies a
+                                        // `Lines` delta by zero and drops the gesture entirely.
+                                        let delta = event.delta.pixel_delta(window.line_height());
+                                        let claimed = weak
+                                            .update(cx, |workspace, cx| {
+                                                workspace.scroll_table_from_wheel(
+                                                    scroll_key,
+                                                    delta,
+                                                    table_overflow,
+                                                    cx,
+                                                )
+                                            })
+                                            .unwrap_or(false);
+                                        if claimed {
+                                            // The gesture is the table's, so the page must not
+                                            // also move. Not claiming it leaves the event untouched
+                                            // and the note scrolls as usual.
+                                            cx.stop_propagation();
+                                        }
+                                    },
+                                );
+                            },
+                        )
+                        .absolute()
+                        .top(rems(0.0 / 16.0))
+                        .left(rems(0.0 / 16.0))
+                        .size_full(),
+                    )
+                    .into_any_element()
+            } else {
+                strip.into_any_element()
+            };
+            row.child(strip)
         }
     } else if is_code {
         let line_height =
@@ -711,17 +931,20 @@ pub(super) fn render_editor_block(
             .cursor(CursorStyle::IBeam);
         if let Some(line) = cached_line {
             let (text, layout) = editor_shaped_line_canvas(line, line_height);
-            text_layout = Some(PendingEditorBlockLayout::text(layout, 0));
+            let (behind, front) = decoration_layers(&layout, 0, &prepared.paint);
+            row = row.when_some(behind, |row, layer| row.child(layer));
             row = row.child(text);
+            row = row.when_some(front, |row, layer| row.child(layer));
+            text_layout = Some(PendingEditorBlockLayout::text(layout, 0));
         } else {
             let text =
                 StyledText::new(prepared.text.clone()).with_highlights(prepared.highlights.clone());
-            let layout = text.layout().clone();
-            text_layout = Some(PendingEditorBlockLayout::text(
-                EditorTextLayout::Rich(layout),
-                0,
-            ));
+            let layout = EditorTextLayout::Rich(text.layout().clone());
+            let (behind, front) = decoration_layers(&layout, 0, &prepared.paint);
+            row = row.when_some(behind, |row, layer| row.child(layer));
             row = row.child(text);
+            row = row.when_some(front, |row, layer| row.child(layer));
+            text_layout = Some(PendingEditorBlockLayout::text(layout, 0));
         }
         if let Some(number_line) = code_number_line {
             row = row.child(
@@ -1050,7 +1273,18 @@ pub(super) fn render_editor_block(
                     reading_mode,
                 ) * font_scale))
                 .text_color(editor_block::color(style))
-                .cursor(CursorStyle::IBeam)
+                .cursor(CursorStyle::IBeam);
+            // The decorations follow the same rule as the find outlines: both halves are painted
+            // from the row's one range set, and each layer clamps to its own byte space. A marker
+            // half whose selection was dropped is a list item that cannot be selected from its
+            // first character.
+            let (prefix_behind, prefix_front) =
+                decoration_layers(&prefix_layout, 0, &prepared.paint);
+            let (body_behind, body_front) =
+                decoration_layers(&layout, prefix_byte, &prepared.paint);
+            row = row
+                .when_some(prefix_behind, |row, layer| row.child(layer))
+                .when_some(body_behind, |row, layer| row.child(layer))
                 .child(div().flex_none().whitespace_nowrap().child(prefix))
                 .child(
                     div()
@@ -1058,7 +1292,9 @@ pub(super) fn render_editor_block(
                         .min_w(rems(0.0 / 16.0))
                         .whitespace_normal()
                         .child(body_text),
-                );
+                )
+                .when_some(prefix_front, |row, layer| row.child(layer))
+                .when_some(body_front, |row, layer| row.child(layer));
             if let Some(outlines) = prefix_outlines {
                 row = row.child(outlines);
             }
@@ -1121,19 +1357,27 @@ pub(super) fn render_editor_block(
                     line_height,
                     (*viewport_scene).clone(),
                 );
-                text_layout = Some(PendingEditorBlockLayout::text(
-                    EditorTextLayout::Shaped(EditorShapedLineLayout {
-                        line,
-                        bounds,
-                        line_height,
-                    }),
-                    0,
-                ));
+                let shaped_layout = EditorTextLayout::Shaped(EditorShapedLineLayout {
+                    line,
+                    bounds,
+                    line_height,
+                });
+                // The fast path is only taken for a row with **no** dynamic decorations, so this
+                // pair is `(None, None)` in practice — but the chip behind an inline code span is a
+                // paint layer too, and it is here even on a row nobody has touched. Asking for the
+                // layers on both paths is what keeps the chip from disappearing the moment a row
+                // stops being re-shaped.
+                let (behind, front) = decoration_layers(&shaped_layout, 0, &prepared.paint);
+                row = row.when_some(behind, |row, layer| row.child(layer));
                 row = row.child(text);
+                row = row.when_some(front, |row, layer| row.child(layer));
+                text_layout = Some(PendingEditorBlockLayout::text(shaped_layout, 0));
             } else {
                 let text = StyledText::new(prepared.text.clone())
                     .with_highlights(prepared.highlights.clone());
                 let layout = text.layout().clone();
+                let (behind, front) =
+                    decoration_layers(&EditorTextLayout::Rich(layout.clone()), 0, &prepared.paint);
                 // The "line being spoken" band is one *visual row*, so it cannot be an entry in
                 // `prepared.highlights`: those are byte ranges over the row's text, and the wrap
                 // points that would split a long source line into rows only exist once the layout
@@ -1183,16 +1427,24 @@ pub(super) fn render_editor_block(
                     EditorTextLayout::Rich(layout),
                     0,
                 ));
+                // Behind the glyphs, then the glyphs, then the two things that are drawn *over*
+                // them. The order is the paint order and it is the whole feature: a background
+                // added after the text would tint the letters, and a wave added before it would be
+                // buried under the descenders.
+                row = row.when_some(behind, |row, layer| row.child(layer));
                 row = row.child(text);
                 // The band is added *after* the text child, not before it. The spoken chunk is
-                // already painted as an opaque `search_match` background by the text element
-                // itself, so a sibling placed before it is covered completely — which is exactly
-                // why the band was invisible over the chunk. Painting it on top makes it composite
-                // over the chunk colour and therefore visible in both themes; the cost is the faint
-                // tint it leaves on the glyphs of that one row.
+                // already painted as a `search_match` background behind the glyphs, so a sibling
+                // placed before it is covered completely — which is exactly why the band was
+                // invisible over the chunk. Painting it on top makes it composite over the chunk
+                // colour and therefore visible in both themes; the cost is the faint tint it leaves
+                // on the glyphs of that one row.
                 if let Some(band) = band {
                     row = row.child(band);
                 }
+                // The underline layer goes after the band: a wave is a line *under* the glyphs, and
+                // the band is a rectangle behind them, so the wave has to be the later of the two.
+                row = row.when_some(front, |row, layer| row.child(layer));
                 // The outline goes last: it is a stroke *over* the glyphs, so anything painted after
                 // it would cut the box apart.
                 if let Some(outlines) = match_outlines {

@@ -9,6 +9,21 @@ use std::sync::Arc;
 /// would let the bullet silently lose its colour.
 pub const LIST_BULLET_LABEL: &str = "• ";
 
+/// Whether a collapsed unordered-list marker is drawn as [`LIST_BULLET_LABEL`] or kept as the
+/// literal `- ` / `* ` / `+ ` the note contains.
+///
+/// A **compile-time** switch, deliberately not a setting (iteration 86, item 2). The substitution is
+/// a presentation choice of the whole editor, not a per-vault preference, and it has a cost the
+/// reader can see: a `Replacement` run is one visible token standing for two source bytes, so the
+/// marker cannot be selected from its left edge — a drag that starts on it does not extend, because
+/// there is no byte to the left of the token to anchor on. With the constant off the marker is
+/// ordinary text carrying [`TextStyleId::ListMarker`], so it is accented exactly as the bullet was
+/// and selects like any other character.
+///
+/// Off is the reader's choice for iteration 86. Flipping it back is this one line, and every
+/// consumer — the projection, the app's styling, the hit-test and the tests — follows it.
+pub const LIST_BULLET_SUBSTITUTION: bool = false;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum TextStyleId {
     Body,

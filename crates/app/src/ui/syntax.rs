@@ -1,4 +1,7 @@
-use crate::ui::shell::{SYNTAX_COMMENT, SYNTAX_KEYWORD, SYNTAX_NUMBER, SYNTAX_STRING};
+use crate::ui::shell::{
+    ACCENT, CODE, MARKDOWN_BLOCKQUOTE, MARKDOWN_EMPHASIS, MARKDOWN_HEADING, MARKDOWN_LINK,
+    MARKDOWN_STRONG, SYNTAX_COMMENT, SYNTAX_KEYWORD, SYNTAX_NUMBER, SYNTAX_STRING,
+};
 use gpui::Rgba;
 use regex::Regex;
 use std::{ops::Range, sync::OnceLock};
@@ -18,6 +21,10 @@ enum Family {
     Json,
     DashComment,
     Markup,
+    /// A fenced block whose body is Markdown, e.g. ```markdown. Not a markup *dialect* — the
+    /// constructs are Markdown's own, and they are drawn in the editor's Markdown palette so a
+    /// sample fence looks like the note it demonstrates (iteration 86, item 6).
+    Markdown,
     Plain,
 }
 
@@ -67,7 +74,11 @@ fn family(language: Option<&str>) -> Family {
         Some("yaml" | "toml") => Family::HashData,
         Some("json") => Family::Json,
         Some("sql" | "lua") => Family::DashComment,
-        Some("html" | "xml" | "css" | "markdown") => Family::Markup,
+        // `markdown` used to fall into `Markup`, which knows only comments, strings and numbers —
+        // so a ```markdown fence highlighted nothing a Markdown reader would recognise, and worse,
+        // coloured `"quotes"` and `42` as if the sample were JavaScript (iteration 86, item 6).
+        Some("markdown") => Family::Markdown,
+        Some("html" | "xml" | "css") => Family::Markup,
         _ => Family::Plain,
     }
 }
@@ -78,6 +89,9 @@ pub fn highlights(language: Option<&str>, text: &str) -> Vec<SyntaxHighlight> {
     if family == Family::Plain || text.is_empty() {
         return Vec::new();
     }
+    if family == Family::Markdown {
+        return markdown_highlights(text);
+    }
     let mut candidates = Vec::<(usize, usize, u8, Rgba)>::new();
 
     let comment = match family {
@@ -85,7 +99,7 @@ pub fn highlights(language: Option<&str>, text: &str) -> Vec<SyntaxHighlight> {
         Family::Python | Family::Shell | Family::HashData => Some(hash_comment_re()),
         Family::DashComment => Some(dash_comment_re()),
         Family::Markup => Some(markup_comment_re()),
-        Family::Json => None,
+        Family::Json | Family::Markdown => None,
         Family::Plain => unreachable!(),
     };
     if let Some(comment) = comment {
@@ -105,7 +119,7 @@ pub fn highlights(language: Option<&str>, text: &str) -> Vec<SyntaxHighlight> {
         Family::Python => Some(python_ruby_keyword_re()),
         Family::Shell => Some(shell_keyword_re()),
         Family::DashComment => Some(sql_lua_keyword_re()),
-        Family::HashData | Family::Json | Family::Markup | Family::Plain => None,
+        Family::HashData | Family::Json | Family::Markup | Family::Markdown | Family::Plain => None,
     };
     if let Some(keyword) = keyword {
         for found in keyword.find_iter(text) {
@@ -129,6 +143,133 @@ pub fn highlights(language: Option<&str>, text: &str) -> Vec<SyntaxHighlight> {
         occupied_until = end;
     }
     out
+}
+
+/// A fenced block whose language is `markdown`, drawn in the editor's own Markdown palette.
+///
+/// A ```markdown fence exists to *show* Markdown, so the sample has to look like the note it
+/// demonstrates: headings in the heading colour, strong/emphasis weighted, inline code in the code
+/// colour, links in the link colour, list markers and quote markers as markers. Before iteration 86
+/// this language fell into `Family::Markup`, which coloured `<!-- -->`, `"strings"` and `42` and
+/// nothing else — so a Markdown sample was indistinguishable from plain text, and its prose quotes
+/// were coloured as if they were string literals.
+///
+/// The pass is one cheap regex sweep per construct over a single visible row, the same shape as the
+/// other families: candidates are collected with a priority and resolved by "the earliest span that
+/// does not overlap one already taken", so `**bold**` cannot also become `*bold*` and a link's
+/// destination is not re-read as emphasis.
+fn markdown_highlights(text: &str) -> Vec<SyntaxHighlight> {
+    let mut candidates = Vec::<(usize, usize, u8, Rgba)>::new();
+    let mut push = |found: &regex::Match<'_>, priority: u8, color: Rgba| {
+        candidates.push((found.start(), found.end(), priority, color));
+    };
+
+    for found in md_comment_re().find_iter(text) {
+        push(&found, 0, SYNTAX_COMMENT.into());
+    }
+    for found in md_inline_code_re().find_iter(text) {
+        push(&found, 1, CODE.into());
+    }
+    for found in md_heading_re().find_iter(text) {
+        push(&found, 1, MARKDOWN_HEADING.into());
+    }
+    // A quote or list marker is a marker: the accent, exactly as the projection paints the `-` of a
+    // list item in the note itself.
+    for found in md_quote_marker_re().find_iter(text) {
+        push(&found, 2, MARKDOWN_BLOCKQUOTE.into());
+    }
+    for found in md_list_marker_re().find_iter(text) {
+        push(&found, 2, ACCENT.into());
+    }
+    for found in md_link_re().captures_iter(text) {
+        if let Some(label) = found.get(1) {
+            push(&label, 2, MARKDOWN_LINK.into());
+        }
+        if let Some(destination) = found.get(2) {
+            push(&destination, 3, SYNTAX_COMMENT.into());
+        }
+    }
+    // Strong before emphasis: `**bold**` is also matched by the emphasis pattern one byte in, and
+    // the lower priority number is what keeps the strong span.
+    for found in md_strong_re().find_iter(text) {
+        push(&found, 3, MARKDOWN_STRONG.into());
+    }
+    for found in md_emphasis_re().find_iter(text) {
+        push(&found, 4, MARKDOWN_EMPHASIS.into());
+    }
+    for found in md_strike_re().find_iter(text) {
+        push(&found, 3, SYNTAX_COMMENT.into());
+    }
+
+    candidates.sort_by_key(|(start, end, priority, _)| (*start, *priority, usize::MAX - *end));
+    let mut out = Vec::new();
+    let mut occupied_until = 0usize;
+    for (start, end, _, color) in candidates {
+        if start < occupied_until || start >= end {
+            continue;
+        }
+        out.push(SyntaxHighlight {
+            range: start..end,
+            color,
+        });
+        occupied_until = end;
+    }
+    out
+}
+
+fn md_comment_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"<!--.*?-->").expect("valid Markdown comment regex"))
+}
+
+fn md_inline_code_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"`[^`\n]*`").expect("valid Markdown inline-code regex"))
+}
+
+fn md_heading_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r"(?m)^[ \t]{0,3}#{1,6}(?:[ \t].*)?$").expect("valid Markdown heading regex")
+    })
+}
+
+fn md_quote_marker_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"(?m)^[ \t]{0,3}>[ \t]?").expect("valid Markdown quote regex"))
+}
+
+fn md_list_marker_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r"(?m)^[ \t]*(?:[-*+]|\d{1,9}[.)])[ \t]").expect("valid Markdown list regex")
+    })
+}
+
+fn md_link_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r"\[([^\]\n]*)\]\(([^)\n]*)\)").expect("valid Markdown link regex")
+    })
+}
+
+fn md_strong_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r"\*\*([^*\n]+)\*\*|__([^_\n]+)__").expect("valid Markdown strong regex")
+    })
+}
+
+fn md_emphasis_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r"\*([^*\n]+)\*|_([^_\n]+)_").expect("valid Markdown emphasis regex")
+    })
+}
+
+fn md_strike_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"~~([^~\n]+)~~").expect("valid Markdown strike regex"))
 }
 
 fn string_re() -> &'static Regex {
@@ -231,5 +372,67 @@ mod tests {
     #[test]
     fn unknown_fence_stays_plain_instead_of_guessing_a_language() {
         assert!(highlights(Some("brainfuck"), "+[-->-[>>+>-----<<]<--<---]>").is_empty());
+    }
+}
+
+#[cfg(test)]
+mod markdown_tests {
+    use super::*;
+
+    fn coloured(text: &str, needle: &str) -> Option<Rgba> {
+        let start = text.find(needle)?;
+        let range = start..start + needle.len();
+        highlights(Some("markdown"), text)
+            .into_iter()
+            .find(|span| span.range.start <= range.start && range.end <= span.range.end)
+            .map(|span| span.color)
+    }
+
+    /// A ```markdown fence used to be highlighted as if it were markup, which knows only comments,
+    /// strings and numbers: `# Title` stayed body-coloured and `"quotes"` in the prose went green.
+    #[test]
+    fn a_markdown_fence_is_highlighted_as_markdown() {
+        let text = "# Title";
+        assert_eq!(coloured(text, "# Title"), Some(MARKDOWN_HEADING.into()));
+    }
+
+    #[test]
+    fn markdown_emphasis_code_links_and_markers_get_their_own_colours() {
+        assert_eq!(
+            coloured("plain **bold** plain", "**bold**"),
+            Some(MARKDOWN_STRONG.into())
+        );
+        assert_eq!(
+            coloured("plain *italic* plain", "*italic*"),
+            Some(MARKDOWN_EMPHASIS.into())
+        );
+        assert_eq!(
+            coloured("run `cargo test` now", "`cargo test`"),
+            Some(CODE.into())
+        );
+        assert_eq!(
+            coloured("see [guide](docs/guide.md)", "guide"),
+            Some(MARKDOWN_LINK.into())
+        );
+        assert_eq!(coloured("- item", "- "), Some(ACCENT.into()));
+        assert_eq!(coloured("> quoted", "> "), Some(MARKDOWN_BLOCKQUOTE.into()));
+    }
+
+    /// The strong span must win over the emphasis span that the same bytes also spell, or `**bold**`
+    /// is drawn in the emphasis colour one byte inside the delimiter.
+    #[test]
+    fn a_strong_span_is_not_re_read_as_emphasis() {
+        let text = "**bold**";
+        let spans = highlights(Some("markdown"), text);
+        assert_eq!(spans.len(), 1, "{spans:?}");
+        assert_eq!(spans[0].color, MARKDOWN_STRONG.into());
+        assert_eq!(spans[0].range, 0..8);
+    }
+
+    /// Prose quotes are not string literals, and a number in a sentence is not code.
+    #[test]
+    fn markdown_prose_keeps_its_quotes_and_numbers_plain() {
+        let text = "He said \"no\" 42 times";
+        assert!(highlights(Some("markdown"), text).is_empty());
     }
 }

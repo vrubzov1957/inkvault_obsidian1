@@ -63,7 +63,12 @@ impl WorkspaceBlockFocus {
 pub struct AppModel {
     pub settings: AppSettings,
     pub sidebar_visible: bool,
-    pub status_message: Option<String>,
+    /// The one transient message slot (ADR-0125).
+    ///
+    /// It replaced `status_message`, which was a second, unbounded slot the bottom bar rendered and
+    /// nothing reliably cleared: a trash move or a save announcement stayed there for the rest of
+    /// the session. A notice carries `expires_at`, so "does it go away" is a property of the type
+    /// rather than of every writer remembering to clear it.
     pub notice: Option<TransientNotice>,
     pub diagnostics: bool,
     pub workspace_block_focus: WorkspaceBlockFocus,
@@ -75,7 +80,6 @@ impl AppModel {
         Self {
             settings,
             sidebar_visible,
-            status_message: None,
             notice: None,
             diagnostics,
             workspace_block_focus: WorkspaceBlockFocus::default(),

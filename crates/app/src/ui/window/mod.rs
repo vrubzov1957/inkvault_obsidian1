@@ -86,13 +86,13 @@ use crate::{
 use async_channel::{Receiver, Sender};
 use gpui::{
     Animation, AnimationExt, AnyElement, AnyWindowHandle, App, AppContext, BorderStyle, Bounds,
-    ClipboardItem, Context, Corners, CursorStyle, DefiniteLength, Edges, ElementInputHandler,
-    Entity, EntityInputHandler, FocusHandle, Focusable, FontWeight, HighlightStyle, Hsla,
-    KeyDownEvent, ListAlignment, ListOffset, ListScrollEvent, ListState, MouseButton,
-    MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, Render, Rgba, ScrollWheelEvent,
-    ShapedLine, SharedString, StatefulInteractiveElement, StyledText, TextAlign, TextLayout,
-    TextRun, Timer, UTF16Selection, WeakEntity, Window, WindowControlArea, canvas, div, fill, font,
-    img, list, outline, prelude::*, px, relative, rems, size,
+    ClipboardItem, Context, Corners, CursorStyle, DefiniteLength, DispatchPhase, Edges,
+    ElementInputHandler, Entity, EntityInputHandler, FocusHandle, Focusable, FontWeight,
+    HighlightStyle, Hsla, KeyDownEvent, ListAlignment, ListOffset, ListScrollEvent, ListState,
+    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, Render, Rgba,
+    ScrollWheelEvent, ShapedLine, SharedString, StatefulInteractiveElement, StyledText, TextAlign,
+    TextLayout, TextRun, Timer, UTF16Selection, WeakEntity, Window, WindowControlArea, canvas, div,
+    fill, font, img, list, outline, prelude::*, px, relative, rems, size,
 };
 use inkvault_core::{
     DocumentId, FileId, Revision, SourceOffset, Utf16Offset, VaultRelativePath,
@@ -1322,6 +1322,31 @@ impl EditorTextLayout {
             .collect()
     }
 
+    /// Where a line drawn under this layout's glyphs sits, measured from the layout's own top.
+    ///
+    /// This is not a guess: it is the expression GPUI itself uses to place a run's own underline
+    /// (`paint_line` in `gpui-0.2.2/src/text_system/line.rs`: the glyph baseline plus 61.8% of the
+    /// descent). It is reproduced rather than approximated because a decoration underline and a
+    /// link's own underline have to land on the *same* line — two underlines a pixel apart read as
+    /// a mistake, and the whole point of painting the wave ourselves is that it looks like the one
+    /// the text system draws.
+    ///
+    /// Only valid after prepaint, like every other geometry method here: `line_layout_for_index`
+    /// unwraps the shaped inner.
+    fn underline_offset(&self) -> Pixels {
+        let (ascent, descent) = match self {
+            Self::Rich(layout) => match layout.line_layout_for_index(0) {
+                Some(wrapped) => (
+                    wrapped.unwrapped_layout.ascent,
+                    wrapped.unwrapped_layout.descent,
+                ),
+                None => return px(0.0),
+            },
+            Self::Shaped(shaped) => (shaped.line.ascent, shaped.line.descent),
+        };
+        (self.line_height() - ascent - descent) / 2.0 + ascent + descent * 0.618
+    }
+
     fn index_for_position(&self, position: Point<Pixels>) -> Result<usize, usize> {
         match self {
             Self::Rich(layout) => layout.index_for_position(position),
@@ -2398,6 +2423,16 @@ pub struct WorkspaceWindow {
     code_copied: Option<CodeCopyConfirmation>,
     /// Monotone source of [`CodeCopyConfirmation::token`].
     code_copy_token: u64,
+    /// Horizontal scroll offset of each rendered table, in pixels, keyed by document and by the
+    /// projection's table group (iteration 86, item 3).
+    ///
+    /// A table wider than the readable column keeps its min-content widths and **slides** instead of
+    /// being squeezed below them, and every row of one table has to slide by the same amount or the
+    /// columns shear apart. It is one number rather than a `ScrollHandle` because gpui keeps a
+    /// scroll offset in the *element's* own state — a handle only mirrors `max_offset` and `bounds`,
+    /// so two rows tracking one handle would each keep their own offset and the table would come
+    /// apart exactly at the row boundary the reader is looking at.
+    table_scroll_x: HashMap<(DocumentId, usize), f32>,
     /// Hit-test geometry for the find bar's two one-line fields, indexed by `find_field_slot`.
     ///
     /// Both fields are painted in the same frame, so one shared cell would only ever describe the
@@ -2925,6 +2960,7 @@ impl WorkspaceWindow {
             outline_last_active_row: None,
             code_copied: None,
             code_copy_token: 0,
+            table_scroll_x: HashMap::new(),
             find_input_bounds: Rc::new(RefCell::new([None, None])),
             find_mouse_selection_anchor: None,
             git_history_list: ListState::new(0, ListAlignment::Top, px(190.0)),
@@ -3717,15 +3753,13 @@ impl WorkspaceWindow {
                 message,
             } => {
                 self.vault.loading_files.remove(&file_id);
-                self.app.status_message =
-                    Some(format!("Failed to open {}: {message}", path.display()))
+                self.show_notice(format!("Failed to open {}: {message}", path.display()))
             }
             AppEvent::OperationFailed { message } => {
                 self.expected_self_rename = None;
                 // The operation settled without its destination, so the optimistic name is not
                 // coming and the real snapshot must speak again.
                 self.pending_rename_preview = None;
-                self.app.status_message = Some(message.clone());
                 self.show_notice(message);
             }
             AppEvent::ItemCreated {
@@ -3933,7 +3967,7 @@ impl WorkspaceWindow {
             } => {
                 if self.vault.documents.contains_key(&document_id) {
                     self.reload_document_preserving_view(document_id, decoded, fingerprint);
-                    self.app.status_message = Some("Reloaded disk version".into());
+                    self.show_notice("Reloaded disk version");
                 }
                 self.close_pending_tabs_for_document(document_id);
                 self.advance_pending_file_operation(document_id);
@@ -4030,15 +4064,12 @@ impl WorkspaceWindow {
                 self.reopen_spelling_vocabulary();
             }
             AppEvent::WatcherFailed { message } => {
-                self.app.status_message = Some(format!("File watching unavailable: {message}"))
+                self.show_notice(format!("File watching unavailable: {message}"))
             }
-            AppEvent::WatcherUsingPolling => {
-                self.app.status_message = Some("Using polling for file changes".into())
-            }
+            AppEvent::WatcherUsingPolling => self.show_notice("Using polling for file changes"),
             AppEvent::OperationSucceeded { message } => {
                 self.expected_self_rename = None;
                 self.pending_rename_preview = None;
-                self.app.status_message = Some(message.clone());
                 self.show_notice(message);
             }
             AppEvent::ExternalExportFinished {
@@ -4086,7 +4117,6 @@ impl WorkspaceWindow {
                     }
                 }
                 Err(message) => {
-                    self.app.status_message = Some(message.clone());
                     self.show_notice(format!("Original file was not overwritten: {message}"));
                     if self.pending_external_remove_after_export.as_ref() == Some(&relative_path) {
                         self.pending_external_remove_after_export = None;
@@ -4129,7 +4159,6 @@ impl WorkspaceWindow {
                 self.vault.selected_node = self.vault.active_file();
                 self.restore_active_view_state();
                 self.mark_session_dirty();
-                self.app.status_message = Some(message.clone());
                 self.show_notice(message);
             }
         }
@@ -5352,7 +5381,6 @@ impl WorkspaceWindow {
             });
         if edited {
             self.editor.dirty_since.insert(document_id, Instant::now());
-            self.app.status_message = None;
             self.editor.invalidate_projection();
             self.sync_reveal_to_active_cursor();
             cx.notify();
@@ -5589,7 +5617,7 @@ impl WorkspaceWindow {
                 self.pending_git_rename = None;
                 // Cancelled before dispatch: the optimistic name is not coming.
                 self.pending_rename_preview = None;
-                self.app.status_message = Some("Rename cancelled".into());
+                self.show_notice("Rename cancelled");
             }
             cx.stop_propagation();
             cx.notify();
@@ -5901,7 +5929,6 @@ impl WorkspaceWindow {
         };
         if edited {
             self.editor.dirty_since.insert(document_id, Instant::now());
-            self.app.status_message = None;
             self.editor.invalidate_projection();
         }
         if edited || moved {
@@ -5978,7 +6005,6 @@ impl WorkspaceWindow {
         self.vertical_caret_column = None;
         self.vertical_caret_x = None;
         self.editor.dirty_since.insert(document_id, Instant::now());
-        self.app.status_message = None;
         // Read the viewport's anchor *before* the projection is thrown away: the source line under
         // the top edge is a fact about the map the rows on screen were built from, and after
         // `invalidate_projection` there is no map to ask. This is the whole of "an edit must not move
@@ -6799,9 +6825,7 @@ impl WorkspaceWindow {
             return true;
         }
         if let Err(error) = validate_rename_stem(&edit.value) {
-            let message = format!("Rename rejected: {error}");
-            self.app.status_message = Some(message.clone());
-            self.show_notice(message);
+            self.show_notice(format!("Rename rejected: {error}"));
             return false;
         }
 
@@ -6915,8 +6939,7 @@ impl WorkspaceWindow {
                 })
         }) {
             self.pending_rename_preview = None;
-            self.app.status_message =
-                Some("Resolve missing/conflicted affected notes before the file operation".into());
+            self.show_notice("Resolve missing/conflicted affected notes before the file operation");
             self.show_notice("File operation blocked by unresolved note state");
             return;
         }
@@ -6936,7 +6959,7 @@ impl WorkspaceWindow {
             return;
         }
 
-        self.app.status_message = Some("Saving affected notes before file operation…".into());
+        self.show_notice("Saving affected notes before file operation…");
         self.show_notice("Saving affected notes before file operation…");
         let to_queue = waiting_for_save
             .iter()
@@ -6981,7 +7004,7 @@ impl WorkspaceWindow {
             .is_some_and(|pending| pending.waiting_for_save.contains(&document_id));
         if affected {
             self.pending_file_operation = None;
-            self.app.status_message = Some(message.into());
+            self.show_notice(message);
             self.show_notice(message);
         }
     }
@@ -9077,12 +9100,11 @@ impl WorkspaceWindow {
         self.reset_caret_blink();
         // A jump is an **announcement**, not a state of the bar (iteration 81, item 6).
         //
-        // It used to be written to `status_message`, the slot that also carries "Saved" — and
-        // nothing ever cleared it, so a search jump left "Search match: <the whole relative path>"
-        // sitting under the editor for the rest of the session, in a bar whose width is the window's
-        // and whose right end is already carrying three other readouts. The bar's own comment above
-        // `render_status` states the rule this now follows: outcomes are announcements, and the
-        // notice channel is what floats them and retires them. The name is the file's, not the
+        // It used to be written to a bar slot that also carried "Saved" — and nothing ever cleared
+        // it, so a search jump left "Search match: <the whole relative path>" sitting under the
+        // editor for the rest of the session. That slot is gone entirely as of iteration 86 (item
+        // 4, ADR-0125): the bar carries state, and every announcement goes through the notice
+        // channel, which floats and retires itself. The name is the file's, not the
         // path's — the note the reader is looking at is named in its own header, so the path adds a
         // run of directories to a message that is read in a glance.
         let file_name = file_name_from_relative_path(&pending.relative_path).to_owned();
@@ -9409,7 +9431,7 @@ impl WorkspaceWindow {
                     SearchMode::Global => self.search.clear_global_results(),
                     SearchMode::None => {}
                 }
-                self.app.status_message = Some(message);
+                self.show_notice(message);
             }
             // A cancellation for the *current* generation is a terminal answer: the worker was
             // interrupted before it produced anything, and nothing else is coming. One for an older
@@ -10528,6 +10550,33 @@ impl WorkspaceWindow {
         true
     }
 
+    /// Offer one wheel event to a wide table. Returns whether the table took it.
+    ///
+    /// `true` means the caller **must** stop propagation: the gesture is the table's and the page
+    /// must not also move. `false` means the event was not touched and must be left alone.
+    ///
+    /// The decision itself is [`table_wheel_claim`], which is pure and tested; this only reads the
+    /// stored offset, applies the answer and notifies. Reading through [`clamp_table_scroll`] inside
+    /// the claim is what makes a table that has stopped overflowing refuse the gesture instead of
+    /// swallowing it at a stale offset.
+    fn scroll_table_from_wheel(
+        &mut self,
+        key: (DocumentId, usize),
+        delta: Point<Pixels>,
+        overflow: f32,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let current = self.table_scroll_x.get(&key).copied().unwrap_or(0.0);
+        match table_wheel_claim(f32::from(delta.x), f32::from(delta.y), current, overflow) {
+            TableWheelClaim::Leave => false,
+            TableWheelClaim::Take(next) => {
+                self.table_scroll_x.insert(key, next);
+                cx.notify();
+                true
+            }
+        }
+    }
+
     fn scroll_editor_from_minimap_wheel(
         &mut self,
         event: &ScrollWheelEvent,
@@ -11428,13 +11477,11 @@ impl WorkspaceWindow {
                         self.queue_save(document_id, retry_intent, None)
                     };
                     if queued {
-                        self.app.status_message =
-                            Some(if self.pending_external_exports.contains(&document_id) {
-                                "Waiting for the latest edits before saving the original file"
-                                    .into()
-                            } else {
-                                "Waiting for the latest edits to reach disk".into()
-                            });
+                        self.show_notice(if self.pending_external_exports.contains(&document_id) {
+                            "Waiting for the latest edits before saving the original file"
+                        } else {
+                            "Waiting for the latest edits to reach disk"
+                        });
                     } else {
                         self.pending_external_exports.remove(&document_id);
                         self.pending_external_save_targets.remove(&document_id);
@@ -11451,8 +11498,7 @@ impl WorkspaceWindow {
                             document_id,
                             "Vault switch cancelled because the save queue is unavailable",
                         );
-                        self.app.status_message =
-                            Some("Could not queue the latest edits for durable save".into());
+                        self.show_notice("Could not queue the latest edits for durable save");
                     }
                 }
             }
@@ -11499,8 +11545,7 @@ impl WorkspaceWindow {
                             pending.waiting_for_save.contains(&document_id)
                         }));
                 if managed_retry && self.queue_managed_mirror_flush(document_id) {
-                    self.app.status_message =
-                        Some("Refreshing the Temporary mirror before continuing…".into());
+                    self.show_notice("Refreshing the Temporary mirror before continuing…");
                 } else {
                     if self
                         .pending_external_remove_after_save
@@ -11612,8 +11657,7 @@ impl WorkspaceWindow {
                 )
             })
         {
-            self.app.status_message =
-                Some("Resolve conflicted or missing notes before switching vaults".into());
+            self.show_notice("Resolve conflicted or missing notes before switching vaults");
             self.show_notice("Vault switch blocked by unresolved note state");
             cx.notify();
             return;
@@ -11638,7 +11682,7 @@ impl WorkspaceWindow {
         } else {
             "Saving notes before switching vaults…"
         };
-        self.app.status_message = Some(saving_message.into());
+        self.show_notice(saving_message);
         self.show_notice(saving_message);
         let to_queue = waiting_for_save
             .iter()
@@ -11694,7 +11738,7 @@ impl WorkspaceWindow {
             .is_some_and(|pending| pending.waiting_for_save.contains(&document_id));
         if affected {
             self.pending_vault_switch = None;
-            self.app.status_message = Some(message.into());
+            self.show_notice(message);
             self.show_notice(message);
         }
     }
@@ -11712,7 +11756,7 @@ impl WorkspaceWindow {
         let settings = self.app.settings.clone();
         let diagnostics = self.app.diagnostics;
         let retry_path = path.clone();
-        self.app.status_message = Some("Opening vault…".into());
+        self.show_notice("Opening vault…");
         let task = gpui::background_executor()
             .spawn(async move { bootstrap::prepare_workspace(path, false) });
         cx.spawn(async move |this, cx| match task.await {
@@ -11757,8 +11801,7 @@ impl WorkspaceWindow {
                 });
                 if let Err(error) = replaced {
                     let _ = this.update(cx, |workspace, cx| {
-                        workspace.app.status_message =
-                            Some(format!("Could not switch vault window: {error}"));
+                        workspace.show_notice(format!("Could not switch vault window: {error}"));
                         workspace.show_notice("Could not switch vault window");
                         cx.notify();
                     });
@@ -11766,7 +11809,6 @@ impl WorkspaceWindow {
             }
             Err(message) => {
                 let _ = this.update(cx, |workspace, cx| {
-                    workspace.app.status_message = Some(message.clone());
                     workspace.show_notice(format!("Could not open vault: {message}"));
                     cx.notify();
                 });
@@ -12167,7 +12209,7 @@ impl WorkspaceWindow {
         }
         if let Err(error) = save_metadata(&self.vault.root.native, &self.vault_metadata) {
             tracing::warn!(%error, "failed to persist vault metadata");
-            self.app.status_message = Some(format!("Vault metadata persistence failed: {error}"));
+            self.show_notice(format!("Vault metadata persistence failed: {error}"));
         }
     }
 
@@ -12206,7 +12248,7 @@ impl WorkspaceWindow {
         self.app.settings.normalize();
         if let Err(error) = save_settings(&self.app.settings) {
             tracing::warn!(%error, "failed to persist app settings");
-            self.app.status_message = Some(format!("Settings persistence failed: {error}"));
+            self.show_notice(format!("Settings persistence failed: {error}"));
         }
         self.persist_vault_presentation();
     }
@@ -13670,7 +13712,6 @@ impl WorkspaceWindow {
             });
         if edited {
             self.editor.dirty_since.insert(document_id, Instant::now());
-            self.app.status_message = None;
             self.editor.invalidate_projection();
             self.sync_reveal_to_active_cursor();
             cx.notify();
@@ -13697,7 +13738,6 @@ impl WorkspaceWindow {
             });
         if edited {
             self.editor.dirty_since.insert(document_id, Instant::now());
-            self.app.status_message = None;
             self.editor.invalidate_projection();
             self.sync_reveal_to_active_cursor();
             cx.notify();
@@ -13721,7 +13761,6 @@ impl WorkspaceWindow {
             });
         if edited {
             self.editor.dirty_since.insert(document_id, Instant::now());
-            self.app.status_message = None;
             self.editor.invalidate_projection();
             self.sync_reveal_to_active_cursor();
             cx.notify();
@@ -13750,7 +13789,6 @@ impl WorkspaceWindow {
             });
         if edited {
             self.editor.dirty_since.insert(document_id, Instant::now());
-            self.app.status_message = None;
             self.editor.invalidate_projection();
             self.sync_reveal_to_active_cursor();
             cx.notify();
@@ -14312,8 +14350,7 @@ impl WorkspaceWindow {
         };
         if let Some(document) = self.vault.documents.get(&document_id) {
             if matches!(document.disk.save_state, SaveState::Conflict { .. }) {
-                self.app.status_message =
-                    Some("Resolve the disk conflict before closing this tab".into());
+                self.show_notice("Resolve the disk conflict before closing this tab");
                 cx.notify();
                 return;
             }
@@ -14323,15 +14360,12 @@ impl WorkspaceWindow {
                     tabs.push(tab_id);
                 }
                 if self.editor.save_in_flight.contains_key(&document_id) {
-                    self.app.status_message =
-                        Some("Close requested; waiting for the current save".into());
+                    self.show_notice("Close requested; waiting for the current save");
                 } else if self.queue_save(document_id, SaveIntent::CloseFlush, None) {
-                    self.app.status_message =
-                        Some("Close requested; waiting for durable save".into());
+                    self.show_notice("Close requested; waiting for durable save");
                 } else {
                     self.pending_tab_close.remove(&document_id);
-                    self.app.status_message =
-                        Some("Could not queue durable save; tab remains open".into());
+                    self.show_notice("Could not queue durable save; tab remains open");
                 }
                 cx.notify();
                 return;
@@ -14705,8 +14739,7 @@ impl WorkspaceWindow {
                 }
                 Ok((_snapshot, Err(message))) => {
                     tracing::warn!(%message, "failed to persist vault session");
-                    self.app.status_message =
-                        Some(format!("Session state could not be saved: {message}"));
+                    self.show_notice(format!("Session state could not be saved: {message}"));
                     if self.session_dirty_since.is_none() {
                         self.session_dirty_since = Some(Instant::now());
                     }
@@ -14714,7 +14747,7 @@ impl WorkspaceWindow {
                 }
                 Err(_) => {
                     tracing::warn!("vault session writer panicked");
-                    self.app.status_message = Some("Session state writer failed".into());
+                    self.show_notice("Session state writer failed");
                     if self.session_dirty_since.is_none() {
                         self.session_dirty_since = Some(Instant::now());
                     }
@@ -14781,8 +14814,7 @@ impl WorkspaceWindow {
                 }
                 Ok((_snapshot, Err(message))) => {
                     tracing::warn!(%message, "failed to persist vault decorations");
-                    self.app.status_message =
-                        Some(format!("File/folder labels could not be saved: {message}"));
+                    self.show_notice(format!("File/folder labels could not be saved: {message}"));
                     if self.decorations_dirty_since.is_none() {
                         self.decorations_dirty_since = Some(Instant::now());
                     }
@@ -14790,7 +14822,7 @@ impl WorkspaceWindow {
                 }
                 Err(_) => {
                     tracing::warn!("vault decorations writer panicked");
-                    self.app.status_message = Some("File/folder label writer failed".into());
+                    self.show_notice("File/folder label writer failed");
                     if self.decorations_dirty_since.is_none() {
                         self.decorations_dirty_since = Some(Instant::now());
                     }
@@ -20894,16 +20926,15 @@ impl WorkspaceWindow {
                     .when_some(read_aloud_button, |bar, button| bar.child(button))
                     .when(readouts, |bar| {
                         bar.child(save.to_owned())
-                            // A status message sits immediately left of the character counter, at the
-                            // right of the bar, and it no longer *replaces* the save readout: the two
-                            // answer different questions ("what is happening" and "is my note on
-                            // disk"), and a message that hid the save state made the bar say less the
-                            // more it had to report. Nothing that a *Git* operation writes reaches
-                            // this slot any more — Git progress and outcomes are announcements, and
-                            // they go through the notice channel, which floats and retires itself.
-                            .when_some(self.app.status_message.clone(), |bar, message| {
-                                bar.child(message)
-                            })
+                            // The bar carries **state**, never news (iteration 86, item 4). It used
+                            // to have a `status_message` slot here, between the save readout and the
+                            // counters, and it was a slot nothing reliably emptied: "Moved X to the
+                            // InkVault trash" and "Saved original file" stayed under the editor for
+                            // the rest of the session while the floating notice that said the same
+                            // thing had already retired. Every transient message now goes through
+                            // that notice channel (`show_notice`), which carries its own
+                            // `expires_at`, and the bar keeps only what is true while you look at
+                            // it: the save state and the document's own numbers.
                             .child(
                                 div()
                                     .flex()
@@ -24128,6 +24159,9 @@ impl Render for EditorSurface {
         let copied_block = workspace
             .code_copied
             .map(|confirmation| (confirmation.document_id, confirmation.block_index));
+        // The tables' horizontal offsets, snapshotted for the same reason: a table row is built
+        // during the list's prepaint, where the workspace entity is already borrowed.
+        let table_scroll_x = workspace.table_scroll_x.clone();
         let editor_list = list(workspace.editor_list.clone(), move |index, window, app| {
             let _telemetry_scope = render_telemetry::scope(Stage::EditorRowMaterialize);
             render_telemetry::increment(Counter::EditorRowsMaterialized);
@@ -24320,6 +24354,7 @@ impl Render for EditorSurface {
                 indent_space_advance,
                 readable_width,
                 &table_metrics,
+                &table_scroll_x,
                 typography_generation,
                 inline_title,
                 document_id,

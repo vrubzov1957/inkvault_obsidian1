@@ -140,3 +140,98 @@ pub(super) fn table_cell_box_widths(
         .map(|(cell_index, content_width)| content_width + overhead(cell_index))
         .collect()
 }
+
+/// The width a table row needs to draw its cells, borders included.
+///
+/// When the content fits, [`table_cell_box_widths`] has already made this exactly the readable
+/// column, so the two agree. When it does not, this is *wider* — the CSS distribution refuses to go
+/// below min-content — and the surplus is what the reader may travel sideways.
+#[must_use]
+pub(super) fn table_row_natural_width(box_widths: &[f32], edge_width: f32) -> f32 {
+    box_widths.iter().sum::<f32>() + 2.0 * edge_width
+}
+
+/// How far a table row can slide sideways, in pixels. Zero when the content fits.
+///
+/// This is the number the row is *allowed* to travel, not the number it is drawn at: a table that
+/// stops overflowing (the window grew, the note was edited) has nothing to travel and must draw at
+/// zero rather than at an offset only its old content could explain. That clamp lives in
+/// [`clamp_table_scroll`], and it is applied on read for exactly this reason — the offset is
+/// persisted across frames, the overflow is not.
+#[must_use]
+pub(super) fn table_horizontal_overflow(
+    box_widths: &[f32],
+    readable_width: f32,
+    edge_width: f32,
+) -> f32 {
+    (table_row_natural_width(box_widths, edge_width) - readable_width).max(0.0)
+}
+
+/// A table row's horizontal offset, clamped to what the current layout can actually show.
+///
+/// A non-finite offset is answered as zero rather than clamped: `f32::clamp` panics on a NaN bound
+/// and propagates a NaN value, and a table drawn at NaN is a table drawn nowhere.
+#[must_use]
+pub(super) fn clamp_table_scroll(offset: f32, overflow: f32) -> f32 {
+    if !offset.is_finite() || !overflow.is_finite() {
+        return 0.0;
+    }
+    offset.clamp(0.0, overflow.max(0.0))
+}
+
+/// What one wheel event does to a table: take the gesture, or leave it to the page.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) enum TableWheelClaim {
+    /// The table takes the gesture and moves to this offset.
+    Take(f32),
+    /// The gesture is the page's; the table must not move and must not consume the event.
+    Leave,
+}
+
+/// Decide whether a wheel event over a wide table belongs to the table or to the page.
+///
+/// The reader's report is the specification: on a MacBook trackpad a two-finger gesture moved *both*
+/// the note and the table, so it was impossible to tell which way one was scrolling. The fix is not
+/// a smaller delta — it is a rule that gives the whole gesture to exactly one scroller.
+///
+/// A trackpad gesture is never purely one axis: a swipe meant to go sideways carries a few pixels of
+/// vertical, and a swipe meant to go down carries a few of horizontal. So the axis is decided by
+/// **dominance**, which is also the rule gpui applies inside its own scroll containers
+/// (`Style::allow_concurrent_scroll` is off by default and picks the dominant axis of a diagonal
+/// gesture). Two further rules make the hand-off feel right at the edges:
+///
+/// * A tie goes to the page. `|dx| == |dy|` is a gesture with no direction, and moving the table on
+///   a coin toss is worse than leaving the page alone.
+/// * A gesture the table **cannot** obey is the page's. At the left edge a further leftward gesture
+///   would move nothing, so it is handed back rather than swallowed — otherwise a reader parked at
+///   the edge of a wide table cannot scroll the note at all.
+///
+/// The caller must not consume the event when this answers [`TableWheelClaim::Leave`]; consuming it
+/// there is what produced the "the page will not scroll over this table" bug in the first cut.
+#[must_use]
+pub(super) fn table_wheel_claim(
+    delta_x: f32,
+    delta_y: f32,
+    offset: f32,
+    overflow: f32,
+) -> TableWheelClaim {
+    // A NaN or infinite delta is not a gesture. `clamp_table_scroll` already refuses one, but the
+    // dominance comparison below would answer `false` for NaN and let the page have it for the wrong
+    // reason; naming it here keeps the two answers separate.
+    if !delta_x.is_finite() || !delta_y.is_finite() || !overflow.is_finite() {
+        return TableWheelClaim::Leave;
+    }
+    // A wheel with no horizontal component at all is unambiguously the page's.
+    if delta_x == 0.0 {
+        return TableWheelClaim::Leave;
+    }
+    // Dominance, with the tie going to the page.
+    if delta_x.abs() <= delta_y.abs() {
+        return TableWheelClaim::Leave;
+    }
+    let next = clamp_table_scroll(offset + delta_x, overflow);
+    if next == clamp_table_scroll(offset, overflow) {
+        return TableWheelClaim::Leave;
+    }
+    TableWheelClaim::Take(next)
+}

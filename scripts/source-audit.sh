@@ -587,7 +587,8 @@ check "syntax highlighter uses existing regex workspace dependency" grep_q 'rege
 check "app lock entry contains regex" bash -c "awk '/name = \\\"inkvault-app\\\"/{f=1} f&&/name = /&&NR>1&&seen{exit} f{print; seen=1}' Cargo.lock | grep -q '\\\"regex\\\"'"
 check "syntax highlight aliases are tested" grep_q 'language_aliases_are_normalized' crates/app/src/ui/syntax.rs
 check "syntax highlight spans are non-overlapping" grep_q 'rust_highlights_keywords_strings_numbers_and_comments_without_overlap' crates/app/src/ui/syntax.rs
-check "selection and syntax compose into non-overlapping GPUI highlights" grep_q 'syntax_and_selection_highlights_form_a_non_overlapping_partition' crates/app/src/ui/editor_block.rs
+check "selection and syntax compose into non-overlapping GPUI highlights" grep_q 'syntax_highlights_form_a_non_overlapping_partition' crates/app/src/ui/editor_block.rs
+check "reader decorations never change the shaped run set" bash -c 'gq -q "decorations_do_not_change_the_shaped_run_set" crates/app/src/ui/editor_block.rs && gq -q "decorated.highlights, bare.highlights" crates/app/src/ui/editor_block.rs'
 check "collapsed replacement hit testing is source-addressable" grep_q 'replacement_hit_maps_to_nearest_replaced_source_edge' crates/core/src/display_map/hit_test.rs
 check "hidden display runs do not consume hit-test width" grep_q 'hidden_run_does_not_consume_visible_bytes' crates/core/src/display_map/hit_test.rs
 
@@ -1129,7 +1130,7 @@ check "global search input can explicitly reclaim typing focus" grep_q 'global-s
 check "Markdown Enter routes through smart list continuation" grep_q 'insert_markdown_newline' crates/app/src/ui/window crates/core/src/document/editor_adapter.rs
 check "smart list continuation has bullet task and ordered-list regressions" bash -c 'gq -q "markdown_enter_continues_non_empty_bullets_and_clears_empty_bullets" crates/core/tests/editor_properties.rs && gq -q "markdown_enter_continues_tasks_and_ordered_lists" crates/core/tests/editor_properties.rs'
 check "inactive unordered list markers project as typographic bullets" bash -c 'gq -q "label: super::LIST_BULLET_LABEL.to_owned()" crates/core/src/display_map/builder.rs && gq -q "pub const LIST_BULLET_LABEL: &str = \"• \"" crates/core/src/display_map/model.rs'
-check "typographic list bullet remains source-addressable" grep_q 'inactive_unordered_list_marker_is_typographic_bullet_but_source_addressable' crates/core/tests/display_map_golden.rs
+check "inactive list marker stays source-addressable while substitution is off" bash -c 'gq -q "inactive_unordered_list_marker_keeps_its_source_range" crates/core/tests/display_map_golden.rs && gq -q "pub const LIST_BULLET_SUBSTITUTION: bool = false" crates/core/src/display_map/model.rs'
 check "Markdown formatting commands are centralized as actions" bash -c 'gq -q "ToggleBold" crates/app/src/commands.rs && gq -q "ToggleItalic" crates/app/src/commands.rs && gq -q "ToggleHeading3" crates/app/src/commands.rs'
 check "bold and italic shortcuts are cross-platform" bash -c 'gq -q "KeyBinding::new(\"cmd-b\", ToggleBold" crates/app/src/keymap.rs && gq -q "KeyBinding::new(\"ctrl-b\", ToggleBold" crates/app/src/keymap.rs && gq -q "KeyBinding::new(\"cmd-i\", ToggleItalic" crates/app/src/keymap.rs && gq -q "KeyBinding::new(\"ctrl-i\", ToggleItalic" crates/app/src/keymap.rs'
 check "formatting mutations stay in EditorAdapter" bash -c 'gq -q "toggle_markdown_wrap" crates/core/src/document/editor_adapter.rs && gq -q "toggle_markdown_heading" crates/core/src/document/editor_adapter.rs'
@@ -1236,10 +1237,24 @@ check "code-block spacing no longer depends on hidden fence state" bash -c 'pyth
 from pathlib import Path
 s=__import__("window_source").text()
 start=s.index("fn render_editor_block")
-# Iteration 64 made the code-copy control two elements, which lengthened the function; the window is
-# wide enough to reach both branches of the block-kind dispatch and no further.
-chunk=s[start:start+28000]
-assert chunk.index("if is_code") < chunk.index("else if is_hidden_only")
+# The window is the function itself, bounded by the next definition, rather than a byte count. The
+# count was bumped once (iteration 64 lengthened the code-copy control) and then silently broke
+# again when iteration 86 added the decoration layers and the table strip: the `else if
+# is_hidden_only` arm had moved past the end of the slice, so the ordering assertion could no longer
+# be evaluated at all. A bound that follows the function cannot drift out from under the claim.
+end=s.index("\n    fn ", start+10)
+chunk=s[start:end]
+# The row dispatch is a chain of `} else if` arms, and the claim is about *that* chain: the code arm
+# has to be decided before the hidden-line arm, or a code block whose fence is collapsed takes the
+# hidden height instead of its own. The needle used to be a bare `if is_code`, and the function
+# contains five other `if is_code` expressions that are not this dispatch -- the first of them sits
+# 11 kB earlier, so the guard was satisfied by the wrong text and could not have failed.
+hidden = chunk.index("} else if is_hidden_only {")
+code = chunk.index("} else if is_code {")
+assert code < hidden, "the code arm must be decided before the hidden-line arm"
+# ... and the code arm takes its height from the code metrics, not from the hidden-line constant.
+arm = chunk[code:chunk.index("} else if let Some(caret_layout)", code)]
+assert "EDITOR_HIDDEN_LINE_HEIGHT" not in arm, "code spacing must not borrow the hidden-line height"
 PY2'
 check "tree and editor indentation guides are rendered" bash -c 'gq -q "indent_guide_count" crates/app/src/ui/editor_block.rs && gq -q "let mut indent_guides" crates/app/src/ui/window && gq -q "let mut guide_layer" crates/app/src/ui/window'
 check "rich clipboard paste converts to Markdown in-process with a literal escape hatch" bash -c 'python3 -S - <<"PY3"
@@ -1990,7 +2005,7 @@ check "Iteration 26 auxiliary vault windows do not own primary fullscreen state"
 check "Iteration 26 committed workspace colors resolve from each vault selection" bash -c 'gq -q "pub fn sync_selection_color_tokens" crates/app/src/theme/mod.rs && gq -A8 "impl Render for WorkspaceWindow" crates/app/src/ui/window | grep -q "sync_selection_color_tokens(cx, &self.app.settings.theme)" && gq -A6 "active_name_for_selection(" crates/app/src/ui/window | grep -q "&self.app.settings.theme"'
 check "Iteration 26 architecture decisions and research are bundled" bash -c 'gq -q "ADR-0015" docs/adr/README.md && test -f docs/adr/0015-opt-in-multi-window-vaults.md && gq -q "35.6. Iteration 26" docs/architecture/inkvault-implementation-foundation-handbook-v1.md && test -f docs/architecture/inkvault-iteration-26-close-scroll-window-research.md'
 check "Iteration 26 report is bundled" test -f docs/iteration_reports/inkvault-iteration-26-report.md
-check "Iteration 26 follow-up removes host-reported dead scroll helper and selection test uses semantic token" bash -c '! tree_grep_q "editor_scroll_visible_items" crates/app/src && gq -A45 "fn search_background_is_composed_under_selection" crates/app/src/ui/editor_block.rs | grep -q "Hsla::from(EDITOR_SELECTION_BG)" && ! gq -A45 "fn search_background_is_composed_under_selection" crates/app/src/ui/editor_block.rs | grep -q "Hsla::from(BG_SELECTED)"'
+check "Iteration 26 follow-up removes host-reported dead scroll helper and selection test uses semantic token" bash -c '! tree_grep_q "editor_scroll_visible_items" crates/app/src && gq -A45 "fn decoration_background" crates/app/src/ui/editor_block.rs | grep -q "EDITOR_SELECTION_BG" && ! gq -A45 "fn decoration_background" crates/app/src/ui/editor_block.rs | grep -q "BG_SELECTED" && gq -q "a_search_match_and_a_selection_are_both_painted_in_that_order" crates/app/src/ui/editor_block.rs'
 check "Iteration 26 tree row ellipsis is visible only through the row hover group" bash -c 'gq -q "tree-row-hover-" crates/app/src/ui/window && gq -A30 "let tree_more = div()" crates/app/src/ui/window | grep -q "\.invisible()" && gq -A30 "let tree_more = div()" crates/app/src/ui/window | grep -q "group_hover(hover_group.clone(), |style| style.visible())" && gq -A8 "format!(\"tree-{}\", id.0)" crates/app/src/ui/window | grep -q "\.group(hover_group)"'
 check "Iteration 26 status bar reports UTF-8-safe selected character count only for a non-empty selection" bash -c 'gq -q "fn selected_character_count" crates/app/src/ui/window && gq -A40 "fn render_status" crates/app/src/ui/window | grep -q "Selected: {count}" && gq -q "selected_character_count_is_utf8_safe_and_normalizes_reverse_selection" crates/app/src/ui/window'
 
@@ -2351,7 +2366,7 @@ check "Iteration 38 caret movement reaches document edges and edit reveal follow
 check "Iteration 38 vertical navigation does not swallow same-byte shaped moves or force reverse reveal snaps" bash -c 'gq -q "fall through to the rope logical-line mover" crates/app/src/ui/window && gq -q "keyboard navigation" crates/app/src/ui/window && gq -A125 "fn reveal_active_caret" crates/app/src/ui/window | grep -q "editor_pointer_rows" && gq -A125 "fn reveal_active_caret" crates/app/src/ui/window | grep -q "EDITOR_SCROLL_FALLBACK_ROW_HEIGHT"'
 check "Iteration 38 filename editing has one caret, normalized fallback empty names and native click selection semantics" bash -c 'gq -q "fn default_rename_stem" crates/app/src/ui/window && gq -q "normalize_rename_stem" crates/app/src/ui/window && gq -q "edit.value.is_empty()" crates/app/src/ui/window && gq -q "workspace.rename_edit.is_none()" crates/app/src/ui/window && gq -q "fn rename_cursor_for_position" crates/app/src/ui/window && gq -q "fn rename_word_range" crates/app/src/ui/window && gq -q "event.click_count >= 3" crates/app/src/ui/window && gq -q "event.click_count == 2" crates/app/src/ui/window && gq -q "rename_double_click_word_range_is_utf8_safe_and_reaches_first_byte" crates/app/src/ui/window'
 check "Iteration 38 metadata tooltips avoid the hovered file or breadcrumb with bounded custom placement" bash -c 'gq -q "fn begin_file_tooltip" crates/app/src/ui/window && gq -q "fn render_file_tooltip_overlay" crates/app/src/ui/window && gq -A110 "fn render_file_tooltip_overlay" crates/app/src/ui/window | grep -q "FileTooltipPlacement::Sidebar" && gq -A110 "fn render_file_tooltip_overlay" crates/app/src/ui/window | grep -q "FileTooltipPlacement::Breadcrumb" && gq -q "trail-{index}" crates/app/src/ui/window'
-check "Iteration 38 macOS spelling is asynchronous revision-bound and uses wavy GPUI decoration" bash -c 'gq -q "APP_SETTINGS_SCHEMA: u32 = 13" crates/core/src/session.rs && gq -q "pub spellcheck: bool" crates/core/src/session.rs && test -f crates/app/src/spellcheck.rs && gq -q "MIN_PASS_INTERVAL" crates/app/src/spellcheck.rs && gq -q "NSSpellChecker" crates/app/src/platform/macos.rs && gq -q "spellcheck_revision == Some(revision)" crates/app/src/ui/window && gq -q "wavy: true" crates/app/src/ui/editor_block.rs && gq -q "misspelling_uses_wavy_system_style_without_replacing_selection_background" crates/app/src/ui/editor_block.rs'
+check "Iteration 38 macOS spelling is asynchronous revision-bound and uses wavy GPUI decoration" bash -c 'gq -q "APP_SETTINGS_SCHEMA: u32 = 13" crates/core/src/session.rs && gq -q "pub spellcheck: bool" crates/core/src/session.rs && test -f crates/app/src/spellcheck.rs && gq -q "MIN_PASS_INTERVAL" crates/app/src/spellcheck.rs && gq -q "NSSpellChecker" crates/app/src/platform/macos.rs && gq -q "spellcheck_revision == Some(revision)" crates/app/src/ui/window && gq -A12 "fn decoration_underline" crates/app/src/ui/editor_block.rs | grep -q "wavy: true" && gq -q "a_wave_and_a_selection_are_separate_layers" crates/app/src/ui/editor_block.rs'
 check "Iteration 38 global create is root-scoped while folder context menus provide the parent" bash -c 'gq -A8 "fn spawn_create" crates/app/src/ui/window | grep -q "spawn_create_with_parent(folder, None)" && gq -q "fn context_create_parent" crates/app/src/ui/window && gq -q "spawn_create_with_parent(false, note_parent.clone())" crates/app/src/ui/window && gq -q "spawn_create_with_parent(true, folder_parent.clone())" crates/app/src/ui/window'
 check "Iteration 38 tree toolbar toggles all folders and exposes action tooltips" bash -c 'gq -q "Collapse all folders" crates/app/src/ui/window && gq -q "Expand all folders" crates/app/src/ui/window && gq -A60 "fn collapse_tree_button" crates/app/src/ui/window | grep -q "this.vault.expanded.clear()" && gq -A60 "fn collapse_tree_button" crates/app/src/ui/window | grep -q "collect()" && gq -A30 "fn tree_sort_button" crates/app/src/ui/window | grep -q "tooltip" && gq -A35 "fn new_note_button" crates/app/src/ui/window | grep -q "tooltip" && gq -A35 "fn new_folder_button" crates/app/src/ui/window | grep -q "tooltip"'
 # Iteration 62 replaced the content-space click mapping (`minimap_click_progress`, which named a row in
@@ -3232,9 +3247,15 @@ block = Path("crates/app/src/ui/editor_block.rs").read_text()
 # block wraps into, which is the defect this shape exists to prevent.
 assert "pub read_aloud_offset: Option<SourceOffset>" in block
 assert "read_aloud_line: Option<Range<SourceOffset>>" not in block
-composed_start = block.index("fn push_composed_highlights")
-composed = block[composed_start:block.index("#[cfg(test)]", composed_start)]
-assert "read_aloud" not in composed, "the band must not be a HighlightStyle run"
+# The band is not a `HighlightStyle` run: a byte range there is replayed on every visual row the
+# block wraps into. Iteration 86 turned every reader decoration into a paint layer, which widened
+# the region the claim has to cover -- there is no composition helper left to scope it to -- so the
+# assertion now runs over the whole highlight-production region, from the first run builder to the
+# test module, and pins that the syntax spans are what remains there.
+highlight_start = block.index("fn base_highlight")
+highlight_region = block[highlight_start:block.index("#[cfg(test)]", highlight_start)]
+assert "read_aloud" not in highlight_region, "the band must not be a HighlightStyle run"
+assert "fn push_syntax_highlights" in highlight_region, "syntax spans are the only runs left"
 
 theme = Path("crates/app/src/theme/mod.rs").read_text()
 model = Path("crates/app/src/theme/model.rs").read_text()
@@ -4016,16 +4037,33 @@ launch = source[source.index("pub fn launch("):]
 assert "open_main_window_with(" in launch, "the cold start shares the reopen path"
 assert "let _ = DIAGNOSTICS_ENABLED.set(options.diagnostics);" in launch
 PY54N'
-check "Iteration 54 the active find match has its own colour role under the selection" bash -c 'gq -Fq "ActiveSearchMatchBackground," crates/app/src/theme/mod.rs && gq -Fq "pub active_search_match_background: Rgba," crates/app/src/theme/model.rs && gq -Fq "pub const ACTIVE_SEARCH_MATCH_BG" crates/app/src/ui/shell.rs && gq -Fq "pub active_search_match: Option<Range<SourceOffset>>," crates/app/src/ui/editor_block.rs && gq -Fq "active_match: visible_active_match.as_ref()," crates/app/src/ui/editor_block.rs && python3 -S - <<"PY54E"
+check "Iteration 54 the active find match has its own colour role under the selection" bash -c 'gq -Fq "ActiveSearchMatchBackground," crates/app/src/theme/mod.rs && gq -Fq "pub active_search_match_background: Rgba," crates/app/src/theme/model.rs && gq -Fq "pub const ACTIVE_SEARCH_MATCH_BG" crates/app/src/ui/shell.rs && gq -Fq "pub active_search_match: Option<Range<SourceOffset>>," crates/app/src/ui/editor_block.rs && gq -Fq "DecorationKind::ActiveSearchMatch" crates/app/src/ui/editor_block.rs && python3 -S - <<"PY54E"
 from pathlib import Path
 source = Path("crates/app/src/ui/editor_block.rs").read_text(encoding="utf-8")
 def body(name):
     start = source.index("fn " + name + "(")
     ends = [source.find(sep, start + 1) for sep in ("\nfn ", "\npub fn ", "\n#[cfg(test)]")]
     return source[start:min(end for end in ends if end != -1)]
-composed = body("push_composed_highlights")
-assert composed.index("SEARCH_MATCH_BG") < composed.index("ACTIVE_SEARCH_MATCH_BG"), "the active match outranks the plain match colour"
-assert composed.index("ACTIVE_SEARCH_MATCH_BG") < composed.index("EDITOR_SELECTION_BG"), "the selection still outranks the active match"
+# Iteration 86 moved every reader decoration out of the shaped run set and into `paint`, so the
+# ranking is no longer two `Hsla` lookups inside one composition helper -- it is the order of the
+# pushes, where later is painted over earlier. Asserting the three positions makes a reordered push
+# fail, which a presence check would not.
+layers = body("prepare_with_document_language")
+plain = layers.index("DecorationKind::SearchMatch")
+active = layers.index("DecorationKind::ActiveSearchMatch")
+selection = layers.index("DecorationKind::Selection")
+assert plain < active, "the active match outranks the plain match colour"
+assert active < selection, "the selection still outranks the active match"
+# The ordering is only visible if each of the three is a different colour, so the palette keeps its
+# own arm for each and none of them borrows another. The arms are pinned whole rather than counted
+# by token: `ACTIVE_SEARCH_MATCH_BG` contains `SEARCH_MATCH_BG`, so a substring count cannot tell
+# the two roles apart and would pass on a palette that lost the plain one.
+palette = body("decoration_background")
+assert "DecorationKind::SearchMatch => SEARCH_MATCH_BG.into()," in palette, "the plain match arm"
+assert "DecorationKind::ActiveSearchMatch => ACTIVE_SEARCH_MATCH_BG.into()," in palette, (
+    "the active match arm"
+)
+assert "DecorationKind::Selection => EDITOR_SELECTION_BG.into()," in palette, "the selection arm"
 window = __import__("window_source").text()
 assert "let active_search_match = if find_ranges_live {" in window, "only the find bar owns a current match"
 PY54E'
@@ -7617,23 +7655,31 @@ for i, line in enumerate(lines):
         assert "Git" not in text, "a Git message is parked in the status bar:\n" + text
 PY66H'
 
-check "Iteration 66 a status-bar message sits immediately left of the character counter" bash -c '
+check "Iteration 66 the status bar carries state, not news (the message slot retired in iteration 86)" bash -c '
   python3 -S - <<"PY66I"
 from pathlib import Path
 s = __import__("window_source").text()
 render = s[s.index("fn render_status("):]
 render = render[: render.index("\n    fn ", 1)]
 assert "bar.child(save.to_owned())" in render, "the save readout stays on the bar"
-assert ".when_some(self.app.status_message.clone(), |bar, message| {" in render
-assert "bar.child(message)" in render
 assert ".child(document_stats)" in render, "the character counter is the stats block"
-save_ix = render.index("bar.child(save.to_owned())")
-msg_ix = render.index("bar.child(message)")
-stats_ix = render.index(".child(document_stats)")
-assert save_ix < msg_ix < stats_ix, "the message sits immediately left of the character counter"
-assert "unwrap_or_else(|| save.to_owned())" not in render, (
-    "the message must not replace the save readout"
+# The slot this guard used to pin -- a message between the save readout and the counters -- was the
+# defect: it had no owner to clear it, so "Saved original file" and "Moved X to the InkVault trash"
+# sat under the editor for the rest of the session. The guard keeps its subject (what the bar shows
+# between the readout and the counter) and inverts the claim: there is nothing there now. The
+# comment that records why still names the old field, so the assertion names the *use* rather than
+# the word -- a regression has to bring back both the field and its read to satisfy it.
+assert "bar.child(message)" not in render, "the bar must not render a transient message"
+assert "self.app.status_message" not in s, "the window must not read or write a status message"
+assert "pub status_message" not in Path("crates/app/src/models/app_model.rs").read_text(), (
+    "the model must not carry a transient message"
 )
+# ... because every transient message now goes through the one channel that expires on its own.
+assert "fn show_notice" in s, "the notice channel is the replacement"
+assert "expires_at" in s, "a notice owns its own expiry"
+save_ix = render.index("bar.child(save.to_owned())")
+stats_ix = render.index(".child(document_stats)")
+assert save_ix < stats_ix, "the save state reads before the counters"
 PY66I'
 
 check "Iteration 66 a mirror shows its status as a dot that becomes the cross of its own colour" bash -c '
@@ -9263,6 +9309,134 @@ assert "extra_paths.push(GIT_ATTRIBUTES_PATH)" in commit, (
 )
 assert "fn media_lfs_is_configured_once_and_only_when_git_lfs_answers" in text
 PY85H'
+
+
+# Iteration 86: seven reported defects. Each guard pins the *invariant* the fix restored rather than
+# the edit that restored it, so a later change that re-breaks the behaviour trips it.
+
+check "Iteration 86 the scan window widens to the margin before it widens to a word" bash -c '
+  gq -q "an_incremental_window_starts_and_ends_on_word_boundaries" crates/app/src/spellcheck.rs &&
+  gq -q "a_window_pass_never_reports_a_fragment_of_a_word" crates/app/src/spellcheck.rs &&
+  python3 -S - <<"PY86A"
+from pathlib import Path
+source = Path("crates/app/src/spellcheck.rs").read_text(encoding="utf-8")
+start = source.index("fn changed_window(")
+body = source[start : source.index("\n    fn ", start + 10)]
+# The ordering *is* the fix. Snapping to a word boundary and then subtracting the 96-byte margin
+# undoes the snap: the margin lands inside whatever word sits there and the checker judges that
+# fragment -- `Подсветка` arrives as `етка`. Asserting that both calls exist would pass on the broken
+# order, and so would a bare `body.index("WINDOW_MARGIN_BYTES")`, because the *end* edge carries a
+# margin too and after the regression it is the first one in the function. Each edge is therefore
+# pinned in its own arm, and the order of the three steps is pinned across the whole body.
+start_arm = body[body.index("let mut start") : body.index("let mut end")]
+assert "expand_left_to_word(new, prefix).saturating_sub(WINDOW_MARGIN_BYTES)" in start_arm, (
+    "the margin must be applied to the expanded start edge, in one expression"
+)
+end_arm = body[body.index("let mut end") : body.index("while start > 0")]
+assert "expand_right_to_word(new, new.len() - suffix)" in end_arm
+assert ".saturating_add(WINDOW_MARGIN_BYTES)" in end_arm, "and to the end edge"
+# The character snap follows both edges, and the word expansion is the last step -- it is the one
+# that carries the guarantee, so nothing may widen the window after it.
+snap = body.index("!new.is_char_boundary(start)")
+word = body.index("start = expand_left_to_word(new, start);")
+assert body.index("let mut end") < snap < word, "margin, then the character snap, then the word edge"
+assert "expand_right_to_word(new, end)" in body[word:], "the right edge is re-expanded too"
+PY86A'
+
+check "Iteration 86 a fenced Markdown block is highlighted as Markdown" bash -c '
+  gq -q "a_markdown_fence_is_highlighted_as_markdown" crates/app/src/ui/syntax.rs &&
+  gq -q "markdown_emphasis_code_links_and_markers_get_their_own_colours" crates/app/src/ui/syntax.rs &&
+  python3 -S - <<"PY86B"
+from pathlib import Path
+source = Path("crates/app/src/ui/syntax.rs").read_text(encoding="utf-8")
+# The family has to be reachable by the names a note actually writes, and it has to be a family --
+# a `Family::Markdown` that no alias resolves to is a highlighter nothing can ask for.
+assert "\"md\" | \"markdown\" => Some(\"markdown\")" in source, "the aliases a fence can name"
+assert "Some(\"markdown\") => Family::Markdown" in source, "the alias resolves to the family"
+# Every construct the family claims has its own scanner, and the plain-prose test keeps the set from
+# swallowing text that is not syntax.
+for scanner in (
+    "md_comment_re", "md_inline_code_re", "md_heading_re", "md_quote_marker_re",
+    "md_list_marker_re", "md_link_re", "md_strong_re", "md_emphasis_re", "md_strike_re",
+):
+    assert scanner + "()" in source, scanner + " is not wired into the family"
+assert "fn markdown_prose_keeps_its_quotes_and_numbers_plain" in source
+PY86B'
+
+check "Iteration 86 answering the network-image prompt does not move the reader" bash -c '
+  python3 -S - <<"PY86C"
+from pathlib import Path
+prompt = Path("crates/app/src/ui/window/image_prompt.rs").read_text(encoding="utf-8")
+# `editor_list_document = None` tells `sync_editor_list` the document changed, which drops its scroll
+# anchor and rebuilds from the top -- so answering the prompt threw the reader to the beginning of
+# the note. The projection is what actually changed, so the projection is all that may be dropped.
+assert "self.editor_list_document = None" not in prompt, (
+    "clearing the list identity resets the scroll position"
+)
+assert prompt.count("self.editor.invalidate_projection();") >= 2, (
+    "both the policy answer and the rewrite have to rebuild the rows"
+)
+PY86C'
+
+check "Iteration 86 a table claims a horizontal gesture in the capture phase" bash -c 'python3 -S - <<"PY86E"
+from pathlib import Path
+layout = Path("crates/app/src/ui/window/table_layout.rs").read_text(encoding="utf-8")
+claim_start = layout.index("pub(super) fn table_wheel_claim(")
+claim = layout[claim_start:]
+# The axis rule, the tie rule and the edge rule are the whole behaviour, and each one is a line that
+# a later edit could drop without any test noticing. `|dx| <= |dy|` is the dominance test *with the
+# tie going to the page*; a strict `<` would move the table on a 45-degree swipe.
+assert "if delta_x.abs() <= delta_y.abs() {" in claim, "the axis is decided by dominance, ties to the page"
+assert "if delta_x == 0.0 {" in claim, "a wheel with no x at all is unambiguously the page"
+assert "let next = clamp_table_scroll(offset + delta_x, overflow);" in claim, (
+    "the claimed offset is clamped before it is written"
+)
+assert "if next == clamp_table_scroll(offset, overflow) {" in claim, (
+    "a gesture the table cannot obey is handed back, not swallowed"
+)
+assert "if !delta_x.is_finite() || !delta_y.is_finite() || !overflow.is_finite() {" in claim
+
+render = Path("crates/app/src/ui/window/editor_render.rs").read_text(encoding="utf-8")
+# The ordering fact this exists for: `List::paint` paints its items and only *then* registers its own
+# wheel listener, and the bubble phase runs in reverse registration order -- so the bubble handler of
+# a row can never outrank the list that contains it. Capture runs first, and stopping there prevents
+# the bubble phase entirely.
+assert "if phase != DispatchPhase::Capture" in render, "the table must claim in the capture phase"
+assert ".on_scroll_wheel(" not in render, (
+    "a bubble handler here is dead code at best: the list has already scrolled"
+)
+# ... and it must only stop propagation when it actually took the gesture, or the note becomes
+# unscrollable with the pointer over a wide table.
+assert "if claimed {" in render and "cx.stop_propagation();" in render
+window = __import__("window_source").text()
+assert "fn scroll_table_from_wheel(" in window
+assert "TableWheelClaim::Leave => false," in window, "leaving the gesture must not claim it"
+PY86E'
+
+check "Iteration 86 the six decisions and the report are bundled" bash -c 'python3 -S - <<"PY86D"
+from pathlib import Path
+# Six rule changes, six ADRs, one index line each, and the report that says what was measured.
+adrs = {
+    "0124": "a-list-marker-is-the-text-the-note-contains-and-the-bullet-is-a-compile-time-constant",
+    "0125": "the-status-bar-carries-state-not-news",
+    "0126": "a-readers-decoration-is-a-paint-layer-never-a-shaped-run",
+    "0127": "a-table-wider-than-the-column-slides-as-one-strip",
+    "0128": "the-scan-window-widens-to-the-margin-and-then-to-word-boundaries",
+    "0129": "second-a-table-claims-a-horizontal-gesture-in-the-capture-phase",
+}
+index = Path("docs/adr/README.md").read_text(encoding="utf-8")
+for number, slug in adrs.items():
+    path = Path("docs/adr") / ("%s-iteration-86-%s.md" % (number, slug))
+    assert path.is_file(), "missing %s" % path
+    # The index line, not merely the number: a README that mentions ADR-0127 somewhere does not make
+    # the decision discoverable, and this audit has been burned by a bare-number grep before.
+    assert "[ADR-%s:" % number in index, "ADR-%s has no index line" % number
+    assert path.name in index, "the index line does not link to %s" % path.name
+assert Path("docs/iteration_reports/inkvault-iteration-86-report.md").is_file(), (
+    "the iteration report is missing"
+)
+assert "Iteration 86" in Path("CHANGELOG.md").read_text(encoding="utf-8")
+PY86D'
 
 
 

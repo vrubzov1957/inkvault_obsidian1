@@ -77,8 +77,15 @@ impl WorkspaceWindow {
         }
         // The rows change from a label to a picture (or the other way round) on the next frame, and
         // the projection is what decides which: drop it so the rows are rebuilt with the new answer.
+        //
+        // **Only** the projection. Clearing `editor_list_document` here made the virtual list
+        // rebuild from scratch (`sync_editor_list` treats an unknown document as a document change,
+        // which drops its scroll anchor and resets to the top), so answering the prompt threw the
+        // reader back to the beginning of the note (iteration 86, item 7). The row builder reads the
+        // map every frame, so the content follows the projection without touching the list's
+        // identity; the list only needs to hear about a changed block count, which it does by
+        // itself.
         self.editor.invalidate_projection();
-        self.editor_list_document = None;
         cx.notify();
     }
 
@@ -195,8 +202,10 @@ impl WorkspaceWindow {
                 self.editor
                     .dirty_since
                     .insert(localised.document_id, Instant::now());
+                // Same rule as `set_image_network_policy`: the projection is what changed, so only
+                // the projection is dropped. The rewrite does change the note's text, and the list
+                // re-splices itself from the new block count while keeping the reader's place.
                 self.editor.invalidate_projection();
-                self.editor_list_document = None;
                 // Nothing remote is left in this note, so its answer no longer describes anything.
                 // Clearing it means a note that later gains a remote image is asked again.
                 if let Some(path) = self
