@@ -1574,8 +1574,11 @@ impl WorkspaceWindow {
                 commit_button.on_click(cx.listener(|this, _, _, cx| this.commit_git_staged(cx)));
         }
 
-        let filter_field =
-            self.render_filter_field(FilterTarget::GitChanges, GIT_CHANGE_ROW_HEIGHT, cx);
+        // The header strip is the filter's row, and that row's height belongs to the control — not to
+        // this panel (iteration 87, item 2). It used to pass `GIT_CHANGE_ROW_HEIGHT`, which happened
+        // to be 34: the same number as the right pane's header and not the same number as the
+        // sidebar's, which is how one shared control came to be painted at three heights.
+        let filter_field = self.render_filter_field(FilterTarget::GitChanges, cx);
         let scrollbar = self.render_scrollbar(ScrollbarKind::GitChanges, cx);
 
         div()

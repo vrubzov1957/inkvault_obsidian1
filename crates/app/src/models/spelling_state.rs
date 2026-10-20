@@ -180,7 +180,27 @@ pub struct SpellingState {
     /// The last correction that landed and can still be taken back (ADR-0090). At most one: a new
     /// boundary supersedes it, because the reader's attention has moved on and an undo affordance
     /// for the word before last is a surface with no reader.
+    ///
+    /// This is the **mark**: the correction whose underline the reader can still see, and the one
+    /// `Escape` takes back out. It is dropped the moment the caret leaves it.
     pub applied: Option<AppliedCorrection>,
+    /// The correction whose mark the caret has left (iteration 87, item 4) — **memory, not a mark**.
+    ///
+    /// `applied` used to be both, and that was the bug: `on_caret` dropped it as soon as the caret
+    /// moved more than `CARET_SLACK_BYTES` past the correction, and `cmd+z` a moment later then
+    /// found nothing to veto. The undo still reverted the correction, but no word was suppressed, so
+    /// the pass that was already in flight — ADR-0092's deferred apply — landed it again, and only
+    /// the second `cmd+z` stuck.
+    ///
+    /// The two jobs are genuinely different. The mark is *presentation* and belongs where the eye is;
+    /// the veto is *memory* of what the reader was last told, and `cmd+z` can arrive from anywhere.
+    /// Keeping the record here rather than suppressing on the way out matters too: leaving a
+    /// correction is **not** a rejection (ADR-0093 D1), so the word must stay correctable — it just
+    /// has to be recognisable if the reader undoes it.
+    ///
+    /// One slot, newest wins, for the same reason `applied` has one: undo is last-in-first-out, so
+    /// the correction an undo can reach is the most recent one.
+    pub departed: Option<AppliedCorrection>,
     /// `(document, lowercased source word)` for every change the reader has dismissed this session
     /// (handbook §5.2.3). Session-scoped on purpose: it is a statement about this sitting, not a
     /// durable preference — a word added to the user dictionary is the durable form of the same
@@ -200,6 +220,7 @@ impl Default for SpellingState {
             pending: None,
             shown: None,
             applied: None,
+            departed: None,
             suppressed: HashSet::new(),
             dismissed: None,
         }

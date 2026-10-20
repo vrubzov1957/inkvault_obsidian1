@@ -1,5 +1,99 @@
 # Changelog
 
+## Iteration 88 — the tab strip joins the note, the vertical list joins the sidebar, and the last caret position answers — 2026-10-20
+
+- **The horizontal tab strip stands on the editor's ground.** Its outer block and its row of tabs
+  now paint `BG_EDITOR`, and an inactive tab is **darker** than the active one in every bundled dark
+  family — a shelf under the note rather than a lift off a bar. The active tab is still the editor
+  colour, so the note continues into its tab. `tab_bar.background` is the top command bar's role
+  again; Horizon Bright's bar returns to `#FFFFFF`. (ADR-0139, supersedes ADR-0131 clauses 2–3)
+- **The vertical tab list stands on the sidebar's ground.** The list paints `BG_SIDEBAR`, its active
+  row wears the selected-row highlight `BG_SELECTED`, and its inactive rows are the sidebar surface
+  with a pale label tint. Hover refines only an inactive row, so the selected row keeps its ground
+  under the pointer. A new `vertical_tab_ground` shares the strip's label-tint pair. (ADR-0139)
+- **The speaker leads the padlock in the horizontal strip**, matching the vertical list:
+  `[name] [speaker] [padlock] [×]`.
+- **A click on the last glyph's right half reaches the end after a hidden run.** The end target is
+  now the final glyph's midpoint and the comparison is inclusive (`>=`), so the closing `**` of a
+  bold word no longer needs an overshoot into the empty margin. Plain text is unchanged; the left
+  half of the glyph still names the byte before the hidden run. (ADR-0140, supplements ADR-0137)
+- **`scripts/source-audit.sh` is green again.** The seven guards iteration 87 broke were adapted to
+  the shipped code, and the fourteen stale guards inherited from `d6c4d3c` were repaired to the code
+  they were written against. Three iteration-88 guards cover the two grounds, the pointer end, and
+  the bundle.
+
+## Iteration 87 — the editor's edges answer, the tabs learn a second orientation, and the spelling engine reads the reader's data — 2026-10-20
+
+- **A click in the margins reaches a bolded word's hidden stars.** In autopreview, `**Proxy**` let
+  the caret land only after the letters: the pointer mapping asked the interior hit test *where the
+  pointer is*, and that test clamps — a click past the last glyph and a click on the last glyph
+  resolve to the same byte, so source 0 (before the leading `**`) and source 9 (after the trailing
+  ones) were unreachable from anywhere. `EditorTextLayout::block_edge_for_pointer` now classifies the
+  pointer against the painted glyph band — before the first glyph of the block's first visual row,
+  past the last glyph of its last row, within otherwise — and the pure decision
+  (`pointer_source_offset`) maps the two outer cases to `block.source.start` / `block.source.end`. A
+  margin click beside a wrapped continuation row keeps the row-edge answer a text editor gives, a
+  rendered table cell is a segment (a divider click stays in the aimed column), and the task
+  checkbox keeps its precedence. (ADR-0137)
+- **Vertical tabs arrive in the right pane as a mode, not a second strip.** One model (`vault.tabs`),
+  two views: the list's rows call the same operations the horizontal strip's rows call, so a change
+  in either *is* the change in the other. The mode is `RightPaneMode::Tabs`, admitted by one
+  predicate (`RightPaneMode::enabled`) that both the switcher's drawing and the persisted settings'
+  normalisation consult; off returns the pane to the outline. The list stands on the strip's ground,
+  filters by exactly the name its rows show (`tab_display_label`, extracted from the strip), and says
+  "No tab matches the filter" when the filter — not the shell — has none. The Settings row explains
+  where the mode lives, and the old tabs row is renamed **Horizontal tabs**. (ADR-0133)
+- **`cmd+z` after an autocorrection holds, wherever the caret has gone.** The veto read its record
+  only from the live mark, and the mark is deliberately dropped when the caret leaves the correction
+  — so an undo a few words later found nothing to veto and the pass in flight re-applied the
+  correction. The veto now reads the record from the mark **and** the departed memory; the guard is
+  textual (does the text still spell the correction?), never geometric. (ADR-0130)
+- **A paused Read Aloud session never starts speaking by itself.** A `Started` event arriving behind
+  a pause used to set `audible` while the UI stayed on Paused — the exact shape of "it starts playing
+  a plan nobody asked to resume" after a router restart. `started` now answers a three-way decision;
+  the stray case is **killed, not adopted**: the caller re-asserts the pause, `pause_worker` kills
+  the live player and records where the stray had got to, and the next resume is the reader's.
+  (ADR-0138)
+- **The spelling engine expands the reader's abbreviations.** `тп` → `т.п.` and its siblings come
+  from a data file the reader can edit (`config_dir()/spelling-abbreviations.tsv`, seeded on first
+  run), consulted **before** the shape gate — a two-letter token never reaches the ordinary
+  candidate engine, whose minimum is three letters. A claimed word outranks the table; `Тп` expands
+  to `т.п.` (a capitalised abbreviation, not a sentence); the loader's stamp is a three-state enum
+  after an `Option` made "never looked" and "file missing" indistinguishable and silently skipped
+  seeding on fresh installs. (ADR-0135)
+- **A typo corrected at the start of a line gets its capital.** The typo path pushed the dictionary
+  form — always lowercase — with no look at the sentence, so `привет` at a line start became
+  `привет.` without its capital while a correctly-spelled word kept one. `sentence_shaped` now
+  capitalises a lowercase token whose block context starts a sentence, on the typo path only.
+- **An externally renamed file keeps its history.** Git reports an external rename as `D old` +
+  `?? new` until the pair is staged, so the timed auto-commit's rescue treated the deletion as a
+  loss, copied the file into `.inkvault/trash/`, and committed an addition. The rescue now skips a
+  deletion whose exact bytes survive in a same-size untracked file — content decides, not metadata —
+  and the ordinary commit records the pair as `R100`, so `git log --follow` reaches the new path. A
+  same-size file with different bytes is still rescued. (ADR-0136)
+- **The active tab wears the editor's ground in every bundled family.** Horizon had inverted the
+  tab contract — its bar equalled its editor ground, so the palette had put the editor's colour on
+  the *inactive* tab and a raised chip on the active one. The palette is restated (bar `#232530`,
+  active `#1C1E26`, inactive `#282A35` for Horizon Dark), and the three-part contract is pinned for
+  all bundled variants with a 4/255 floor that a faithful Catppuccin port can satisfy. (ADR-0131)
+- **The blank-line caret is the row's own height**, not a 20 px literal in a 29 px line; the left
+  and right filter rows share one measured height (the right pane's header grew one pixel per side);
+  and the "new note" icon now sits at the right end of the sidebar's filter row, with the bottom
+  toolbar keeping its own copy.
+- **A multi-line paste lands and scrolls once.** The reveal below the fold was a tween that kept
+  nudging; it is now one idempotent computation from the caret's final row — a second tick with the
+  same state moves nothing.
+- **The markdown-cleanup plugin collapses dot runs**: three or more to `…`, two to `.`, one and an
+  existing `…` untouched — a pure pass, never inside a code span, never across a line break.
+  (ADR-0132)
+- **A tab whose note is being read aloud shows a speaker** — painted from the plan's own
+  `document_id`, accented only while sound is playing, and only that tab carries it.
+- **Every spelling threshold lives in `policy.rs`, exactly once.** The investigation the reader
+  asked for found no platform confidence knob — `NSSpellChecker`'s guesses are an ordered list with
+  no scores, so the only control is how deep the plan reads (`PLATFORM_GUESS_DEPTH = 1`, unchanged).
+  The sweep moved five inlined copies of three numbers into named constants, pinned by tests.
+  (ADR-0134)
+
 ## Iteration 86 — the line stops moving under the cursor, a table scrolls instead of squeezing, and the bar stops carrying news — 2026-10-20
 
 - **Selecting text no longer changes the line's width.** The reader reported a one-or-two-pixel shift

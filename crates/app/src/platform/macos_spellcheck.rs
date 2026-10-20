@@ -29,15 +29,17 @@
 #![allow(unsafe_code)]
 
 use crate::spellcheck::SpellcheckScan;
+use inkvault_core::spelling::{MAX_SUGGESTIONS, SCAN_MAX_RANGES, SCAN_SUGGESTION_WORDS};
 use objc2_app_kit::NSSpellChecker;
 use objc2_foundation::{NSArray, NSRange, NSString};
 use std::ptr;
 
-/// The same caps the bridge used: a document that is nothing but typos cannot turn one pass into an
-/// unbounded amount of dictionary work.
-const MAX_RANGES: usize = 2_048;
-const MAX_WORDS: usize = 96;
-const MAX_GUESSES: usize = 10;
+// The three caps this module used to state for itself are `SCAN_MAX_RANGES`,
+// `SCAN_SUGGESTION_WORDS` and `MAX_SUGGESTIONS` from `inkvault_core::spelling::policy` (iteration
+// 87, item 10). They were three of five copies of three numbers — the worker and the app's own
+// suggestion list held the other two — and the reason they must be one number is the same in every
+// module: "a document that is nothing but typos cannot turn one pass into unbounded dictionary
+// work" is a property of the *pass*, not of the layer that happens to enforce it.
 
 /// The Unicode script a run of text is written in, which is what selects the dictionaries.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -64,7 +66,7 @@ pub(super) fn scan(text: &str) -> Result<SpellcheckScan, String> {
     let units = text.encode_utf16().collect::<Vec<_>>();
     let mut ranges = Vec::new();
     for (start, end, script) in script_runs(&units) {
-        if ranges.len() >= MAX_RANGES {
+        if ranges.len() >= SCAN_MAX_RANGES {
             break;
         }
         let mut agreed: Option<Vec<(usize, usize)>> = None;
@@ -84,7 +86,7 @@ pub(super) fn scan(text: &str) -> Result<SpellcheckScan, String> {
             }
         }
         for (location, length) in agreed.unwrap_or_default() {
-            if ranges.len() >= MAX_RANGES {
+            if ranges.len() >= SCAN_MAX_RANGES {
                 break;
             }
             ranges.push(location..location.saturating_add(length));
@@ -121,7 +123,7 @@ fn check_run(
     let length = segment.length();
     let mut found = Vec::new();
     let mut offset = 0usize;
-    while offset < length && found.len() < MAX_RANGES {
+    while offset < length && found.len() < SCAN_MAX_RANGES {
         // The only unsafe call in this function: the last argument is an out-parameter for the word
         // count, and passing null is what the bridge did too. No pointer is retained.
         let range = unsafe {
@@ -155,7 +157,7 @@ fn document_suggestions(
 ) -> Vec<(String, Vec<String>)> {
     let mut out: Vec<(String, Vec<String>)> = Vec::new();
     for range in ranges {
-        if out.len() >= MAX_WORDS {
+        if out.len() >= SCAN_SUGGESTION_WORDS {
             break;
         }
         let Some(word) = units
@@ -204,7 +206,7 @@ fn guesses_for_word(
             if !guess.is_empty() && !out.contains(&guess) {
                 out.push(guess);
             }
-            if out.len() >= MAX_GUESSES {
+            if out.len() >= MAX_SUGGESTIONS {
                 return out;
             }
         }

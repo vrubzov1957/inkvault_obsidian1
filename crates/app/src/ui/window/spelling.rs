@@ -22,6 +22,7 @@ use crate::spelling::{
     self, DictionaryAdd, ProposalDisposition, ProposedAnswer, SpellingCommand, popup_state,
 };
 use crate::ui::spelling_popup::{self, PopupInputs};
+use inkvault_core::spelling::PLATFORM_GUESS_DEPTH;
 
 impl WorkspaceWindow {
     /// Whether the reader has the correction popup switched on (handbook §5.4).
@@ -226,14 +227,19 @@ impl WorkspaceWindow {
     /// suppressed word, else the whole restored window — rebased onto the window's own start.
     /// `None` is every other outcome: no record, another document, a correction that still
     /// stands, or an undo that left the window spelling something else entirely.
+    ///
+    /// The record is read from **two** places (iteration 87, item 4): the mark, which the reader can
+    /// still see, and the departed memory, which the caret has left. The second is the whole point —
+    /// `cmd+z` does not require the underline to be under the caret, and requiring it was the defect:
+    /// the mark was dropped on the way out, so an undo a few words later found nothing to veto, and
+    /// the correction the reader had just taken back was landed again by the pass already in flight.
     pub(super) fn veto_taken_back_correction(
         &mut self,
         document_id: DocumentId,
     ) -> Option<Range<SourceOffset>> {
-        let applied = self.spelling.applied.as_ref()?;
-        if applied.document_id != document_id {
-            return None;
-        }
+        // The mark first — it is the one the reader can see, and when both exist it is the newer.
+        let (slot, applied) = popup_state::correction_for_veto(&self.spelling, document_id)?;
+        let applied = applied.clone();
         let correction_stands = self
             .vault
             .documents
@@ -248,7 +254,7 @@ impl WorkspaceWindow {
         if correction_stands {
             return None;
         }
-        let applied = self.spelling.applied.take().expect("checked above");
+        popup_state::take_correction(&mut self.spelling, slot);
         // The restored window: the undo puts `original` back at the corrected window's own start,
         // so its end is that start plus the original's length — the two lengths need not agree.
         let restored = SourceOffset(applied.range.start.0)
@@ -464,7 +470,17 @@ impl WorkspaceWindow {
         // Present-but-empty is the system's "no corrections"; `?` on the list treats it as an
         // answer rather than a miss, and the engine plan is silenced by the same fact in
         // [`Self::active_plan`].
-        let mut suggestion = suggestions.get(&key)?.first()?.clone();
+        //
+        // How far into the platform's ranked list this reads is `PLATFORM_GUESS_DEPTH` (iteration
+        // 87, item 10): `guessesForWordRange…` is ordered by the platform's own preference and
+        // carries no scores, so the *only* control over its confidence is the depth, and the
+        // shipped depth of one means "the platform's first choice" — its own autocorrection.
+        let mut suggestion = suggestions
+            .get(&key)?
+            .iter()
+            .take(PLATFORM_GUESS_DEPTH)
+            .next()?
+            .clone();
         if word.chars().next().is_some_and(char::is_uppercase) {
             suggestion = with_initial_capital(&suggestion);
         }

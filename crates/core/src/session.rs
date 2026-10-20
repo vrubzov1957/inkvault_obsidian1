@@ -87,21 +87,44 @@ pub enum MinimapMode {
 
 /// What the right-hand pane is showing.
 ///
-/// One variant today. It exists as an enum rather than a bool because the pane is a host for
-/// several possible contents — an outline now, a chat panel or a plugin-contributed surface later —
-/// and every one of those is a mode of the same pane, sharing its width, its toggle and its
-/// position in the window. Adding one must not mean a second pane.
+/// Two variants today. It exists as an enum rather than a bool because the pane is a host for
+/// several possible contents — an outline and the vertical tab list now, a chat panel or a
+/// plugin-contributed surface later — and every one of those is a mode of the same pane, sharing its
+/// width, its toggle and its position in the window. Adding one must not mean a second pane.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RightPaneMode {
     /// Headings of the active note, each one a navigation target.
     #[default]
     Outline,
+    /// The open tabs, as a vertical list (iteration 87, item 9).
+    ///
+    /// A second *view* of the one tab model, not a second tab model: the rows activate, close, lock,
+    /// colour, reorder and open the same context menu as the strip, through the same operations, so
+    /// a change made in either place is a change in both. It is a mode rather than a replacement for
+    /// the strip because the two answer different questions — the strip says "what is open" in the
+    /// width it has, and the list says the same thing with room for the names.
+    Tabs,
 }
 
 impl RightPaneMode {
     /// Every mode the pane can show, in the order the switcher presents them.
-    pub const ALL: &'static [Self] = &[Self::Outline];
+    pub const ALL: &'static [Self] = &[Self::Outline, Self::Tabs];
+
+    /// Whether this mode is available with the vertical tab list switched `vertical_tabs`.
+    ///
+    /// The first mode that can be *turned off*, so the question had to become a method rather than
+    /// a constant list. The answer is consulted twice and both times from the same place: the
+    /// switcher draws only the modes this admits, and [`AppSettings::normalize`] falls back to
+    /// [`Self::Outline`] when the stored mode is no longer admitted. One predicate, so the button
+    /// that is drawn and the mode that is stored cannot disagree.
+    #[must_use]
+    pub const fn enabled(self, vertical_tabs: bool) -> bool {
+        match self {
+            Self::Outline => true,
+            Self::Tabs => vertical_tabs,
+        }
+    }
 
     /// Human-readable name for the switcher's tooltip.
     ///
@@ -112,6 +135,7 @@ impl RightPaneMode {
     pub const fn label(self) -> &'static str {
         match self {
             Self::Outline => "Outline",
+            Self::Tabs => "Tabs",
         }
     }
 }
@@ -404,7 +428,23 @@ pub struct AppSettings {
     /// Keep Markdown syntax markers visible even when the caret is elsewhere.
     pub show_markdown_source: bool,
     /// Show the navigation-flow tab strip below the workspace command bar.
+    ///
+    /// This is the **horizontal** strip. Since iteration 87 there is also a vertical tab list, and
+    /// that one lives in the right pane as a mode of its own rather than as a second setting here —
+    /// the two are not two styles of one control, they are two views of one tab model, and the pane
+    /// is where the second one belongs.
     pub show_tabs: bool,
+    /// Offer the **vertical tab list** as a mode of the right pane (iteration 87, item 9).
+    ///
+    /// Off by default, and a plain `bool` with a serde default so an older settings file reads as
+    /// "off" without a migration. It gates the mode, not the pane: with it off the pane keeps its
+    /// outline and the switcher has one button, exactly as before.
+    ///
+    /// The setting is here rather than beside `show_tabs` because the two are not symmetric: the
+    /// strip is shell chrome the reader either has or does not, while the list is one of the pane's
+    /// modes and the pane is already a setting. A reader who wants the list turns on the pane and
+    /// then the mode; a reader who wants the strip turns on the strip.
+    pub vertical_tabs: bool,
     /// Draw the flat file list as two-line rows: the file name on the first line and a one-line text
     /// preview under it. Off is the ordinary single-line list, and it is the default — the two-line
     /// list is taller per row and asks the app to read every visible note, so it is opted into rather
@@ -473,6 +513,7 @@ impl Default for AppSettings {
             limit_editor_width: true,
             show_markdown_source: true,
             show_tabs: false,
+            vertical_tabs: false,
             flat_list_two_line: false,
             right_pane_visible: false,
             floating_sidebars: false,
@@ -533,6 +574,15 @@ impl AppSettings {
         self.right_pane_width = self
             .right_pane_width
             .clamp(RIGHT_PANE_MIN_WIDTH, RIGHT_PANE_MAX_WIDTH);
+        // A mode whose feature is off cannot stay selected (iteration 87, item 9). The vertical tab
+        // list is the first mode that can be *disabled*, and the switcher draws only the modes
+        // `RightPaneMode::enabled` admits — so a stored `tabs` with the feature off would name a
+        // mode with no button and no way back. Repaired here rather than at the switcher because
+        // the mode is *persisted*: a value on disk has to mean the same thing on the next launch as
+        // it did on the last.
+        if !self.right_pane_mode.enabled(self.vertical_tabs) {
+            self.right_pane_mode = RightPaneMode::Outline;
+        }
         self.font_size = self.font_size.clamp(12.0, 28.0);
         self.ui_font_size = self.ui_font_size.clamp(10.0, 22.0);
         self.tree_font_size = self.tree_font_size.clamp(10.0, 22.0);
@@ -1414,6 +1464,37 @@ mod tests {
             serde_json::to_string(&RightPaneMode::Outline).expect("serialize"),
             "\"outline\""
         );
+    }
+
+    /// Iteration 87, item 9: the vertical tab list is the first right-pane mode that can be turned
+    /// off, so the stored mode has to be repaired when its feature is not there — otherwise a
+    /// settings file can name a mode with no button, no body and no way back to the outline.
+    #[test]
+    fn a_mode_whose_feature_is_off_falls_back_to_the_outline() {
+        // The predicate and the fallback must agree about every mode, which is why the predicate is
+        // a method on the enum rather than a filter written out at each call site.
+        assert!(RightPaneMode::Outline.enabled(false));
+        assert!(RightPaneMode::Outline.enabled(true));
+        assert!(!RightPaneMode::Tabs.enabled(false));
+        assert!(RightPaneMode::Tabs.enabled(true));
+
+        let mut settings = AppSettings {
+            vertical_tabs: false,
+            right_pane_mode: RightPaneMode::Tabs,
+            ..AppSettings::default()
+        };
+        settings.normalize();
+        assert_eq!(
+            settings.right_pane_mode,
+            RightPaneMode::Outline,
+            "a stored tabs mode with the feature off must not survive a load"
+        );
+
+        // With the feature on the choice is the reader's and normalizing must not undo it.
+        settings.vertical_tabs = true;
+        settings.right_pane_mode = RightPaneMode::Tabs;
+        settings.normalize();
+        assert_eq!(settings.right_pane_mode, RightPaneMode::Tabs);
     }
 
     #[test]

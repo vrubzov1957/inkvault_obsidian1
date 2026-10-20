@@ -12,6 +12,7 @@
 //! `HashMap` in a way that can reach a result, and no dependence on [`cache::TokenCache`] state —
 //! the cache only stores facts that the dictionary already fixed.
 
+pub mod abbreviations;
 pub mod cache;
 pub mod candidates;
 pub mod case;
@@ -24,6 +25,7 @@ pub mod score;
 pub mod token;
 pub mod user_dict;
 
+pub use abbreviations::{Abbreviations, SEED as ABBREVIATION_SEED};
 pub use cache::{Candidate, EditKind, TokenCache, TokenFacts};
 pub use candidates::capitalize;
 pub use case::{case_correction, line_prefix_opens_block, starts_sentence};
@@ -33,11 +35,13 @@ pub use dictionaries::{
 pub use layout::{QueryTokenClass, classify_token, keyboard_layout_token, wrong_layout_word};
 pub use oov::is_oov;
 pub use policy::{
-    AMBIGUITY_LIMIT, AUTOCORRECT_CONFIDENCE_MIN_PERMILLE, CASE_FIX_SCORE_PERMILLE,
-    EDIT_POINTS_OTHER, EDIT_POINTS_STRUCTURAL, LAYOUT_SCORE_PERMILLE, MAX_SUGGESTIONS,
-    SCAN_SUGGESTION_WORDS, SOURCE_VAULT_DF_EXCLUDE, TOKEN_CACHE_ENTRIES, TOKEN_MAX_CHARS,
-    TOKEN_MIN_CHARS, WEIGHT_EDIT, WEIGHT_FREQUENCY, WEIGHT_UNIQUE, WINDOW_MAX_BYTES,
-    WINDOW_MAX_TOKENS,
+    ABBREVIATION_MAX_ENTRIES, ABBREVIATION_MAX_EXPANSION_CHARS, ABBREVIATION_MAX_KEY_CHARS,
+    ABBREVIATION_MIN_KEY_CHARS, ABBREVIATION_SCORE_PERMILLE, ALL_CAPS_MIN_LETTERS, AMBIGUITY_LIMIT,
+    AUTOCORRECT_CONFIDENCE_MIN_PERMILLE, CASE_FIX_SCORE_PERMILLE, EDIT_POINTS_OTHER,
+    EDIT_POINTS_STRUCTURAL, LAYOUT_SCORE_PERMILLE, MAX_SUGGESTIONS, ORDERED_MARKER_MAX_DIGITS,
+    PLATFORM_GUESS_DEPTH, SCAN_MAX_RANGES, SCAN_SUGGESTION_WORDS, SOURCE_VAULT_DF_EXCLUDE,
+    TOKEN_CACHE_ENTRIES, TOKEN_MAX_CHARS, TOKEN_MIN_CHARS, WEIGHT_EDIT, WEIGHT_FREQUENCY,
+    WEIGHT_UNIQUE, WINDOW_MAX_BYTES, WINDOW_MAX_TOKENS,
 };
 pub use proposal::{
     NoVaultFrequency, ScanResult, SpellingInput, SpellingProposal, TableFrequency, TokenChange,

@@ -77,9 +77,21 @@ pub(super) fn source_offset_for_pointer_row(
     point: Point<Pixels>,
 ) -> SourceOffset {
     if let Some(cell) = pointer_cell_for_point(&row.cells.borrow(), point) {
-        return source_offset_for_pointer(block, Some(&cell.layout), cell.visible_offset, point);
+        return source_offset_for_pointer(
+            block,
+            Some(&cell.layout),
+            cell.visible_offset,
+            point,
+            PointerScope::Segment,
+        );
     }
-    source_offset_for_pointer(block, row.layout.as_ref(), row.visible_offset, point)
+    source_offset_for_pointer(
+        block,
+        row.layout.as_ref(),
+        row.visible_offset,
+        point,
+        PointerScope::WholeRow,
+    )
 }
 
 /// Which cell of a rendered Markdown table row answers for `point`.
@@ -164,11 +176,27 @@ pub(super) fn pointer_row_vertical_distance(
     }
 }
 
+/// How far the layout answers for, as the pointer maps it.
+///
+/// * [`PointerScope::WholeRow`] — the layout paints the row's whole visible extent, so a pointer
+///   outside its glyphs is outside the *block's* glyphs and reaches the block's own edges (see
+///   [`PointerEdge`]).
+/// * [`PointerScope::Segment`] — the layout paints one segment of the row (a rendered table
+///   cell). A pointer outside the segment's glyphs is still between the block's glyphs — the
+///   cell's neighbours are painted beside it — so only the interior hit test answers, and a
+///   divider click stays inside the column the reader aimed at.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum PointerScope {
+    WholeRow,
+    Segment,
+}
+
 pub(super) fn source_offset_for_pointer(
     block: &VisualBlock,
     layout: Option<&EditorTextLayout>,
     visible_offset: usize,
     position: Point<Pixels>,
+    scope: PointerScope,
 ) -> SourceOffset {
     let Some(layout) = layout else {
         return block
@@ -180,20 +208,49 @@ pub(super) fn source_offset_for_pointer(
             })
             .unwrap_or(block.source.start);
     };
-    let local = layout
-        .index_for_position(position)
-        .unwrap_or_else(|nearest| nearest)
-        .min(layout.len());
     if visible_offset > 0
         && f32::from(position.x) < f32::from(layout.bounds().origin.x)
         && let Some(task_marker) = block.task_marker.as_ref()
     {
         return task_marker.start;
     }
-    let visible = visible_offset
-        .saturating_add(local)
-        .min(block.visible_text().len());
-    visible_byte_to_source(block, visible)
+    let edge = match scope {
+        PointerScope::WholeRow => layout.block_edge_for_pointer(position),
+        PointerScope::Segment => PointerEdge::Within,
+    };
+    let interior = layout
+        .index_for_position(position)
+        .unwrap_or_else(|nearest| nearest)
+        .min(layout.len());
+    pointer_source_offset(block, layout.len(), visible_offset, interior, edge)
+}
+
+/// The pointer's source offset, decided. Split from the geometry above so it can be tested
+/// without a text system: everything here is byte arithmetic over the block's runs.
+///
+/// The interior path is the ordinary hit test: the layout-local byte under the pointer, rebased
+/// by `visible_offset` and mapped through the block's runs. The two edges are the positions the
+/// hit test can never produce, because it clamps — a pointer before the block's first glyph maps
+/// to `block.source.start` and one past its last glyph to `block.source.end`, so the caret can
+/// be placed outside a pair of hidden markers (say the `**` around a bolded word) by clicking in
+/// the margins, exactly where the markers themselves are not painted.
+pub(super) fn pointer_source_offset(
+    block: &VisualBlock,
+    layout_len: usize,
+    visible_offset: usize,
+    interior_local: usize,
+    edge: PointerEdge,
+) -> SourceOffset {
+    match edge {
+        PointerEdge::Before => block.source.start,
+        PointerEdge::After => block.source.end,
+        PointerEdge::Within => {
+            let visible = visible_offset
+                .saturating_add(interior_local.min(layout_len))
+                .min(block.visible_text().len());
+            visible_byte_to_source(block, visible)
+        }
+    }
 }
 
 /// Convert a visible-text byte into the byte space of the shaped body layout. Markdown list/task
@@ -208,4 +265,125 @@ pub(super) fn editor_body_layout_local_byte(
         .max(visible_offset)
         .saturating_sub(visible_offset)
         .min(layout_len)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use inkvault_core::display_map::{TextStyleId, VisualRun};
+
+    const PROXY_SOURCE_LEN: usize = "**Proxy**".len();
+
+    /// The block the iteration-87 report measures: a bolded word in autopreview, whose stars are
+    /// hidden and therefore unreachable by any interior hit test.
+    fn proxy_block() -> VisualBlock {
+        VisualBlock {
+            source: SourceOffset(0)..SourceOffset(PROXY_SOURCE_LEN),
+            line_index: 0,
+            raw_reveal: false,
+            code_block: None,
+            code_line_number: None,
+            code_language: None,
+            list_content_start: None,
+            task_marker: None,
+            table_row: None,
+            block_style: TextStyleId::Body,
+            runs: vec![
+                VisualRun::Hidden {
+                    source: SourceOffset(0)..SourceOffset(2),
+                },
+                VisualRun::Text {
+                    source: SourceOffset(2)..SourceOffset(7),
+                    text: "Proxy".into(),
+                    style: TextStyleId::Body,
+                },
+                VisualRun::Hidden {
+                    source: SourceOffset(7)..SourceOffset(9),
+                },
+            ],
+        }
+    }
+
+    #[test]
+    fn a_pointer_before_the_first_glyph_reaches_the_block_start() {
+        assert_eq!(
+            pointer_source_offset(&proxy_block(), 5, 0, 0, PointerEdge::Before),
+            SourceOffset(0),
+            "the leading ** must be reachable from the left margin"
+        );
+    }
+
+    #[test]
+    fn a_pointer_past_the_last_glyph_reaches_the_block_end() {
+        assert_eq!(
+            pointer_source_offset(&proxy_block(), 5, 0, 5, PointerEdge::After),
+            SourceOffset(9),
+            "the trailing ** must be reachable from the right margin"
+        );
+    }
+
+    #[test]
+    fn an_interior_pointer_still_maps_through_the_runs() {
+        let block = proxy_block();
+        assert_eq!(
+            pointer_source_offset(&block, 5, 0, 0, PointerEdge::Within),
+            SourceOffset(2)
+        );
+        assert_eq!(
+            pointer_source_offset(&block, 5, 0, 3, PointerEdge::Within),
+            SourceOffset(5)
+        );
+        assert_eq!(
+            pointer_source_offset(&block, 5, 0, 5, PointerEdge::Within),
+            SourceOffset(7)
+        );
+    }
+
+    #[test]
+    fn a_block_without_hidden_runs_maps_one_to_one() {
+        let block = VisualBlock {
+            source: SourceOffset(0)..SourceOffset(5),
+            line_index: 0,
+            raw_reveal: false,
+            code_block: None,
+            code_line_number: None,
+            code_language: None,
+            list_content_start: None,
+            task_marker: None,
+            table_row: None,
+            block_style: TextStyleId::Body,
+            runs: vec![VisualRun::Text {
+                source: SourceOffset(0)..SourceOffset(5),
+                text: "Proxy".into(),
+                style: TextStyleId::Body,
+            }],
+        };
+
+        assert_eq!(
+            pointer_source_offset(&block, 5, 0, 2, PointerEdge::Within),
+            SourceOffset(2)
+        );
+        // The edges coincide with the interior mapping when nothing is hidden: both margins name
+        // the byte the glyph band's own ends name.
+        assert_eq!(
+            pointer_source_offset(&block, 5, 0, 0, PointerEdge::Before),
+            SourceOffset(0)
+        );
+        assert_eq!(
+            pointer_source_offset(&block, 5, 0, 5, PointerEdge::After),
+            SourceOffset(5)
+        );
+    }
+
+    #[test]
+    fn an_edge_click_on_a_table_cell_stays_inside_the_segment() {
+        // A cell is measured with `PointerScope::Segment`, which never produces an edge, so the
+        // nearest cell answers with its own first or last byte — the divider click stays in the
+        // aimed column rather than jumping to the row's source start.
+        let block = proxy_block();
+        assert_eq!(
+            pointer_source_offset(&block, 5, 2, 0, PointerEdge::Within),
+            SourceOffset(4)
+        );
+    }
 }

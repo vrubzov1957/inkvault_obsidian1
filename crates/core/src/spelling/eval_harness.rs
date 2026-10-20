@@ -18,8 +18,8 @@
 use inkvault_core::{
     SourceOffset,
     spelling::{
-        DictionaryStatus, Script, SpellingInput, TokenCache, UserDictionary, VaultFrequency,
-        dictionaries, propose_with_threshold, scan_tokens,
+        Abbreviations, DictionaryStatus, Script, SpellingInput, TokenCache, UserDictionary,
+        VaultFrequency, dictionaries, propose_with_threshold, scan_tokens,
     },
 };
 use std::collections::HashMap;
@@ -173,9 +173,17 @@ pub fn evaluate(
             context_base: SourceOffset(0),
             excluded: &[],
         };
-        let Some(proposal) =
-            propose_with_threshold(&input, dicts, &mut cache, &user, &frequencies, threshold)
-        else {
+        let Some(proposal) = propose_with_threshold(
+            &input,
+            dicts,
+            &mut cache,
+            &user,
+            &frequencies,
+            // The sweep measures the *engine*. The reader's abbreviation table is data
+            // that scores 980 by fiat, so it is deliberately absent here.
+            &Abbreviations::new(),
+            threshold,
+        ) else {
             continue;
         };
         metrics.shown += 1;

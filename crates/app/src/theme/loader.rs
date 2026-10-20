@@ -613,4 +613,64 @@ mod tests {
         }"##;
         assert!(validate_family_bytes(bad, "fixture").is_err());
     }
+
+    /// The tab strip states one contract in every bundled variant (iteration 88, item 2; the
+    /// contract itself supersedes the bar-based form of ADR-0131).
+    ///
+    /// Three clauses, each of which has to hold for every family or the theme is not shipped:
+    ///
+    /// 1. **the active tab is the editor's own ground** — the note continues into its tab, which is
+    ///    what makes the active tab read as *here* rather than as a raised chip;
+    /// 2. **the inactive tab is darker than the active one** — it recedes into a shelf under the
+    ///    strip instead of lifting off it, so the reader reads the strip as the top of the note and
+    ///    the inactive tabs as the places they are not;
+    /// 3. **the inactive tab is distinct from the active one** — a tab the reader cannot tell apart
+    ///    from the note is a tab they cannot find. The 4/255 floor is the smallest difference that
+    ///    survives 8-bit rounding; Catppuccin Mocha's sidebar and editor are only nine units apart,
+    ///    so a larger floor would be a rule no faithful port of that palette could satisfy.
+    ///
+    /// The strip's *own* ground is the editor's (`BG_EDITOR` in `render_tabbar`), which is why the
+    /// bar colour is no longer part of this contract: `tab_bar.background` is the top command bar's
+    /// role again, and Horizon Bright's chrome reading white is a fact about the bar, not the strip.
+    #[test]
+    fn every_built_in_variant_keeps_the_tab_ground_contract() {
+        /// The smallest channel difference that is not a rounding artefact (4/255).
+        const MIN_TAB_DELTA: f32 = 0.015;
+        fn luminance(color: gpui::Rgba) -> f32 {
+            // Rec. 709 on the channels the theme states. Every tab ground is opaque, so the alpha
+            // plays no part in the comparison.
+            0.2126 * color.r + 0.7152 * color.g + 0.0722 * color.b
+        }
+        fn max_delta(left: gpui::Rgba, right: gpui::Rgba) -> f32 {
+            (left.r - right.r)
+                .abs()
+                .max((left.g - right.g).abs())
+                .max((left.b - right.b).abs())
+        }
+        let bundle = load_builtin_registry();
+        for meta in bundle.registry.list() {
+            let colors = &bundle
+                .registry
+                .get(&meta.name)
+                .expect("listed theme resolves")
+                .colors;
+            let active = colors.tab_active_background;
+            let inactive = colors.tab_inactive_background;
+            assert_eq!(
+                active, colors.editor_background,
+                "{}: the active tab is not the editor's ground, so the note does not continue into it",
+                meta.name
+            );
+            assert!(
+                luminance(inactive) < luminance(active),
+                "{}: the inactive tab is not darker than the active one, so it does not recede into the shelf",
+                meta.name
+            );
+            assert!(
+                max_delta(inactive, active) >= MIN_TAB_DELTA,
+                "{}: the inactive tab cannot be told apart from the active one",
+                meta.name
+            );
+        }
+    }
 }

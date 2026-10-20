@@ -17,6 +17,7 @@
 use super::cache::{Candidate, EditKind};
 use super::dictionaries::{Dictionaries, script_matches};
 use super::layout::keyboard_layout_token;
+use super::policy::ALL_CAPS_MIN_LETTERS;
 use super::token::Script;
 use std::collections::BTreeMap;
 
@@ -41,7 +42,7 @@ pub fn capitalize(word: &str) -> String {
 #[must_use]
 pub fn apply_case(source: &str, form: &str) -> String {
     let letters = source.chars().filter(|ch| ch.is_alphabetic()).count();
-    let all_upper = letters >= 2
+    let all_upper = letters >= ALL_CAPS_MIN_LETTERS
         && source
             .chars()
             .all(|ch| !ch.is_alphabetic() || ch.is_uppercase());

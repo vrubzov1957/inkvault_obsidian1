@@ -772,14 +772,35 @@ impl WorkspaceWindow {
     /// document it was built for, so the answer is a statement about *this* note rather than about
     /// Read Aloud in general.
     pub(super) fn read_aloud_targets_active_document(&self) -> bool {
-        self.read_aloud
-            .plan
-            .as_ref()
-            .is_some_and(|plan| self.vault.active_document == Some(plan.document_id))
-            && !matches!(
-                self.read_aloud.status,
-                PlaybackStatus::Idle | PlaybackStatus::Finished | PlaybackStatus::Error
-            )
+        self.vault
+            .active_document
+            .is_some_and(|document_id| self.read_aloud_targets_document(document_id))
+    }
+
+    /// Whether Read Aloud is engaged on `document_id` — the per-note form of the question above.
+    ///
+    /// One rule, two questions: "the note on screen" is a *document*, and the tab strip asks about
+    /// each tab's own document rather than about the active one (iteration 87, item 6). Writing the
+    /// active-document form in terms of this one is what keeps a speaker on the tab and a player in
+    /// the pane from disagreeing about whether the same note is being read.
+    pub(super) fn read_aloud_targets_document(&self, document_id: DocumentId) -> bool {
+        self.read_aloud_tab_marker(document_id).is_some()
+    }
+
+    /// What the tab strip should mark on `document_id`'s tab, if anything (iteration 87, item 6).
+    ///
+    /// `None` is "not this tab"; `Some(false)` is a live session that is silent right now
+    /// (`Preparing` or `Paused`); `Some(true)` is sound coming out of the speakers. Three states
+    /// rather than a `bool` because the icon has two colours and the tab has to be able to say
+    /// *nothing* — a speaker on a tab whose session has ended would be a claim about a queue that no
+    /// longer exists.
+    pub(super) fn read_aloud_tab_marker(&self, document_id: DocumentId) -> Option<bool> {
+        read_aloud_tab_marker(
+            self.read_aloud.plan.as_ref().map(|plan| plan.document_id),
+            self.read_aloud.status,
+            self.read_aloud_is_audible(),
+            document_id,
+        )
     }
 
     /// Whether the voice is coming out of the speakers right now.
@@ -1910,11 +1931,7 @@ impl WorkspaceWindow {
                          socks5://host:port, http://host:port or a bare host:port.",
                     ),
             )
-            .child(self.render_filter_field(
-                FilterTarget::ReadAloudProxy,
-                SIDEBAR_FILTER_HEIGHT,
-                cx,
-            ))
+            .child(self.render_filter_field(FilterTarget::ReadAloudProxy, cx))
             .child(
                 div()
                     .text_size(ui_text_px(&self.app.settings, 9.5))
@@ -2779,5 +2796,77 @@ impl WorkspaceWindow {
                 12.0,
                 if audible { ACCENT } else { ICON_MUTED },
             ))
+    }
+}
+
+/// The tab strip's speaker, as a rule over the session's own facts (iteration 87, item 6).
+///
+/// Free rather than a method so the rule can be driven without a window: the three answers are the
+/// three things a tab can say, and every one of them is a statement about *this* tab's document.
+///
+/// The status filter is the same one [`WorkspaceWindow::read_aloud_session_active`] uses, and it has
+/// to be: `Idle` has no plan at all, while `Finished` and `Error` leave a plan behind that describes
+/// a queue nobody is reading. A speaker painted from the plan alone would therefore outlive the
+/// session on the tab that outlived it.
+#[must_use]
+pub(super) fn read_aloud_tab_marker(
+    plan_document: Option<DocumentId>,
+    status: PlaybackStatus,
+    audible: bool,
+    document_id: DocumentId,
+) -> Option<bool> {
+    let engaged = plan_document == Some(document_id)
+        && !matches!(
+            status,
+            PlaybackStatus::Idle | PlaybackStatus::Finished | PlaybackStatus::Error
+        );
+    engaged.then_some(audible)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A tab says one of three things about the session, and never anything about another note.
+    #[test]
+    fn the_tab_speaker_names_only_the_spoken_note_and_only_a_live_session() {
+        let spoken = DocumentId(1);
+        let other = DocumentId(2);
+        // The note being read: accented while sound is playing, muted while it is preparing or
+        // paused, because both are a live session with nothing coming out of the speakers.
+        assert_eq!(
+            read_aloud_tab_marker(Some(spoken), PlaybackStatus::Playing, true, spoken),
+            Some(true)
+        );
+        assert_eq!(
+            read_aloud_tab_marker(Some(spoken), PlaybackStatus::Paused, false, spoken),
+            Some(false)
+        );
+        assert_eq!(
+            read_aloud_tab_marker(Some(spoken), PlaybackStatus::Preparing, false, spoken),
+            Some(false)
+        );
+        // Every other tab says nothing, even while the session is running.
+        assert_eq!(
+            read_aloud_tab_marker(Some(spoken), PlaybackStatus::Playing, true, other),
+            None
+        );
+        // A session that has ended leaves its plan behind; the tab must not keep the speaker.
+        for ended in [
+            PlaybackStatus::Idle,
+            PlaybackStatus::Finished,
+            PlaybackStatus::Error,
+        ] {
+            assert_eq!(
+                read_aloud_tab_marker(Some(spoken), ended, false, spoken),
+                None,
+                "{ended:?} is not a live session"
+            );
+        }
+        // And a tab with no document at all (an empty flow) can never be marked.
+        assert_eq!(
+            read_aloud_tab_marker(Some(spoken), PlaybackStatus::Playing, true, DocumentId(9)),
+            None
+        );
     }
 }

@@ -503,7 +503,10 @@ pub fn commit_staged(root: &Path, message: &str) -> Result<(), String> {
 /// The rescue runs first, because a file deleted outside the app reaches this commit as a plain
 /// `Deleted` row and iteration 83 promises it the same outcome an in-app delete gets — its last
 /// version extracted into the trash under a reversible name, with the pairing committed so
-/// `git log --follow` links the history.
+/// `git log --follow` links the history. The rescue itself leaves **rename pairs** alone (iteration
+/// 87, item 12): a deletion whose bytes survive as an untracked file elsewhere is an external rename,
+/// and this function's own `git add -A` then stages both halves of it in one invocation, so the
+/// commit records the move and the history follows — with no trash copy and no orphaned new file.
 pub fn commit_all(
     root: &Path,
     message: &str,

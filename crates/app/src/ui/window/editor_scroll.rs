@@ -167,6 +167,54 @@ pub(super) fn coarse_reveal_scroll_delta(
     }
 }
 
+/// How far the viewport must move to reveal a row the capture has **not painted yet**.
+///
+/// The third reveal pass, and the one that runs on the frame an edit lands: a multi-line paste puts
+/// the caret on a line the projection has only just created, so there are no painted edges to ask
+/// (the coarse pass) and no shaped layout (the precise pass) — only the row's **index** and the
+/// list's own estimate of how tall an unpainted row is.
+///
+/// The defect this replaces (iteration 87, item 8): the caller nudged the viewport by **one**
+/// estimated row per frame while the row stayed unpainted, so a ten-line paste was revealed in ten
+/// steps, each one a repaint the reader saw. Worse, the nudge was not idempotent — nothing about the
+/// state said "that was enough", so every frame moved again until the row happened to be painted.
+///
+/// The arithmetic is whole rows, which is what makes it one step *and* idempotent:
+///
+/// * `target_ix > top_ix` — the row is below. Move by `rows * row_height` **plus** the shortfall
+///   `row_height - viewport_height`, so the row's bottom edge lands on the viewport's bottom edge,
+///   which is where a caret revealed from below belongs. The result is negative (no scroll) when the
+///   row already fits in the viewport, which is the honest answer for a row that is merely unpainted
+///   because the projection changed.
+/// * `target_ix < top_ix` — the row is above. Put its top edge on the viewport's top edge.
+/// * `target_ix == top_ix` — the row is the first visible one, so the caret is on screen already.
+///
+/// Idempotence is a property of the numbers rather than of the caller: after the delta is applied the
+/// top index is `target_ix - rows_visible + 1`, so the next call computes
+/// `(rows_visible - 1) * row_height + row_height - viewport_height`, which is `rows_visible *
+/// row_height - viewport_height` — zero whenever the viewport is a whole number of rows, and a
+/// fraction of a row otherwise, below the caller's half-pixel threshold.
+#[must_use]
+pub(super) fn unpainted_row_reveal_delta(
+    target_ix: usize,
+    top_ix: usize,
+    row_height: f32,
+    viewport_height: f32,
+) -> f32 {
+    let row_height = row_height.max(1.0);
+    if viewport_height <= 0.5 {
+        return 0.0;
+    }
+    match target_ix.cmp(&top_ix) {
+        std::cmp::Ordering::Greater => {
+            let rows = (target_ix - top_ix) as f32;
+            (rows * row_height + row_height - viewport_height).max(0.0)
+        }
+        std::cmp::Ordering::Less => -((top_ix - target_ix) as f32 * row_height),
+        std::cmp::Ordering::Equal => 0.0,
+    }
+}
+
 /// What one captured editor row contributes to the scrollbar's **measured** geometry.
 ///
 /// A captured row is one **block**, and its painted height already contains every wrapped row that

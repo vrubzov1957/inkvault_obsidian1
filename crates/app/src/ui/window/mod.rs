@@ -63,7 +63,7 @@ use crate::{
             move_manual_path_before, ordered_flat_file_paths, ordered_paths,
             visible_rows_with_manual_order,
         },
-        filter_field::{FilterField, FilterTarget},
+        filter_field::{FILTER_INPUT_HEIGHT, FILTER_ROW_HEIGHT, FilterField, FilterTarget},
         icons,
         quick_open::{MAX_VISIBLE_RESULTS, MODAL_WIDTH},
         right_pane::{self, RightPaneContent},
@@ -197,26 +197,12 @@ const SIDEBAR_RESIZE_GRAB_WIDTH: f32 = 11.0;
 const SIDEBAR_RESIZE_GRAB_OUTSIDE: f32 = 4.0;
 const SIDEBAR_RESIZE_GRAB_GROUP: &str = "sidebar-resize-grab";
 
-/// The sidebar name filter's row height and field height.
-///
-/// The pair is fixed here because the field is measured twice over — once by the row that paints
-/// the text, once by the point-to-offset arithmetic that walks the same string at the same size —
-/// and two literals that drift apart put the caret in the wrong gap. The *size* is not here: it is
-/// `FilterTarget::text_size`, because the right pane's heading filter shares the field and the
-/// painter and the hit test have to read one number for both surfaces.
-///
-/// The row is the tab bar's height and not a height of its own. The tab strip and this filter are
-/// the two rows that meet above the sidebar, and a filter row even a few pixels shorter leaves a
-/// seam: the sidebar's top edge steps in under the tab strip instead of continuing it.
-const SIDEBAR_FILTER_HEIGHT: f32 = TABBAR_HEIGHT;
-
 /// The height of one git change row, in points before the interface zoom (iteration 73, item 9).
 ///
 /// **Every** row of the git changes list is this tall — a section header and a file row alike — which
 /// is what lets the list's scrollbar use the tree's fixed-pitch arithmetic instead of the editor's
 /// wrap-aware units. It is also the height the row's own `min_h` uses, so the two cannot drift.
 const GIT_CHANGE_ROW_HEIGHT: f32 = 34.0;
-const SIDEBAR_FILTER_INPUT_HEIGHT: f32 = 26.0;
 /// The clear control's box, and the room the field keeps for it.
 ///
 /// The control is painted *inside* the field rather than laid out beside it, so the field can span
@@ -1087,6 +1073,44 @@ enum EditorTextLayout {
     Shaped(EditorShapedLineLayout),
 }
 
+/// The pointer's horizontal relation to a layout's painted glyphs, as the source-offset mapping
+/// consumes it. Only the two outer positions carry information the interior hit test cannot
+/// produce: between the glyphs, `index_for_position` already names the byte under the pointer.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum PointerEdge {
+    /// Left of every glyph painted on the block's first visual row.
+    Before,
+    /// Right of every glyph painted on the block's last visual row.
+    After,
+    /// Within the glyph band — or at a row edge that is not a block edge, where the interior
+    /// hit test's own row clamping is the answer a text editor gives.
+    Within,
+}
+
+/// Which side of the block's painted glyphs `x` falls on, given the band's left edge and the
+/// threshold past which the last row answers for the block's end.
+///
+/// Pure, so the boundary cases are testable without a text system. `after_from` is the *midpoint of
+/// the last glyph*, not the glyph band's right edge: hidden trailing markers paint no width, so the
+/// only place a reader can aim at to reach the end of a bolded word is the right half of the word's
+/// last letter. A click there maps to the block's end; a click on the left half still resolves
+/// through the interior hit test to the byte before the hidden run.
+fn pointer_edge_in_band(
+    x: f32,
+    left: f32,
+    after_from: f32,
+    row: usize,
+    rows: usize,
+) -> PointerEdge {
+    if row == 0 && x < left {
+        PointerEdge::Before
+    } else if row == rows - 1 && x >= after_from {
+        PointerEdge::After
+    } else {
+        PointerEdge::Within
+    }
+}
+
 impl EditorTextLayout {
     fn len(&self) -> usize {
         match self {
@@ -1365,6 +1389,97 @@ impl EditorTextLayout {
                     .line
                     .index_for_x(x)
                     .ok_or_else(|| layout.line.closest_index_for_x(x))
+            }
+        }
+    }
+
+    /// Which side of the block's painted glyphs `position` falls on, if it falls outside them.
+    ///
+    /// The interior hit test clamps: a click past the last glyph and a click on the last glyph
+    /// resolve to the same byte, so a caret can never be placed after a block's trailing hidden
+    /// marker (or before its leading one) from the margins alone. This answers the question the
+    /// hit test cannot: is the pointer outside the glyph band altogether?
+    ///
+    /// The band is per **visual row**, because a soft-wrapped paragraph has none of its glyphs at
+    /// the outer rows' x outside the row itself:
+    ///
+    /// * Every row paints from the layout's left edge (`WrappedLine::paint` resets the glyph
+    ///   origin there at each boundary), so a row's band starts at `bounds.left()`; a pointer left
+    ///   of that on the **first** row is before the block's first glyph.
+    /// * A row's band ends where its last glyph ends — the difference of the two boundary x
+    ///   values, the same geometry `range_row_rects` paints outlines with. On the **last** row the
+    ///   block's end is reachable from the right half of the final glyph, not only from the empty
+    ///   margin beyond it: trailing hidden markers paint no width, so the visible end of a bolded
+    ///   word is the only place the reader can aim at for the source end. For plain text the
+    ///   interior hit test already answers the same byte there, so nothing moves.
+    /// * A margin click beside a *continuation* row is a row-edge click, not a block-edge one:
+    ///   the interior hit test already resolves it to that row's own start or end, which is what
+    ///   a text editor does, so it stays [`PointerEdge::Within`].
+    ///
+    /// A shaped row is one visual row by construction, so it is both the first and the last.
+    fn block_edge_for_pointer(&self, position: Point<Pixels>) -> PointerEdge {
+        let bounds = self.bounds();
+        let x = f32::from(position.x);
+        match self {
+            Self::Shaped(layout) => {
+                let left = f32::from(bounds.left());
+                let right = left + f32::from(layout.line.width);
+                let row_end = layout.line.len();
+                // The last glyph's start, so a click on the right half of the final letter is a
+                // click at the visible end. Glyphs carry their source byte index; the one before
+                // `row_end` is the final glyph of the row.
+                let last_start = layout
+                    .line
+                    .runs
+                    .iter()
+                    .flat_map(|run| run.glyphs.iter())
+                    .map(|glyph| glyph.index)
+                    .filter(|index| *index < row_end)
+                    .max()
+                    .unwrap_or(0);
+                let last_left = left + f32::from(layout.line.x_for_index(last_start));
+                let after_from = (last_left + right) / 2.0;
+                pointer_edge_in_band(x, left, after_from, 0, 1)
+            }
+            Self::Rich(layout) => {
+                let Some(wrapped) = layout.line_layout_for_index(0) else {
+                    return PointerEdge::Within;
+                };
+                let line = &wrapped.unwrapped_layout;
+                let boundaries: Vec<usize> = wrapped
+                    .wrap_boundaries()
+                    .iter()
+                    .filter_map(|boundary| {
+                        line.runs
+                            .get(boundary.run_ix)
+                            .and_then(|run| run.glyphs.get(boundary.glyph_ix))
+                            .map(|glyph| glyph.index)
+                    })
+                    .collect();
+                let rows = boundaries.len() + 1;
+                let row_height = f32::from(layout.line_height());
+                let row = if row_height > 0.0 {
+                    let offset = f32::from(position.y) - f32::from(bounds.top());
+                    ((offset / row_height).floor().max(0.0) as usize).min(rows - 1)
+                } else {
+                    0
+                };
+                let row_start = if row == 0 { 0 } else { boundaries[row - 1] };
+                let row_end = boundaries.get(row).copied().unwrap_or(line.len);
+                let left = f32::from(bounds.left());
+                let row_x = f32::from(line.x_for_index(row_start));
+                let right = left + f32::from(line.x_for_index(row_end)) - row_x;
+                let last_start = line
+                    .runs
+                    .iter()
+                    .flat_map(|run| run.glyphs.iter())
+                    .map(|glyph| glyph.index)
+                    .filter(|index| *index < row_end)
+                    .max()
+                    .unwrap_or(row_start);
+                let last_left = left + f32::from(line.x_for_index(last_start)) - row_x;
+                let after_from = (last_left + right) / 2.0;
+                pointer_edge_in_band(x, left, after_from, row, rows)
             }
         }
     }
@@ -2382,6 +2497,12 @@ pub struct WorkspaceWindow {
     /// lists, and one query narrowing both would make the outline and the file tree agree about a
     /// string neither of them owns.
     outline_filter: SidebarFilterState,
+    /// The right pane's vertical tab list's name filter (iteration 87, item 9).
+    ///
+    /// A third field rather than a reuse of the outline's: the two lists live in the same pane but
+    /// they are different lists, and one query narrowing both would mean switching modes silently
+    /// re-filtered a list the reader never typed into.
+    vertical_tabs_filter: SidebarFilterState,
     /// The git source-control panel's changed-files filter (iteration 73, item 9). The same field as
     /// the two above, in the panel's own header row.
     git_changes_filter: SidebarFilterState,
@@ -2399,10 +2520,10 @@ pub struct WorkspaceWindow {
     /// the paint callback, and the value has to be readable from the next pointer event. One cell
     /// per target, because only the field that was painted can answer for a point — a shared cell
     /// would describe whichever one painted last.
-    filter_bounds: Rc<RefCell<[Option<Bounds<Pixels>>; 4]>>,
+    filter_bounds: Rc<RefCell<[Option<Bounds<Pixels>>; 5]>>,
     /// The UTF-16 offset a filter's drag-selection is anchored at, while the button is held,
     /// indexed by [`FilterTarget`].
-    filter_mouse_selection_anchor_utf16: [Option<usize>; 4],
+    filter_mouse_selection_anchor_utf16: [Option<usize>; 5],
     /// Set when the outline should centre itself on the heading the caret is in, consumed by
     /// `render_outline_pane` on the next frame that has the rows.
     ///
@@ -2946,6 +3067,7 @@ impl WorkspaceWindow {
             search_mouse_selection_anchor_utf16: None,
             sidebar_filter: SidebarFilterState::default(),
             outline_filter: SidebarFilterState::default(),
+            vertical_tabs_filter: SidebarFilterState::default(),
             git_changes_filter: SidebarFilterState::default(),
             // Seeded once, here, because this field is the only writer of the setting: a reader who
             // edits it edits the settings value itself (see `sync_read_aloud_proxy`), so there is no
@@ -2954,8 +3076,8 @@ impl WorkspaceWindow {
                 query: network_proxy,
                 ..SidebarFilterState::default()
             },
-            filter_bounds: Rc::new(RefCell::new([None, None, None, None])),
-            filter_mouse_selection_anchor_utf16: [None, None, None, None],
+            filter_bounds: Rc::new(RefCell::new([None, None, None, None, None])),
+            filter_mouse_selection_anchor_utf16: [None, None, None, None, None],
             pending_outline_center: false,
             outline_last_active_row: None,
             code_copied: None,
@@ -3167,22 +3289,37 @@ impl WorkspaceWindow {
         while let Ok(event) = self.read_aloud_worker.results.try_recv() {
             let observed = self.read_aloud.observe_worker_event(&event);
             match &event.kind {
-                SpeakEventKind::Started { offset } if self.read_aloud.started(&event) => {
-                    // The only timing the provider publishes is the chunk's measured audio duration
-                    // (arriving with `Prepared`). Anchoring the audible clock at the boundary is
-                    // therefore the whole of the position estimate — and the position it starts at
-                    // is the worker's, not an assumption: a fresh chunk reports zero, while a
-                    // resume reports the offset it trimmed the audio to. Seeding from the event is
-                    // what keeps the band on the voice after a pause instead of snapping back to the
-                    // top of a chunk that is still being spoken from the middle.
-                    self.read_aloud_chunk_started_at = Some(Instant::now());
-                    self.read_aloud_chunk_elapsed = *offset;
-                    self.read_aloud_pause_started_at = None;
-                    self.read_aloud_started_index = Some(self.read_aloud.index);
-                    if self.read_aloud.follow {
-                        self.ensure_current_read_aloud_visible();
+                SpeakEventKind::Started { offset } => {
+                    match self.read_aloud.started(&event) {
+                        crate::plugins::read_aloud::StartedDecision::Adopted => {
+                            // The only timing the provider publishes is the chunk's measured audio
+                            // duration (arriving with `Prepared`). Anchoring the audible clock at
+                            // the boundary is therefore the whole of the position estimate — and
+                            // the position it starts at is the worker's, not an assumption: a
+                            // fresh chunk reports zero, while a resume reports the offset it
+                            // trimmed the audio to. Seeding from the event is what keeps the band
+                            // on the voice after a pause instead of snapping back to the top of a
+                            // chunk that is still being spoken from the middle.
+                            self.read_aloud_chunk_started_at = Some(Instant::now());
+                            self.read_aloud_chunk_elapsed = *offset;
+                            self.read_aloud_pause_started_at = None;
+                            self.read_aloud_started_index = Some(self.read_aloud.index);
+                            if self.read_aloud.follow {
+                                self.ensure_current_read_aloud_visible();
+                            }
+                            self.prefetch_read_aloud_following(self.read_aloud.generation);
+                        }
+                        crate::plugins::read_aloud::StartedDecision::StrayWhilePaused => {
+                            // Audio began behind a pause. The pause was already delivered once, so
+                            // the worker's paused flag lost a race (a reset that cleared it, a
+                            // player that outlived its kill) — sending it again is what kills the
+                            // stray player and re-arms the flag. `pause_worker` records where the
+                            // stray had got to, so a later resume rebuilds from there; the UI
+                            // keeps saying Paused throughout.
+                            self.read_aloud_worker.pause();
+                        }
+                        crate::plugins::read_aloud::StartedDecision::Ignored => {}
                     }
-                    self.prefetch_read_aloud_following(self.read_aloud.generation);
                 }
                 SpeakEventKind::Prepared(_) if observed => {
                     // A measured slow provider unlocks the third lookahead slot as soon as the
@@ -3199,7 +3336,6 @@ impl WorkspaceWindow {
                 | SpeakEventKind::Cached
                 | SpeakEventKind::CacheEvicted
                 | SpeakEventKind::Cleared => {}
-                SpeakEventKind::Started { .. } => {}
             }
             changed = true;
         }
@@ -6381,13 +6517,24 @@ impl WorkspaceWindow {
                         // (most commonly a newly-created line just below the viewport). Never ask
                         // ListState to reveal the whole item here: after a projection revision that
                         // coarse operation can reclaim the viewport and expose the inline title.
-                        // Nudge by one estimated row instead; the next shaped frame supplies the
-                        // exact caret y and performs only the remaining minimal correction.
-                        let top = self.editor_list.logical_scroll_top().item_ix;
-                        let direction = if item_ix < top { -1.0 } else { 1.0 };
-                        self.editor_list.scroll_by(px(direction
-                            * EDITOR_SCROLL_FALLBACK_ROW_HEIGHT
-                            * self.app.settings.ui_zoom));
+                        //
+                        // Move by **whole estimated rows**, in one step (iteration 87, item 8). The
+                        // old code nudged by a single row per frame, so a ten-line paste below the
+                        // fold was revealed in ten corrections the reader watched happen — and the
+                        // nudge was not idempotent, because nothing in the state said "that was
+                        // enough": the row stayed unpainted for several frames and every frame moved
+                        // again. The delta is the caret's final row against the list's own top index,
+                        // which is a fact this frame already has.
+                        let top = self.editor_list.logical_scroll_top();
+                        let delta = unpainted_row_reveal_delta(
+                            item_ix,
+                            top.item_ix,
+                            EDITOR_SCROLL_FALLBACK_ROW_HEIGHT * self.app.settings.ui_zoom,
+                            viewport_bottom - viewport_top,
+                        );
+                        if delta.abs() > 0.5 {
+                            self.editor_list.scroll_by(px(delta));
+                        }
                     }
                 }
             }
@@ -7721,6 +7868,7 @@ impl WorkspaceWindow {
         match target {
             FilterTarget::Sidebar => &self.sidebar_filter,
             FilterTarget::Outline => &self.outline_filter,
+            FilterTarget::VerticalTabs => &self.vertical_tabs_filter,
             FilterTarget::GitChanges => &self.git_changes_filter,
             FilterTarget::ReadAloudProxy => &self.read_aloud_proxy,
         }
@@ -7730,6 +7878,7 @@ impl WorkspaceWindow {
         match target {
             FilterTarget::Sidebar => &mut self.sidebar_filter,
             FilterTarget::Outline => &mut self.outline_filter,
+            FilterTarget::VerticalTabs => &mut self.vertical_tabs_filter,
             FilterTarget::GitChanges => &mut self.git_changes_filter,
             FilterTarget::ReadAloudProxy => &mut self.read_aloud_proxy,
         }
@@ -16949,21 +17098,43 @@ impl WorkspaceWindow {
     /// bar. The rail now lives in the bottom bar (`render_activity_rail`), so this is purely the
     /// panel — its file surface, its callout, its action toolbar — plus the resize band on its right
     /// edge.
-    /// The sidebar's always-visible name filter.
+    /// The sidebar's always-visible name filter, with the create-note control at its right end.
     ///
     /// The field itself is `render_filter_field`, shared with the right pane's heading filter: the
     /// two surfaces are the same control over two different lists. This is the sidebar's call — its
-    /// target, and the tab bar's own height so the row continues the strip above it.
+    /// target, and the one thing only the sidebar has, a trailing action.
+    ///
+    /// The action is **composed here rather than passed in** (iteration 87, item 1). The field is the
+    /// control; what sits beside it belongs to the surface that paints it, and the right pane's
+    /// heading filter and the Read Aloud proxy row have nothing to put there. A `trailing:
+    /// Option<AnyElement>` parameter would have been the same code with an extra argument every
+    /// other caller has to write `None` for.
+    ///
+    /// The field is the flexible child and the button is `flex_none`, so narrowing the panel shortens
+    /// the field and never the button: a create control squeezed to nothing is the one row the reader
+    /// would have to go looking for elsewhere. The bottom toolbar keeps its own copy under its own
+    /// id — this row is only painted while the filter row is on, and the toolbar is what the reader
+    /// has when it is off.
     fn render_sidebar_filter(&self, cx: &mut Context<Self>) -> gpui::Stateful<gpui::Div> {
-        self.render_filter_field(FilterTarget::Sidebar, SIDEBAR_FILTER_HEIGHT, cx)
+        self.render_filter_field(FilterTarget::Sidebar, cx).child(
+            div()
+                .flex_none()
+                .ml_1()
+                .child(self.new_note_button("sidebar-filter-new-note", cx)),
+        )
     }
 
-    /// One filter field, as a row `row_height` tall.
+    /// One filter field, as a row [`FILTER_ROW_HEIGHT`] tall.
     ///
     /// Fixed at the top of the surface it filters and present in every view of that list. It is
     /// chrome for the list rather than the list's first row: a filter that scrolled away with the
     /// rows it filters would be a filter the user has to scroll back up to find, and it is rendered
     /// from one place so the two surfaces cannot drift into having two different filters.
+    ///
+    /// The row height is **not** a parameter. It used to be, and the three call sites passed two
+    /// different numbers (36 above the sidebar, 34 above the right pane), which put the two fields a
+    /// pixel apart even though both are drawn here. A height that only the control can know is a
+    /// height no caller can get wrong.
     ///
     /// It narrows the names already on screen. It is not a search — nothing here asks the index, the
     /// disk or a file's contents anything — and the query it carries is the same one the view it
@@ -16971,7 +17142,6 @@ impl WorkspaceWindow {
     fn render_filter_field(
         &self,
         target: FilterTarget,
-        row_height: f32,
         cx: &mut Context<Self>,
     ) -> gpui::Stateful<gpui::Div> {
         let field = self.filter_field(target);
@@ -17033,7 +17203,7 @@ impl WorkspaceWindow {
         let focus = self.focus_handle.clone();
         div()
             .id(target.row_id())
-            .h(rems(row_height / 16.0))
+            .h(rems(FILTER_ROW_HEIGHT / 16.0))
             .flex_none()
             // No rule under the row. The field draws its own border, and a second line spanning the
             // panel under it separates the field from the list it filters rather than from the chrome
@@ -17047,7 +17217,7 @@ impl WorkspaceWindow {
                     .relative()
                     .flex_1()
                     .min_w(rems(0.0 / 16.0))
-                    .h(rems(SIDEBAR_FILTER_INPUT_HEIGHT / 16.0))
+                    .h(rems(FILTER_INPUT_HEIGHT / 16.0))
                     // Left padding only: the right edge belongs to the clear control, which is
                     // painted inside the field, so the field itself reaches the panel's edge.
                     .pl_2()
@@ -17628,38 +17798,42 @@ impl WorkspaceWindow {
 
     /// The strip at the top of the pane.
     ///
-    /// A pane whose content is a *list of headings* filters that list from its header: the field is
+    /// A pane whose content is a *list of names* filters that list from its header: the field is
     /// where the eye already is when the list is long, and it is the same control the sidebar puts
-    /// over its names. A mode that showed something other than a list of names would get the mode's
+    /// over its names. Both of the pane's modes are such a list — headings and open tabs — so both
+    /// get the field. A mode that showed something other than a list of names would get the mode's
     /// own name instead, because a filter over content it cannot narrow would be a control that
     /// silently does nothing.
+    ///
+    /// Both arms are [`FILTER_ROW_HEIGHT`] tall, including the one that is a bare title: the pane's
+    /// proportions must not change when the field is taken away, and the strip's height is the
+    /// filter row's height (iteration 87, item 2 — it used to be 34, one pixel less than the
+    /// sidebar's 36, which put the two fields at different heights).
     fn render_right_pane_header(
         &self,
         mode: RightPaneMode,
         cx: &mut Context<Self>,
     ) -> gpui::AnyElement {
-        match mode {
-            // The filter is a shell row (iteration 80, item 4): with the row off, the pane still
-            // needs its header strip — a bare title at the same height, so the pane's proportions
-            // do not change when the field is taken away.
-            RightPaneMode::Outline if self.shell().sidebar_filter_visible => self
-                .render_filter_field(
-                    FilterTarget::Outline,
-                    right_pane::RIGHT_PANE_HEADER_HEIGHT,
-                    cx,
-                )
-                .into_any_element(),
-            RightPaneMode::Outline => div()
-                .h(rems(right_pane::RIGHT_PANE_HEADER_HEIGHT / 16.0))
-                .flex_none()
-                .flex()
-                .items_center()
-                .px_3()
-                .text_size(ui_text_px(&self.app.settings, 11.5))
-                .text_color(TEXT_MUTED)
-                .child(mode.label())
-                .into_any_element(),
+        // The filter is a shell row (iteration 80, item 4): with the row off, the pane still needs
+        // its header strip — a bare title at the same height, so the pane's proportions do not
+        // change when the field is taken away.
+        let target = match mode {
+            RightPaneMode::Outline => FilterTarget::Outline,
+            RightPaneMode::Tabs => FilterTarget::VerticalTabs,
+        };
+        if self.shell().sidebar_filter_visible {
+            return self.render_filter_field(target, cx).into_any_element();
         }
+        div()
+            .h(rems(FILTER_ROW_HEIGHT / 16.0))
+            .flex_none()
+            .flex()
+            .items_center()
+            .px_3()
+            .text_size(ui_text_px(&self.app.settings, 11.5))
+            .text_color(TEXT_MUTED)
+            .child(mode.label())
+            .into_any_element()
     }
 
     /// Turn the selected mode into the content the pane frames.
@@ -17672,6 +17846,7 @@ impl WorkspaceWindow {
             RightPaneContent::Outline { headings, active } => {
                 self.render_outline_pane(&headings, active, cx)
             }
+            RightPaneContent::Tabs => self.render_vertical_tabs(cx),
             RightPaneContent::Empty(reason) => {
                 right_pane::message_body(reason, ui_text_px(&self.app.settings, 11.5))
             }
@@ -17681,7 +17856,211 @@ impl WorkspaceWindow {
     fn right_pane_content(&mut self, mode: RightPaneMode) -> RightPaneContent {
         match mode {
             RightPaneMode::Outline => self.right_pane_outline(mode),
+            RightPaneMode::Tabs => RightPaneContent::Tabs,
         }
+    }
+
+    /// The open tabs as a vertical list (iteration 87, item 9).
+    ///
+    /// A second **view** of the one tab model, not a second model. Every row calls the operations the
+    /// strip's rows call — `activate_tab_flow`, `request_close_tab`, `toggle_tab_lock`,
+    /// `begin_tab_drag_candidate`/`finish_tab_drag` with the same insertion line, the same
+    /// `ContextMenuTarget::Tab`, the same [`Self::tab_display_label`] — so a tab opened, closed,
+    /// renamed, locked, recoloured or reordered anywhere is a change in both views on the next frame.
+    /// Nothing here keeps state of its own except the name filter, which is this list's own query.
+    ///
+    /// The ground is the sidebar's (iteration 88, item 2), not the strip's: this list lives in the
+    /// right pane, and a selected row wears `BG_SELECTED` exactly as the outline's rows and the
+    /// file tree's rows do. An inactive row is the sidebar ground with the tab's colour label as a
+    /// pale tint; an active one is the selected ground with a stronger tint. That is why this view
+    /// reads as a sidebar list and not as a grey fourth surface.
+    ///
+    /// The rows are painted from `self.vault.tabs` directly rather than from a `RightPaneContent`
+    /// payload, for the same reason: a snapshot would be a second thing to keep in step.
+    fn render_vertical_tabs(&mut self, cx: &mut Context<Self>) -> gpui::Div {
+        if self.vault.tabs.is_empty() {
+            return right_pane::message_body(
+                right_pane::empty_message(RightPaneMode::Tabs),
+                ui_text_px(&self.app.settings, 11.5),
+            );
+        }
+        let zoom = self.app.settings.ui_zoom;
+        // The pane's own row height, not a tab-strip constant: this list is a list of the right
+        // pane, and a row that did not line up with the outline's rows would make switching modes
+        // look like a change of surface rather than a change of content.
+        let row_height = px(right_pane::RIGHT_PANE_ROW_HEIGHT * zoom);
+        let mut list = div()
+            .id("vertical-tabs-list")
+            .flex_1()
+            .min_h(px(0.0))
+            .w_full()
+            .flex()
+            .flex_col()
+            .overflow_y_scroll()
+            // The list stands on the sidebar's own ground (iteration 88, item 2): it is a
+            // sidebar list, and its active row is the same selected-row highlight every other
+            // sidebar paints. The strip's editor-ground contract is about the strip; a list in
+            // the right pane was the only surface in the pane with no relationship to the panes
+            // around it when it borrowed the strip's surface instead.
+            .bg(BG_SIDEBAR)
+            .px_1()
+            .py_1();
+        let mut shown = 0usize;
+        for tab in self.vault.tabs.clone() {
+            let tab_id = tab.id;
+            let file_id = tab.current_file;
+            let active = self.vault.active_tab == Some(tab_id);
+            let locked = tab.locked;
+            let tab_color = tab.color;
+            let document_id =
+                file_id.and_then(|file_id| self.vault.file_to_document.get(&file_id).copied());
+            let spoken =
+                document_id.and_then(|document_id| self.read_aloud_tab_marker(document_id));
+            let label = self.tab_display_label(file_id);
+            if !self.vertical_tabs_filter.matches(&label) {
+                continue;
+            }
+            shown += 1;
+            // The reorder line is the strip's, drawn on the row's leading edge. A 1 px accent bar
+            // inside the row rather than a border, because gpui 0.2.2's `Styled` has no per-side
+            // border colour and a `border_t_1` would recolour the row's other edges too.
+            let insertion = self.tab_insertion_before(tab_id);
+            let row = div()
+                .id(SharedString::from(format!("vertical-tab-{}", tab_id.0)))
+                .h(row_height)
+                .flex_none()
+                .w_full()
+                .relative()
+                .flex()
+                .items_center()
+                .gap_1()
+                .pl_2()
+                .pr_1()
+                .rounded_sm()
+                .overflow_hidden()
+                .cursor_pointer()
+                .text_size(ui_text_px(&self.app.settings, 12.0))
+                .text_color(if active { TEXT } else { TEXT_MUTED })
+                // The active row is the selected-row ground every other sidebar list uses, and an
+                // inactive row is the sidebar's own ground with the tab's colour label as a pale
+                // tint (iteration 88, item 2). The reader asked for exactly this: the pane's own
+                // darker surface, and the active tab lifted off it like a selected outline row.
+                .bg(vertical_tab_ground(active, tab_color))
+                .when(!active, |row| row.hover(|style| style.bg(BG_HOVER)))
+                .when(insertion, |row| {
+                    row.child(
+                        div()
+                            .absolute()
+                            .left(px(0.0))
+                            .top(px(0.0))
+                            .bottom(px(0.0))
+                            .w(px(1.0))
+                            .bg(ACCENT),
+                    )
+                })
+                .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
+                    if this.set_tab_drag_hover(tab_id, *hovered) {
+                        cx.notify();
+                    }
+                }))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    if this.rename_edit.is_some() && !this.commit_rename() {
+                        cx.notify();
+                        return;
+                    }
+                    this.context_menu = None;
+                    this.activate_tab_flow(tab_id);
+                    cx.notify();
+                }))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, event: &MouseDownEvent, _, cx| {
+                        if event.click_count >= 2 {
+                            this.toggle_tab_lock(tab_id, cx);
+                        }
+                        this.begin_tab_drag_candidate(tab_id, event.position);
+                    }),
+                )
+                .on_mouse_up(
+                    MouseButton::Left,
+                    cx.listener(move |this, _, _, cx| {
+                        if this.finish_tab_drag(tab_id, cx) {
+                            cx.stop_propagation();
+                        }
+                    }),
+                )
+                .on_mouse_down(
+                    MouseButton::Right,
+                    cx.listener(move |this, event: &MouseDownEvent, _, cx| {
+                        this.open_context_menu(ContextMenuTarget::Tab(tab_id), event.position);
+                        cx.notify();
+                    }),
+                )
+                .child(
+                    // The same marking the outline's rows and the sidebar's names carry: the field
+                    // that narrowed the list says *why* a row is still on screen, so a reader does
+                    // not have to guess which characters the query hit.
+                    div()
+                        .min_w(px(0.0))
+                        .flex_1()
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .child(StyledText::new(label.clone()).with_highlights(
+                            filter_match_highlights(&self.vertical_tabs_filter, &label),
+                        )),
+                )
+                .when_some(spoken, |row, audible| {
+                    row.child(div().flex_none().flex().items_center().child(icons::icon(
+                        icons::TTS_SPEAKER,
+                        12.0,
+                        if audible { ACCENT } else { ICON_MUTED },
+                    )))
+                })
+                .when(locked, |row| {
+                    row.child(div().flex_none().flex().items_center().child(icons::icon(
+                        icons::LOCK,
+                        12.0,
+                        crate::ui::shell::locked_icon_color(),
+                    )))
+                })
+                .child(
+                    div()
+                        .id(SharedString::from(format!(
+                            "vertical-tab-close-{}",
+                            tab_id.0
+                        )))
+                        .size(rems(20.0 / 16.0))
+                        .flex_none()
+                        .rounded_sm()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_color(TEXT_MUTED)
+                        .cursor_pointer()
+                        .when(locked, |button| button.opacity(0.35))
+                        .when(!locked, |button| {
+                            button.hover(|style| style.bg(BG_HOVER).text_color(TEXT))
+                        })
+                        .on_click(
+                            cx.listener(move |this, _, _, cx| this.request_close_tab(tab_id, cx)),
+                        )
+                        .child(icons::icon(icons::CLOSE, 12.0, ICON_MUTED)),
+                );
+            list = list.child(row);
+        }
+        if shown == 0 {
+            return right_pane::message_body(
+                "No tab matches the filter",
+                ui_text_px(&self.app.settings, 11.5),
+            );
+        }
+        div()
+            .flex_1()
+            .min_h(px(0.0))
+            .w_full()
+            .flex()
+            .flex_col()
+            .child(list)
     }
 
     /// The outline of the active note, or the reason there is none.
@@ -17956,9 +18335,16 @@ impl WorkspaceWindow {
     /// The mode switcher at the bottom of the pane.
     ///
     /// Sized to the sidebar toolbar's create/follow controls and centred, so one mode sits in the
-    /// middle of the strip and several stay a centred group.
+    /// middle of the strip and several stay a centred group — which is why adding the second mode
+    /// widened the group symmetrically instead of pushing the outline's icon off centre.
+    ///
+    /// A mode that its feature has switched off is not drawn at all (iteration 87, item 9): the
+    /// vertical tab list exists only while `vertical_tabs` is on, and a button that selected a mode
+    /// the pane will not paint would be a control for a state that cannot exist. `normalize` moves a
+    /// stored mode back to the outline in the same breath, so the strip and the settings file agree.
     fn render_right_pane_switcher(&self, cx: &mut Context<Self>) -> gpui::Div {
         let active_mode = self.app.settings.right_pane_mode;
+        let vertical_tabs = self.app.settings.vertical_tabs;
         let mut strip = div()
             .h(rems(right_pane::RIGHT_PANE_SWITCHER_HEIGHT / 16.0))
             .w_full()
@@ -17969,7 +18355,10 @@ impl WorkspaceWindow {
             .gap_1()
             .border_t_1()
             .border_color(BORDER);
-        for mode in RightPaneMode::ALL {
+        for mode in RightPaneMode::ALL
+            .iter()
+            .filter(|mode| mode.enabled(vertical_tabs))
+        {
             strip = strip.child(self.right_pane_mode_button(*mode, *mode == active_mode, cx));
         }
         strip
@@ -19596,6 +19985,62 @@ impl WorkspaceWindow {
             .when_some(caption, |topbar, cluster| topbar.child(cluster))
     }
 
+    /// What a tab is called, in every surface that names one.
+    ///
+    /// Extracted out of the strip (iteration 87, item 9) so the horizontal strip and the right pane's
+    /// vertical list cannot disagree about a tab's name — and so the vertical list's filter narrows
+    /// by the name the row actually shows, not by a second guess at it. Three sources, in order:
+    ///
+    /// 1. An **external workspace** tab is named by the session's cached entry, because the file may
+    ///    have been renamed on disk since the vault's tree was scanned, plus the disk state's mark —
+    ///    ` •` dirty/saving, ` !` conflict/error, nothing when settled.
+    /// 2. Otherwise the open document's own [`tab_label`].
+    /// 3. Otherwise the tree node's stem (a note's tab shows the stem, the way Obsidian's chrome
+    ///    does), or the node's whole name for an image, whose extension *is* part of what the tab
+    ///    says because it is the one clue to what the preview will paint.
+    ///
+    /// A tab with no file yet — the empty "new note" flow — is `"New tab"`.
+    fn tab_display_label(&self, file_id: Option<FileId>) -> SharedString {
+        file_id
+            .and_then(|file_id| {
+                self.vault
+                    .file_to_document
+                    .get(&file_id)
+                    .and_then(|document_id| self.vault.documents.get(document_id))
+                    .map(|document| {
+                        if let Some(entry) = self
+                            .external_workspace
+                            .as_ref()
+                            .and_then(|session| session.entry_for_cache(&document.relative_path))
+                        {
+                            let mark = match document.disk.save_state {
+                                SaveState::Dirty { .. } | SaveState::Saving { .. } => " •",
+                                SaveState::Conflict { .. } | SaveState::Error { .. } => " !",
+                                _ => "",
+                            };
+                            format!("{}{mark}", entry.display_name)
+                        } else {
+                            tab_label(document)
+                        }
+                    })
+                    .or_else(|| {
+                        self.vault.tree.node(file_id).map(|node| {
+                            let fallback = if matches!(node.kind, VaultNodeKind::Image(_)) {
+                                node.name.as_str()
+                            } else {
+                                node.relative_path
+                                    .0
+                                    .file_stem()
+                                    .unwrap_or(node.name.as_str())
+                            };
+                            self.display_name_for_path(&node.relative_path, fallback)
+                        })
+                    })
+            })
+            .unwrap_or_else(|| "New tab".into())
+            .into()
+    }
+
     /// The tab strip, which belongs to the editor column.
     ///
     /// It used to span the window with a sidebar-coloured spacer standing in for the panel's width.
@@ -19614,7 +20059,12 @@ impl WorkspaceWindow {
             .flex_1()
             .min_w(rems(0.0 / 16.0))
             .overflow_hidden()
-            .bg(BG_TAB)
+            // The block of tabs stands on the editor's own ground (iteration 88, item 2): the
+            // active tab is the editor colour too, so the note continues into its tab and the
+            // reader reads the strip as the top of the note rather than as a chrome shelf. The
+            // inactive tabs are the darker ground the theme states for them, which is what makes
+            // them visible against it.
+            .bg(BG_EDITOR)
             .flex()
             .items_center();
 
@@ -19638,48 +20088,15 @@ impl WorkspaceWindow {
                 let active = self.vault.active_tab == Some(tab_id);
                 let locked = tab.locked;
                 let tab_color = tab.color;
-                let label = file_id
-                    .and_then(|file_id| {
-                        self.vault
-                            .file_to_document
-                            .get(&file_id)
-                            .and_then(|document_id| self.vault.documents.get(document_id))
-                            .map(|document| {
-                                if let Some(entry) =
-                                    self.external_workspace.as_ref().and_then(|session| {
-                                        session.entry_for_cache(&document.relative_path)
-                                    })
-                                {
-                                    let mark = match document.disk.save_state {
-                                        SaveState::Dirty { .. } | SaveState::Saving { .. } => " •",
-                                        SaveState::Conflict { .. } | SaveState::Error { .. } => {
-                                            " !"
-                                        }
-                                        _ => "",
-                                    };
-                                    format!("{}{mark}", entry.display_name)
-                                } else {
-                                    tab_label(document)
-                                }
-                            })
-                            .or_else(|| {
-                                self.vault.tree.node(file_id).map(|node| {
-                                    // A note's tab shows the stem, the way Obsidian's chrome does;
-                                    // an image's extension *is* part of what the tab says, because
-                                    // it is the one clue to what the preview will paint.
-                                    let fallback = if matches!(node.kind, VaultNodeKind::Image(_)) {
-                                        node.name.as_str()
-                                    } else {
-                                        node.relative_path
-                                            .0
-                                            .file_stem()
-                                            .unwrap_or(node.name.as_str())
-                                    };
-                                    self.display_name_for_path(&node.relative_path, fallback)
-                                })
-                            })
-                    })
-                    .unwrap_or_else(|| "New tab".into());
+                // The speaker (iteration 87, item 6): a tab whose note is being read aloud carries
+                // the glyph, accented only while sound is actually playing. The tab's *own* document
+                // is what is asked about, not the active one — the whole point is that the reader can
+                // see which of several tabs is speaking when they are looking at another.
+                let document_id =
+                    file_id.and_then(|file_id| self.vault.file_to_document.get(&file_id).copied());
+                let spoken =
+                    document_id.and_then(|document_id| self.read_aloud_tab_marker(document_id));
+                let label = self.tab_display_label(file_id);
                 let select = div()
                     .id(SharedString::from(format!("tab-select-{}", tab_id.0)))
                     .flex_1()
@@ -19776,6 +20193,21 @@ impl WorkspaceWindow {
                         // colour label is entirely this tint's to say; neither borrows the other.
                         .bg(tab_ground(active, tab_color))
                         .child(select)
+                        // The speaker leads the run of state glyphs and the padlock follows it, so
+                        // the tab reads `[name] [speaker] [padlock] [×]` — the order the vertical
+                        // list already uses (iteration 88, item 1). The control that closes the
+                        // note stays at the edge it has always been at. The mark is painted after
+                        // the label so a narrow tab clips the name rather than the mark that says
+                        // the note is speaking.
+                        .when_some(spoken, |row, audible| {
+                            row.child(div().flex_none().mr_1().flex().items_center().child(
+                                icons::icon(
+                                    icons::TTS_SPEAKER,
+                                    12.0,
+                                    if audible { ACCENT } else { ICON_MUTED },
+                                ),
+                            ))
+                        })
                         .when(locked, |row| {
                             row.child(
                                 div()
@@ -19861,7 +20293,10 @@ impl WorkspaceWindow {
             .h(rems(TABBAR_HEIGHT / 16.0))
             .w_full()
             .flex_none()
-            .bg(BG_TAB_BAR)
+            // The strip's own ground is the editor's (iteration 88, item 2), so the whole block
+            // of tabs and the empty area beside them are the note's surface. `BG_TAB_BAR` is still
+            // the top command bar's role; it is not what this strip paints any more.
+            .bg(BG_EDITOR)
             .border_b_1()
             .border_color(BORDER)
             .flex()
@@ -22516,6 +22951,7 @@ impl WorkspaceWindow {
                 let ui_size_label = format!("{:.0} px", self.app.settings.ui_font_size);
                 let tree_size_label = format!("{:.1} px", self.app.settings.tree_font_size);
                 let tabs_on = self.app.settings.show_tabs;
+                let vertical_tabs_on = self.app.settings.vertical_tabs;
                 let flat_two_line_on = self.effective_flat_two_line();
                 let ui_font_button = self.settings_font_button(FontSettingTarget::Interface, cx);
                 let tree_font_button = self.settings_font_button(FontSettingTarget::Tree, cx);
@@ -22638,8 +23074,8 @@ impl WorkspaceWindow {
                         .child(
                             Self::settings_row(
                                 &self.app.settings,
-                                "Tabs",
-                                "Show the navigation-flow tab strip below the top command bar.",
+                                "Horizontal tabs",
+                                "Show the tab strip below the top command bar. It is the horizontal one: the same open tabs can also be listed vertically in the right pane.",
                             )
                             .child(Self::settings_button(
                                 &self.app.settings,
@@ -22647,6 +23083,25 @@ impl WorkspaceWindow {
                                 "settings-tabs-visible",
                                 cx.listener(|this, _, _, cx| {
                                     this.app.settings.show_tabs = !this.app.settings.show_tabs;
+                                    this.persist_app_settings();
+                                    cx.notify();
+                                }),
+                            )),
+                        )
+                        .child(div().h(rems(1.0 / 16.0)).bg(BORDER))
+                        .child(
+                            Self::settings_row(
+                                &self.app.settings,
+                                "Vertical tabs",
+                                "List the open tabs down the right pane, where their names have room to be read in full. It is a mode of the right pane, not a second strip — pick it with the icon at the bottom of the pane, and it shows the same tabs, in the same order, with the same close, lock, colour and reorder. Off removes the mode and returns the pane to the outline.",
+                            )
+                            .child(Self::settings_button(
+                                &self.app.settings,
+                                if vertical_tabs_on { "On" } else { "Off" },
+                                "settings-vertical-tabs",
+                                cx.listener(|this, _, _, cx| {
+                                    this.app.settings.vertical_tabs =
+                                        !this.app.settings.vertical_tabs;
                                     this.persist_app_settings();
                                     cx.notify();
                                 }),

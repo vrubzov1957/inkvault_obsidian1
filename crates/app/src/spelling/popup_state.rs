@@ -7,6 +7,7 @@
 //! The invariant the table protects is stated once and checked in tests: **`shown` and `pending`
 //! are never both set**, and there is at most one pending request.
 
+use crate::models::spelling_state::AppliedCorrection;
 use crate::models::{DismissedWord, PendingRequest, ShownProposal, SpellingState};
 use inkvault_core::{
     DocumentId, SourceOffset,
@@ -343,10 +344,68 @@ pub fn on_edit(state: &mut SpellingState, old_range: &Range<SourceOffset>) -> bo
         state.applied = None;
         changed = true;
     }
+    // The departed record is memory of the same correction, so an edit that rewrites *it* is the
+    // same veto — and it must be taken out of the memory too, or a later `cmd+z` would find a record
+    // whose text no longer spells the correction and could only fail closed (iteration 87, item 4).
+    if let Some(departed) = state.departed.as_ref()
+        && overlaps(old_range, &departed.range)
+    {
+        for word in &departed.suppressed_words {
+            state
+                .suppressed
+                .insert((departed.document_id, word.clone()));
+        }
+        state.departed = None;
+        changed = true;
+    }
     if old_range.start != old_range.end && state.dismissed.take().is_some() {
         changed = true;
     }
     changed
+}
+
+/// Where an undo-able correction is being kept (iteration 87, item 4).
+///
+/// The two slots answer two different questions about the same correction: [`Self::Mark`] is the one
+/// the reader can still see and `Escape` can take back out, [`Self::Departed`] is the memory of one
+/// whose caret has moved on. An undo consults both — in that order, because when both exist the mark
+/// is the newer — and the veto needs to know which one it answered from in order to clear it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CorrectionSlot {
+    Mark,
+    Departed,
+}
+
+/// The correction an undo could have taken back, and which slot it came from.
+///
+/// The one place the two slots are ordered, so the veto and its tests cannot disagree about which
+/// record answers first.
+#[must_use]
+pub fn correction_for_veto(
+    state: &SpellingState,
+    document_id: DocumentId,
+) -> Option<(CorrectionSlot, &AppliedCorrection)> {
+    if let Some(applied) = state.applied.as_ref()
+        && applied.document_id == document_id
+    {
+        return Some((CorrectionSlot::Mark, applied));
+    }
+    state
+        .departed
+        .as_ref()
+        .filter(|departed| departed.document_id == document_id)
+        .map(|departed| (CorrectionSlot::Departed, departed))
+}
+
+/// Empty the slot [`correction_for_veto`] answered from.
+pub fn take_correction(
+    state: &mut SpellingState,
+    slot: CorrectionSlot,
+) -> Option<AppliedCorrection> {
+    match slot {
+        CorrectionSlot::Mark => state.applied.take(),
+        CorrectionSlot::Departed => state.departed.take(),
+    }
 }
 
 /// The caret moved. Closes the popup once the caret has left the window (handbook §8.5).
@@ -371,7 +430,12 @@ pub fn on_caret(state: &mut SpellingState, caret: SourceOffset) -> bool {
         let low = applied.range.start.0;
         let high = applied.range.end.0.saturating_add(CARET_SLACK_BYTES);
         if caret.0 < low || caret.0 > high {
-            state.applied = None;
+            // The mark goes; the memory stays (iteration 87, item 4). Dropping the record outright
+            // left `veto_taken_back_correction` with nothing to recognise, so `cmd+z` reverted the
+            // correction and the deferred pass landed it again a moment later. What the caret
+            // leaving really means is "the underline is no longer where the eye is" — it is not a
+            // rejection (ADR-0093 D1), so nothing is suppressed here either.
+            state.departed = state.applied.take();
             changed = true;
         }
     }
@@ -529,11 +593,18 @@ pub fn dismiss(state: &mut SpellingState) -> Option<Dismissal> {
 /// The pending request is *not* cancelled — there is no cancel in the protocol — but it can no
 /// longer be shown, because [`apply_proposal`] requires an outstanding request id and this drops
 /// the only record of it. That is the cheapest correct cancellation available.
+///
+/// Every `take` runs, in one expression each, before the answer is combined (iteration 87, item 4).
+/// It used to be a single `||` chain of `take().is_some()`, which short-circuits: with an applied
+/// correction present, the dismissed-word record was never taken at all, so a mode change or an IME
+/// composition left a dismissal alive for the next document to inherit.
 pub fn reset(state: &mut SpellingState) -> bool {
-    state.shown.take().is_some()
-        || state.pending.take().is_some()
-        || state.applied.take().is_some()
-        || state.dismissed.take().is_some()
+    let shown = state.shown.take().is_some();
+    let pending = state.pending.take().is_some();
+    let applied = state.applied.take().is_some();
+    let departed = state.departed.take().is_some();
+    let dismissed = state.dismissed.take().is_some();
+    shown || pending || applied || departed || dismissed
 }
 
 /// The worker stopped. Nothing may be requested again this session (handbook §8.5, last row).
@@ -923,11 +994,16 @@ mod tests {
         assert!(state.applied.is_none());
     }
 
-    /// The mark's lifetime, stated as a test: the caret leaving the correction drops it, because a
-    /// mark three words behind the reader is a surface with no reader — `cmd+z` is the way back from
-    /// anywhere (ADR-0090, second revision).
+    /// The mark's lifetime, stated as a test: the caret leaving the correction drops the **mark**,
+    /// because a mark three words behind the reader is a surface with no reader — `cmd+z` is the way
+    /// back from anywhere (ADR-0090, second revision).
+    ///
+    /// Since iteration 87 the record itself is not dropped: it moves to `departed`, where the undo
+    /// veto can still find it. That is the difference between "the underline is no longer where the
+    /// eye is" and "the reader rejected this word", and conflating the two is what let a `cmd+z`
+    /// after a caret move re-apply the correction.
     #[test]
-    fn the_caret_leaving_the_correction_drops_it_and_a_caret_at_its_edge_does_not() {
+    fn the_caret_leaving_the_correction_drops_the_mark_and_keeps_the_memory() {
         let mut state = SpellingState::new();
         state.applied = Some(applied(SourceOffset(10)..SourceOffset(16), &["тчерез"]));
         assert!(
@@ -935,16 +1011,78 @@ mod tests {
             "still within slack"
         );
         assert!(state.applied.is_some());
+        assert!(state.departed.is_none(), "nothing has left the mark yet");
         assert!(on_caret(&mut state, SourceOffset(21)));
-        assert!(state.applied.is_none());
+        assert!(state.applied.is_none(), "the mark goes");
+        assert_eq!(
+            state.departed.as_ref().map(|d| d.range.clone()),
+            Some(SourceOffset(10)..SourceOffset(16)),
+            "and the memory of it stays, so an undo can still recognise it"
+        );
+        assert!(
+            state.suppressed.is_empty(),
+            "leaving a correction is not a rejection (ADR-0093 D1)"
+        );
+    }
+
+    /// An edit inside the departed record is the same veto as an edit inside the mark, and it clears
+    /// the memory too — a record whose text no longer spells the correction can only fail closed.
+    #[test]
+    fn an_edit_inside_the_departed_record_vetoes_and_clears_it() {
+        let mut state = SpellingState::new();
+        state.departed = Some(applied(SourceOffset(10)..SourceOffset(16), &["тчерез"]));
+        assert!(!on_edit(&mut state, &(SourceOffset(0)..SourceOffset(4))));
+        assert!(state.departed.is_some(), "an edit elsewhere leaves it");
+        assert!(on_edit(&mut state, &(SourceOffset(12)..SourceOffset(14))));
+        assert!(state.departed.is_none());
+        assert!(
+            state.is_suppressed(DocumentId(1), "тчерез"),
+            "the words are suppressed by the same rule as the mark's"
+        );
+    }
+
+    /// Iteration 87, item 4: the veto's own order, in one place. The mark answers first (it is the
+    /// newer record), the departed memory second, and neither answers for a document that is not the
+    /// one being undone.
+    #[test]
+    fn the_veto_reads_the_mark_then_the_departed_memory_and_only_its_own_document() {
+        let mut state = SpellingState::new();
+        assert!(correction_for_veto(&state, DocumentId(1)).is_none());
+        state.departed = Some(applied(SourceOffset(0)..SourceOffset(6), &["тчерез"]));
+        assert_eq!(
+            correction_for_veto(&state, DocumentId(1)).map(|(slot, _)| slot),
+            Some(CorrectionSlot::Departed),
+            "a correction whose caret has left is still the one an undo takes back"
+        );
+        assert!(
+            correction_for_veto(&state, DocumentId(2)).is_none(),
+            "another document has nothing to veto"
+        );
+        state.applied = Some(applied(SourceOffset(20)..SourceOffset(26), &["тчерез"]));
+        let (slot, record) = correction_for_veto(&state, DocumentId(1)).expect("the mark");
+        assert_eq!(slot, CorrectionSlot::Mark, "the newer record answers first");
+        assert_eq!(record.range, SourceOffset(20)..SourceOffset(26));
+        assert_eq!(
+            take_correction(&mut state, slot).map(|record| record.range),
+            Some(SourceOffset(20)..SourceOffset(26))
+        );
+        assert!(
+            state.applied.is_none() && state.departed.is_some(),
+            "only the slot that answered is cleared"
+        );
     }
 
     #[test]
-    fn a_reset_drops_the_applied_correction_too() {
+    fn a_reset_drops_the_applied_correction_and_its_departed_memory() {
         let mut state = SpellingState::new();
         state.applied = Some(applied(SourceOffset(0)..SourceOffset(6), &["тчерез"]));
+        state.departed = Some(applied(SourceOffset(20)..SourceOffset(26), &["тчерез"]));
         assert!(reset(&mut state));
         assert!(state.applied.is_none());
+        assert!(
+            state.departed.is_none(),
+            "a document change, an IME composition or a mode change is not an undo"
+        );
     }
 
     #[test]

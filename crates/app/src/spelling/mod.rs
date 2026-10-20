@@ -32,12 +32,24 @@ use std::{collections::BTreeSet, path::PathBuf};
 
 /// Where the reader's own words are kept (handbook §8.8).
 ///
-/// In the OS configuration directory and never in the vault: the list is a preference about the
+/// In the OS configuration directory and never in a vault: the list is a preference about the
 /// reader's language, not a note, and putting it in a vault would sync it into every clone of that
 /// vault and let a note's content decide what the spell-checker accepts.
 #[must_use]
 pub fn user_dictionary_path() -> Option<PathBuf> {
     inkvault_core::session::config_dir().map(|dir| dir.join("spelling-user-dictionary.json"))
+}
+
+/// Where the reader's abbreviation table is kept (iteration 87, item 11b).
+///
+/// Beside the user dictionary and on the same terms: it is a preference about the reader's language,
+/// it is a file the reader edits by hand, and nothing in the app writes it after the first launch
+/// seeds it. An abbreviation is the reader telling the engine what a token *means* — `тп` → `т.п.` —
+/// which is why it is data and not code, and why the table's home is the same directory the ignored
+/// words live in.
+#[must_use]
+pub fn abbreviations_path() -> Option<PathBuf> {
+    inkvault_core::session::config_dir().map(|dir| dir.join("spelling-abbreviations.tsv"))
 }
 
 /// The user dictionary as the settings field shows it: one word per line.

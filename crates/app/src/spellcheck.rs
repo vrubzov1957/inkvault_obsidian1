@@ -1,5 +1,8 @@
 use async_channel::{Receiver, Sender};
-use inkvault_core::{DocumentId, Revision, SourceOffset};
+use inkvault_core::{
+    DocumentId, Revision, SourceOffset,
+    spelling::{MAX_SUGGESTIONS, SCAN_MAX_RANGES},
+};
 use std::{
     collections::{BTreeSet, HashMap},
     ops::Range,
@@ -23,8 +26,10 @@ const INCREMENTAL_MAX_SHARE: f32 = 0.5;
 /// How far the scanned window reaches beyond the changed word, in bytes. Enough to keep a language
 /// run and its neighbouring words intact, small enough that the window stays a fraction of a note.
 const WINDOW_MARGIN_BYTES: usize = 96;
-const MAX_MISSPELLINGS: usize = 2_048;
-const MAX_SUGGESTIONS: usize = 10;
+// `MAX_MISSPELLINGS` and `MAX_SUGGESTIONS` used to be private constants here, each duplicating one
+// in `inkvault_core::spelling::policy` — the file whose own first paragraph says a second copy is
+// how two decisions drift apart (iteration 87, item 10). They are imported now: `SCAN_MAX_RANGES`
+// and `MAX_SUGGESTIONS`.
 
 #[derive(Clone, Debug)]
 pub struct SpellcheckRequest {
@@ -210,7 +215,7 @@ impl SpellcheckMemory {
                 let scanned = scan
                     .ranges
                     .into_iter()
-                    .take(MAX_MISSPELLINGS)
+                    .take(SCAN_MAX_RANGES)
                     .filter_map(|range| utf16_range_to_source(text, range))
                     .map(|range| {
                         SourceOffset(range.start.0 + base)..SourceOffset(range.end.0 + base)

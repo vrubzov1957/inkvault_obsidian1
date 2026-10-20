@@ -252,6 +252,7 @@ fn cleanup(source: &str, mode: CleanupMode) -> CleanupOutput {
             }
             Event::Text(_) if protected_depth == 0 && inline_html_depth == 0 => {
                 collect_horizontal_space_edits(source, range.clone(), &mut prose_edits);
+                collect_dot_run_edits(source, range.clone(), &mut prose_edits);
                 if full {
                     collect_highlight_markers(source, range, &mut highlight_markers);
                 }
@@ -649,6 +650,57 @@ fn collect_horizontal_space_edits(source: &str, range: Range<usize>, edits: &mut
         edits.push(TextEdit {
             range: start..at,
             replacement: " ".into(),
+        });
+    }
+}
+
+/// A run of dots in prose becomes one ellipsis, or one full stop.
+///
+/// Three or more dots are an ellipsis written the typewriter way — `...`, `....`, `.....` all say
+/// the same thing, and the character that says it is `…`. Two dots are a mistyped full stop.
+///
+/// **One deliberate exception**, and it is why this is not a blind substitution: a pair of dots with
+/// an alphanumeric character on *both* sides is a **range**, not punctuation. `1..2`, `a..b` and
+/// `0..=9` are ordinary things to find in a technical note, and rewriting them to `1.2` / `a.b`
+/// silently changes what the note says. A three-dot run has no such reading — `a...b` is a spread in
+/// JavaScript, which lives in a code span and is protected — so it collapses wherever it appears.
+///
+/// A single dot and an existing `…` are untouched, which is also what makes the rule idempotent:
+/// neither replacement contains a dot run, so a second pass over cleaned text finds nothing. The
+/// plugin's own contract is that cleaning a cleaned document is a no-op, and every rule here has to
+/// hold it.
+fn collect_dot_run_edits(source: &str, range: Range<usize>, edits: &mut Vec<TextEdit>) {
+    if range.start > range.end || range.end > source.len() {
+        return;
+    }
+    let bytes = source.as_bytes();
+    let mut at = range.start;
+    while at < range.end {
+        if bytes[at] != b'.' {
+            at += 1;
+            continue;
+        }
+        let start = at;
+        while at < range.end && bytes[at] == b'.' {
+            at += 1;
+        }
+        let replacement = match at - start {
+            0 | 1 => continue,
+            2 => {
+                let before = source[..start].chars().next_back();
+                let after = source[at..].chars().next();
+                let is_range = before.is_some_and(char::is_alphanumeric)
+                    && after.is_some_and(char::is_alphanumeric);
+                if is_range {
+                    continue;
+                }
+                "."
+            }
+            _ => "…",
+        };
+        edits.push(TextEdit {
+            range: start..at,
+            replacement: replacement.into(),
         });
     }
 }
@@ -1839,6 +1891,40 @@ mod tests {
         assert!(cleaned.contains("A small strong old site [1] and `**code**`."));
         assert!(cleaned.contains("[1] https://example.com"));
         assert!(!output.warnings.is_empty());
+    }
+
+    /// Iteration 87, item 7: a run of dots in prose is one ellipsis or one full stop.
+    ///
+    /// Both modes, because this is typography rather than simplification: a reader who asked for
+    /// normalisation asked for it. Code, inline code and raw HTML are untouched — the rule runs on
+    /// prose `Text` events only — and the range exception is asserted explicitly, because `1..2`
+    /// rewritten to `1.2` is a corrupted note and not a cleaned one.
+    #[test]
+    fn dot_runs_become_one_ellipsis_or_one_full_stop() {
+        let source = concat!(
+            "Wait... what.... no..... yes\n",
+            "Hm.. ok\n",
+            "Already… fine.\n",
+            "Range 1..2 and a..b stay.\n",
+            "Code `a..b` and ``x...y`` stay.\n",
+        );
+        for mode in [CleanupMode::Normalize, CleanupMode::Simplify] {
+            let cleaned = apply(source, &transform(source, mode).edits);
+            assert!(cleaned.contains("Wait… what… no… yes"), "{cleaned:?}");
+            assert!(cleaned.contains("Hm. ok"), "{cleaned:?}");
+            assert!(cleaned.contains("Already… fine."), "{cleaned:?}");
+            assert!(
+                cleaned.contains("Range 1..2 and a..b stay."),
+                "a dot pair between two alphanumerics is a range: {cleaned:?}"
+            );
+            assert!(
+                cleaned.contains("Code `a..b` and ``x...y`` stay."),
+                "code spans are not prose: {cleaned:?}"
+            );
+            // Idempotent: neither replacement contains a dot run.
+            let again = apply(&cleaned, &transform(&cleaned, mode).edits);
+            assert_eq!(again, cleaned, "{mode:?} is not a fixed point");
+        }
     }
 
     #[test]

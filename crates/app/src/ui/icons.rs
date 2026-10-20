@@ -16,6 +16,12 @@ pub const PANEL_LEFT: &str = "icons/panel-left.svg";
 pub const PANEL_RIGHT: &str = "icons/panel-right.svg";
 /// The right pane's outline mode: one full-width row over indented children.
 pub const OUTLINE: &str = "icons/outline.svg";
+/// The right pane's tabs mode: three stacked tabs, the first one filled (iteration 87, item 9).
+///
+/// The *shape* is the label. A glyph of a single tab would read as "open a tab", and the mode is the
+/// list of tabs the strip already holds — so the icon is a column of them, with the top one solid to
+/// say which is active.
+pub const TABS_VERTICAL: &str = "icons/tabs-vertical.svg";
 pub const CLOSE: &str = "icons/x.svg";
 /// The Windows caption glyphs.
 ///
@@ -115,6 +121,7 @@ pub const ALL: &[&str] = &[
     PANEL_LEFT,
     PANEL_RIGHT,
     OUTLINE,
+    TABS_VERTICAL,
     CLOSE,
     ARROW_LEFT,
     ARROW_RIGHT,

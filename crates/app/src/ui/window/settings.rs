@@ -2557,6 +2557,11 @@ impl SettingsWindow {
                 } else {
                     "Off"
                 };
+                let vertical_tabs = if self.settings.vertical_tabs {
+                    "On"
+                } else {
+                    "Off"
+                };
                 let tooltips = if self.target_shell.file_tooltips {
                     "On"
                 } else {
@@ -2677,8 +2682,8 @@ impl SettingsWindow {
                     .child(
                         self.shell_setting_row(
                             ShellKey::Tabs,
-                            "Tabs",
-                            "Show the navigation-flow tab strip below the top command bar.",
+                            "Horizontal tabs",
+                            "Show the tab strip below the top command bar. It is the horizontal one: the same open tabs can also be listed vertically in the right pane.",
                             tabs,
                             "settings-window-tabs-visible",
                             cx.listener(|this, _, _, cx| {
@@ -2687,6 +2692,24 @@ impl SettingsWindow {
                                 cx.notify();
                             }),
                         ),
+                    )
+                    .child(div().h(px(1.0)).bg(BORDER))
+                    .child(
+                        Self::setting_row(
+                            &self.settings,
+                            "Vertical tabs",
+                            "List the open tabs down the right pane, where their names have room to be read in full. It is a mode of the right pane, not a second strip — pick it with the icon at the bottom of the pane, and it shows the same tabs, in the same order, with the same close, lock, colour and reorder. Off removes the mode and returns the pane to the outline.",
+                        )
+                        .child(Self::control_button(
+                            &self.settings,
+                            "settings-window-vertical-tabs",
+                            vertical_tabs,
+                            cx.listener(|this, _, _, cx| {
+                                this.settings.vertical_tabs = !this.settings.vertical_tabs;
+                                this.apply_to_workspace(cx);
+                                cx.notify();
+                            }),
+                        )),
                     )
                     .child(div().h(px(1.0)).bg(BORDER))
                     .child(

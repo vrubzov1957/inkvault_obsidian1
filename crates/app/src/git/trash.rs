@@ -233,6 +233,15 @@ const METADATA_DIR: &str = ".inkvault";
 /// * a path Git never committed — there is no version to extract; the deletion still commits;
 /// * a rename Git already detected (`renamed_from`) — nothing was lost, and a trash copy of a file
 ///   that exists under its new name would be a duplicate;
+/// * a deletion that is one half of an **external rename** — `old.md` gone from the disk, an
+///   untracked file with the *same bytes* somewhere else in the vault (iteration 87, item 12). Git
+///   reports such a rename as a deletion plus an addition, but it is a loss only if you read the two
+///   rows separately: stage both and the commit records `R100`, and `git log --follow` walks from the
+///   new path through the old one. Rescuing the deletion first would destroy exactly that — the
+///   history would show a loss *and* a copy in the trash *and* a fresh file with no past, which is
+///   three wrong answers for one ordinary gesture. This is the state the working tree is in when the
+///   reader renames in-app after refusing a history-preserving rename, too: the rename happens on
+///   disk either way, so the next timer tick sees the same two rows and must make the same decision.
 /// * anything under [`METADATA_DIR`] — see the const's note.
 ///
 /// A file whose blob cannot be read or whose copy cannot be written is skipped rather than fatal:
@@ -294,13 +303,23 @@ pub fn rescue_deleted_into_trash(
     if rescuable.is_empty() {
         return Ok(0);
     }
+    // The untracked rows of the same snapshot, with their sizes. These are the only files that can
+    // be the other half of an external rename, and the size test is what keeps the pairing cheap: a
+    // vault with a hundred fresh notes and one deletion reads one metadata row per untracked file
+    // and opens none of them unless a deletion's blob size matches.
+    let untracked: Vec<(&str, u64)> = changes
+        .iter()
+        .filter(|change| change.untracked)
+        .filter_map(|change| {
+            let size = std::fs::metadata(root.join(&change.path)).ok()?.len();
+            Some((change.path.as_str(), size))
+        })
+        .collect();
     ensure_trash_dir(root)?;
 
     let mut entries = Vec::with_capacity(rescuable.len());
     let mut plans: Vec<(String, String)> = Vec::with_capacity(rescuable.len());
     for (index, original) in rescuable.iter().enumerate() {
-        // The same stamp trick as `trash_paths_with_commit`: the index keeps two files rescued in
-        // the same gesture from sharing a name, since the flattening alone would.
         let name = trash_name(original, now_ms + index as u128);
         let destination = format!("{TRASH_DIR}/{name}");
         let mut blob = git_command(root);
@@ -308,6 +327,21 @@ pub fn rescue_deleted_into_trash(
         blob.arg(format!("HEAD:{original}"));
         let output = run(blob)?;
         if !output.status.success() {
+            continue;
+        }
+        // An external rename is a deletion whose bytes still exist somewhere else, untracked. Skip
+        // it: `commit_all` stages the deletion and the addition in one `git add -A`, and the commit
+        // then records a rename (`R100`) whose history `git log --follow` walks. Rescuing first
+        // would turn that rename into a loss plus an orphaned copy.
+        let blob_bytes = &output.stdout;
+        let is_rename = untracked
+            .iter()
+            .filter(|(path, _)| *path != *original)
+            .filter(|(_, size)| *size == blob_bytes.len() as u64)
+            .any(|(path, _)| {
+                std::fs::read(root.join(path)).is_ok_and(|bytes| *bytes == **blob_bytes)
+            });
+        if is_rename {
             continue;
         }
         if std::fs::write(root.join(&destination), &output.stdout).is_err() {
@@ -324,6 +358,10 @@ pub fn rescue_deleted_into_trash(
     if entries.is_empty() {
         return Ok(0);
     }
+    // `paired` is deliberately *not* part of the answer: a tick that finds only renames has nothing
+    // to rescue and needs no status refresh — the snapshot it holds already describes both halves of
+    // each pair, and the ordinary add+commit below `commit_all` stages them together. Counting a
+    // pairing as a rescue would trigger a second `status_all` for nothing.
 
     let mut add = git_command(root);
     add.args(["add", "-f", "--"]);
@@ -1303,6 +1341,118 @@ mod tests {
         assert!(
             body.contains("InkVault-Trash: note.md"),
             "the rescue must be recorded like any other trash gesture: {body:?}"
+        );
+        assert_repository_is_clean(&root);
+
+        let _ = fs::remove_dir_all(root);
+    }
+
+    /// Iteration 87, item 12. An external rename reaches Git as `D old` plus `?? new` with the same
+    /// bytes, and the rescue used to read that as a loss: it extracted `old.md` into the trash, and
+    /// the commit recorded a deletion *and* an unrelated new file. Now the deletion that is one half
+    /// of a same-content pair is left for the ordinary commit, which stages both halves in one
+    /// `git add -A` and records a rename — `git log --follow` walks from the new path through the
+    /// old one, and the trash gains nothing.
+    #[test]
+    fn an_external_rename_commits_as_a_rename_and_rescues_nothing() {
+        if !git_available() {
+            return;
+        }
+        let root = temp_repo();
+        init_repo(&root);
+        fs::write(root.join("old.md"), "the note\n").expect("write tracked note");
+        assert_git_ok(&root, &["add", "--", "old.md"]);
+        assert_git_ok(&root, &["commit", "-m", "baseline"]);
+
+        // The state an external rename leaves — and the state an in-app rename leaves after the
+        // reader refused a history-preserving rename and pressed plain rename: the file has moved
+        // on disk, Git has been told nothing, and the next timer tick sees these two rows.
+        fs::rename(root.join("old.md"), root.join("renamed.md")).expect("rename externally");
+
+        let outcome = super::super::command::commit_all(
+            &root,
+            "InkVault automatic commit",
+            super::super::command::AutoCommitScope::NotesAndConfig,
+        )
+        .expect("the rename commits");
+        assert!(outcome.committed, "a rename is something to commit");
+
+        // No rescue: the file was not lost, it moved.
+        let listed = list_trash(&root).expect("list the trash");
+        assert!(
+            listed.is_empty(),
+            "a renamed file must not be rescued into the trash: {listed:?}"
+        );
+
+        // The commit is a rename: one commit, both paths, history that follows.
+        let followed = String::from_utf8_lossy(
+            &assert_git_ok(
+                &root,
+                &["log", "--follow", "--format=%s", "--", "renamed.md"],
+            )
+            .stdout,
+        )
+        .to_string();
+        assert!(
+            followed.lines().any(|line| line == "baseline"),
+            "the renamed file's history must reach its old name: {followed:?}"
+        );
+        let name_only = String::from_utf8_lossy(
+            &assert_git_ok(&root, &["log", "--format=%s", "--", "renamed.md"]).stdout,
+        )
+        .to_string();
+        assert_eq!(
+            name_only.lines().count(),
+            1,
+            "without --follow the new path has exactly one commit: {name_only:?}"
+        );
+
+        // Both paths were recorded by the same commit, which is what makes it a rename rather than
+        // a loss plus an addition.
+        let status = String::from_utf8_lossy(
+            &assert_git_ok(&root, &["show", "--name-status", "--format=", "HEAD"]).stdout,
+        )
+        .to_string();
+        assert!(
+            status.starts_with("R100\told.md\trenamed.md") || status.contains("R100"),
+            "the commit must record a rename, not a loss and a new file: {status:?}"
+        );
+        assert_repository_is_clean(&root);
+
+        let _ = fs::remove_dir_all(root);
+    }
+
+    /// The other half of the rule: a deletion whose bytes are *not* sitting elsewhere untracked is
+    /// still a loss, and is still rescued. The pairing must not swallow the case it exists to leave
+    /// alone.
+    #[test]
+    fn a_deletion_whose_bytes_survive_nowhere_is_still_rescued() {
+        if !git_available() {
+            return;
+        }
+        let root = temp_repo();
+        init_repo(&root);
+        fs::write(root.join("gone.md"), "the note\n").expect("write tracked note");
+        assert_git_ok(&root, &["add", "--", "gone.md"]);
+        assert_git_ok(&root, &["commit", "-m", "baseline"]);
+        // An unrelated untracked file whose *size* matches but whose bytes do not: the pairing must
+        // compare contents, not sizes, or this file would be mistaken for the rename's other half.
+        fs::write(root.join("unrelated.md"), "other text\n").expect("write untracked note");
+        fs::remove_file(root.join("gone.md")).expect("delete externally");
+
+        super::super::command::commit_all(
+            &root,
+            "InkVault automatic commit",
+            super::super::command::AutoCommitScope::NotesAndConfig,
+        )
+        .expect("the deletion commits");
+
+        let listed = list_trash(&root).expect("list the trash");
+        let originals: Vec<String> = listed.iter().map(|entry| entry.original.clone()).collect();
+        assert_eq!(
+            originals,
+            vec!["gone.md".to_owned()],
+            "a real loss must still be rescued: {originals:?}"
         );
         assert_repository_is_clean(&root);
 

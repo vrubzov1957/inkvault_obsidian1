@@ -481,6 +481,22 @@ pub struct ReadAloudState {
     deferred_finished: Option<SpeakEvent>,
 }
 
+/// What [`ReadAloudState::started`] decided about a worker `Started` event.
+///
+/// Three outcomes because the caller's duties differ: only [`StartedDecision::Adopted`] anchors
+/// the audible clock; only [`StartedDecision::StrayWhilePaused`] obliges the caller to re-assert
+/// the pause so the stray playback is actually killed.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum StartedDecision {
+    /// The chunk is now the audible one.
+    Adopted,
+    /// Audio began behind a pause. The state did not adopt it; the caller must send the pause
+    /// again so the worker kills the player it should never have started.
+    StrayWhilePaused,
+    /// The event names another generation, plan, revision or chunk; nothing to do.
+    Ignored,
+}
+
 impl ReadAloudState {
     #[must_use]
     pub fn with_follow(follow: bool) -> Self {
@@ -621,23 +637,36 @@ impl ReadAloudState {
         true
     }
 
-    pub fn started(&mut self, event: &SpeakEvent) -> bool {
+    pub fn started(&mut self, event: &SpeakEvent) -> StartedDecision {
         let Some(plan) = self.plan.as_ref() else {
-            return false;
+            return StartedDecision::Ignored;
         };
         if event.generation != self.generation
-            || event.document_id != plan.document_id
-            || event.revision != plan.revision
-            || event.segment_index != self.index
             || !matches!(&event.kind, SpeakEventKind::Started { .. })
         {
-            return false;
+            return StartedDecision::Ignored;
+        }
+        // A start that arrives behind a pause is a stray, not a resume: the reader pressed pause,
+        // the pause was already delivered to the worker, so audio that begins anyway lost a race
+        // (a worker reset that cleared the paused flag, a player that outlived its kill). The
+        // iteration-87 report measured the old behaviour — `audible` set while the status stayed
+        // `Paused`, which is the reader's "the plan starts playing by itself" — so the state
+        // refuses to adopt it and the caller re-asserts the pause instead. A real resume re-queues
+        // the chunk itself and its `Started` arrives after that, with the status long since
+        // `Preparing`. The refusal covers any chunk of this generation: audio the reader never
+        // asked for is stray wherever in the plan it claims to be.
+        if self.status == PlaybackStatus::Paused {
+            return StartedDecision::StrayWhilePaused;
+        }
+        if event.document_id != plan.document_id
+            || event.revision != plan.revision
+            || event.segment_index != self.index
+        {
+            return StartedDecision::Ignored;
         }
         self.audible = true;
-        if self.status != PlaybackStatus::Paused {
-            self.status = PlaybackStatus::Playing;
-        }
-        true
+        self.status = PlaybackStatus::Playing;
+        StartedDecision::Adopted
     }
 
     pub fn pause(&mut self) -> bool {
@@ -2134,15 +2163,18 @@ mod tests {
     fn finished_race_during_pause_does_not_advance_until_resume() {
         let mut state = ReadAloudState::default();
         let (generation, _) = state.start(plan()).expect("plan starts");
-        assert!(state.started(&SpeakEvent {
-            generation,
-            document_id: DocumentId(1),
-            revision: Revision(2),
-            segment_index: 0,
-            kind: SpeakEventKind::Started {
-                offset: Duration::ZERO,
-            },
-        }));
+        assert_eq!(
+            state.started(&SpeakEvent {
+                generation,
+                document_id: DocumentId(1),
+                revision: Revision(2),
+                segment_index: 0,
+                kind: SpeakEventKind::Started {
+                    offset: Duration::ZERO,
+                },
+            }),
+            StartedDecision::Adopted
+        );
         assert!(state.pause());
 
         assert!(state.completed(&SpeakEvent {
@@ -2222,15 +2254,18 @@ mod tests {
 
         assert!(state.observe_worker_event(&ready(0, 1.0, 2.0)));
         assert!(!state.should_prefetch_third());
-        assert!(state.started(&SpeakEvent {
-            generation,
-            document_id: DocumentId(1),
-            revision: Revision(2),
-            segment_index: 0,
-            kind: SpeakEventKind::Started {
-                offset: Duration::ZERO,
-            },
-        }));
+        assert_eq!(
+            state.started(&SpeakEvent {
+                generation,
+                document_id: DocumentId(1),
+                revision: Revision(2),
+                segment_index: 0,
+                kind: SpeakEventKind::Started {
+                    offset: Duration::ZERO,
+                },
+            }),
+            StartedDecision::Adopted
+        );
         assert!(!state.should_prefetch_third());
         assert!(state.observe_worker_event(&ready(1, 1.0, 2.0)));
         assert!(state.should_prefetch_third());
@@ -2524,7 +2559,34 @@ mod tests {
         let mut state = ReadAloudState::default();
         let (generation, _) = state.start(plan()).unwrap();
         assert!(!state.is_audible());
-        assert!(state.started(&SpeakEvent {
+        assert_eq!(
+            state.started(&SpeakEvent {
+                generation,
+                document_id: DocumentId(1),
+                revision: Revision(2),
+                segment_index: 0,
+                kind: SpeakEventKind::Started {
+                    offset: Duration::ZERO,
+                },
+            }),
+            StartedDecision::Adopted
+        );
+        assert!(state.is_audible());
+        assert_eq!(state.status, PlaybackStatus::Playing);
+    }
+
+    #[test]
+    fn a_start_behind_a_pause_is_refused_not_adopted() {
+        let mut state = ReadAloudState::default();
+        let (generation, _) = state.start(plan()).unwrap();
+        assert!(state.pause());
+        assert_eq!(state.status, PlaybackStatus::Paused);
+
+        // The stray the iteration-87 report measured: audio begins again while the UI still says
+        // Paused. The state must not adopt it — the old behaviour set `audible` here, which is
+        // the reader's "the paused plan starts playing by itself".
+        assert!(!state.is_audible());
+        let decision = state.started(&SpeakEvent {
             generation,
             document_id: DocumentId(1),
             revision: Revision(2),
@@ -2532,9 +2594,38 @@ mod tests {
             kind: SpeakEventKind::Started {
                 offset: Duration::ZERO,
             },
-        }));
-        assert!(state.is_audible());
-        assert_eq!(state.status, PlaybackStatus::Playing);
+        });
+        assert_eq!(decision, StartedDecision::StrayWhilePaused);
+        assert!(!state.is_audible());
+        assert_eq!(state.status, PlaybackStatus::Paused);
+
+        // The refusal must not have armed a silent resume either: the next resume is the
+        // reader's, and it goes through Preparing because nothing is audible yet.
+        assert!(state.resume());
+        assert_eq!(state.status, PlaybackStatus::Preparing);
+        assert!(!state.is_audible());
+    }
+
+    #[test]
+    fn a_stray_start_of_any_chunk_behind_a_pause_is_refused() {
+        let mut state = ReadAloudState::default();
+        let (generation, _) = state.start(plan()).unwrap();
+        assert!(state.pause());
+
+        // The stray need not name the paused chunk to be stray: audio of this generation playing
+        // at all is audio the reader never asked for.
+        let decision = state.started(&SpeakEvent {
+            generation,
+            document_id: DocumentId(1),
+            revision: Revision(2),
+            segment_index: 2,
+            kind: SpeakEventKind::Started {
+                offset: Duration::ZERO,
+            },
+        });
+        assert_eq!(decision, StartedDecision::StrayWhilePaused);
+        assert!(!state.is_audible());
+        assert_eq!(state.status, PlaybackStatus::Paused);
     }
 
     #[test]

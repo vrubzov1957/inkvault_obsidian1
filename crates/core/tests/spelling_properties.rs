@@ -193,7 +193,14 @@ proptest! {
             context_base: SourceOffset(0),
             excluded: &excluded,
         };
-        if let Some(proposal) = propose(&input, dicts(), &mut cache, &UserDictionary::new(), &frequency) {
+        if let Some(proposal) = propose(
+            &input,
+            dicts(),
+            &mut cache,
+            &UserDictionary::new(),
+            &frequency,
+            &inkvault_core::spelling::Abbreviations::new(),
+        ) {
             for change in &proposal.changes {
                 prop_assert!(
                     !excluded.iter().any(|block| {
@@ -224,7 +231,14 @@ proptest! {
             context_base: SourceOffset(0),
             excluded: &[],
         };
-        if let Some(proposal) = propose(&input, dicts(), &mut cache, &UserDictionary::new(), &frequency) {
+        if let Some(proposal) = propose(
+            &input,
+            dicts(),
+            &mut cache,
+            &UserDictionary::new(),
+            &frequency,
+            &inkvault_core::spelling::Abbreviations::new(),
+        ) {
             prop_assert!(!proposal.changes.is_empty());
 
             let mut rebuilt = String::new();
@@ -368,6 +382,7 @@ fn a_scan_and_a_proposal_agree_about_the_same_word() {
         &mut cache,
         &UserDictionary::new(),
         &frequency,
+        &inkvault_core::spelling::Abbreviations::new(),
     )
     .expect("the same word is corrected");
     assert_eq!(proposal.changes[0].from, flagged);

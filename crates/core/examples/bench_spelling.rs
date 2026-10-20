@@ -91,7 +91,14 @@ fn main() {
                 excluded: &[],
             };
             let started = Instant::now();
-            let _ = propose(&input, dicts, &mut cache, &user, &frequencies);
+            let _ = propose(
+                &input,
+                dicts,
+                &mut cache,
+                &user,
+                &frequencies,
+                &inkvault_core::spelling::Abbreviations::new(),
+            );
             samples.push(started.elapsed());
         }
     }

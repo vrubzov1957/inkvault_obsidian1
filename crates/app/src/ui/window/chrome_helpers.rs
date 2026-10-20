@@ -160,6 +160,26 @@ pub(super) fn tab_ground(active: bool, color: Option<TreeLabelColor>) -> Rgba {
     } else {
         BG_TAB_INACTIVE.rgba()
     };
+    tint_tab_ground(base, active, color)
+}
+
+/// The ground of one **vertical** tab row: the selected sidebar row when active, the sidebar
+/// surface when inactive, tinted by the tab's colour label.
+///
+/// The right pane's list is a sidebar list (iteration 88, item 2), so it borrows the two grounds
+/// every other sidebar row uses rather than the strip's. The label tint is the same pair of alphas
+/// [`tab_ground`] uses, which is what keeps a labelled tab reading as the same label in both
+/// orientations.
+pub(super) fn vertical_tab_ground(active: bool, color: Option<TreeLabelColor>) -> Rgba {
+    let base = if active {
+        BG_SELECTED.rgba()
+    } else {
+        BG_SIDEBAR.rgba()
+    };
+    tint_tab_ground(base, active, color)
+}
+
+fn tint_tab_ground(base: Rgba, active: bool, color: Option<TreeLabelColor>) -> Rgba {
     let Some(color) = color else {
         return base;
     };
@@ -264,4 +284,64 @@ pub(super) fn git_history_date_label(value: &str) -> String {
 
 pub(super) fn git_history_day_label(value: &str) -> String {
     value.get(0..10).unwrap_or(value).to_owned()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A colour label is a **tint of the ground**, and a weaker one on the tab that is already
+    /// receding (iteration 87, item 5).
+    ///
+    /// The tab grounds are the theme's job and `theme::loader` asserts their contract for every
+    /// bundled variant. What is *this* module's job is the label: if the inactive tint were the
+    /// stronger of the two, a labelled inactive tab would be the most saturated thing on the strip
+    /// and the label would become the reason a reader can tell the tabs apart — which is exactly
+    /// backwards. The two alphas are private to the window, which is why this assertion lives here
+    /// and not beside the theme's.
+    #[test]
+    fn a_label_tints_the_inactive_tab_more_weakly_than_the_active_one() {
+        // Both operands are constants, so the claims are const assertions — checked at every
+        // compile, not only under `cargo test`. The messages carry no interpolation: const
+        // asserts cannot call the formatting machinery, and the values are named constants a
+        // reader can look up two lines above.
+        const {
+            assert!(
+                TAB_LABEL_TINT_ALPHA < TAB_LABEL_TINT_ALPHA_ACTIVE,
+                "the inactive tint must stay weaker than the active one"
+            );
+            assert!(
+                TAB_LABEL_TINT_ALPHA > 0.0 && TAB_LABEL_TINT_ALPHA_ACTIVE <= 1.0,
+                "both tints have to be visible and neither may overshoot"
+            );
+        }
+    }
+
+    /// A vertical tab row takes the sidebar's two grounds, not the strip's (iteration 88, item 2).
+    ///
+    /// The right pane's list is a sidebar list: its inactive row is the pane's own surface and its
+    /// active row is the selected-row highlight the outline and the file tree already use. The
+    /// label is the same tint over either base, so a coloured tab reads as the same label in both
+    /// orientations.
+    #[test]
+    fn a_vertical_tab_row_borrows_the_sidebar_grounds() {
+        assert_eq!(vertical_tab_ground(false, None), BG_SIDEBAR.rgba());
+        assert_eq!(vertical_tab_ground(true, None), BG_SELECTED.rgba());
+        let labelled_inactive = vertical_tab_ground(false, Some(TreeLabelColor::Blue));
+        let labelled_active = vertical_tab_ground(true, Some(TreeLabelColor::Blue));
+        assert_ne!(
+            labelled_inactive,
+            BG_SIDEBAR.rgba(),
+            "a label must tint the inactive row too, or a coloured tab disappears from the list"
+        );
+        assert_ne!(
+            labelled_active,
+            BG_SELECTED.rgba(),
+            "a label must tint the active row"
+        );
+        assert_ne!(
+            labelled_inactive, labelled_active,
+            "the two states have to stay tellable apart"
+        );
+    }
 }

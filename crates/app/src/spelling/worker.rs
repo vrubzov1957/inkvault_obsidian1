@@ -10,14 +10,15 @@
 //! request costs a channel hop, and the dictionary parse happens exactly once, in this thread,
 //! behind the `OnceLock` in `core::spelling::dictionaries`.
 
+use super::abbreviations_path;
 use super::user_dictionary_path;
 use super::vocab::VocabFrequency;
 use crate::models::spelling_state::SpellingState;
 use inkvault_core::{
     DocumentId, Revision, SourceOffset,
     spelling::{
-        DictionaryError, NoVaultFrequency, SpellingInput, SpellingProposal, TokenCache,
-        UserDictionary, dictionaries, fingerprint, propose,
+        ABBREVIATION_SEED, Abbreviations, DictionaryError, NoVaultFrequency, SpellingInput,
+        SpellingProposal, TokenCache, UserDictionary, dictionaries, fingerprint, propose,
     },
 };
 use inkvault_search_index::TermFrequencyReader;
@@ -264,6 +265,11 @@ fn worker_loop(
 
     let mut cache = TokenCache::new();
     let mut user = load_user_dictionary();
+    // The abbreviation table (iteration 87, item 11b). Loaded before the first batch and re-read
+    // whenever the file's stamp changes, because it is the one table the reader edits *outside* the
+    // app — there is no Settings row that would push a `Replace` command the way the user dictionary
+    // gets one.
+    let mut abbreviations = AbbreviationsFile::load();
     let mut vocab_path = db_path;
     let mut vocab: Option<VocabFrequency> = None;
     // Opened on the first batch, and again after every `ReopenVocab`.
@@ -289,6 +295,7 @@ fn worker_loop(
         if let Some(dictionary) = batch.user.take() {
             user = dictionary;
         }
+        abbreviations.refresh_if_changed();
         if reopen {
             // A failure here is the documented rebuild state, not an error: the reader answers zero
             // for everything, which the engine reads as "no evidence" (handbook §8.3).
@@ -320,8 +327,22 @@ fn worker_loop(
                 excluded: &excluded,
             };
             let result = match vocab.as_ref() {
-                Some(frequency) => propose(&input, dicts, &mut cache, &user, frequency),
-                None => propose(&input, dicts, &mut cache, &user, &NoVaultFrequency),
+                Some(frequency) => propose(
+                    &input,
+                    dicts,
+                    &mut cache,
+                    &user,
+                    frequency,
+                    abbreviations.table(),
+                ),
+                None => propose(
+                    &input,
+                    dicts,
+                    &mut cache,
+                    &user,
+                    &NoVaultFrequency,
+                    abbreviations.table(),
+                ),
             };
             let _ = tx.send_blocking(SpellingEvent::Proposed {
                 request_id,
@@ -365,9 +386,203 @@ pub fn save_user_dictionary(dictionary: &UserDictionary) -> Result<(), String> {
     inkvault_core::save::worker::write_copy_atomic(&path, dictionary.to_json().as_bytes())
 }
 
+/// The abbreviation table as a file on disk, watched by stamp (iteration 87, item 11b).
+///
+/// The worker holds one of these and calls [`Self::refresh_if_changed`] once per batch: a batch is a
+/// keystroke burst, so the cost is one `stat` per burst, and the payoff is that editing the file in
+/// any editor takes effect on the next keystroke without an app surface knowing the file exists.
+///
+/// A missing file is **seeded** with [`ABBREVIATION_SEED`] and used immediately, so the feature works
+/// on a fresh install; a failed seed write is a warning and the seed is still used, in memory. An
+/// unreadable file keeps the last good table rather than going empty — losing the reader's own
+/// expansions because of one bad save is worse than serving a stale table for a session.
+struct AbbreviationsFile {
+    table: Abbreviations,
+    /// What the watched file looked like at the last refresh. [`Stamp::Unseen`] is distinct from
+    /// [`Stamp::Missing`] on purpose: a loader that has *never looked* must look even though a
+    /// missing file also has no stamp, and the test that drives the seed proves the distinction is
+    /// load-bearing — with `Option<Option<..>>` or a bare `Option`, "fresh install" and "file
+    /// deleted" both compare equal to "not looked yet" and the file is never seeded at all.
+    stamp: Stamp,
+}
+
+/// The state of the watched file at one refresh.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Stamp {
+    /// This loader has not looked at the file yet.
+    Unseen,
+    /// Looked, and the file is not there.
+    Missing,
+    /// Looked, and the file is there.
+    Present(std::time::SystemTime, u64),
+}
+
+impl AbbreviationsFile {
+    fn load() -> Self {
+        let mut file = Self {
+            table: Abbreviations::new(),
+            stamp: Stamp::Unseen,
+        };
+        file.refresh_if_changed();
+        file
+    }
+
+    fn table(&self) -> &Abbreviations {
+        &self.table
+    }
+
+    fn refresh_if_changed(&mut self) {
+        match abbreviations_path() {
+            Some(path) => self.refresh_at(&path),
+            // No configuration directory: an empty table, and nothing to watch.
+            None => {
+                self.stamp = Stamp::Missing;
+                self.table = Abbreviations::new();
+            }
+        }
+    }
+
+    fn refresh_at(&mut self, path: &std::path::Path) {
+        let stamp = file_stamp(path);
+        if stamp == self.stamp {
+            return;
+        }
+        self.stamp = stamp;
+        let seeded = stamp == Stamp::Missing;
+        let text = match std::fs::read_to_string(path) {
+            Ok(text) => Some(text),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                // Seed the file so the reader has something to edit. A failure here costs the
+                // feature nothing this session: the seed is parsed in memory either way.
+                if let Some(parent) = path.parent() {
+                    let _ = std::fs::create_dir_all(parent);
+                }
+                match std::fs::write(path, ABBREVIATION_SEED) {
+                    Ok(()) => Some(ABBREVIATION_SEED.to_owned()),
+                    Err(error) => {
+                        tracing::warn!(
+                            %error,
+                            "could not seed the spelling abbreviations file; using the shipped table"
+                        );
+                        Some(ABBREVIATION_SEED.to_owned())
+                    }
+                }
+            }
+            Err(error) => {
+                tracing::warn!(
+                    %error,
+                    "spelling abbreviations unreadable; keeping the previous table"
+                );
+                None
+            }
+        };
+        if let Some(text) = text {
+            let table = Abbreviations::from_text(&text);
+            if seeded {
+                tracing::debug!(
+                    entries = table.len(),
+                    "seeded the spelling abbreviations file"
+                );
+            }
+            self.table = table;
+        }
+    }
+}
+
+/// The stamp a watched file is compared by: modification time and length together, because either
+/// alone can miss an edit that preserves it.
+fn file_stamp(path: &std::path::Path) -> Stamp {
+    match std::fs::metadata(path) {
+        Ok(metadata) => match metadata.modified() {
+            Ok(modified) => Stamp::Present(modified, metadata.len()),
+            Err(_) => Stamp::Missing,
+        },
+        Err(_) => Stamp::Missing,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The loader seeds a missing file, and an edit to the file is picked up on the next refresh
+    /// without the worker being restarted (iteration 87, item 11b).
+    #[test]
+    fn the_abbreviation_file_is_seeded_then_followed() {
+        let dir = std::env::temp_dir().join(format!(
+            "inkvault-abbrev-test-{}-{}",
+            std::process::id(),
+            line!()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let path = dir.join("spelling-abbreviations.tsv");
+
+        // First load: the file does not exist, so it is written and used.
+        let mut file = AbbreviationsFile {
+            table: Abbreviations::new(),
+            stamp: Stamp::Unseen,
+        };
+        file.refresh_at(&path);
+        assert!(path.is_file(), "the seed was written");
+        assert!(
+            file.table().expand("тп").is_some(),
+            "the shipped table is live immediately"
+        );
+
+        // The reader edits the file. The stamp changes, and the table follows.
+        std::fs::write(&path, "тп\tтому подобному\n").expect("edit");
+        file.refresh_at(&path);
+        assert_eq!(file.table().expand("тп"), Some("тому подобному"));
+        assert!(file.table().expand("тд").is_none(), "the edit replaced it");
+
+        // An unchanged file is not re-read, and a *removed* file is re-seeded rather than emptying
+        // the table -- the reader deleting the file is not a request to lose the feature.
+        let before = file.table().clone();
+        file.refresh_at(&path);
+        assert_eq!(*file.table(), before);
+        std::fs::remove_file(&path).expect("remove");
+        file.refresh_at(&path);
+        assert!(path.is_file(), "re-seeded");
+        assert!(file.table().expand("тп").is_some());
+        assert!(file.table().expand("тд").is_some());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// An unreadable file keeps the last good table: one bad save must not cost the reader their own
+    /// expansions for a session.
+    #[test]
+    fn an_unreadable_abbreviation_file_keeps_the_previous_table() {
+        let dir = std::env::temp_dir().join(format!(
+            "inkvault-abbrev-test-{}-{}",
+            std::process::id(),
+            line!()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let path = dir.join("spelling-abbreviations.tsv");
+        std::fs::write(&path, "ул\tул.\n").expect("seed");
+
+        let mut file = AbbreviationsFile {
+            table: Abbreviations::new(),
+            stamp: Stamp::Unseen,
+        };
+        file.refresh_at(&path);
+        assert_eq!(file.table().expand("ул"), Some("ул."));
+
+        // A directory where the file was: every read fails, and the table survives.
+        std::fs::remove_file(&path).expect("remove");
+        std::fs::create_dir(&path).expect("replace with a directory");
+        file.refresh_at(&path);
+        assert_eq!(
+            file.table().expand("ул"),
+            Some("ул."),
+            "the last good table is kept"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     fn propose_command(document_id: u64, request_id: u64, context: &str) -> SpellingCommand {
         SpellingCommand::Propose {

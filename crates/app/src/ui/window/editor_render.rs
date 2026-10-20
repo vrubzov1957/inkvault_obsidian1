@@ -893,6 +893,15 @@ pub(super) fn render_editor_block(
     } else if is_code {
         let line_height =
             px(editor_block::line_height_px_for_mode(style, reading_mode) * font_scale);
+        // The row's top padding, named once because the caret on an **empty** code line has to start
+        // exactly where the text of a non-empty one starts (iteration 87, item 3). It used to be two
+        // literals — 10/3 here, 11/4 there — that had already drifted by one pixel, and the caret's
+        // height was a third literal (20 px) that ignored the line height altogether.
+        let pad_top = px(if reading_mode {
+            (if round_top { 10.0 } else { 3.0 }) * ui_zoom
+        } else {
+            0.0
+        });
         let code_available_width =
             (fast_path_width - (36.0 + code_local_gutter) * ui_zoom).max(1.0);
         let cached_line = shaped_line
@@ -911,11 +920,7 @@ pub(super) fn render_editor_block(
             .bg(BG_CODE)
             .pl(px((18.0 + code_local_gutter) * ui_zoom))
             .pr(rems(18.0 / 16.0))
-            .pt(px(if reading_mode {
-                (if round_top { 10.0 } else { 3.0 }) * ui_zoom
-            } else {
-                0.0
-            }))
+            .pt(pad_top)
             .pb(px(if reading_mode {
                 (if round_bottom { 10.0 } else { 3.0 }) * ui_zoom
             } else {
@@ -978,9 +983,9 @@ pub(super) fn render_editor_block(
                     div()
                         .absolute()
                         .left(px((18.0 + code_local_gutter) * ui_zoom))
-                        .top(px((if round_top { 11.0 } else { 4.0 }) * ui_zoom))
+                        .top(pad_top)
                         .w(rems(1.0 / 16.0))
-                        .h(rems(20.0 / 16.0))
+                        .h(line_height)
                         .bg(TEXT),
                 );
             } else if let Some(caret_layout) = text_layout
@@ -1207,26 +1212,33 @@ pub(super) fn render_editor_block(
             .items_center()
             .child(div().w_full().border_t_1().border_color(BORDER))
     } else if is_blank {
+        // The row's own height, named once and used twice (iteration 87, item 3). The caret used to
+        // be a literal 20 px in a row of 29, so the caret on an empty line was nine pixels shorter
+        // than the caret in text — which is a caret of exactly the same kind in a row of exactly the
+        // same height. The text caret is `caret_layout.line_height()`, and every text row sets
+        // `.line_height()` to this same expression, so the two are now equal by construction rather
+        // than by a number someone copied.
+        let row_height = px(if reading_mode {
+            EDITOR_BLANK_LINE_HEIGHT * ui_zoom
+        } else {
+            editor_block::line_height_px_for_mode(
+                inkvault_core::display_map::TextStyleId::Body,
+                false,
+            ) * font_scale
+        });
         let mut blank = div()
             .relative()
             .w_full()
-            .h(px(if reading_mode {
-                EDITOR_BLANK_LINE_HEIGHT * ui_zoom
-            } else {
-                editor_block::line_height_px_for_mode(
-                    inkvault_core::display_map::TextStyleId::Body,
-                    false,
-                ) * font_scale
-            }))
+            .h(row_height)
             .cursor(CursorStyle::IBeam);
         if caret_byte == Some(0) {
             blank = blank.child(
                 div()
                     .absolute()
                     .left(rems(0.0 / 16.0))
-                    .top(rems(4.0 / 16.0))
+                    .top(rems(0.0 / 16.0))
                     .w(rems(1.0 / 16.0))
-                    .h(rems(20.0 / 16.0))
+                    .h(row_height)
                     .bg(TEXT),
             );
         }

@@ -31,6 +31,12 @@ pub enum FilterTarget {
     Sidebar,
     /// The right pane's heading filter, in place of the pane's header strip.
     Outline,
+    /// The right pane's vertical tab list, filtering the open tabs by name (iteration 87, item 9).
+    ///
+    /// A *filter*, not a search: it narrows the tabs already open, and a name that is not open cannot
+    /// be found here — that is the file list's job, and it is the one thing this row must not grow
+    /// into.
+    VerticalTabs,
     /// The git source-control panel's changed-files filter, in the panel's own header row
     /// (iteration 73, item 9).
     GitChanges,
@@ -50,9 +56,10 @@ impl FilterTarget {
     /// arrays from this array. A variant here would give it an `index()` past the end of those
     /// arrays and a match arm in `filter_field()` for a field the workspace does not own, so the
     /// Settings window keeps its own ids and its own placeholder instead.
-    pub const ALL: [Self; 4] = [
+    pub const ALL: [Self; 5] = [
         Self::Sidebar,
         Self::Outline,
+        Self::VerticalTabs,
         Self::GitChanges,
         Self::ReadAloudProxy,
     ];
@@ -66,8 +73,9 @@ impl FilterTarget {
         match self {
             Self::Sidebar => 0,
             Self::Outline => 1,
-            Self::GitChanges => 2,
-            Self::ReadAloudProxy => 3,
+            Self::VerticalTabs => 2,
+            Self::GitChanges => 3,
+            Self::ReadAloudProxy => 4,
         }
     }
 
@@ -82,6 +90,7 @@ impl FilterTarget {
         match self {
             Self::Sidebar => "sidebar-filter",
             Self::Outline => "outline-filter",
+            Self::VerticalTabs => "vertical-tabs-filter",
             Self::GitChanges => "git-changes-filter",
             Self::ReadAloudProxy => "read-aloud-proxy",
         }
@@ -93,6 +102,7 @@ impl FilterTarget {
         match self {
             Self::Sidebar => "sidebar-filter-input",
             Self::Outline => "outline-filter-input",
+            Self::VerticalTabs => "vertical-tabs-filter-input",
             Self::GitChanges => "git-changes-filter-input",
             Self::ReadAloudProxy => "read-aloud-proxy-input",
         }
@@ -104,6 +114,7 @@ impl FilterTarget {
         match self {
             Self::Sidebar => "sidebar-filter-text",
             Self::Outline => "outline-filter-text",
+            Self::VerticalTabs => "vertical-tabs-filter-text",
             Self::GitChanges => "git-changes-filter-text",
             Self::ReadAloudProxy => "read-aloud-proxy-text",
         }
@@ -115,6 +126,7 @@ impl FilterTarget {
         match self {
             Self::Sidebar => "sidebar-filter-clear",
             Self::Outline => "outline-filter-clear",
+            Self::VerticalTabs => "vertical-tabs-filter-clear",
             Self::GitChanges => "git-changes-filter-clear",
             Self::ReadAloudProxy => "read-aloud-proxy-clear",
         }
@@ -126,6 +138,7 @@ impl FilterTarget {
         match self {
             Self::Sidebar => "Filter by name…",
             Self::Outline => "Filter headings…",
+            Self::VerticalTabs => "Filter tabs…",
             Self::GitChanges => "Filter changed files…",
             // An example rather than an instruction: the accepted forms are four and the hint under
             // the row names the rest.
@@ -142,6 +155,7 @@ impl FilterTarget {
         match self {
             Self::Sidebar => "Clear the name filter",
             Self::Outline => "Clear the heading filter",
+            Self::VerticalTabs => "Clear the tab filter",
             Self::GitChanges => "Clear the changed-files filter",
             Self::ReadAloudProxy => "Clear the proxy address",
         }
@@ -160,6 +174,20 @@ impl FilterTarget {
 
 /// The filter field's text size in points, before the interface zoom.
 pub const FILTER_TEXT_SIZE: f32 = 11.0;
+
+/// The height of the **row** one filter field is centred in, in points before the interface zoom.
+///
+/// One number for every surface, and that is the whole point of it (iteration 87, item 2). The field
+/// box is `FILTER_INPUT_HEIGHT` tall and the row centres it, so the distance from the top of the
+/// window to the box is `(row - input) / 2` — which means two rows of *different* heights put the two
+/// fields at different heights even though both are drawn by the same code. The sidebar's row was 36
+/// (the tab strip's height, which it must continue) and the right pane's was 34, so the heading
+/// filter sat one pixel higher than the name filter. The reader saw it; the fix is to make the row
+/// height a property of the *control*, so a third surface cannot invent a fourth answer.
+pub const FILTER_ROW_HEIGHT: f32 = 36.0;
+
+/// The height of the field's own bordered box, in points before the interface zoom.
+pub const FILTER_INPUT_HEIGHT: f32 = 26.0;
 
 /// One single-line filter field: its text, and where the caret and the selection are in it.
 ///
@@ -681,6 +709,22 @@ mod tests {
         for target in FilterTarget::ALL {
             assert_eq!(target.text_size(), FILTER_TEXT_SIZE, "{target:?}");
         }
+    }
+
+    /// Iteration 87, item 2: the two fields are drawn by the same code and centred in their rows, so
+    /// the *row* height is what decides how far the box sits from the top of the window. One number,
+    /// or the right pane's field is a pixel higher than the sidebar's.
+    #[test]
+    fn one_row_height_centres_every_field() {
+        // The row must be tall enough for the box and its border, and the inset it produces is the
+        // number both surfaces share. Both operands are constants, so the claim is a const
+        // assertion — checked at every compile, not only under `cargo test`.
+        const {
+            assert!(FILTER_ROW_HEIGHT > FILTER_INPUT_HEIGHT);
+        }
+        let inset = (FILTER_ROW_HEIGHT - FILTER_INPUT_HEIGHT) / 2.0;
+        assert!(inset >= 4.0, "a 2 px inset reads as a box touching the row");
+        assert_eq!(inset, 5.0, "the inset the reader measured");
     }
 
     #[test]

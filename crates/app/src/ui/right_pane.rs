@@ -28,13 +28,13 @@ pub const RIGHT_PANE_RESIZE_GRAB_OUTSIDE: f32 = 4.0;
 /// Hover group of the grab band, so the indicator line can appear on hover.
 pub const RIGHT_PANE_RESIZE_GRAB_GROUP: &str = "right-pane-resize-grab";
 
-/// Height of the pane's header strip.
-///
-/// The strip is the pane's heading filter (`WorkspaceWindow::render_right_pane_header`), so this is
-/// also the filter row's height. The mode's own name is not painted here: the switcher button's
-/// hover tooltip carries it, and a header that repeated the icon the reader just clicked would be
-/// two labels for one control.
-pub const RIGHT_PANE_HEADER_HEIGHT: f32 = 34.0;
+// The pane's header strip has no height constant here, and that is deliberate (iteration 87, item
+// 2). The strip *is* the heading filter's row, so its height is `filter_field::FILTER_ROW_HEIGHT` —
+// the same number the sidebar's name filter and the Read Aloud proxy field are centred in. It used
+// to be a pane-local 34 while the sidebar's row was 36, and the two fields, drawn by one function,
+// sat one pixel apart. A height that belongs to a shared control does not live in a module that
+// owns only one of the three surfaces.
+
 /// Height of the mode-switcher strip at the bottom of the pane.
 pub const RIGHT_PANE_SWITCHER_HEIGHT: f32 = 32.0;
 /// Box of one mode-switch button. This is the sidebar toolbar's create/follow control size, which is
@@ -62,6 +62,13 @@ pub enum RightPaneContent {
         /// Index of the heading the caret currently sits in, for the anchor highlight.
         active: Option<usize>,
     },
+    /// The open tabs, as a vertical list (iteration 87, item 9).
+    ///
+    /// It carries **no rows**, and that is the point: the rows are the vault's tabs, read at paint
+    /// time, so a tab opened, closed, renamed, locked, recoloured or reordered anywhere else is
+    /// already in this list on the next frame. Copying them into a content struct would be a second
+    /// snapshot to keep in step with the first.
+    Tabs,
     /// Nothing to show, with the reason to display.
     Empty(&'static str),
 }
@@ -94,6 +101,7 @@ pub fn width_after_drag(start_width: f32, dx: f32) -> f32 {
 pub fn mode_icon(mode: RightPaneMode) -> &'static str {
     match mode {
         RightPaneMode::Outline => icons::OUTLINE,
+        RightPaneMode::Tabs => icons::TABS_VERTICAL,
     }
 }
 
@@ -105,6 +113,7 @@ pub fn mode_icon(mode: RightPaneMode) -> &'static str {
 pub fn mode_button_id(mode: RightPaneMode) -> &'static str {
     match mode {
         RightPaneMode::Outline => "right-pane-mode-outline",
+        RightPaneMode::Tabs => "right-pane-mode-tabs",
     }
 }
 
@@ -123,6 +132,10 @@ pub const OUTLINE_FOLLOWS_CARET: bool = true;
 pub fn empty_message(mode: RightPaneMode) -> &'static str {
     match mode {
         RightPaneMode::Outline => "No headings in this note",
+        // A statement about the *shell*, not about the filter: the list is empty only when nothing
+        // is open, and a filter that excluded every row is answered by the list itself rather than by
+        // a message claiming there are no tabs.
+        RightPaneMode::Tabs => "No open tabs",
     }
 }
 

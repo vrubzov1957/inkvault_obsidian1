@@ -1371,6 +1371,58 @@ fn the_coarse_reveal_declines_a_row_the_viewport_cuts() {
     assert_eq!(coarse_reveal_scroll_delta(10.0, 30.0, 0.0, 0.0), None);
 }
 
+/// Iteration 87, item 8: the row an edit created is revealed in **one** step, and the step is
+/// idempotent.
+///
+/// The defect: the fallback nudged the viewport by a single estimated row per frame while the row
+/// stayed unpainted, so a multi-line paste below the fold was revealed in as many corrections as the
+/// paste had lines, each one a repaint the reader watched. Nothing in the state said "that was
+/// enough", so the nudge was not idempotent either.
+///
+/// The numbers here are the proof of both properties, not a description of them: the viewport is
+/// exactly twenty rows tall, so applying the delta makes the target row the last visible one, and the
+/// *next* call — with the top index the scroll produced — computes exactly zero.
+#[test]
+fn an_unpainted_row_is_revealed_in_one_idempotent_step() {
+    let row = 29.0_f32;
+    let visible_rows = 20.0_f32;
+    let viewport = row * visible_rows;
+    // A ten-line paste lands ten rows below the fold: one delta covering all of them, sized so the
+    // caret's row ends at the viewport's bottom edge.
+    let top = 100_usize;
+    let target = 130_usize;
+    let delta = unpainted_row_reveal_delta(target, top, row, viewport);
+    assert_eq!(
+        delta,
+        (target - top) as f32 * row + row - viewport,
+        "the delta is whole rows plus the shortfall that puts the row's bottom edge on the viewport's"
+    );
+    assert!(
+        delta > 9.0 * row,
+        "one step for ten rows, not one row per frame: {delta}"
+    );
+    // Idempotence: the scroll the delta performs leaves the top index at `target - visible_rows + 1`,
+    // and asking again from there moves nothing.
+    let next_top = target - (visible_rows as usize) + 1;
+    assert_eq!(
+        unpainted_row_reveal_delta(target, next_top, row, viewport),
+        0.0,
+        "the second tick with the state the first produced moves nothing"
+    );
+    // A row that is merely unpainted but already inside the viewport needs no scroll at all — the
+    // old nudge moved the view for these too, which is the drift it was reported as.
+    assert_eq!(unpainted_row_reveal_delta(105, 100, row, viewport), 0.0);
+    // The row is the first visible one: the caret is on screen.
+    assert_eq!(unpainted_row_reveal_delta(100, 100, row, viewport), 0.0);
+    // A row above the viewport goes to the top edge, in one step.
+    assert_eq!(
+        unpainted_row_reveal_delta(90, 100, row, viewport),
+        -10.0 * row
+    );
+    // A viewport that has not been laid out yet is not a measurement.
+    assert_eq!(unpainted_row_reveal_delta(130, 100, row, 0.0), 0.0);
+}
+
 /// Iteration 63 correction: the thumb's progress and a drag's target are the two directions of
 /// one mapping, and the round trip must be the identity.
 ///
@@ -2065,5 +2117,67 @@ fn following_reveals_a_row_only_when_the_viewport_does_not_hold_it() {
     assert!(
         !row_rect_is_visible(row(0.0, 20.0), viewport),
         "a row above the viewport is not visible"
+    );
+}
+
+/// The filter row is the tab strip's height, and every surface that paints a filter gets that one
+/// number (iteration 87, item 2).
+///
+/// Two separate defects, one constant. The **seam**: the tab strip and the sidebar's filter are the
+/// two rows that meet above the file list, and a filter row even a few pixels shorter makes the
+/// sidebar's top edge step in under the strip. The **parity**: `render_filter_field` centres a
+/// `FILTER_INPUT_HEIGHT` box in its row, so a row of 34 above the right pane and 36 above the
+/// sidebar put the two fields — drawn by the same function, with the same padding — one pixel apart.
+/// The reader measured the second and reported it as "the right pane's field sits a couple of pixels
+/// higher"; the first is why the number cannot simply be lowered to 34 everywhere.
+#[test]
+fn the_filter_row_is_the_tab_strips_height() {
+    assert_eq!(
+        FILTER_ROW_HEIGHT, TABBAR_HEIGHT,
+        "a shorter filter row steps the sidebar's top edge in under the tab strip"
+    );
+    const {
+        assert!(
+            FILTER_INPUT_HEIGHT < FILTER_ROW_HEIGHT,
+            "the box has to fit inside the row it is centred in"
+        );
+    }
+}
+
+/// The last row's right half is the block's end (iteration 88, item 3).
+///
+/// Hidden trailing markers paint no width, so a bolded word's visible end is the only place a
+/// reader can aim at to reach the source end after the closing `**`. The threshold is the
+/// **midpoint of the final glyph**, not the glyph band's right edge: a click on the right half of
+/// the last letter is a click at the end, while its left half still resolves through the interior
+/// hit test to the byte before the hidden run. Plain text is unchanged, because the interior hit
+/// test already answers the end there.
+#[test]
+fn a_click_on_the_last_glyph_s_right_half_reaches_the_block_end() {
+    // The band: left edge 100, last glyph spans 108..116, so its midpoint is 112.
+    assert_eq!(
+        pointer_edge_in_band(99.0, 100.0, 112.0, 0, 1),
+        PointerEdge::Before,
+        "a click left of the first row's band is before the block"
+    );
+    assert_eq!(
+        pointer_edge_in_band(111.9, 100.0, 112.0, 0, 1),
+        PointerEdge::Within,
+        "the left half of the last glyph stays in the interior"
+    );
+    assert_eq!(
+        pointer_edge_in_band(112.0, 100.0, 112.0, 0, 1),
+        PointerEdge::After,
+        "the midpoint — the very edge the reader aimed at — reaches the block end"
+    );
+    assert_eq!(
+        pointer_edge_in_band(500.0, 100.0, 112.0, 0, 1),
+        PointerEdge::After,
+        "and so does the empty margin beyond it"
+    );
+    assert_eq!(
+        pointer_edge_in_band(500.0, 100.0, 112.0, 0, 2),
+        PointerEdge::Within,
+        "a continuation row's margin is a row edge, not a block edge"
     );
 }

@@ -4,14 +4,16 @@
 //! the only door between this module tree and the vault (rule S4) — and non-prose exclusions arrive
 //! as precomputed absolute ranges, so `core` never has to know what Markdown is.
 
+use super::abbreviations::Abbreviations;
 use super::cache::{Candidate, EditKind, TokenCache};
+use super::candidates::capitalize;
 use super::case;
 use super::dictionaries::Dictionaries;
 use super::layout;
 use super::oov::is_token_shape_eligible;
 use super::policy::{
-    AUTOCORRECT_CONFIDENCE_MIN_PERMILLE, CASE_FIX_SCORE_PERMILLE, LAYOUT_SCORE_PERMILLE,
-    MAX_SUGGESTIONS, SCAN_SUGGESTION_WORDS, SOURCE_VAULT_DF_EXCLUDE,
+    ABBREVIATION_SCORE_PERMILLE, AUTOCORRECT_CONFIDENCE_MIN_PERMILLE, CASE_FIX_SCORE_PERMILLE,
+    LAYOUT_SCORE_PERMILLE, MAX_SUGGESTIONS, SCAN_SUGGESTION_WORDS, SOURCE_VAULT_DF_EXCLUDE,
 };
 use super::score::{Ambiguity, score_permille};
 use super::token::{extract_window, scan_tokens};
@@ -153,6 +155,9 @@ impl SpellingProposal {
 ///
 /// Returns `None` in every case where there is nothing to show, which is the overwhelmingly common
 /// one: no window, no out-of-vocabulary token, no candidate, a tie, or a score below the threshold.
+///
+/// `abbreviations` is the reader's own key→expansion table (iteration 87, item 11b). Pass
+/// [`Abbreviations::new`] when there is none — an empty table costs one hash miss per token.
 #[must_use]
 pub fn propose(
     input: &SpellingInput<'_>,
@@ -160,6 +165,7 @@ pub fn propose(
     cache: &mut TokenCache,
     user: &UserDictionary,
     freq: &dyn VaultFrequency,
+    abbreviations: &Abbreviations,
 ) -> Option<SpellingProposal> {
     propose_with_threshold(
         input,
@@ -167,6 +173,7 @@ pub fn propose(
         cache,
         user,
         freq,
+        abbreviations,
         AUTOCORRECT_CONFIDENCE_MIN_PERMILLE,
     )
 }
@@ -185,6 +192,7 @@ pub fn propose_with_threshold(
     cache: &mut TokenCache,
     user: &UserDictionary,
     freq: &dyn VaultFrequency,
+    abbreviations: &Abbreviations,
     threshold: u16,
 ) -> Option<SpellingProposal> {
     let window = extract_window(input.context)?;
@@ -197,11 +205,47 @@ pub fn propose_with_threshold(
         if intersects(&(start..end), input.excluded) {
             continue;
         }
-        if !is_token_shape_eligible(text, token.script) {
+        // The reader's **claim** outranks the reader's **table** (iteration 87, item 11b). A word in
+        // the user dictionary is a word they have said is spelled the way they want, so it is left
+        // alone even when an abbreviation maps it — otherwise adding `смс` to the dictionary would be
+        // a way to stop it being expanded, and it would not work. This is the one check that has to
+        // move ahead of the shape gate with the abbreviation rule, because a claim on a short word
+        // must hold as well.
+        //
+        // A key *shorter* than a word (`тп`) cannot be claimed at all: the dictionary's own shape
+        // rule refuses it, and the way to stop a short-key expansion is to delete the line from the
+        // table — which is exactly what the table is for.
+        //
+        // `Cow`, because the overwhelmingly common token is already lowercase and this runs once per
+        // token of every window: `to_lowercase` allocates, and the previous code paid for it after
+        // the shape gate had already thrown most runs away.
+        let lower: std::borrow::Cow<'_, str> = if text.chars().any(char::is_uppercase) {
+            std::borrow::Cow::Owned(text.to_lowercase())
+        } else {
+            std::borrow::Cow::Borrowed(text)
+        };
+        if user.contains_lower(&lower) {
             continue;
         }
-        let lower = text.to_lowercase();
-        if user.contains_lower(&lower) {
+        // A reader-owned abbreviation comes next, and **before the shape gate**. That order is the
+        // fix: `тп` is two letters, `is_token_shape_eligible` rejects every run shorter than
+        // `TOKEN_MIN_CHARS`, and so the typo path never saw the word at all — which is why the
+        // reader's `тп` was "ignored" while `топ` and `типа` were offered from the edit-distance
+        // neighbourhood. The short-token rule is right for a *word*; the reader's table is the one
+        // thing that makes a short run mean something.
+        if let Some(expansion) = abbreviations.expand_lower(&lower) {
+            if !expansion.is_empty() && expansion != text {
+                changes.push(TokenChange {
+                    range: SourceOffset(start)..SourceOffset(end),
+                    from: text.to_owned(),
+                    to: expansion.to_owned(),
+                    score_permille: ABBREVIATION_SCORE_PERMILLE,
+                    edit: EditKind::Other,
+                });
+            }
+            continue;
+        }
+        if !is_token_shape_eligible(text, token.script) {
             continue;
         }
         let facts = cache.get_or_compute(text, token.script, dicts);
@@ -257,7 +301,7 @@ pub fn propose_with_threshold(
         changes.push(TokenChange {
             range: SourceOffset(start)..SourceOffset(end),
             from: text.to_owned(),
-            to: winner.form.clone(),
+            to: sentence_shaped(text, &input.context[..token.range.start], &winner.form),
             score_permille: score,
             edit: winner.edit,
         });
@@ -275,6 +319,31 @@ pub fn propose_with_threshold(
         corrected,
         changes,
     })
+}
+
+/// The typo correction in the shape the sentence asks for (iteration 87, item 11a).
+///
+/// The candidate generator restores the **source token's** shape (`apply_case`): a lowercase token
+/// yields a lowercase form, which is right mid-sentence and wrong at the start of one. The case rule
+/// in [`super::case`] capitalises a correctly-spelled sentence-initial word, and until this function
+/// existed a *typo* there was corrected to lowercase — so the reader saw "sometimes it capitalises
+/// and sometimes it does not, mostly at the start of a line", and the difference was whether the word
+/// happened to be in the dictionary.
+///
+/// Two conditions, both necessary:
+///
+/// * the token is written in lowercase — an all-caps or capitalised token has already had its shape
+///   restored by `apply_case`, and capitalising again would flatten `ТЧЕРЕЗ` to `Через`;
+/// * [`case::starts_sentence`] says the token opens a sentence or a block. It answers `false` for an
+///   empty context, which is the first token of a 256-byte window — that is what keeps the rule from
+///   capitalising the first word of every window (the false positive the iteration-73 gate measured
+///   at 78 % of clean windows).
+fn sentence_shaped(token: &str, before: &str, form: &str) -> String {
+    let lowercase_token = token.chars().next().is_some_and(char::is_lowercase);
+    if lowercase_token && case::starts_sentence(before) {
+        return capitalize(form);
+    }
+    form.to_owned()
 }
 
 /// The strictly best-scoring candidate, or `None` when two of them tie for the maximum.
@@ -431,8 +500,24 @@ mod tests {
         user: &UserDictionary,
         freq: &dyn VaultFrequency,
     ) -> Option<SpellingProposal> {
+        propose_with_table(context, user, freq, &Abbreviations::new())
+    }
+
+    fn propose_with_table(
+        context: &str,
+        user: &UserDictionary,
+        freq: &dyn VaultFrequency,
+        abbreviations: &Abbreviations,
+    ) -> Option<SpellingProposal> {
         let mut cache = TokenCache::new();
-        propose(&context_input(context), dicts(), &mut cache, user, freq)
+        propose(
+            &context_input(context),
+            dicts(),
+            &mut cache,
+            user,
+            freq,
+            abbreviations,
+        )
     }
 
     /// The handbook's own worked example (§5.1, §18): the flagship behaviour of the feature.
@@ -480,6 +565,121 @@ mod tests {
     fn oov_skips_token_with_vault_frequency_two() {
         let freq = TableFrequency::from_pairs([("через", 20), ("тчерез", 2)]);
         assert!(propose_with("тчерез ", &UserDictionary::new(), &freq).is_none());
+    }
+
+    /// Iteration 87, item 11b. The reader's table is consulted **before** the shape gate, and the two
+    /// halves of that sentence are two tests: without a table the word is invisible, with one it wins
+    /// over the edit-distance neighbourhood the reader was being offered instead.
+    #[test]
+    fn a_reader_abbreviation_is_reached_before_the_shape_gate() {
+        let table = Abbreviations::from_text("тп\tт.п.\n");
+        let freq = TableFrequency::from_pairs([("топ", 20)]);
+        // `тп` is two letters, so `is_token_shape_eligible` rejects it and the typo path never runs:
+        // that is why the reader saw `тп` "ignored". Nothing at all is offered.
+        assert!(
+            propose_with("тп ", &UserDictionary::new(), &freq).is_none(),
+            "a two-letter run is not a token, so the engine has nothing to say about it"
+        );
+        // With the reader's table the same two letters produce the expansion, and its score is the
+        // abbreviation's own rather than anything the neighbourhood computed.
+        let proposal = propose_with_table("тп ", &UserDictionary::new(), &freq, &table)
+            .expect("the table knows the word");
+        assert_eq!(proposal.changes.len(), 1);
+        assert_eq!(proposal.changes[0].from, "тп");
+        assert_eq!(proposal.changes[0].to, "т.п.");
+        assert_eq!(
+            proposal.changes[0].score_permille,
+            crate::spelling::policy::ABBREVIATION_SCORE_PERMILLE
+        );
+        assert_eq!(proposal.corrected, "т.п.");
+    }
+
+    /// The table is keyed case-insensitively and the expansion is inserted as written, because the
+    /// reader wrote it: no case restoration is applied to `т.п.`.
+    #[test]
+    fn an_abbreviation_expands_whatever_the_token_case_and_keeps_the_written_form() {
+        let table = Abbreviations::from_text("тп\tт.п.\n");
+        let freq = NoVaultFrequency;
+        for context in ["Тп ", "ТП "] {
+            let proposal = propose_with_table(context, &UserDictionary::new(), &freq, &table)
+                .expect("the table knows the word in either case");
+            assert_eq!(proposal.changes[0].to, "т.п.");
+        }
+    }
+
+    /// A word the reader claimed is claimed for the abbreviation rule too: the user dictionary is
+    /// consulted before it, so adding `смс` to the dictionary silences the expansion rather than
+    /// fighting it. (A key *shorter* than the dictionary's own minimum — `тп` — cannot be claimed at
+    /// all; deleting its line from the table is the way to stop that one, which is what the table's
+    /// file is for.)
+    #[test]
+    fn a_claimed_abbreviation_is_left_alone() {
+        let table = Abbreviations::from_text("смс\tСМС\n");
+        let user = UserDictionary::from_lines("смс");
+        assert_eq!(user.len(), 1, "the claim is stored");
+        assert!(
+            propose_with_table("смс ", &user, &NoVaultFrequency, &table).is_none(),
+            "a claimed word is never corrected, whatever a table says"
+        );
+        // And the same token without the claim is expanded.
+        let proposal =
+            propose_with_table("смс ", &UserDictionary::new(), &NoVaultFrequency, &table)
+                .expect("the table knows the word");
+        assert_eq!(proposal.changes[0].to, "СМС");
+    }
+
+    /// The typo path keeps its own behaviour when the table is empty, which is what makes the new
+    /// rule additive rather than a rewrite of the engine.
+    #[test]
+    fn an_empty_table_leaves_the_typo_path_alone() {
+        let freq = TableFrequency::from_pairs([("через", 20)]);
+        let with_table = propose_with_table(
+            "тчерез ",
+            &UserDictionary::new(),
+            &freq,
+            &Abbreviations::new(),
+        )
+        .expect("shown");
+        let without = propose_with("тчерез ", &UserDictionary::new(), &freq).expect("shown");
+        assert_eq!(with_table, without);
+    }
+
+    /// Iteration 87, item 11a. A typo at the start of a line arrives with the capital the reader's
+    /// own text demands, and a typo mid-sentence does not — the two halves of the same rule, because
+    /// a rule that only ever capitalises would be as wrong as the one that never did.
+    #[test]
+    fn a_typo_at_a_block_start_gets_the_capital_and_one_mid_sentence_does_not() {
+        let freq = TableFrequency::from_pairs([("через", 20)]);
+        // A list item: the marker opens a block, so the word after it is sentence-initial.
+        let proposal = propose_with("* тчерез ", &UserDictionary::new(), &freq).expect("shown");
+        assert_eq!(proposal.changes[0].from, "тчерез");
+        assert_eq!(
+            proposal.changes[0].to, "Через",
+            "a corrected word at the start of a line keeps the line's capital"
+        );
+        // The same typo after a terminator.
+        let proposal =
+            propose_with("Начало. тчерез ", &UserDictionary::new(), &freq).expect("shown");
+        assert_eq!(proposal.changes[0].to, "Через");
+        // Mid-sentence it stays lowercase, which is what `apply_case` already did.
+        let proposal =
+            propose_with("Я использую тчерез ", &UserDictionary::new(), &freq).expect("shown");
+        assert_eq!(proposal.changes[0].to, "через");
+    }
+
+    /// The shape rule itself, on its own: two conditions, and each one alone must be enough to say
+    /// no. Driven directly because the interesting inputs are the ones the engine rarely produces.
+    #[test]
+    fn the_sentence_shape_applies_only_to_a_lowercase_token_at_a_block_start() {
+        assert_eq!(sentence_shaped("тчерез", "* ", "через"), "Через");
+        assert_eq!(sentence_shaped("тчерез", "Я ", "через"), "через");
+        // An empty context is the first token of a 256-byte window, not a sentence start.
+        assert_eq!(sentence_shaped("тчерез", "", "через"), "через");
+        // An all-caps token already had its shape restored by `apply_case`; capitalising again would
+        // flatten it.
+        assert_eq!(sentence_shaped("ТЧЕРЕЗ", "* ", "ЧЕРЕЗ"), "ЧЕРЕЗ");
+        // A capitalised token is left alone rather than lowercased.
+        assert_eq!(sentence_shaped("Тчерез", "* ", "Через"), "Через");
     }
 
     #[test]
@@ -551,7 +751,15 @@ mod tests {
             excluded: &excluded,
         };
         assert!(
-            propose(&input, dicts(), &mut cache, &UserDictionary::new(), &freq).is_none(),
+            propose(
+                &input,
+                dicts(),
+                &mut cache,
+                &UserDictionary::new(),
+                &freq,
+                &Abbreviations::new(),
+            )
+            .is_none(),
             "handbook G5: nothing is offered inside a non-prose range"
         );
     }
@@ -596,6 +804,7 @@ mod tests {
                 &mut cache,
                 &UserDictionary::new(),
                 &freq,
+                &Abbreviations::new(),
             )
         };
         let warm = {
@@ -609,6 +818,7 @@ mod tests {
                 &mut cache,
                 &UserDictionary::new(),
                 &freq,
+                &Abbreviations::new(),
             )
         };
         assert_eq!(cold, warm);

@@ -17,6 +17,7 @@
 //! `spelling-user-dictionary.json` — and is recorded as deferred in the iteration worklog.
 
 use super::candidates::capitalize;
+use super::policy::ORDERED_MARKER_MAX_DIGITS;
 
 /// Whether a line prefix that ends where a word begins puts that word at the start of a block.
 ///
@@ -37,9 +38,10 @@ pub fn line_prefix_opens_block(line_prefix: &str) -> bool {
     match chars.next() {
         Some('*' | '-' | '+' | '•') => chars.next().is_none(),
         Some(first) if first.is_ascii_digit() => {
-            // `1.` and `1)` — at most three digits, then one terminator, then nothing.
+            // `1.` and `1)` — at most `ORDERED_MARKER_MAX_DIGITS` digits, then one terminator, then
+            // nothing. The cap is policy's, not a literal here: it is a threshold this rule consults.
             let digits = trimmed.chars().take_while(char::is_ascii_digit).count();
-            if digits > 3 {
+            if digits > ORDERED_MARKER_MAX_DIGITS {
                 return false;
             }
             let rest = &trimmed[digits..];
