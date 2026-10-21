@@ -100,6 +100,38 @@ pub(super) fn drag_fill(id: &'static str, min_width: f32) -> gpui::Stateful<gpui
         .window_control_area(WindowControlArea::Drag)
 }
 
+/// A piece of header **text** that is also a native window-move region.
+///
+/// The rule "a drag region is a leaf" exists because a parent's control area answers
+/// `WM_NCHITTEST` before its children's, so a drag region that wraps a **button** swallows the
+/// button's click. Text is not a control: it carries no hitbox and no handler, so a drag region whose
+/// only child is a label moves the window and takes nothing away from anyone. That is the native
+/// behaviour of a title bar — its text is part of the handle — and it is what the reader reached for
+/// when the only visible fragment of the Windows header (the modified time) would not move the
+/// window (iteration 90, item 6).
+///
+/// This is the one drag builder allowed to create a child, and `no_drag_region_wraps_a_child` names
+/// it as the single exception in the same breath as it forbids every other one.
+#[cfg(target_os = "windows")]
+pub(super) fn drag_text(
+    id: &'static str,
+    text: impl Into<gpui::SharedString>,
+    text_size: gpui::Pixels,
+    color: gpui::Hsla,
+) -> gpui::Stateful<gpui::Div> {
+    div()
+        .id(id)
+        .h_full()
+        .flex_none()
+        .flex()
+        .items_center()
+        .whitespace_nowrap()
+        .text_size(text_size)
+        .text_color(color)
+        .window_control_area(WindowControlArea::Drag)
+        .child(text.into())
+}
+
 /// How much blank header a floating caption offers as a drag handle, at 100% scaling.
 ///
 /// Wide enough to hit without aiming, narrow enough that it stays in the corner where a title bar's

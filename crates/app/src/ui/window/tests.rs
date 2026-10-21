@@ -1342,33 +1342,97 @@ fn the_wrap_model_reads_the_width_the_glyphs_have() {
 fn the_coarse_reveal_declines_a_row_the_viewport_cuts() {
     // A paragraph two screens tall: both edges are outside, and neither may move the view.
     assert_eq!(
-        coarse_reveal_scroll_delta(-500.0, 1_500.0, 0.0, 800.0),
+        coarse_reveal_scroll_delta(-500.0, 1_500.0, 0.0, 800.0, 0.0),
         None,
         "a row taller than the viewport is a cut row, and cut rows are not revealable by edges"
     );
     // A row fully inside says nothing, which is what keeps a caller from accumulating a drift.
-    assert_eq!(coarse_reveal_scroll_delta(100.0, 140.0, 0.0, 800.0), None);
+    assert_eq!(
+        coarse_reveal_scroll_delta(100.0, 140.0, 0.0, 800.0, 0.0),
+        None
+    );
     // The report's case: a row that fits and starts above the viewport. The caret typing into it
     // is visible; aligning the row's top edge with the viewport's top is the per-keystroke jump.
     assert_eq!(
-        coarse_reveal_scroll_delta(-40.0, 20.0, 0.0, 800.0),
+        coarse_reveal_scroll_delta(-40.0, 20.0, 0.0, 800.0, 0.0),
         None,
         "a row cut by the viewport top is not revealable by its edges"
     );
     // The mirror case: a row cut by the viewport bottom.
-    assert_eq!(coarse_reveal_scroll_delta(790.0, 850.0, 0.0, 800.0), None);
+    assert_eq!(
+        coarse_reveal_scroll_delta(790.0, 850.0, 0.0, 800.0, 0.0),
+        None
+    );
     // A row entirely above is unambiguous: bring its top edge to the viewport's top edge.
     assert_eq!(
-        coarse_reveal_scroll_delta(-100.0, -50.0, 0.0, 800.0),
+        coarse_reveal_scroll_delta(-100.0, -50.0, 0.0, 800.0, 0.0),
         Some(-100.0)
     );
     // A row entirely below: its bottom edge lands on the viewport's bottom edge.
     assert_eq!(
-        coarse_reveal_scroll_delta(850.0, 900.0, 0.0, 800.0),
+        coarse_reveal_scroll_delta(850.0, 900.0, 0.0, 800.0, 0.0),
         Some(100.0)
     );
     // A viewport that has not been laid out yet is not a measurement.
-    assert_eq!(coarse_reveal_scroll_delta(10.0, 30.0, 0.0, 0.0), None);
+    assert_eq!(coarse_reveal_scroll_delta(10.0, 30.0, 0.0, 0.0, 0.0), None);
+}
+
+/// Iteration 90, item 4: the deferred reveal is a **target** with a deadline, not a frame countdown.
+///
+/// The old machine allowed eight frames and cancelled the request when they ran out. A frame that
+/// could not answer (the shaped layout still describing the previous revision, the painted rows
+/// still at the previous scroll offset) spent one of them, so 133 ms of frames could be consumed
+/// without the caret ever being answered for — and then the request was dropped, which is why the
+/// viewport was corrected only several keystrokes later. The rule is asked with the answer, not with
+/// a counter: a settled caret ends it immediately, and a move or an unanswered frame keeps going
+/// until the deadline.
+#[test]
+fn the_deferred_caret_reveal_runs_until_the_caret_is_settled_or_the_deadline_passes() {
+    // Settled: nothing is owed, however early it is.
+    assert!(!caret_reveal_keeps_running(
+        CaretReveal::Settled,
+        Duration::from_millis(0)
+    ));
+    // The old budget (eight frames, ~133 ms) is well inside the deadline: an unanswered frame at
+    // 150 ms must still be followed by another attempt rather than cancelled.
+    for answer in [CaretReveal::Moved, CaretReveal::Unresolved] {
+        assert!(
+            caret_reveal_keeps_running(answer, Duration::from_millis(150)),
+            "{answer:?} past the old eight-frame budget still deserves the frame that answers"
+        );
+        assert!(
+            !caret_reveal_keeps_running(answer, CARET_REVEAL_BUDGET),
+            "{answer:?} must not outlive the deadline"
+        );
+    }
+    // A delta of zero is a caret already in view; anything larger is a move this frame issued.
+    assert_eq!(CaretReveal::from_delta(0.0), CaretReveal::Settled);
+    assert_eq!(CaretReveal::from_delta(0.4), CaretReveal::Settled);
+    assert_eq!(CaretReveal::from_delta(-12.0), CaretReveal::Moved);
+}
+
+/// Iteration 90, item 4: a row revealed by its edges leaves room, and the room never pushes the row
+/// out of the viewport.
+#[test]
+fn the_coarse_reveal_leaves_room_and_is_idempotent() {
+    // A 20 px row below an 800 px viewport, revealed with two rows of room: it lands 40 px above
+    // the bottom edge.
+    assert_eq!(
+        coarse_reveal_scroll_delta(850.0, 870.0, 0.0, 800.0, 40.0),
+        Some(110.0)
+    );
+    // After that scroll the row is inside the viewport, so the next call declines — the margin
+    // never accumulates into a drift.
+    assert_eq!(
+        coarse_reveal_scroll_delta(740.0, 760.0, 0.0, 800.0, 40.0),
+        None
+    );
+    // A row nearly as tall as the viewport is still brought fully in; the margin fits in the 100 px
+    // of room that is left over.
+    assert_eq!(
+        coarse_reveal_scroll_delta(800.0, 1_500.0, 0.0, 800.0, 40.0),
+        Some(740.0)
+    );
 }
 
 /// Iteration 87, item 8: the row an edit created is revealed in **one** step, and the step is
@@ -2259,18 +2323,24 @@ fn a_document_that_fits_its_viewport_never_flashes_a_scrollbar() {
     );
 }
 
-/// Iteration 89, item 4: no drag region may wrap a child.
+/// Iteration 89, item 4; refined in iteration 90, item 6: no drag region may wrap an **interactive**
+/// child, and exactly one builder may wrap text.
 ///
 /// Windows answers `WM_NCHITTEST` from control-area hitboxes in paint order, and a region that
 /// carries `HTCAPTION` **and** contains a button answers for the button too — the button stops
 /// minimizing, maximizing and closing. The rule is structural, so the guard is a scan of the one
-/// file that builds control areas: every `WindowControlArea::Drag` must sit in a function that
-/// creates no children, and no other window file may spell one out at all.
+/// file that builds control areas.
+///
+/// A label is the one honest exception: text has no hitbox of its own, so a caption's modified time
+/// can both show itself and move the window, which is what a title bar's text does everywhere. That
+/// exception is named ([`drag_text`]) and is pinned to exactly one child — the text argument — so a
+/// second drag builder cannot quietly appear under cover of "it is only text".
 #[test]
 fn no_drag_region_wraps_a_child() {
     let caption = include_str!("caption.rs");
     let lines: Vec<&str> = caption.lines().collect();
     let mut drag_regions = 0;
+    let mut text_regions = 0;
     for (index, line) in lines.iter().enumerate() {
         // The prose above each pad names the area it creates; only the builder is the claim.
         if line.trim_start().starts_with("//") || !line.contains("WindowControlArea::Drag") {
@@ -2290,15 +2360,32 @@ fn no_drag_region_wraps_a_child() {
             .find(|&candidate| lines[candidate] == "}")
             .expect("a top-level function closes at column zero");
         let body = lines[start..=end].join("\n");
+        if lines[start].contains("fn drag_text") {
+            text_regions += 1;
+            assert_eq!(
+                body.matches(".child(").count(),
+                1,
+                "the text drag region may build exactly its label, not a control: {body}"
+            );
+            assert!(
+                body.contains(".child(text.into())"),
+                "the text drag region's only child is the text it was given: {body}"
+            );
+            continue;
+        }
         assert!(
             !body.contains(".child("),
             "{} builds a drag region around a child, which makes the child stop answering: {body}",
             lines[start]
         );
     }
+    assert_eq!(
+        text_regions, 1,
+        "`drag_text` is the single text-bearing drag region"
+    );
     assert!(
-        drag_regions >= 2,
-        "the fixed pad and the filler are the drag regions this guards"
+        drag_regions >= 3,
+        "the fixed pad, the filler and the text region are the drag regions this guards"
     );
     // Buttons name their area through a parameter, so the scan above is exactly the drag regions.
     assert!(
@@ -2309,5 +2396,45 @@ fn no_drag_region_wraps_a_child() {
     assert!(
         !window.contains(".window_control_area("),
         "control areas are built in caption.rs only, where the no-child rule is checked"
+    );
+    assert!(
+        window.contains("drag_text("),
+        "the header's own text uses the text drag region, so the visible fragment moves the window"
+    );
+}
+
+/// Iteration 90, item 7: the create gesture's follow-up waits for the note to actually be on
+/// screen.
+///
+/// A pinned tab answers `RefusedLocked` and keeps showing the old file. Running the follow-up
+/// anyway ("put the caret at the start of the new note") is what moved the *pinned* note's caret to
+/// its first line. An answer alone is not enough either: the model has to agree that the active tab
+/// shows the created file.
+#[test]
+fn a_created_notes_follow_up_waits_for_it_to_be_on_screen() {
+    let created = FileId(7);
+    assert!(!created_note_is_on_screen(
+        NavigationOutcome::RefusedLocked,
+        Some(FileId(3)),
+        created
+    ));
+    assert!(!created_note_is_on_screen(
+        NavigationOutcome::Unsupported,
+        Some(created),
+        created
+    ));
+    assert!(created_note_is_on_screen(
+        NavigationOutcome::Opened,
+        Some(created),
+        created
+    ));
+    assert!(created_note_is_on_screen(
+        NavigationOutcome::AlreadyShown,
+        Some(created),
+        created
+    ));
+    assert!(
+        !created_note_is_on_screen(NavigationOutcome::Opened, Some(FileId(3)), created),
+        "the model is the authority on what the tab shows"
     );
 }

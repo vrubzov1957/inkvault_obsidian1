@@ -162,14 +162,21 @@ const AUTOSAVE_DELAY: Duration = Duration::from_millis(500);
 const SEARCH_DELAY: Duration = Duration::from_millis(75);
 const SPOTLIGHT_CONTENT_DELAY: Duration = Duration::from_millis(75);
 const CARET_BLINK: Duration = Duration::from_millis(530);
-// Follow-up frames allowed for the pixel-accurate caret reveal that finishes an edit-driven scroll.
-// The new block is normally laid out on the very next frame; the small budget covers a frame that
-// was spent on an unrelated re-projection without ever letting a broken state request frames
-// forever.
-// Eight frames, not four: a paste that creates several rows below the fold spends its first
-// frames with the caret's block unpainted, and the budget used to expire before the row had ever
-// been laid out — the "sometimes the caret stays off screen" half of the report.
-const CARET_REVEAL_PRECISE_FRAMES: u8 = 8;
+// How long the deferred caret reveal may keep asking for frames (iteration 90, item 4).
+//
+// This was a frame count, and the count was raised once already (four frames, then eight) in
+// response to exactly the report below — which is the tell that the shape was wrong: frames are not
+// the unit the reader waits in. The new block is normally laid out on the next frame, but a frame
+// spent on an unrelated re-projection, a stalled prepaint or a window the compositor did not paint
+// can consume any fixed number of them, and the old machine then *cancelled* the reveal, so the
+// viewport was only corrected when the next keystroke re-armed it. The reader saw the correction
+// arrive several Enter presses after the caret left the screen.
+//
+// A deadline is a promise about the gesture ("the caret is back in view within most of a second of
+// the keystroke that moved it") and it is independent of how many frames that takes. The request
+// still ends early — `caret_reveal_keeps_running` stops it the moment the caret is settled — so the
+// budget only bounds a state that cannot answer at all.
+const CARET_REVEAL_BUDGET: Duration = Duration::from_millis(750);
 const CARET_ENTER_SCROLL_FRAMES: u8 = 8;
 const CARET_ENTER_SCROLL_FRAME: Duration = Duration::from_millis(14);
 const SESSION_WRITE_DELAY: Duration = Duration::from_secs(1);
@@ -808,6 +815,44 @@ use overlays::*;
 enum NavigationDisposition {
     CurrentTab,
     NewTab,
+}
+
+/// Whether a navigation answer means the file is now the one on screen.
+///
+/// The create gesture's follow-up (put the caret in the new note's body) may only run when this is
+/// true. A locked tab answers [`NavigationOutcome::RefusedLocked`] and the tab still shows the old
+/// file, so the follow-up would move the *old* note's caret — the reader's "create a note in a
+/// pinned tab and it jumps to the start" (iteration 90, item 7). The extra `active_file` check is
+/// the second half of the same question: an answer describes what navigation asked for, and the
+/// model is the authority on what the tab shows now.
+#[must_use]
+fn created_note_is_on_screen(
+    outcome: NavigationOutcome,
+    active_file: Option<FileId>,
+    file_id: FileId,
+) -> bool {
+    matches!(
+        outcome,
+        NavigationOutcome::Opened | NavigationOutcome::AlreadyShown
+    ) && active_file == Some(file_id)
+}
+
+/// What one [`WorkspaceWindow::navigate_to_file`] call actually did.
+///
+/// The distinction that matters is [`Self::RefusedLocked`]: the tab did not change, so any follow-up
+/// action the caller performs *for the tab* would be performed on the wrong document. Call sites that
+/// only want navigation ignore the answer; a call site with a follow-up (a created note's caret, a
+/// reveal) asks.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum NavigationOutcome {
+    /// The tab now shows the file, and the ordinary arrival work ran.
+    Opened,
+    /// The tab already showed the file; nothing moved, which is the correct answer for a re-selection.
+    AlreadyShown,
+    /// A locked tab was asked to change its file. Nothing was navigated and nothing moved.
+    RefusedLocked,
+    /// The file has no surface to navigate to (an unsupported kind), or it is gone from the tree.
+    Unsupported,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -3932,13 +3977,26 @@ impl WorkspaceWindow {
                 self.vault.selected_node = created_id;
                 if open_note && let Some(file_id) = created_id {
                     self.search.pending_jump = None;
-                    self.navigate_to_file(file_id, NavigationDisposition::CurrentTab);
+                    // Creation and its follow-up are two acts (iteration 90, item 7). A locked tab
+                    // refuses the first — it must not change which file it shows — and the gesture
+                    // still has a place to show the note: a new tab. The lock is a statement about
+                    // *that* tab, and opening a tab is untouched by it (`vault_model` says so where
+                    // it refuses the navigation). Without this, the refused navigation was followed
+                    // by `focus_editor_body_start` anyway, which moved the pinned note's caret to
+                    // its first line and looked like a jump the reader never asked for.
+                    let mut outcome =
+                        self.navigate_to_file(file_id, NavigationDisposition::CurrentTab);
+                    if outcome == NavigationOutcome::RefusedLocked {
+                        outcome = self.navigate_to_file(file_id, NavigationDisposition::NewTab);
+                    }
+                    let arrived =
+                        created_note_is_on_screen(outcome, self.vault.active_file(), file_id);
                     let is_unsourced_mirror = self
                         .external_workspace
                         .as_ref()
                         .and_then(|session| session.entry_for_cache(&relative_path))
                         .is_some_and(|entry| entry.original_path.is_none());
-                    if !is_unsourced_mirror {
+                    if arrived && !is_unsourced_mirror {
                         // A new note opens with the caret in the body. The inline title is a virtual
                         // row the editor draws above the source, so the rename editor that used to
                         // open here owned the first keystrokes of a note the writer had just asked
@@ -5129,16 +5187,27 @@ impl WorkspaceWindow {
         });
     }
 
-    fn navigate_to_file(&mut self, file_id: FileId, disposition: NavigationDisposition) {
+    /// Navigate a tab to `file_id`, and say what actually happened.
+    ///
+    /// The answer exists because navigation has two halves that used to be indistinguishable at the
+    /// call site: *changing the tab* and *the follow-up the gesture wants* (focus the body, reveal a
+    /// row, start a rename). A locked tab deliberately refuses the first half; a caller that assumed
+    /// the second half anyway moved the locked note's caret to its first line — the reader's "create
+    /// a note in a pinned tab and it jumps to the top of the old note" (iteration 90, item 7).
+    fn navigate_to_file(
+        &mut self,
+        file_id: FileId,
+        disposition: NavigationDisposition,
+    ) -> NavigationOutcome {
         let Some(node) = self.vault.tree.node(file_id) else {
-            return;
+            return NavigationOutcome::Unsupported;
         };
         // A note navigates to its editor; an image navigates to the primitive preview tab whose
         // document is absent by design (iteration 82, correction §11). Anything else the scan may
         // one day name has no surface yet and is refused here, as before.
         let is_image = matches!(&node.kind, VaultNodeKind::Image(_));
         if !is_image && !matches!(&node.kind, VaultNodeKind::Markdown) {
-            return;
+            return NavigationOutcome::Unsupported;
         }
         // A locked tab is pinned to the file it shows. Refusing here rather than only inside the
         // model is what lets the user be told why the click did nothing. Navigating to the file the
@@ -5149,7 +5218,7 @@ impl WorkspaceWindow {
             && self.vault.active_file() != Some(file_id)
         {
             self.show_notice("Tab is locked — unlock it first");
-            return;
+            return NavigationOutcome::RefusedLocked;
         }
         // Re-selecting the file the current tab already shows is not navigation (iteration 81,
         // follow-up). It used to run the whole capture → re-create → restore cycle and land the note
@@ -5164,7 +5233,7 @@ impl WorkspaceWindow {
             self.vault.selected_node = Some(file_id);
             self.request_sidebar_reveal_for_active_file();
             self.context_menu = None;
-            return;
+            return NavigationOutcome::AlreadyShown;
         }
         let relative_path = node.relative_path.clone();
         self.capture_active_view_state();
@@ -5202,6 +5271,7 @@ impl WorkspaceWindow {
         if self.editor_focus_mode_active() {
             self.persist_vault_presentation();
         }
+        NavigationOutcome::Opened
     }
 
     fn spawn_open_note(&mut self, file_id: FileId) {
@@ -6228,8 +6298,10 @@ impl WorkspaceWindow {
         self.editor.pending_caret_reveal_revision = Some(document.editor.revision());
         self.editor.pending_caret_reveal_cursor = Some(document.editor.cursor_offset());
         // The coarse reveal below runs in the same frame that created the row, so the block is still
-        // unmeasured. Budget a few follow-up frames for the shaped-cache pass that finishes the job.
-        self.editor.pending_caret_reveal_precise = CARET_REVEAL_PRECISE_FRAMES;
+        // unmeasured. The request stays alive until the caret is settled or the deadline passes --
+        // not for a count of frames, because the frame that answers is the one that has laid the new
+        // block out and no counter can predict when that is (iteration 90, item 4).
+        self.editor.pending_caret_reveal_until = Some(Instant::now() + CARET_REVEAL_BUDGET);
     }
 
     fn cancel_pending_caret_reveal(&mut self) {
@@ -6238,7 +6310,7 @@ impl WorkspaceWindow {
         self.editor.pending_caret_reveal_document = None;
         self.editor.pending_caret_reveal_revision = None;
         self.editor.pending_caret_reveal_cursor = None;
-        self.editor.pending_caret_reveal_precise = 0;
+        self.editor.pending_caret_reveal_until = None;
     }
 
     fn active_caret_is_far_offscreen(&self) -> bool {
@@ -6334,9 +6406,9 @@ impl WorkspaceWindow {
     /// virtual-list item; ordinary keyboard navigation only nudges by one fallback row so a stale
     /// measurement cannot snap the viewport backwards.
     ///
-    /// Returns `true` when the pixel-accurate shaped path was used, so callers can tell a finished
-    /// reveal apart from the coarse fallback that still needs a follow-up frame.
-    fn ensure_active_caret_visible(&mut self) -> bool {
+    /// Returns what this frame's attempt managed ([`CaretReveal`]): a settled caret, a scroll that
+    /// still needs its next frame to confirm it, or a pass that could not answer yet.
+    fn ensure_active_caret_visible(&mut self) -> CaretReveal {
         self.reveal_active_caret(false)
     }
 
@@ -6346,7 +6418,7 @@ impl WorkspaceWindow {
     /// that is still current. `Enter` shifts every following row index, so a stale layout can match
     /// the caret's line while describing different text; rejecting it leaves the coarse reveal in
     /// place until the next frame, when the new block has genuinely been laid out.
-    fn ensure_active_caret_visible_after_edit(&mut self) -> bool {
+    fn ensure_active_caret_visible_after_edit(&mut self) -> CaretReveal {
         self.reveal_active_caret(true)
     }
 
@@ -6425,12 +6497,12 @@ impl WorkspaceWindow {
         ))
     }
 
-    fn reveal_active_caret(&mut self, require_current_projection: bool) -> bool {
+    fn reveal_active_caret(&mut self, require_current_projection: bool) -> CaretReveal {
         let Some(document_id) = self.vault.active_document else {
-            return false;
+            return CaretReveal::Unresolved;
         };
         let Some(document) = self.vault.documents.get(&document_id) else {
-            return false;
+            return CaretReveal::Unresolved;
         };
         let source = document.editor.source();
         let cursor = document.editor.cursor_offset();
@@ -6472,10 +6544,19 @@ impl WorkspaceWindow {
             None
         };
 
-        let precise = scroll_delta.is_some();
+        // What this frame owes the request (iteration 90, item 4). `Unresolved` is the honest
+        // default: it is what "no pass could speak" means, and it keeps the deferred request alive
+        // instead of ending it as though it had succeeded. The old code answered with a boolean
+        // that really meant "the shaped pass ran", so a frame where the shaped pass was stale and
+        // the coarse pass was gated looked exactly like a finished reveal.
+        let mut answer = CaretReveal::Unresolved;
         match scroll_delta {
-            Some(delta) if delta.abs() > 0.5 => self.editor_list.scroll_by(px(delta)),
-            Some(_) => {}
+            Some(delta) => {
+                answer = CaretReveal::from_delta(delta);
+                if answer == CaretReveal::Moved {
+                    self.editor_list.scroll_by(px(delta));
+                }
+            }
             None => {
                 // The caret's row, or nothing. A source line is not a row: substituting the line for
                 // an unresolvable block index would scroll to whatever row happens to wear that
@@ -6502,6 +6583,11 @@ impl WorkspaceWindow {
                     .editor
                     .current_projection()
                     .and_then(|map| map.block_index_for_source_line(line));
+                // The freshness gate belongs to the **captured** geometry below: a delta built
+                // from rows measured at another scroll offset is applied on top of a scroll that
+                // already happened. When it fails, the answer stays `Unresolved` — the request is
+                // not finished, it is waiting for the capture to describe this screen, which is a
+                // frame away rather than a keystroke away.
                 if let Some(item_ix) = target
                     && item_ix < self.editor_list.item_count()
                     && self.editor_pointer_rows_are_current()
@@ -6515,15 +6601,27 @@ impl WorkspaceWindow {
                     if let Some(bounds) = row_bounds {
                         let row_top = f32::from(bounds.top());
                         let row_bottom = f32::from(bounds.bottom());
+                        // The same margin the unpainted path uses: a row that lands exactly on the
+                        // bottom edge is a caret whose next keystroke scrolls again, and the reader
+                        // reads that as "the reveal is late".
+                        let coarse_row_height = (row_bottom - row_top).max(1.0);
                         if let Some(delta) = coarse_reveal_scroll_delta(
                             row_top,
                             row_bottom,
                             viewport_top,
                             viewport_bottom,
-                        ) && delta.abs() > 0.5
-                        {
-                            self.editor_list.scroll_by(px(delta));
+                            CARET_REVEAL_MARGIN_ROWS * coarse_row_height,
+                        ) {
+                            answer = CaretReveal::from_delta(delta);
+                            if answer == CaretReveal::Moved {
+                                self.editor_list.scroll_by(px(delta));
+                            }
                         }
+                        // `None` here is a row the viewport cuts (or one taller than it), whose
+                        // edges say nothing about the caret. It is *not* a settled caret: the
+                        // shaped pass is the one that knows where inside the row the caret sits,
+                        // and leaving the request alive is what lets that pass finish the job on
+                        // the frame its layout arrives.
                     } else {
                         // The target row may not have participated in the previous prepaint yet
                         // (most commonly a newly-created line just below the viewport). Never ask
@@ -6555,7 +6653,8 @@ impl WorkspaceWindow {
                             viewport_bottom - viewport_top,
                             CARET_REVEAL_MARGIN_ROWS * row_height,
                         );
-                        if delta.abs() > 0.5 {
+                        answer = CaretReveal::from_delta(delta);
+                        if answer == CaretReveal::Moved {
                             self.editor_list.scroll_by(px(delta));
                         }
                     }
@@ -6567,7 +6666,7 @@ impl WorkspaceWindow {
         self.editor.top_visible_line = top.item_ix;
         self.editor.scrolled_from_top =
             top.item_ix > 0 || f32::from(top.offset_in_item).abs() > 0.5;
-        precise
+        answer
     }
 
     /// Move the caret by one *shaped visual row*, rather than one source line. The cache is
@@ -19797,11 +19896,19 @@ impl WorkspaceWindow {
             let full_name = SharedString::from(soft_wrap_filename(&node.name));
             let full_modified =
                 SharedString::from(format!("Modified: {}", utc_timestamp_label(node.modified)));
+            // The **name** never shrinks. It used to be one more `min_w(0)` flex item, and on
+            // Windows — where the bar also carries the caption cluster and the two drag pads — the
+            // over-subscribed line compressed it to zero while the modified label, being
+            // `flex_none`, kept its width. The reader then saw a header with no note name and a
+            // clipped "(modified)" fragment (iteration 90, item 6). The priority is now explicit:
+            // the name is identity, the path is context and gives way first, the modified label is
+            // the last thing to be clipped.
             let item = div()
                 .min_w(rems(0.0 / 16.0))
                 .max_w(if is_file { rems(18.0) } else { rems(10.0) })
                 .overflow_hidden()
                 .whitespace_nowrap()
+                .when(is_file, |name| name.flex_none())
                 .text_color(if is_file {
                     Hsla::from(TEXT_CHROME)
                 } else {
@@ -19843,14 +19950,31 @@ impl WorkspaceWindow {
             trail = trail.child(item);
         }
         if !modified.is_empty() {
-            trail = trail.child(
-                div()
-                    .flex_none()
-                    .ml_1()
-                    .text_size(ui_text_px(&self.app.settings, 10.0))
-                    .text_color(TEXT_MUTED.with_alpha(0.68))
-                    .child(format!("({modified})")),
-            );
+            let label = format!("({modified})");
+            let text_size = ui_text_px(&self.app.settings, 10.0);
+            #[cfg(target_os = "windows")]
+            {
+                // The reader could not move the window by the only fragment of the header that was
+                // left on screen. Text is not a control, so it can be a drag region without taking
+                // anything away from a button (see `drag_text`).
+                trail = trail.child(drag_text(
+                    "breadcrumb-modified-drag",
+                    label,
+                    text_size,
+                    TEXT_MUTED.with_alpha(0.68),
+                ));
+            }
+            #[cfg(not(target_os = "windows"))]
+            {
+                trail = trail.child(
+                    div()
+                        .flex_none()
+                        .ml_1()
+                        .text_size(text_size)
+                        .text_color(TEXT_MUTED.with_alpha(0.68))
+                        .child(label),
+                );
+            }
         }
         // The lock is the breadcrumb's trailing element, so the name and modified time it qualifies
         // read to its left. It is the same glyph at the same size as the one on a locked tab, which is
@@ -19899,7 +20023,12 @@ impl WorkspaceWindow {
                 .items_center()
                 .overflow_hidden()
                 .child(drag_pad("breadcrumb-drag-left", 0.0))
-                .child(trail.flex_none())
+                // `flex_initial` (grow 0, shrink 1, basis auto) rather than `flex_none`: the trail
+                // is what has to give way when the bar is narrower than its content, and it is the
+                // only child that can — the pads have a zero basis, so a shrinkable trail is the
+                // one that keeps the line inside the row instead of clipping both ends. Inside it,
+                // the name is `flex_none` and the path parts are not, which is the priority above.
+                .child(trail.flex_initial())
                 .child(drag_pad("breadcrumb-drag-right", 0.0))
         }
         #[cfg(not(target_os = "windows"))]
@@ -21023,17 +21152,27 @@ impl WorkspaceWindow {
         // the inline filename/title back into view on the first typed character after navigation.
         // `reveal_active_caret` below either uses current shaped geometry or nudges one estimated
         // row to materialize a newly-created tail row, then finishes on the following frame.
-        if self.editor.pending_caret_reveal_precise > 0 {
-            if self.ensure_active_caret_visible_after_edit() {
-                self.cancel_pending_caret_reveal();
+        //
+        // The request lives to a **deadline** and ends the moment the caret is settled (iteration
+        // 90, item 4). It used to be a countdown of eight frames, and every frame that could not
+        // answer -- the shaped layout still describing the previous revision, the painted rows
+        // still at the previous scroll offset -- spent one of them. A frame is not a unit of the
+        // reader's waiting: the countdown could expire before the layout that answers existed, and
+        // the viewport was then corrected only when the next keystroke re-armed the request. That is
+        // the reported shape exactly: the caret leaves the screen and the view follows several line
+        // breaks later. `caret_reveal_keeps_running` is the rule, and it is asked with the answer
+        // this frame actually got.
+        if let Some(until) = self.editor.pending_caret_reveal_until {
+            let answer = self.ensure_active_caret_visible_after_edit();
+            // How long the request has been alive, derived from the deadline it was given.
+            let elapsed =
+                CARET_REVEAL_BUDGET.saturating_sub(until.saturating_duration_since(Instant::now()));
+            if caret_reveal_keeps_running(answer, elapsed) {
+                // Guarantee the follow-up frame in which the scroll lands and the new block has
+                // been laid out.
+                cx.notify();
             } else {
-                self.editor.pending_caret_reveal_precise -= 1;
-                if self.editor.pending_caret_reveal_precise > 0 {
-                    // Guarantee the follow-up frame in which the new block has been laid out.
-                    cx.notify();
-                } else {
-                    self.cancel_pending_caret_reveal();
-                }
+                self.cancel_pending_caret_reveal();
             }
         }
     }

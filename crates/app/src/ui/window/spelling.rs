@@ -255,6 +255,11 @@ impl WorkspaceWindow {
             return None;
         }
         popup_state::take_correction(&mut self.spelling, slot);
+        // An engine plan that named the text this undo restored would pass its own window guard on
+        // the next boundary keystroke (the restored text is exactly what it was computed from) and
+        // land the correction the reader just took back. The ordinary edit pipeline clears such a
+        // plan in `on_edit`; the undo runs outside that pipeline, so it is cleared here.
+        popup_state::forget_plan_overlapping(&mut self.spelling, &applied.range);
         // The restored window: the undo puts `original` back at the corrected window's own start,
         // so its end is that start plus the original's length — the two lengths need not agree.
         let restored = SourceOffset(applied.range.start.0)

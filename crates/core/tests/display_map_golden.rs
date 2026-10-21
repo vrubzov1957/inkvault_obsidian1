@@ -453,6 +453,35 @@ fn strong_delimiters_are_never_reinterpreted_as_single_emphasis() {
     }
 }
 
+/// Iteration 90, item 5: the closing stars of a line that ends with them have no glyph after them,
+/// so the only caret positions that can reach them are the one inside the run and the one at its
+/// end. The end used to be excluded, which left `**Proxy**` clickable past the glyphs and impossible
+/// to edit. A caret that touches either edge shows the run.
+#[test]
+fn a_caret_at_the_end_of_a_hidden_run_reveals_it() {
+    use inkvault_core::display_map::build_display_map_with_cursor;
+
+    let source = "**Proxy**";
+    let inactive = build_display_map_with_cursor(source, Revision(40), 99, Some(SourceOffset(4)));
+    assert_eq!(inactive.blocks[0].visible_text(), "Proxy");
+
+    let end = SourceOffset(source.len());
+    let revealed = build_display_map_with_cursor(source, Revision(40), 0, Some(end));
+    assert_eq!(
+        revealed.blocks[0].visible_text(),
+        source,
+        "the caret at the very end is behind the closing stars, so they must be shown"
+    );
+
+    // The same rule for a run that is followed by text: the caret immediately after the closing
+    // markers touches them, the caret after the separating space does not.
+    let source = "**bold** tail";
+    let touching = build_display_map_with_cursor(source, Revision(41), 0, Some(SourceOffset(8)));
+    assert_eq!(touching.blocks[0].visible_text(), "**bold** tail");
+    let past = build_display_map_with_cursor(source, Revision(41), 0, Some(SourceOffset(9)));
+    assert_eq!(past.blocks[0].visible_text(), "bold tail");
+}
+
 #[test]
 fn cursor_reveals_only_the_inline_construct_it_is_inside() {
     use inkvault_core::display_map::build_display_map_with_cursor;

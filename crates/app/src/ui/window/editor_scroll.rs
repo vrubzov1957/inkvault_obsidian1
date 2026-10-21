@@ -5,6 +5,53 @@
 
 use super::*;
 
+/// How one frame of the deferred caret reveal ended.
+///
+/// The reveal is a request that survives until the caret is **settled**, not a number of frames: the
+/// frame an edit lands has no layout for the block the edit created, and how many frames pass before
+/// one exists is a property of the machine, not of the request. The three answers are what the
+/// request's lifetime is decided on (iteration 90, item 4):
+///
+/// * [`Self::Settled`] -- the caret is inside the viewport; nothing more is owed.
+/// * [`Self::Moved`] -- a scroll was issued for this frame; the next frame confirms it was enough.
+/// * [`Self::Unresolved`] -- neither pass could answer (no current shaped layout, no current painted
+///   row, or a row whose edges say nothing about the caret). Keep asking.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum CaretReveal {
+    Settled,
+    Moved,
+    Unresolved,
+}
+
+impl CaretReveal {
+    /// The answer a delta means: zero is a settled caret, anything else is a move.
+    #[must_use]
+    pub(super) fn from_delta(delta: f32) -> Self {
+        if delta.abs() > 0.5 {
+            Self::Moved
+        } else {
+            Self::Settled
+        }
+    }
+}
+
+/// Whether the deferred caret reveal has to keep rendering frames.
+///
+/// The rule the report of iteration 90, item 4 asks for: a reveal that could not answer keeps its
+/// request alive until the **deadline**, and only a settled caret ends it early. Counting frames
+/// instead (the machine this replaces) made the request expire while the frame that would have
+/// answered was still on its way — 133 ms of frames at 60 Hz, which a slow prepaint can spend
+/// without ever reaching the new block — and the viewport was then corrected only by the next
+/// keystroke. `waited` is how long the request has been alive, so a `Moved` answer at 150 ms still
+/// runs and the same answer past the deadline does not.
+#[must_use]
+pub(super) fn caret_reveal_keeps_running(answer: CaretReveal, waited: Duration) -> bool {
+    match answer {
+        CaretReveal::Settled => false,
+        CaretReveal::Moved | CaretReveal::Unresolved => waited < CARET_REVEAL_BUDGET,
+    }
+}
+
 pub(super) fn caret_visibility_scroll_delta(
     caret_top: f32,
     caret_height: f32,
@@ -172,6 +219,13 @@ pub(super) fn editor_scrollbar_frame_content_fits(
 /// fold or recalled from above it. There the edges are unambiguous and the minimal edge-aligned
 /// move is the reveal.
 ///
+/// `margin` is the room left between the revealed edge and the viewport edge, in pixels — the same
+/// contract as [`unpainted_row_reveal_delta`]'s. Landing a row *exactly* on the bottom edge leaves
+/// the next keystroke (and the caret's own height) one pixel outside, which is the "revealed, then
+/// gone again" half of the reader's report. It is capped at the room available, so a row almost as
+/// tall as the viewport is still fully visible, and it never applies to a row the viewport already
+/// cuts.
+///
 /// `None` means *leave the viewport alone*.
 #[must_use]
 pub(super) fn coarse_reveal_scroll_delta(
@@ -179,6 +233,7 @@ pub(super) fn coarse_reveal_scroll_delta(
     row_bottom: f32,
     viewport_top: f32,
     viewport_bottom: f32,
+    margin: f32,
 ) -> Option<f32> {
     let viewport_height = viewport_bottom - viewport_top;
     let row_height = row_bottom - row_top;
@@ -191,12 +246,13 @@ pub(super) fn coarse_reveal_scroll_delta(
     if overlaps {
         return None;
     }
+    let margin = margin.max(0.0).min((viewport_height - row_height).max(0.0));
     if row_bottom <= viewport_top {
-        // Entirely above: the row's top edge lands on the viewport's top edge.
-        Some(row_top - viewport_top)
+        // Entirely above: the row's top edge lands `margin` below the viewport's top edge.
+        Some(row_top - viewport_top - margin)
     } else {
-        // Entirely below: the row's bottom edge lands on the viewport's bottom edge.
-        Some(row_bottom - viewport_bottom)
+        // Entirely below: the row's bottom edge lands `margin` above the viewport's bottom edge.
+        Some(row_bottom - viewport_bottom + margin)
     }
 }
 

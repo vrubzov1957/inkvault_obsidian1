@@ -2,6 +2,7 @@ use super::{
     parse,
     worker::{FileStatus, GitChange, GitHistoryEntry, GitRepoState},
 };
+use crate::platform::paths::comparable_path;
 use std::{
     io::Read,
     path::{Path, PathBuf},
@@ -12,17 +13,48 @@ use std::{
 
 const GIT_COMMAND_TIMEOUT: Duration = Duration::from_secs(30);
 
-pub(super) fn git_command(root: &Path) -> Command {
+/// The one way this app starts Git.
+///
+/// Every Git launch has to carry the same three things, and each of them was missing from at least
+/// one call site before this constructor existed:
+///
+/// * **`CREATE_NO_WINDOW`.** Git is a console program, and a release build is a GUI-subsystem
+///   process. Without the flag Windows allocates a console for the child, paints it, and tears it
+///   down when Git exits -- the empty terminal window the reader saw for a second at every launch.
+///   The startup probe's `git --version` was the launch that showed it, because it is the first
+///   process the app ever spawns.
+/// * **The environment.** Credential prompts are off (a background operation must never block), the
+///   pathspec magic is off (the app passes vault-relative paths), and the output locale is stable
+///   (the probe recognises Git's own "not a git repository" sentence).
+/// * **The path spelling.** On Windows the vault root is a canonicalized `\\?\C:\…` path, and Git
+///   for Windows cannot use a verbatim path. [`crate::platform::paths::external_tool_path`] rewrites
+///   it into the plain form.
+fn git_program() -> Command {
     let mut command = Command::new("git");
     command
-        .arg("-C")
-        .arg(root)
         .env("GIT_TERMINAL_PROMPT", "0")
         .env("GIT_LITERAL_PATHSPECS", "1")
         .env("LC_ALL", "C");
-    // Git is a console program, and a console program started by this GUI process flashes a terminal
-    // window on Windows. One place covers every Git call in the app.
     crate::platform::hide_console_window(&mut command);
+    command
+}
+
+/// A Git command whose **repository discovery is anchored to `root`**.
+///
+/// `current_dir` is the anchor and `-C` is the belt to its braces: `-C` alone was what the app used,
+/// and it silently stopped naming the vault on Windows because the argument was the verbatim form Git
+/// cannot `chdir` into. That left Git discovering a repository from the launcher's working directory
+/// instead -- which is how the reader got `C:\Users\User` as "the repository this vault is inside".
+///
+/// `current_dir` accepts a verbatim path (the Windows API does); `-C` does not, so the argument is
+/// the converted spelling when there is one and the path itself when there is not. Both always name
+/// the same directory, so the two spellings can never disagree about the repository.
+pub(super) fn git_command(root: &Path) -> Command {
+    let mut command = git_program();
+    command.current_dir(root);
+    command.arg("-C").arg(
+        crate::platform::paths::external_tool_path(root).unwrap_or_else(|| root.to_path_buf()),
+    );
     command
 }
 
@@ -93,10 +125,7 @@ pub(super) fn stderr_message(output: &Output) -> String {
 }
 
 pub fn probe_repo(root: &Path) -> GitRepoState {
-    let version = Command::new("git")
-        .arg("--version")
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .output();
+    let version = git_program().arg("--version").output();
     match version {
         Err(error) => return GitRepoState::Unavailable(format!("Git is not available: {error}")),
         Ok(output) if !output.status.success() => {
@@ -124,16 +153,61 @@ pub fn probe_repo(root: &Path) -> GitRepoState {
         return GitRepoState::Error("Git returned an empty repository root".into());
     }
     let top_path = PathBuf::from(top);
-    let canonical_root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
-    let canonical_top = top_path.canonicalize().unwrap_or(top_path.clone());
-    if canonical_root == canonical_top {
-        GitRepoState::Ready
-    } else if canonical_root.starts_with(&canonical_top) {
-        GitRepoState::InheritedRepository {
-            top_level: top_path,
-        }
-    } else {
-        GitRepoState::Error("Git repository root does not contain this vault".into())
+    // Compared in one spelling: `root` is canonical (verbatim on Windows) and Git answers in its
+    // own plain form. `comparable_path` removes the verbatim prefix from both, so equality and
+    // ancestry are the same question on every platform.
+    let canonical_root =
+        comparable_path(&root.canonicalize().unwrap_or_else(|_| root.to_path_buf()));
+    let canonical_top = comparable_path(&top_path.canonicalize().unwrap_or(top_path.clone()));
+    classify_repository(
+        &canonical_root,
+        &canonical_top,
+        top_path,
+        user_home_directory().as_deref(),
+    )
+}
+
+/// The reader's home directory, canonicalized and in the same spelling Git answers with.
+fn user_home_directory() -> Option<PathBuf> {
+    let home = directories::BaseDirs::new()?.home_dir().to_path_buf();
+    Some(comparable_path(&home.canonicalize().unwrap_or(home)))
+}
+
+/// What a repository top-level means for a vault, as a pure function of three paths.
+///
+/// `vault` and `top` are already canonical and in one spelling; `top_spelling` is the path Git
+/// printed, which is what the reader is shown. The rule is deliberately *not* "any ancestor is an
+/// inherited repository":
+///
+/// * `top == vault` -- the vault owns its repository: [`GitRepoState::Ready`].
+/// * `top == home` -- a repository whose worktree is the user's home directory is a container for
+///   everything the reader owns (a dotfiles repository, or a stray `git init`), not the vault's
+///   project. Every vault on the machine is "inside" it, so taking it seriously would disable
+///   one-click Git everywhere -- the reader's report, with `C:\Users\User` as the wrong root. The
+///   vault answers [`GitRepoState::NotRepository`] and may initialize its own repository, which is
+///   the safe outcome: a nested repository never writes into the home one.
+/// * any other ancestor -- a project that encloses the vault. Initializing another repository inside
+///   it would be surprising, and treating the project as the vault's would let one-click commit
+///   touch files outside the vault, so the state is [`GitRepoState::InheritedRepository`].
+/// * not an ancestor -- Git and the app disagree about what was probed; that is an error, not a
+///   state to guess at.
+fn classify_repository(
+    vault: &Path,
+    top: &Path,
+    top_spelling: PathBuf,
+    home: Option<&Path>,
+) -> GitRepoState {
+    if vault == top {
+        return GitRepoState::Ready;
+    }
+    if !vault.starts_with(top) {
+        return GitRepoState::Error("Git repository root does not contain this vault".into());
+    }
+    if home == Some(top) {
+        return GitRepoState::NotRepository;
+    }
+    GitRepoState::InheritedRepository {
+        top_level: top_spelling,
     }
 }
 
@@ -607,9 +681,8 @@ fn media_lfs_configured(root: &Path) -> bool {
 
 /// Whether `git-lfs` is installed and answers.
 pub fn git_lfs_available() -> bool {
-    Command::new("git")
+    git_program()
         .args(["lfs", "version"])
-        .env("GIT_TERMINAL_PROMPT", "0")
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .output()
@@ -1489,6 +1562,77 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(root);
+    }
+
+    // ---- The repository probe's classification (iteration 90, item 2) ----
+
+    /// The reported defect: with the home folder as a Git worktree (a dotfiles repository, or a
+    /// stray `git init`), every vault below it answered `InheritedRepository` and one-click Git was
+    /// disabled everywhere. A home-level repository is a container, not the vault's project.
+    #[test]
+    fn a_repository_at_the_home_directory_is_not_the_vault_repository() {
+        let home = Path::new("/users/reader");
+        let vault = home.join("Documents/Notes");
+        assert_eq!(
+            classify_repository(&vault, home, home.to_path_buf(), Some(home)),
+            GitRepoState::NotRepository
+        );
+    }
+
+    /// A project that genuinely encloses the vault is still an inherited repository: initializing a
+    /// nested one would be surprising, and committing through the parent would touch files outside
+    /// the vault.
+    #[test]
+    fn a_project_repository_above_the_vault_is_still_inherited() {
+        let home = Path::new("/users/reader");
+        let project = home.join("code/notes-project");
+        let vault = project.join("vault");
+        assert_eq!(
+            classify_repository(&vault, &project, project.clone(), Some(home)),
+            GitRepoState::InheritedRepository {
+                top_level: project.clone()
+            }
+        );
+    }
+
+    #[test]
+    fn the_vault_own_repository_is_ready_and_a_foreign_root_is_an_error() {
+        let vault = Path::new("/users/reader/Notes");
+        assert_eq!(
+            classify_repository(vault, vault, vault.to_path_buf(), None),
+            GitRepoState::Ready
+        );
+        assert!(matches!(
+            classify_repository(
+                vault,
+                Path::new("/elsewhere"),
+                PathBuf::from("/elsewhere"),
+                None
+            ),
+            GitRepoState::Error(_)
+        ));
+    }
+
+    /// One constructor starts Git, and it hides the console. The reader's startup terminal window
+    /// was `probe_repo`'s `git --version`, which was the one launch that did not go through it.
+    #[test]
+    fn every_git_launch_goes_through_the_console_hiding_constructor() {
+        let source = include_str!("command.rs");
+        let launches = source.matches("Command::new(\"git\")").count();
+        assert_eq!(
+            launches, 1,
+            "Git is started in one place; a second Command::new(\"git\") is a launch that can \
+             forget CREATE_NO_WINDOW and flash a console window on Windows"
+        );
+        let constructor = source
+            .split("fn git_program() -> Command {")
+            .nth(1)
+            .and_then(|rest| rest.split("\n}\n").next())
+            .expect("the constructor has a body");
+        assert!(
+            constructor.contains("hide_console_window"),
+            "the one Git constructor must hide the console window"
+        );
     }
 
     #[test]

@@ -24,13 +24,43 @@ use std::ops::Range;
 pub const CARET_SLACK_BYTES: usize = 4;
 
 /// How far past a flagged word's end the caret may sit and still be closing **that** word
-/// (ADR-0091).
+/// (ADR-0091), when the separator run stays on the word's own line.
 ///
-/// The widest boundary insertion is Tab's indent unit — four spaces, what
-/// `indent_selection_or_insert` inserts — against the space's and the newline's single byte. The
-/// plan derivation pairs this with a check that the bytes between the word and the caret are all
-/// separators, so the slack can never reach a different word typed after this one.
+/// Four bytes is the widest boundary a same-line keystroke can leave: Tab's indent unit is four
+/// spaces, an em dash is three bytes (and is usually preceded by a space), and a comma plus a space
+/// is two. A same-line reference problem (the deferred apply of ADR-0092) needs this much room —
+/// the reader typed `word — ` before the pass answered.
 pub const BOUNDARY_SLACK_BYTES: usize = 4;
+
+/// Whether `tail` — the separator run between a flagged word's end and the caret — is the boundary
+/// that just closed **this** word (ADR-0091, corrected in iteration 90 item 3).
+///
+/// The old rule was the byte budget above and nothing else, and that admitted too much: two line
+/// breaks are two bytes, so a word two paragraphs above the caret was still "the word the boundary
+/// just closed" and the reader's rejected word was replaced after `Enter Enter` (or `Space Enter`).
+///
+/// A line break is therefore terminal, and it is terminal as a *whole run*:
+///
+/// * a single `\n` (or CRLF) is the boundary itself — pressing `Enter` at the end of a word closes
+///   it, and a correction may land there;
+/// * any tail that contains a line break plus anything else — `" \n"`, `"\n\n"`, `"\n "` — is the
+///   reader moving on. The word was already closed by the earlier separator (and had its chance), and
+///   a new paragraph is not a place to land a correction from the previous one;
+/// * a tail with no line break keeps the same-line budget, so punctuation and Tab's indent unit still
+///   work exactly as ADR-0092 measured them.
+///
+/// The caller already requires the tail to contain no letter or digit, so this cannot reach a
+/// different word typed after this one.
+#[must_use]
+pub fn closing_tail_is_one_boundary(tail: &str) -> bool {
+    if tail.is_empty() {
+        return false;
+    }
+    if tail.contains(['\n', '\r']) {
+        return tail == "\n" || tail == "\r\n";
+    }
+    tail.len() <= BOUNDARY_SLACK_BYTES
+}
 
 /// The flagged word the caret sits just past — the word a boundary closed (ADR-0092).
 ///
@@ -47,6 +77,10 @@ pub const BOUNDARY_SLACK_BYTES: usize = 4;
 /// is the *typing* state — the reader may still be writing the word, and that is the popup's
 /// moment, not the apply's — so a correction may land on its own only when at least one separator
 /// was actually typed.
+///
+/// The separator run is [`closing_tail_is_one_boundary`]: a line break ends the word's radius, so a
+/// correction can never reach across a paragraph break, while the same-line cases ADR-0092 measured
+/// (punctuation, Tab's indent unit) keep their budget.
 #[must_use]
 pub fn closed_word_range(
     ranges: &[Range<SourceOffset>],
@@ -57,11 +91,19 @@ pub fn closed_word_range(
     ranges
         .iter()
         .find(|range| {
-            caret.0 > range.start.0
-                && caret.0 <= range.end.0.saturating_add(BOUNDARY_SLACK_BYTES)
-                && source.get(range.end.0..caret.0).is_some_and(|tail| {
-                    tail.chars().all(is_word_separator) && (!separator_required || !tail.is_empty())
-                })
+            if caret.0 <= range.start.0 {
+                return false;
+            }
+            let Some(tail) = source.get(range.end.0..caret.0) else {
+                return false;
+            };
+            if !tail.chars().all(is_word_separator) {
+                return false;
+            }
+            if tail.is_empty() {
+                return !separator_required;
+            }
+            closing_tail_is_one_boundary(tail)
         })
         .cloned()
 }
@@ -408,6 +450,29 @@ pub fn take_correction(
     }
 }
 
+/// Forget a shown plan whose window the edit `range` overlaps.
+///
+/// The undo path needs this and cannot use [`on_edit`]: an undo does not run through the ordinary
+/// edit pipeline, and the proposal's own guard is textual — after the undo restores `original`, the
+/// window spells exactly what the proposal was computed from, so the guard *passes* and the next
+/// boundary lands the correction the reader just took back out. That is the remaining half of the
+/// reader's "`cmd+z` sometimes needs two presses" (iteration 90, item 3a): the first undo reverts
+/// the correction and the veto suppresses its words, but the stale engine plan is a second route to
+/// the same correction, and suppression at plan-derivation time cannot see it because the plan was
+/// already derived.
+///
+/// Returns whether anything changed.
+pub fn forget_plan_overlapping(state: &mut SpellingState, range: &Range<SourceOffset>) -> bool {
+    let Some(shown) = state.shown.as_ref() else {
+        return false;
+    };
+    if !overlaps(range, &shown.proposal.window) {
+        return false;
+    }
+    state.shown = None;
+    true
+}
+
 /// The caret moved. Closes the popup once the caret has left the window (handbook §8.5).
 ///
 /// The applied correction is judged the same way and against its **own** range — the one the text
@@ -490,7 +555,24 @@ pub fn dismiss_boundary(
         return false;
     }
     let boundary = boundary.0.min(source.len());
-    let Some(word_start) = source[..boundary]
+    // The boundary is the *start* of the separator the reader just typed, so the answer only exists
+    // when there is a separator there. Without this check a boundary placed at the start of the
+    // next word would suppress the word behind the space between them, which is the reader moving
+    // on rather than closing the dismissed word.
+    if !source
+        .get(boundary..)
+        .and_then(|rest| rest.chars().next())
+        .is_some_and(is_word_separator)
+    {
+        return false;
+    }
+    // The word it closes is the last word before that separator, and there may already be a
+    // separator between the two: the reader who pressed `Escape` after a space had dismissed the
+    // word the space closed, and the next `Enter` must still find it (iteration 90 item 3 — scanning
+    // back from the boundary over non-whitespace stopped at that earlier space, so the suppression
+    // never landed and the word stayed correctable).
+    let head = source[..boundary].trim_end_matches(char::is_whitespace);
+    let Some(word_start) = head
         .char_indices()
         .rev()
         .take_while(|(_, character)| !character.is_whitespace())
@@ -504,7 +586,7 @@ pub fn dismiss_boundary(
     }
     state
         .suppressed
-        .insert((document_id, source[word_start..boundary].to_lowercase()));
+        .insert((document_id, head[word_start..].to_lowercase()));
     true
 }
 
@@ -1501,6 +1583,107 @@ mod tests {
         assert!(reset(&mut state));
         assert!(state.dismissed.is_none());
         assert!(!reset(&mut state));
+    }
+
+    // ---- The correction radius (iteration 90, item 3b) ----
+
+    /// The reader's report, as an assertion: a word two line breaks above the caret is **not** the
+    /// word the boundary just closed, so no plan may be derived for it and nothing can land there.
+    /// Two spaces are the same answer, and so is a space followed by a line break.
+    #[test]
+    fn a_blank_line_or_a_second_separator_ends_the_correction_radius() {
+        let ranges = [SourceOffset(0)..SourceOffset(6)];
+        let word = "smaple";
+        // One boundary is a boundary.
+        assert_eq!(
+            closed_word_range(&ranges, SourceOffset(7), &format!("{word} "), true),
+            Some(ranges[0].clone())
+        );
+        assert_eq!(
+            closed_word_range(&ranges, SourceOffset(7), &format!("{word}\n"), true),
+            Some(ranges[0].clone())
+        );
+        assert_eq!(
+            closed_word_range(&ranges, SourceOffset(10), &format!("{word}    "), true),
+            Some(ranges[0].clone()),
+            "Tab's indent unit is one insertion"
+        );
+        // Two boundaries are the reader moving on.
+        for tail in ["\n\n", " \n", "\n ", "  \n", "     "] {
+            assert_eq!(
+                closed_word_range(
+                    &ranges,
+                    SourceOffset(6 + tail.len()),
+                    &format!("{word}{tail}"),
+                    true
+                ),
+                None,
+                "{tail:?} is not the word's own boundary"
+            );
+        }
+    }
+
+    /// The same-line half of the rule is unchanged: the deferred apply of ADR-0092 still reaches a
+    /// word the reader followed with `, ` or ` — ` before the pass answered.
+    #[test]
+    fn the_boundary_rule_keeps_same_line_punctuation_and_ends_at_a_line_break() {
+        for one in [" ", "  ", "\n", "\r\n", "\t", ",", ", ", " —", "    "] {
+            assert!(closing_tail_is_one_boundary(one), "{one:?}");
+        }
+        for more in ["", "     ", "\n\n", " \n", "\n ", " — ", "— \n"] {
+            assert!(!closing_tail_is_one_boundary(more), "{more:?}");
+        }
+    }
+
+    /// `Escape` after a space dismisses the word the space closed; the next boundary (`Enter`) must
+    /// still suppress that word. The boundary scan used to stop at the earlier space, so the record
+    /// was spent without a suppression and the word stayed correctable — which is how a rejected
+    /// word was replaced two line breaks later.
+    #[test]
+    fn a_dismissed_word_behind_a_separator_is_suppressed_on_the_next_boundary() {
+        let mut state = SpellingState::new();
+        dismiss_word_at(&mut state, DocumentId(1), 0);
+        assert!(dismiss_boundary(
+            &mut state,
+            DocumentId(1),
+            SourceOffset(7),
+            "smaple \n"
+        ));
+        assert!(state.is_suppressed(DocumentId(1), "smaple"));
+        assert!(state.dismissed.is_none());
+    }
+
+    /// Iteration 90, item 3a: the undo's own veto has to clear a plan that named the restored
+    /// text, because that plan's window guard would pass after the undo and re-land the correction
+    /// on the next boundary keystroke.
+    #[test]
+    fn an_undo_forgets_a_plan_that_names_the_text_it_restored() {
+        let mut state = SpellingState::new();
+        state.shown = Some(ShownProposal {
+            document_id: DocumentId(1),
+            proposal: proposal(SourceOffset(10)..SourceOffset(16), "smaple", "sample"),
+        });
+        assert!(forget_plan_overlapping(
+            &mut state,
+            &(SourceOffset(10)..SourceOffset(16))
+        ));
+        assert!(
+            state.shown.is_none(),
+            "the plan described text an undo replaced"
+        );
+
+        state.shown = Some(ShownProposal {
+            document_id: DocumentId(1),
+            proposal: proposal(SourceOffset(40)..SourceOffset(46), "smaple", "sample"),
+        });
+        assert!(!forget_plan_overlapping(
+            &mut state,
+            &(SourceOffset(10)..SourceOffset(16))
+        ));
+        assert!(
+            state.shown.is_some(),
+            "a plan for another word is untouched"
+        );
     }
 
     #[test]

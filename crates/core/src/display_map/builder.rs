@@ -1178,12 +1178,21 @@ impl RevealMode {
         }
     }
 
+    /// Whether the caret **touches** the hidden run `start..end` and the run must be shown.
+    ///
+    /// Touching includes both edges, not only the inside: the closing `**` of a line that ends with
+    /// it has no character after it, so the only caret positions that can reach the stars are the
+    /// one inside the run and the one at its end. The end used to be excluded, and that is the
+    /// reader's report (iteration 90, item 5): `**Proxy**` could be clicked past the glyphs
+    /// (iteration 89 made that position reachable) but the stars stayed hidden there, so the end of
+    /// the line was reachable and uneditable. A caret exactly at a run's end is behind its last
+    /// character, which is as "touching" as being inside it.
     fn reveals(self, start: usize, end: usize) -> bool {
         if !self.line_active {
             return false;
         }
         self.cursor
-            .is_none_or(|cursor| cursor.0 >= start && cursor.0 < end)
+            .is_none_or(|cursor| cursor.0 >= start && cursor.0 <= end)
     }
 }
 
@@ -1639,7 +1648,11 @@ pub fn inline_reveal_spans_at(
         if let Some(end) = construct_end_at(line, offset) {
             let start_abs = line_start + offset;
             let end_abs = line_start + end;
-            if cursor_byte >= start_abs && cursor_byte < end_abs {
+            // The same edges [`RevealMode::reveals`] accepts: the end of a construct is a position
+            // that touches it (iteration 90, item 5). If this key used `<` while the builder used
+            // `<=`, a caret exactly at a closing marker would keep the previous projection and the
+            // markers would stay hidden until some other edit invalidated it.
+            if cursor_byte >= start_abs && cursor_byte <= end_abs {
                 spans.push(SourceOffset(start_abs)..SourceOffset(end_abs));
             }
         }

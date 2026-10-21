@@ -1,5 +1,41 @@
 # Changelog
 
+## Iteration 90 — the console stops flashing, Git stops guessing the repository, and the caret follows the reader — 2026-10-21
+
+- **No terminal window flashes at startup on Windows.** Git was started from three places and one of
+  them — the `git --version` probe that is the first process the app ever spawns — omitted
+  `CREATE_NO_WINDOW`, so Windows allocated and painted a console for it. One `git_program()`
+  constructor now owns the console flag, the environment and the UTF-8-safe path spelling, and a test
+  fails if a second `Command::new("git")` ever appears. (ADR-0145)
+- **A vault is no longer reported as "inside a Git repository" at `C:\Users\<user>`.** Two causes: the
+  canonicalized root is a verbatim `\\?\C:\…` path that Git for Windows cannot `chdir` into (so
+  discovery fell back to the launcher's working directory), and any ancestor counted as an inherited
+  repository. Every call is now anchored with `current_dir` plus the plain spelling of the path, and
+  a repository whose worktree *is* the home folder is classified as a container, so the vault may
+  initialize its own. (ADR-0146)
+- **A rejected autocorrection can no longer land after `Enter`.** The correction radius was a
+  four-byte budget past the word, and a newline is one byte, so `word\n\n` was still inside it. A
+  line break now ends the word's radius, and a word dismissed after a space can be suppressed by the
+  next boundary at all. (ADR-0147)
+- **An undo also forgets the correction plan it just reverted.** The plan's guard is textual, so
+  after the undo restored the original text the guard passed again and the next boundary keystroke
+  re-applied the correction — the "`Cmd+Z` needs two presses" report. (ADR-0148)
+- **The caret is revealed on the keystroke that crosses the viewport edge.** The deferred reveal was
+  a countdown of eight frames that was *cancelled* when it ran out, and each frame it could not
+  answer still spent one; the request is now a target with a 750 ms deadline that ends the moment the
+  caret is settled, and a cut row hands over to the shaped pass instead of ending the reveal.
+  (ADR-0149)
+- **The closing markers of a line that ends with them can be edited.** A caret at the *end* of a
+  hidden run did not reveal it, so `**Proxy**` was reachable past its glyphs and still uneditable;
+  the reveal rule and the inline reveal spans now both accept the run's end. (ADR-0150)
+- **The Windows header shows the note's name, and its text moves the window.** The name was the first
+  shrinkable item in an over-subscribed row and squeezed to zero while the modified label kept its
+  width; identity now never shrinks and the visible fragment is a drag region. (ADR-0151)
+- **Creating a note in a locked tab no longer jumps the locked note to its first line.** Navigation
+  now answers `NavigationOutcome`, and the "put the caret in the new note" follow-up runs only when
+  the note is actually on screen — a locked tab opens it in a new tab instead. (ADR-0152)
+- **The ADR index was missing iterations 89's four records**; 0141–0152 are now listed.
+
 ## Iteration 89 — the Windows pipeline builds, the spelling host stays resident, and the viewport tells the truth — 2026-10-21
 
 - **`just package-windows` now works from PowerShell, Git Bash and WSL.** It used to die two

@@ -1010,7 +1010,7 @@ selector = topbar.index("self.top_vault_selector(cx)")
 # Iteration 57 moved the sidebar toggle out of the topbar and into the bottom bar, so the selector is
 # the whole left chrome now. The traffic-light pad stays a drag region in front of it.
 assert "self.top_toggle_sidebar_button" not in topbar, "the sidebar toggle left the topbar"
-assert topbar.index("WindowControlArea::Drag") < selector, "the traffic-light pad is not a hitbox for the selector"
+assert topbar.index("drag_pad(") < selector, "the traffic-light pad is not a hitbox for the selector"
 # The breadcrumb is the flexible child of the bar and now leads it; the history stack follows it.
 assert "self.render_document_breadcrumbs(cx)" in topbar, topbar
 assert topbar.index("self.render_document_breadcrumbs(cx)") < topbar.index("self.history_button("), topbar
@@ -1785,8 +1785,11 @@ a=s.index("fn render_topbar")
 b=s.index("fn render_tabbar", a)
 chunk=s[a:b]
 bc=s[s.index("fn render_document_breadcrumbs"):a]
-assert "window_control_area(WindowControlArea::Drag)" in chunk
-assert "window_control_area(WindowControlArea::Drag)" in bc
+assert "drag_pad(" in chunk
+assert "drag_pad(" in bc
+# Iteration 90, item 6: the header text is a drag region too, so the modified label the reader
+# can see also moves the window. Control areas are built only in caption.rs.
+assert "drag_text(" in bc
 assert ".child(self.history_button(" in chunk
 assert ".child(self.render_document_breadcrumbs(cx))" in chunk
 assert ".child(self.render_document_more_control(cx))" in chunk
@@ -1795,7 +1798,7 @@ check "Iteration 22 tree row hover spans full sidebar width" bash -c 'gq -A14 "f
 
 # Iteration 23: virtual filename title, non-navigating current-file Spotlight, robust packaging,
 # pinned plugin authoring preflight, local-link cleanup and managed external-file workspace.
-check "Iteration 25 inline filename title never mutates long names and rename reconciliation remaps scan-local FileIds" bash -c 'gq -q "fn render_inline_title_block" crates/app/src/ui/window && ! gq -q "INLINE_TITLE_MAX_CHARS" crates/app/src/ui/window && ! gq -q "Filename was truncated" crates/app/src/ui/window && gq -q "pub fn remap_file_identity" crates/app/src/models/vault_model.rs && gq -A75 "fn apply_reconciled_vault" crates/app/src/ui/window | grep -q "remap_file_identity" && gq -q "begin_rename_on(file_id, RenameSurface::Header)" crates/app/src/ui/window && gq -A40 "AppEvent::ItemCreated" crates/app/src/ui/window | grep -q "focus_editor_body_start()" && ! gq -A40 "AppEvent::ItemCreated" crates/app/src/ui/window | grep -q "begin_rename_on(file_id, RenameSurface::Header)"'
+check "Iteration 25 inline filename title never mutates long names and rename reconciliation remaps scan-local FileIds" bash -c 'gq -q "fn render_inline_title_block" crates/app/src/ui/window && ! gq -q "INLINE_TITLE_MAX_CHARS" crates/app/src/ui/window && ! gq -q "Filename was truncated" crates/app/src/ui/window && gq -q "pub fn remap_file_identity" crates/app/src/models/vault_model.rs && gq -A75 "fn apply_reconciled_vault" crates/app/src/ui/window | grep -q "remap_file_identity" && gq -q "begin_rename_on(file_id, RenameSurface::Header)" crates/app/src/ui/window && gq -A80 "AppEvent::ItemCreated" crates/app/src/ui/window | grep -q "focus_editor_body_start()" && ! gq -A80 "AppEvent::ItemCreated" crates/app/src/ui/window | grep -q "begin_rename_on(file_id, RenameSurface::Header)" && gq -A80 "AppEvent::ItemCreated" crates/app/src/ui/window | grep -q "created_note_is_on_screen"'
 check "Iteration 23 Spotlight current-file scope highlights without selectable navigation rows" bash -c 'gq -q "SearchCurrentFile" crates/app/src/spotlight/commands.rs && gq -q "CurrentFile" crates/app/src/spotlight/model.rs && gq -q "fn enter_current_file_spotlight_scope" crates/app/src/ui/window && gq -q "Type text to highlight matches in yellow. Enter does not navigate." crates/app/src/ui/window && gq -q "current_file_spotlight_scope_is_highlight_only_and_has_no_selectable_rows" crates/app/src/models/search_state.rs'
 check "Iteration 23 macOS packaging selects config explicitly and cross-platform release workflows stay manual" bash -c 'grep -q "scripts/package_macos.sh" Justfile .github/workflows/manual-packages.yml .github/workflows/release-macos.yml && grep -q "cargo packager --config" scripts/package_macos.sh && test -f scripts/package_portable.py && test -f scripts/install-portable.sh && test -f scripts/install-portable.ps1 && python3 -S - <<"PY2"
 from pathlib import Path
@@ -2186,7 +2189,12 @@ check "Iteration 33 title scan never slices inside a UTF-8 character" bash -c 'g
 check "Iteration 33 Read Aloud rail entry uses the bundled speaker icon" bash -c 'gq -q "TTS_SPEAKER" crates/app/src/ui/icons.rs && gq -q "icons::TTS_SPEAKER" crates/app/src/ui/window && gq -q "icons/tts-speaker.svg" crates/app/src/assets.rs && test -f crates/app/assets/icons/tts-speaker.svg'
 check "Iteration 33 Spotlight pins the field with a fractional spacer and eases a measured result surface" bash -c 'gq -q "SPOTLIGHT_FIELD_ANCHOR" crates/app/src/models/search_state.rs && gq -q "DefiniteLength::Fraction(SPOTLIGHT_FIELD_ANCHOR)" crates/app/src/ui/window && gq -q "spotlight_results_surface_height" crates/app/src/ui/window && gq -q "on_children_prepainted" crates/app/src/ui/window && gq -q "spotlight_results_height" crates/app/src/models/search_state.rs'
 check "Iteration 33 Spotlight height tween is time-injectable and retargets from the visible height" bash -c 'gq -q "fn advance_at" crates/app/src/models/search_state.rs && gq -q "spotlight_surface_height_eases_from_the_visible_height_and_settles" crates/app/src/models/search_state.rs && gq -q "spotlight_easing_matches_the_framework_curve" crates/app/src/models/search_state.rs'
-check "Iteration 33 finishes edit-driven caret reveal with a bounded precise follow-up pass" bash -c 'gq -q "CARET_REVEAL_PRECISE_FRAMES" crates/app/src/ui/window && gq -q "pending_caret_reveal_precise" crates/app/src/models/editor_view_state.rs && gq -q "fn is_current_projection" crates/app/src/models/editor_view_state.rs && gq -q "fn reveal_active_caret" crates/app/src/ui/window'
+# Iteration 90 replaced the frame countdown this guard was written against (ADR-0149): the
+# follow-up pass is still bounded, but by a deadline rather than by a number of frames, because a
+# fixed count expires in wall-clock time that has nothing to do with the frame that answers. The
+# invariant is unchanged -- an edit-driven reveal is precise, revision-bound and bounded -- so the
+# guard pins the deadline, the honest three-way answer and the rule that ends the request.
+check "Iteration 33 finishes edit-driven caret reveal with a bounded precise follow-up pass" bash -c 'gq -q "CARET_REVEAL_BUDGET" crates/app/src/ui/window && gq -q "pending_caret_reveal_until" crates/app/src/models/editor_view_state.rs && gq -q "fn is_current_projection" crates/app/src/models/editor_view_state.rs && gq -q "fn reveal_active_caret" crates/app/src/ui/window && gq -q "caret_reveal_keeps_running" crates/app/src/ui/window'
 check "Iteration 33 scrollbar trusts a document-end observation only from the current scroll position" bash -c 'gq -q "editor_pointer_rows_offset" crates/app/src/ui/window && gq -q "rows_are_current" crates/app/src/ui/window && gq -q "fn editor_scrollbar_observed_units" crates/app/src/ui/window'
 check "Iteration 33 render telemetry reports source and projection workload volume" bash -c 'gq -q "EditorSourceBytes" crates/app/src/render_telemetry.rs && gq -q "EditorProjectionBlocks" crates/app/src/render_telemetry.rs'
 check "Iteration 33 report is bundled" bash -c 'test -f docs/iteration_reports/inkvault-iteration-33-report.md'
@@ -2367,8 +2375,8 @@ check "Iteration 37 architecture decision and report are bundled" bash -c 'test 
 # pair cannot drift apart unnoticed again. The fixed-string form is deliberate: `(&self)` is a
 # literal in a BRE but a capture group in an ERE, and this audit falls back to an ERE engine.
 check "Iteration 38 clears the supplied compile diagnostics and dead Read Aloud methods" bash -c 'gq -q "for node in self.vault.tree.nodes.iter()" crates/app/src/ui/window && gq -q "VaultNodeKind::Markdown | VaultNodeKind::Image" crates/app/src/ui/window && gq -q "into_any_element()" crates/app/src/ui/window && ! gq -q "pub fn invalidate_if_stale" crates/app/src/plugins/read_aloud.rs && ! gq -Fq "pub fn cancel(&self) {" crates/app/src/plugins/read_aloud.rs && gq -Fq "pub fn cancel(&self) -> Option<u64>" crates/app/src/plugins/read_aloud.rs && gq -Fq "read_aloud_recorder.cancel()" crates/app/src/ui/window'
-check "Iteration 38 caret movement reaches document edges and edit reveal follows shaped post-layout geometry" bash -c 'gq -q "self.cursor.set_offset(self.rope.len(), modify, false)" crates/core/src/document/editor_adapter.rs && gq -q "self.cursor.set_offset(0, modify, false)" crates/core/src/document/editor_adapter.rs && gq -q "vertical_line_movement_uses_document_edges_when_there_is_no_adjacent_row" crates/core/tests/editor_properties.rs && gq -q "queue_active_caret_reveal_after_layout" crates/app/src/ui/window && gq -q "pending_caret_reveal_precise" crates/app/src/models/editor_view_state.rs crates/app/src/ui/window && gq -q "caret_visibility_scroll_delta" crates/app/src/ui/window'
-check "Iteration 38 vertical navigation does not swallow same-byte shaped moves or force reverse reveal snaps" bash -c 'gq -q "fall through to the rope logical-line mover" crates/app/src/ui/window && gq -q "keyboard navigation" crates/app/src/ui/window && gq -A125 "fn reveal_active_caret" crates/app/src/ui/window | grep -q "editor_pointer_rows" && gq -A125 "fn reveal_active_caret" crates/app/src/ui/window | grep -q "EDITOR_SCROLL_FALLBACK_ROW_HEIGHT"'
+check "Iteration 38 caret movement reaches document edges and edit reveal follows shaped post-layout geometry" bash -c 'gq -q "self.cursor.set_offset(self.rope.len(), modify, false)" crates/core/src/document/editor_adapter.rs && gq -q "self.cursor.set_offset(0, modify, false)" crates/core/src/document/editor_adapter.rs && gq -q "vertical_line_movement_uses_document_edges_when_there_is_no_adjacent_row" crates/core/tests/editor_properties.rs && gq -q "queue_active_caret_reveal_after_layout" crates/app/src/ui/window && gq -q "pending_caret_reveal_until" crates/app/src/models/editor_view_state.rs crates/app/src/ui/window && gq -q "caret_visibility_scroll_delta" crates/app/src/ui/window'
+check "Iteration 38 vertical navigation does not swallow same-byte shaped moves or force reverse reveal snaps" bash -c 'gq -q "fall through to the rope logical-line mover" crates/app/src/ui/window && gq -q "keyboard navigation" crates/app/src/ui/window && gq -A175 "fn reveal_active_caret" crates/app/src/ui/window | grep -q "editor_pointer_rows" && gq -A175 "fn reveal_active_caret" crates/app/src/ui/window | grep -q "EDITOR_SCROLL_FALLBACK_ROW_HEIGHT"'
 check "Iteration 38 filename editing has one caret, normalized fallback empty names and native click selection semantics" bash -c 'gq -q "fn default_rename_stem" crates/app/src/ui/window && gq -q "normalize_rename_stem" crates/app/src/ui/window && gq -q "edit.value.is_empty()" crates/app/src/ui/window && gq -q "workspace.rename_edit.is_none()" crates/app/src/ui/window && gq -q "fn rename_cursor_for_position" crates/app/src/ui/window && gq -q "fn rename_word_range" crates/app/src/ui/window && gq -q "event.click_count >= 3" crates/app/src/ui/window && gq -q "event.click_count == 2" crates/app/src/ui/window && gq -q "rename_double_click_word_range_is_utf8_safe_and_reaches_first_byte" crates/app/src/ui/window'
 check "Iteration 38 metadata tooltips avoid the hovered file or breadcrumb with bounded custom placement" bash -c 'gq -q "fn begin_file_tooltip" crates/app/src/ui/window && gq -q "fn render_file_tooltip_overlay" crates/app/src/ui/window && gq -A110 "fn render_file_tooltip_overlay" crates/app/src/ui/window | grep -q "FileTooltipPlacement::Sidebar" && gq -A110 "fn render_file_tooltip_overlay" crates/app/src/ui/window | grep -q "FileTooltipPlacement::Breadcrumb" && gq -q "trail-{index}" crates/app/src/ui/window'
 check "Iteration 38 macOS spelling is asynchronous revision-bound and uses wavy GPUI decoration" bash -c 'gq -q "APP_SETTINGS_SCHEMA: u32 = 13" crates/core/src/session.rs && gq -q "pub spellcheck: bool" crates/core/src/session.rs && test -f crates/app/src/spellcheck.rs && gq -q "MIN_PASS_INTERVAL" crates/app/src/spellcheck.rs && gq -q "NSSpellChecker" crates/app/src/platform/macos.rs && gq -q "spellcheck_revision == Some(revision)" crates/app/src/ui/window && gq -A12 "fn decoration_underline" crates/app/src/ui/editor_block.rs | grep -q "wavy: true" && gq -q "a_wave_and_a_selection_are_separate_layers" crates/app/src/ui/editor_block.rs'
@@ -2877,7 +2885,7 @@ assert prepare.count("request_animated_editor_scroll") >= 3, "every pending-scro
 assert "start_pending_editor_scroll_tween" not in prepare, "a tween must not be started inside a render"
 assert "start_pending_editor_scroll_tween(cx)" in body("tick"), "the frame pump is what starts the queued tween"
 PY49F'
-check "Iteration 49 a new note opens with the caret in the body rather than the title" bash -c 'gq -q "fn focus_editor_body_start" crates/app/src/ui/window && gq -A40 "AppEvent::ItemCreated" crates/app/src/ui/window | grep -q "focus_editor_body_start()" && ! gq -q "focus_active_editor_start_after_rename" crates/app/src/ui/window'
+check "Iteration 49 a new note opens with the caret in the body rather than the title" bash -c 'gq -q "fn focus_editor_body_start" crates/app/src/ui/window && gq -A80 "AppEvent::ItemCreated" crates/app/src/ui/window | grep -q "focus_editor_body_start()" && gq -A80 "AppEvent::ItemCreated" crates/app/src/ui/window | grep -q "created_note_is_on_screen" && ! gq -q "focus_active_editor_start_after_rename" crates/app/src/ui/window'
 check "Iteration 49 a git worker result can never index a list past its snapshot" bash -c '! gq -q "rows\[index\]" crates/app/src/ui/window && ! gq -q "entries\[index\]" crates/app/src/ui/window && python3 -S - <<"PY49G"
 from pathlib import Path
 source = __import__("window_source").text()
@@ -8914,7 +8922,10 @@ branch = body[body.index("if matches!(disposition, NavigationDisposition::Curren
 assert "self.vault.active_document.is_some()" in branch, (
     "an unloaded file is still a navigation"
 )
-assert "return;" in branch
+# Iteration 90, item 7: both early returns now name what they did, so a create gesture can tell a
+# locked refusal from a real arrival. The no-op decisions still happen before the capture.
+assert "return NavigationOutcome::AlreadyShown;" in branch
+assert "return NavigationOutcome::RefusedLocked;" in branch
 PY81FU4'
 
 check "Iteration 81 Horizon Bright keeps its chrome white" bash -c 'python3 -S - <<"PY81FU5"
@@ -10108,6 +10119,259 @@ assert "- Status:" in report
 assert "ADR-0139" in report and "ADR-0140" in report
 PY88C'
 
+
+# --- Iteration 90 -----------------------------------------------------------
+#
+# Seven reader reports from a Windows session. The guards pin the *rules* the reports produced: one
+# Git program, one repository classification, one correction-radius rule, one reveal lifetime, one
+# reveal edge, one header priority, one navigation answer.
+
+check "Iteration 90 every Git launch is one program that hides the console" bash -c '
+  python3 -S - <<"PY90A"
+from pathlib import Path
+
+command = Path("crates/app/src/git/command.rs").read_text(encoding="utf-8")
+paths = Path("crates/app/src/platform/paths.rs").read_text(encoding="utf-8")
+
+# The reader saw an empty terminal window at every launch: the startup probe was the one Git launch
+# that did not go through the console-hiding constructor, and it is the first process the app spawns.
+assert command.count("Command::new(\"git\")") == 1, "Git is started in one place"
+constructor = command.split("fn git_program() -> Command {")[1].split("\n}\n")[0]
+assert "hide_console_window(&mut command)" in constructor
+assert "GIT_TERMINAL_PROMPT" in constructor
+# Both bare launches of the baseline now ask the constructor.
+probe = command.split("pub fn probe_repo")[1].split("\nfn user_home_directory")[0]
+assert "git_program()" in probe and "Command::new" not in probe
+lfs = command.split("pub fn git_lfs_available")[1].split("\n}\n")[0]
+assert "git_program()" in lfs and "Command::new" not in lfs
+# Repository discovery is anchored twice: the process working directory and the -C argument, and the
+# argument is the spelling Git for Windows can chdir into.
+git_command = command.split("pub(super) fn git_command(root: &Path) -> Command {")[1].split("\n}\n")[0]
+assert "command.current_dir(root);" in git_command
+assert "external_tool_path(root)" in git_command
+assert "pub fn external_tool_path(path: &Path) -> Option<PathBuf>" in paths
+assert "Prefix::VerbatimDisk(disk)" in paths and "Prefix::VerbatimUNC(server, share)" in paths
+assert "pub fn comparable_path(path: &Path) -> PathBuf" in paths
+PY90A'
+
+check "Iteration 90 a repository at the home directory is a container, not the vault project" bash -c '
+  python3 -S - <<"PY90B"
+from pathlib import Path
+
+command = Path("crates/app/src/git/command.rs").read_text(encoding="utf-8")
+probe = command.split("pub fn probe_repo")[1].split("\n}\n")[0]
+
+# Both sides of the comparison are in one spelling, so a verbatim root cannot fail to match the
+# plain path Git prints.
+assert "comparable_path(&root.canonicalize()" in probe
+assert "comparable_path(&top_path.canonicalize()" in probe
+assert "classify_repository(" in probe
+
+rule = command.split("fn classify_repository(")[1].split("\n}\n")[0]
+# The vault owns its repository.
+assert "if vault == top {" in rule and "GitRepoState::Ready" in rule
+# A non-ancestor is an error rather than a guess.
+assert "!vault.starts_with(top)" in rule
+# The reported defect: a repository whose worktree is the home folder is a container. It is
+# classified before the inherited answer, so the vault may initialize its own repository.
+home = rule.index("if home == Some(top) {")
+inherited = rule.index("GitRepoState::InheritedRepository")
+assert home < inherited, "the home container must be decided before the inherited answer"
+assert "GitRepoState::NotRepository" in rule
+# The three cases the detail record names.
+for case in (
+    "a_repository_at_the_home_directory_is_not_the_vault_repository",
+    "a_project_repository_above_the_vault_is_still_inherited",
+    "the_vault_own_repository_is_ready_and_a_foreign_root_is_an_error",
+):
+    assert case in command, case
+PY90B'
+
+check "Iteration 90 a line break ends the correction radius" bash -c '
+  python3 -S - <<"PY90C"
+from pathlib import Path
+
+spelling = Path("crates/app/src/spelling/popup_state.rs").read_text(encoding="utf-8")
+
+# One rule, asked by both the plan derivation and the dismissal.
+assert "pub fn closing_tail_is_one_boundary(tail: &str) -> bool" in spelling
+rule = spelling.split("pub fn closing_tail_is_one_boundary(tail: &str) -> bool {")[1].split("\n}\n")[0]
+assert "tail.contains([" in rule, "a line break is checked as a whole run"
+assert "tail == \"\\n\"" in rule and "tail == \"\\r\\n\"" in rule
+assert "BOUNDARY_SLACK_BYTES" in rule, "the same-line budget is unchanged"
+closed = spelling.split("pub fn closed_word_range(")[1].split("\n}\n")[0]
+assert "closing_tail_is_one_boundary(tail)" in closed
+# A word dismissed after a space is the word the space closed, so the scan back over whitespace
+# has to happen before the word is read.
+dismiss = spelling.split("pub fn dismiss_boundary(")[1].split("\n}\n")[0]
+assert "trim_end_matches(char::is_whitespace)" in dismiss
+assert "head[word_start..].to_lowercase()" in dismiss
+for case in (
+    "a_blank_line_or_a_second_separator_ends_the_correction_radius",
+    "the_boundary_rule_keeps_same_line_punctuation_and_ends_at_a_line_break",
+    "a_dismissed_word_behind_a_separator_is_suppressed_on_the_next_boundary",
+):
+    assert case in spelling, case
+PY90C'
+
+check "Iteration 90 an undo forgets the correction plan that names the text it restored" bash -c '
+  python3 -S - <<"PY90D"
+from pathlib import Path
+
+spelling = Path("crates/app/src/spelling/popup_state.rs").read_text(encoding="utf-8")
+window = Path("crates/app/src/ui/window/spelling.rs").read_text(encoding="utf-8")
+
+assert "pub fn forget_plan_overlapping(state: &mut SpellingState" in spelling
+body = spelling.split("pub fn forget_plan_overlapping(")[1].split("\n}\n")[0]
+assert "state.shown = None;" in body, "the plan is dropped, never re-derived"
+assert "overlaps(range, &shown.proposal.window)" in body
+# The veto path is the one that knows the applied range of an undo, and it is the only caller.
+veto = window.split("fn veto_taken_back_correction(")[1].split("\n    fn ")[0]
+assert "forget_plan_overlapping(&mut self.spelling, &applied.range)" in veto
+assert "an_undo_forgets_a_plan_that_names_the_text_it_restored" in spelling
+PY90D'
+
+check "Iteration 90 the deferred caret reveal is a target with a deadline" bash -c '
+  python3 -S - <<"PY90E"
+from pathlib import Path
+
+view = Path("crates/app/src/models/editor_view_state.rs").read_text(encoding="utf-8")
+window = Path("crates/app/src/ui/window/mod.rs").read_text(encoding="utf-8")
+scroll = Path("crates/app/src/ui/window/editor_scroll.rs").read_text(encoding="utf-8")
+
+# A deadline, not a count of frames: the countdown was cancelled when it expired, and the viewport
+# was then corrected only by the next keystroke.
+assert "pub pending_caret_reveal_until: Option<Instant>" in view
+assert "pending_caret_reveal_precise" not in view, "the frame countdown is gone"
+assert "const CARET_REVEAL_BUDGET: Duration" in window
+assert "pending_caret_reveal_until = Some(Instant::now() + CARET_REVEAL_BUDGET)" in window
+# The answer is three-way, and an unanswered frame is not a finished reveal.
+assert "enum CaretReveal" in scroll
+assert "Unresolved" in scroll and "Moved" in scroll and "Settled" in scroll
+assert "pub(super) fn caret_reveal_keeps_running(answer: CaretReveal, waited: Duration) -> bool" in scroll
+rule = scroll.split("pub(super) fn caret_reveal_keeps_running(")[1].split("\n}\n")[0]
+assert "CaretReveal::Settled => false" in rule
+assert "waited < CARET_REVEAL_BUDGET" in rule
+# The reveal function answers for itself instead of reporting which pass happened to run.
+assert "fn reveal_active_caret(&mut self, require_current_projection: bool) -> CaretReveal" in window
+assert "let mut answer = CaretReveal::Unresolved;" in window
+assert "answer = CaretReveal::from_delta(delta);" in window
+# The deferred request ends on the rule and re-asks for a frame while it keeps running.
+prepare = window.split("if let Some(until) = self.editor.pending_caret_reveal_until {")[1].split("\n        }")[0]
+assert "caret_reveal_keeps_running(answer, elapsed)" in prepare
+assert "cx.notify();" in prepare
+assert "self.cancel_pending_caret_reveal();" in prepare
+tests = Path("crates/app/src/ui/window/tests.rs").read_text(encoding="utf-8")
+assert "the_deferred_caret_reveal_runs_until_the_caret_is_settled_or_the_deadline_passes" in tests
+PY90E'
+
+check "Iteration 90 a caret that touches a hidden run at either edge reveals it" bash -c '
+  python3 -S - <<"PY90F"
+from pathlib import Path
+
+builder = Path("crates/core/src/display_map/builder.rs").read_text(encoding="utf-8")
+
+reveals = builder.split("fn reveals(self, start: usize, end: usize) -> bool {")[1].split("\n    }")[0]
+assert "cursor.0 >= start && cursor.0 <= end" in reveals, (
+    "a caret at the end of a hidden run is touching it"
+)
+# The projection key must agree with the builder, or a reveal is computed and never rebuilt.
+spans = builder.split("pub fn inline_reveal_spans_at(")[1].split("\n}\n")[0]
+assert "cursor_byte >= start_abs && cursor_byte <= end_abs" in spans
+assert "a_caret_at_the_end_of_a_hidden_run_reveals_it" in Path(
+    "crates/core/tests/display_map_golden.rs"
+).read_text(encoding="utf-8")
+PY90F'
+
+check "Iteration 90 the header name never shrinks and its text moves the window" bash -c '
+  python3 -S - <<"PY90G"
+from pathlib import Path
+
+source = __import__("window_source").text()
+caption = Path("crates/app/src/ui/window/caption.rs").read_text(encoding="utf-8")
+
+def body(name):
+    start = source.index("fn " + name + "(")
+    rest = source[start + 1:]
+    end = len(rest)
+    for marker in ("\n    fn ", "\n    pub fn ", "\n    pub(super) fn "):
+        found = rest.find(marker)
+        if found != -1:
+            end = min(end, found)
+    chunk = source[start:start + 1 + end]
+    return chunk[: chunk.rindex("}") + 1]
+
+breadcrumbs = body("render_document_breadcrumbs")
+# The name is identity: it never gives way, and the trail is the only child that can.
+assert ".when(is_file, |name| name.flex_none())" in breadcrumbs
+assert "trail.flex_initial()" in breadcrumbs
+# The visible fragment of the header is a drag region, built by the one text-bearing builder.
+assert "drag_text(" in breadcrumbs
+assert "pub(super) fn drag_text(" in caption
+assert ".window_control_area(WindowControlArea::Drag)" in caption
+assert ".child(text.into())" in caption
+assert "no_drag_region_wraps_a_child" in Path("crates/app/src/ui/window/tests.rs").read_text(
+    encoding="utf-8"
+)
+PY90G'
+
+check "Iteration 90 creation and its follow-up are two acts" bash -c '
+  python3 -S - <<"PY90H"
+from pathlib import Path
+
+source = __import__("window_source").text()
+
+# Navigation says what it did, so a caller with a follow-up cannot treat a refusal as an arrival.
+assert "enum NavigationOutcome" in source
+outcome = source.split("enum NavigationOutcome {")[1].split("\n}")[0]
+for variant in ("Opened", "AlreadyShown", "RefusedLocked", "Unsupported"):
+    assert variant in outcome, variant
+assert "fn created_note_is_on_screen(" in source
+# The create gesture opens a new tab when the current one is locked, and runs its follow-up only for
+# the tab the note actually landed in.
+start = source.index("\n            AppEvent::ItemCreated {")
+created = source[start : start + 6000]
+assert "if outcome == NavigationOutcome::RefusedLocked {" in created
+assert "NavigationDisposition::NewTab" in created
+assert "created_note_is_on_screen(outcome, self.vault.active_file(), file_id)" in created
+assert "if arrived && !is_unsourced_mirror {" in created
+assert "a_created_notes_follow_up_waits_for_it_to_be_on_screen" in Path(
+    "crates/app/src/ui/window/tests.rs"
+).read_text(encoding="utf-8")
+PY90H'
+
+check "Iteration 90 the decision records, worklog and report are bundled" bash -c '
+  python3 -S - <<"PY90I"
+from pathlib import Path
+
+adrs = [
+    "0145-iteration-90-every-git-launch-is-one-program-that-hides-the-console.md",
+    "0146-iteration-90-a-repository-at-the-home-directory-is-a-container-not-the-vault.md",
+    "0147-iteration-90-a-line-break-ends-the-correction-radius.md",
+    "0148-iteration-90-an-undo-forgets-the-plan-it-restored.md",
+    "0149-iteration-90-a-deferred-reveal-is-a-target-with-a-deadline.md",
+    "0150-iteration-90-a-caret-that-touches-a-hidden-runs-end-reveals-it.md",
+    "0151-iteration-90-the-header-name-never-shrinks-and-header-text-moves-the-window.md",
+    "0152-iteration-90-creation-and-its-follow-up-are-two-acts.md",
+]
+index = Path("docs/adr/README.md").read_text(encoding="utf-8")
+for name in adrs:
+    text = Path("docs/adr", name).read_text(encoding="utf-8")
+    assert "- Status: Accepted" in text, name
+    assert "- Date: 2026-10-21" in text, name
+    assert name in index, name + " is not indexed"
+# Iteration 89 shipped four records but never added them to the index; the gap is closed here.
+for old in ("0141-", "0142-", "0143-", "0144-"):
+    matches = [line for line in index.splitlines() if old in line]
+    assert matches, old + " is not indexed"
+changelog = Path("CHANGELOG.md").read_text(encoding="utf-8")
+assert "## Iteration 90 " in changelog
+assert Path("docs/working/inkvault-iteration-90-worklog.md").is_file()
+report = Path("docs/iteration_reports/inkvault-iteration-90-report.md").read_text(encoding="utf-8")
+assert "- Status:" in report
+for number in range(145, 153):
+    assert "ADR-0%d" % number in report, number
+PY90I'
 
 # --- Worker: report and stop -------------------------------------------------
 #
