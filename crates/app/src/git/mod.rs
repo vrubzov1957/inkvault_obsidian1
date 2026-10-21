@@ -5,6 +5,13 @@ mod test_support;
 mod trash;
 mod worker;
 
+/// The date of the vault's last commit, for the settings row that turns the timer on
+/// (iteration 91, item 3).
+///
+/// Reached directly rather than through `GitRequest`: it is a read-only `git log -1` that takes no
+/// index lock, and the Settings window is a separate entity whose row cannot wait for the
+/// workspace's worker to be idle.
+pub use command::head_commit;
 /// The rename decision, re-exported because `GitResult` carries it: a public enum may not name a
 /// type that only a private module can see.
 pub use command::{AutoCommitScope, PlainRenameReason, RenameHistory, RenameOutcome};

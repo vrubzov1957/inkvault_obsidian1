@@ -1228,7 +1228,32 @@ check "rem zoom architecture decision is recorded" test -f docs/adr/0003-rem-bas
 # standalone settings. These are source-level structural guards; Cargo tests remain authoritative.
 check "Git history cache preserves last loaded rows" bash -c 'gq -q "history_cache: HashMap" crates/app/src/models/git_state.rs && gq -A35 "GitResult::History" crates/app/src/ui/window | grep -q "history_cache.insert" && gq -A45 "fn request_git_history" crates/app/src/ui/window | grep -q "history_cache.get"'
 check "Git history list is bounded to five visible rows" bash -c 'gq -A210 "fn render_git_history_popup" crates/app/src/ui/window | grep -q "max_visible_rows = 5usize" && gq -A210 "fn render_git_history_popup" crates/app/src/ui/window | grep -q "self.git_history_list.clone()"'
-check "Git history has keyboard preview and read-only cancel" bash -c 'gq -q "fn step_git_history_preview" crates/app/src/ui/window && gq -A180 "fn on_key_down" crates/app/src/ui/window | grep -q "self.git.history_open" && gq -A250 "fn render_git_history_popup" crates/app/src/ui/window | grep -q "git-history-cancel-preview"'
+check "Git history has keyboard preview and read-only cancel" bash -c 'python3 -S - <<"PYGH1"
+from pathlib import Path
+source = __import__("window_source").text()
+
+def body(name):
+    start = source.index("fn " + name + "(")
+    rest = source[start + 1:]
+    end = len(rest)
+    for marker in ("\n    fn ", "\n    pub fn ", "\n    pub(super) fn ", "\nfn ", "\n}"):
+        found = rest.find(marker)
+        if found != -1:
+            end = min(end, found)
+    return source[start:start + 1 + end]
+
+# Iteration 91 rewrote the byte windows these four guards were written with into function slices.
+# `-A250` counted lines from the start of `render_git_history_popup`, and the filter field, the
+# subject and the empty state pushed every later line past it -- the guard failed on a correct tree
+# for a reason that had nothing to do with what it checks.
+assert "fn step_git_history_preview" in source
+assert "self.git.history_open" in body("on_key_down"), (
+    "the history popup owns the arrows while it is open"
+)
+assert "git-history-cancel-preview" in body("render_git_history_popup"), (
+    "a read-only snapshot offers a way back"
+)
+PYGH1'
 check "Git history icon reflects clean changed and preview states" bash -c 'gq -A70 "fn render_git_navigation_controls" crates/app/src/ui/window | grep -q "WARNING" && gq -A70 "fn render_git_navigation_controls" crates/app/src/ui/window | grep -q "ACCENT" && gq -A70 "fn render_git_navigation_controls" crates/app/src/ui/window | grep -q "TEXT_MUTED"'
 check "vertical editor movement preserves grapheme column" bash -c 'gq -q "pub fn move_vertical_line" crates/core/src/document/editor_adapter.rs && gq -q "vertical_line_movement_preserves_preferred_grapheme_column" crates/core/tests/editor_properties.rs && gq -q "vertical_line_movement_never_splits_emoji_graphemes" crates/core/tests/editor_properties.rs'
 check "read-only typing attempts show a transient notice" bash -c 'gq -q "fn keystroke_attempts_edit" crates/app/src/ui/window && gq -q "show_read_only_edit_notice" crates/app/src/ui/window'
@@ -1413,9 +1438,49 @@ start=s.index("fn render_topbar")
 chunk=s[start:s.index("fn render_tabbar", start)]
 assert chunk.index("editor-back") < chunk.index("editor-forward") < chunk.index("render_git_navigation_controls")
 PY2'
-check "Git history commit action is conditional on active-file changes" bash -c 'gq -A260 "fn render_git_history_popup" crates/app/src/ui/window | grep -q "else if self.active_git_file_changed()"'
-check "Git history active snapshot is visibly selected and stats are right-aligned" bash -c 'gq -A170 "fn render_git_history_popup" crates/app/src/ui/window | grep -q "let active = selected || loading" && gq -A170 "fn render_git_history_popup" crates/app/src/ui/window | grep -q "justify_end"'
-check "Git history header collapses same-day range to one date" bash -c 'gq -A230 "fn render_git_history_popup" crates/app/src/ui/window | grep -q "if oldest == newest" && gq -q "fn git_history_day_label" crates/app/src/ui/window'
+check "Git history commit action is conditional on active-file changes" bash -c 'python3 -S - <<"PYGH2"
+from pathlib import Path
+source = __import__("window_source").text()
+start = source.index("fn render_git_history_popup(")
+rest = source[start + 1:]
+end = len(rest)
+for marker in ("\n    fn ", "\n    pub fn ", "\n    pub(super) fn ", "\nfn ", "\n}"):
+    found = rest.find(marker)
+    if found != -1:
+        end = min(end, found)
+popup = source[start:start + 1 + end]
+assert "else if self.active_git_file_changed()" in popup, (
+    "Commit now appears only when this note has something to commit"
+)
+PYGH2'
+check "Git history active snapshot is visibly selected and stats are right-aligned" bash -c 'python3 -S - <<"PYGH3"
+from pathlib import Path
+source = __import__("window_source").text()
+start = source.index("fn render_git_history_popup(")
+rest = source[start + 1:]
+end = len(rest)
+for marker in ("\n    fn ", "\n    pub fn ", "\n    pub(super) fn ", "\nfn ", "\n}"):
+    found = rest.find(marker)
+    if found != -1:
+        end = min(end, found)
+popup = source[start:start + 1 + end]
+assert "let active = selected || loading" in popup, "the previewed snapshot is visibly selected"
+assert "justify_end" in popup, "and the stats sit at the right edge"
+PYGH3'
+check "Git history header collapses same-day range to one date" bash -c 'python3 -S - <<"PYGH4"
+from pathlib import Path
+source = __import__("window_source").text()
+start = source.index("fn render_git_history_popup(")
+rest = source[start + 1:]
+end = len(rest)
+for marker in ("\n    fn ", "\n    pub fn ", "\n    pub(super) fn ", "\nfn ", "\n}"):
+    found = rest.find(marker)
+    if found != -1:
+        end = min(end, found)
+popup = source[start:start + 1 + end]
+assert "if oldest == newest" in popup, "one day is one date, not a range"
+assert "fn git_history_day_label" in source
+PYGH4'
 check "visual vertical caret movement uses exact shaped TextLayout coordinates" bash -c 'gq -q "fn move_vertical_caret_visual" crates/app/src/ui/window && gq -A95 "fn move_vertical_caret_visual" crates/app/src/ui/window | grep -q "position_for_index" && gq -A95 "fn move_vertical_caret_visual" crates/app/src/ui/window | grep -q "index_for_position" && gq -q "editor_block_layouts" crates/app/src/ui/window'
 check "GPUI platform input bridge implements UTF-16 IME contract" bash -c 'gq -q "impl EntityInputHandler for WorkspaceWindow" crates/app/src/ui/window && gq -q "ElementInputHandler::new" crates/app/src/ui/window && gq -q "UTF16Selection" crates/app/src/ui/window && gq -q "CoordinateMapper::new" crates/app/src/ui/window'
 check "IME marked-text edits coalesce into one undo transaction" bash -c 'gq -q "replace_composing" crates/core/src/document/editor_adapter.rs && gq -q "composition_undo" crates/core/src/document/editor_adapter.rs && gq -q "ime_composition_updates_form_one_undo_transaction" crates/core/tests/editor_properties.rs'
@@ -1450,7 +1515,39 @@ assert "canvas(" in paint and "move |bounds, _, window, app|" in paint and "wind
 PY2'
 check "invalid IME ranges are inert before composition bookkeeping" bash -c 'gq -A30 "pub fn replace_composing" crates/core/src/document/editor_adapter.rs | grep -q "self.validate_offset(range.start)" && gq -q "rejected_ime_range_does_not_consume_redo_or_start_composition" crates/core/tests/editor_properties.rs'
 check "platform UTF-16 adapter rejects stale out-of-document ranges" bash -c 'gq -A45 "fn editor_source_offset_from_utf16" crates/app/src/ui/window | grep -q "if utf16 > total" && gq -q "platform_utf16_boundary_adapter_only_repairs_surrogate_split" crates/app/src/ui/window'
-check "keyboard caret navigation keeps shaped caret inside the editor viewport" bash -c 'gq -A150 "fn ensure_active_caret_visible" crates/app/src/ui/window | grep -q "viewport_bounds" && gq -A150 "fn ensure_active_caret_visible" crates/app/src/ui/window | grep -q "scroll_by" && gq -q "caret_visibility_scroll_delta_only_moves_after_crossing_viewport_edge" crates/app/src/ui/window'
+check "keyboard caret navigation keeps shaped caret inside the editor viewport" bash -c 'python3 -S - <<"PYNAV"
+from pathlib import Path
+import re
+
+
+def fn_body(text, name):
+    # The function `name` from `fn name(` to the next item marker. A `\n    }` marker would stop at
+    # the first nested block, which is how a guard ends up asserting about a prefix of the function
+    # it names.
+    start = text.index("fn " + name + "(")
+    rest = text[start + 1:]
+    end = len(rest)
+    for marker in ("\n    fn ", "\n    pub fn ", "\n    pub(super) fn ", "\n    pub(crate) fn ",
+                   "\nfn ", "\n}"):
+        found = rest.find(marker)
+        if found != -1:
+            end = min(end, found)
+    return text[start:start + 1 + end]
+
+
+window = __import__("window_source").text()
+edit = fn_body(window, "ensure_active_caret_visible_after_edit")
+reveal = fn_body(window, "reveal_active_caret")
+assert "self.reveal_active_caret(true)" in edit, (
+    "the edit path demands the current projection; the loose one is for plain navigation"
+)
+assert "self.editor_list.viewport_bounds()" in reveal
+assert "caret_visibility_scroll_delta(" in reveal
+assert "self.editor_list.scroll_by(" in reveal, (
+    "the shaped pass is the one path that resolves a measured distance"
+)
+assert "caret_visibility_scroll_delta_only_moves_after_crossing_viewport_edge" in window
+PYNAV'
 check "code block outer geometry is stable when fence markers toggle" bash -c 'gq -A35 "fn code_block_rounding" crates/app/src/ui/window | grep -q "OpeningFence => true" && gq -A35 "fn code_block_rounding" crates/app/src/ui/window | grep -q "ClosingFence => true" && gq -q "code_block_rounding_is_stable_when_fence_markers_toggle" crates/app/src/ui/window'
 
 
@@ -1477,7 +1574,22 @@ check "scoped FTS escapes SQL LIKE wildcard path characters" bash -c 'gq -q "esc
 
 
 # Iteration 13: Git-history width, minimap geometry, rich clipboard bridge, Spotlight platform input.
-check "Git history rows occupy the full list width" bash -c 'gq -A120 "fn render_git_history_popup" crates/app/src/ui/window | grep -A8 "git-history-row-" | grep -q "w_full()" && ! gq -A8 "git-history-row-" crates/app/src/ui/window | grep -q "mx_1()"'
+check "Git history rows occupy the full list width" bash -c 'python3 -S - <<"PYGH5"
+from pathlib import Path
+source = __import__("window_source").text()
+start = source.index("fn render_git_history_popup(")
+rest = source[start + 1:]
+end = len(rest)
+for marker in ("\n    fn ", "\n    pub fn ", "\n    pub(super) fn ", "\nfn ", "\n}"):
+    found = rest.find(marker)
+    if found != -1:
+        end = min(end, found)
+popup = source[start:start + 1 + end]
+# The row itself: from its id to ten lines below it, which is where its own box is built.
+row = "\n".join(popup[popup.index("git-history-row-"):].splitlines()[:10])
+assert "w_full()" in row, "a history row spans the list"
+assert "mx_1()" not in row, "and keeps no horizontal margin of its own"
+PYGH5'
 check "short minimap documents keep fixed visual-row pitch from the top" bash -c 'gq -q "MINIMAP_VISUAL_ROW_PITCH_PX" crates/app/src/minimap/rasterizer.rs && gq -q "short_documents_pack_visual_rows_at_the_top_without_vertical_stretch" crates/app/src/minimap/rasterizer.rs'
 check "long minimap sampling uses projected visual geometry rather than semantic prominence" bash -c 'gq -q "long_document_sampling_uses_geometric_representatives_including_blank_lines" crates/app/src/minimap/worker.rs && gq -q "visual_row_start" crates/app/src/minimap/model.rs && ! gq -q "existing_priority" crates/app/src/minimap/worker.rs'
 check "rich clipboard converter handles inline CSS and CF_HTML payload shapes in-process" bash -c 'python3 -S - <<"PY5"
@@ -2376,7 +2488,47 @@ check "Iteration 37 architecture decision and report are bundled" bash -c 'test 
 # literal in a BRE but a capture group in an ERE, and this audit falls back to an ERE engine.
 check "Iteration 38 clears the supplied compile diagnostics and dead Read Aloud methods" bash -c 'gq -q "for node in self.vault.tree.nodes.iter()" crates/app/src/ui/window && gq -q "VaultNodeKind::Markdown | VaultNodeKind::Image" crates/app/src/ui/window && gq -q "into_any_element()" crates/app/src/ui/window && ! gq -q "pub fn invalidate_if_stale" crates/app/src/plugins/read_aloud.rs && ! gq -Fq "pub fn cancel(&self) {" crates/app/src/plugins/read_aloud.rs && gq -Fq "pub fn cancel(&self) -> Option<u64>" crates/app/src/plugins/read_aloud.rs && gq -Fq "read_aloud_recorder.cancel()" crates/app/src/ui/window'
 check "Iteration 38 caret movement reaches document edges and edit reveal follows shaped post-layout geometry" bash -c 'gq -q "self.cursor.set_offset(self.rope.len(), modify, false)" crates/core/src/document/editor_adapter.rs && gq -q "self.cursor.set_offset(0, modify, false)" crates/core/src/document/editor_adapter.rs && gq -q "vertical_line_movement_uses_document_edges_when_there_is_no_adjacent_row" crates/core/tests/editor_properties.rs && gq -q "queue_active_caret_reveal_after_layout" crates/app/src/ui/window && gq -q "pending_caret_reveal_until" crates/app/src/models/editor_view_state.rs crates/app/src/ui/window && gq -q "caret_visibility_scroll_delta" crates/app/src/ui/window'
-check "Iteration 38 vertical navigation does not swallow same-byte shaped moves or force reverse reveal snaps" bash -c 'gq -q "fall through to the rope logical-line mover" crates/app/src/ui/window && gq -q "keyboard navigation" crates/app/src/ui/window && gq -A175 "fn reveal_active_caret" crates/app/src/ui/window | grep -q "editor_pointer_rows" && gq -A175 "fn reveal_active_caret" crates/app/src/ui/window | grep -q "EDITOR_SCROLL_FALLBACK_ROW_HEIGHT"'
+check "Iteration 38 vertical navigation does not swallow same-byte shaped moves or force reverse reveal snaps" bash -c 'python3 -S - <<"PYVNAV"
+from pathlib import Path
+import re
+
+
+def flat(chunk):
+    return re.sub(r"\s+", " ", chunk)
+
+
+def fn_body(text, name):
+    # The function `name` from `fn name(` to the next item marker. A `\n    }` marker would stop at
+    # the first nested block, which is how a guard ends up asserting about a prefix of the function
+    # it names.
+    start = text.index("fn " + name + "(")
+    rest = text[start + 1:]
+    end = len(rest)
+    for marker in ("\n    fn ", "\n    pub fn ", "\n    pub(super) fn ", "\n    pub(crate) fn ",
+                   "\nfn ", "\n}"):
+        found = rest.find(marker)
+        if found != -1:
+            end = min(end, found)
+    return text[start:start + 1 + end]
+
+
+window = __import__("window_source").text()
+w = flat(window)
+assert "fall through to the rope logical-line mover" in w
+assert "keyboard navigation" in w
+reveal = fn_body(window, "reveal_active_caret")
+assert ".editor_pointer_rows" in reveal and ".borrow()" in reveal, (
+    "the coarse pass reads the captured painted rows, not an estimate"
+)
+assert "self.editor_pointer_rows_are_current()" in reveal, (
+    "a delta measured at another scroll offset is refused, not applied"
+)
+assert "self.editor_painted_window()" in reveal
+assert "unpainted_row_landing(" in reveal
+assert "EDITOR_SCROLL_FALLBACK_ROW_HEIGHT" not in reveal, (
+    "the landing is a row index decided by the painted window; no row-height estimate remains"
+)
+PYVNAV'
 check "Iteration 38 filename editing has one caret, normalized fallback empty names and native click selection semantics" bash -c 'gq -q "fn default_rename_stem" crates/app/src/ui/window && gq -q "normalize_rename_stem" crates/app/src/ui/window && gq -q "edit.value.is_empty()" crates/app/src/ui/window && gq -q "workspace.rename_edit.is_none()" crates/app/src/ui/window && gq -q "fn rename_cursor_for_position" crates/app/src/ui/window && gq -q "fn rename_word_range" crates/app/src/ui/window && gq -q "event.click_count >= 3" crates/app/src/ui/window && gq -q "event.click_count == 2" crates/app/src/ui/window && gq -q "rename_double_click_word_range_is_utf8_safe_and_reaches_first_byte" crates/app/src/ui/window'
 check "Iteration 38 metadata tooltips avoid the hovered file or breadcrumb with bounded custom placement" bash -c 'gq -q "fn begin_file_tooltip" crates/app/src/ui/window && gq -q "fn render_file_tooltip_overlay" crates/app/src/ui/window && gq -A110 "fn render_file_tooltip_overlay" crates/app/src/ui/window | grep -q "FileTooltipPlacement::Sidebar" && gq -A110 "fn render_file_tooltip_overlay" crates/app/src/ui/window | grep -q "FileTooltipPlacement::Breadcrumb" && gq -q "trail-{index}" crates/app/src/ui/window'
 check "Iteration 38 macOS spelling is asynchronous revision-bound and uses wavy GPUI decoration" bash -c 'gq -q "APP_SETTINGS_SCHEMA: u32 = 13" crates/core/src/session.rs && gq -q "pub spellcheck: bool" crates/core/src/session.rs && test -f crates/app/src/spellcheck.rs && gq -q "MIN_PASS_INTERVAL" crates/app/src/spellcheck.rs && gq -q "NSSpellChecker" crates/app/src/platform/macos.rs && gq -q "spellcheck_revision == Some(revision)" crates/app/src/ui/window && gq -A12 "fn decoration_underline" crates/app/src/ui/editor_block.rs | grep -q "wavy: true" && gq -q "a_wave_and_a_selection_are_separate_layers" crates/app/src/ui/editor_block.rs'
@@ -2895,7 +3047,12 @@ def body(name):
     ends = [source.find(sep, start + 1) for sep in seps]
     return source[start:min(end for end in ends if end != -1)]
 assert "rows_for_list.get(index)" in body("render_git_changes_sidebar"), "the change list must degrade on a stale index"
-assert "entries.get(index).cloned()" in body("render_git_history_popup"), "the history list must degrade too"
+# Iteration 91 put the filter projection in front of the entries, so the history row now degrades
+# twice: through the visible-index list and then through the snapshot it indexes into. The rule this
+# guard states -- no row indexes a list past its snapshot -- is what both `.get` calls keep.
+assert "indices" in body("render_git_history_popup") and "entries.get(*entry_ix)" in body("render_git_history_popup"), (
+    "the history list must degrade too"
+)
 PY49G'
 check "Iteration 49 the standard editing chords follow the focused search field" bash -c 'gq -q "fn on_select_all" crates/app/src/ui/window && gq -q "fn select_all_search_input" crates/app/src/ui/window && gq -q "fn select_all_find" crates/app/src/ui/window && gq -q "fn copy_find_selection" crates/app/src/ui/window && gq -q "fn cut_find_selection" crates/app/src/ui/window && gq -q "fn paste_find_clipboard" crates/app/src/ui/window && gq -q "fn search_captures_keyboard" crates/app/src/ui/window && python3 -S - <<"PY49H"
 from pathlib import Path
@@ -4681,7 +4838,7 @@ for method in (
     "on_key_down",
 ):
     assert "self.active_filter_target()" in body(method), method
-assert "self.handle_filter_key(target, event)" in body("on_key_down"), (
+assert "self.handle_filter_key(target, event, cx)" in body("on_key_down"), (
     "the key handler is addressed to the field that owns the keyboard"
 )
 # The filter narrows what the two views project. It is not a search: the tree keeps the ancestors of
@@ -5242,13 +5399,17 @@ for call in (
 assert "this.begin_filter_pointer(target, event, window, cx)" in field
 assert "this.clear_filter(target, cx)" in field
 assert "icons::CLOSE" in field, "the field keeps its clear cross"
-# The two targets are one enum with a distinct cell slot each, so one shared cell cannot describe only
+# The targets are one enum with a distinct cell slot each, so one shared cell cannot describe only
 # the last field painted, and the markup ids are per-target static strings rather than a format call.
 assert "pub enum FilterTarget {" in module
-# Iteration 87 grew the enum to five (the vertical tab list), so this pins the count and the newest
-# arms rather than the two-arm form iteration 58 shipped.
-assert "pub const ALL: [Self; 5] = [" in module
+# Iteration 87 grew the enum to five (the vertical tab list), and iteration 91 to six (the Git
+# history popup). It is sized from `COUNT` now rather than from a literal, because the window keeps
+# `[Option<..>; FilterTarget::COUNT]` slots per field: a hand-written length is a slot that silently
+# belongs to the wrong field the day a seventh target arrives.
+assert "pub const COUNT: usize = 6;" in module
+assert "pub const ALL: [Self; Self::COUNT] = [" in module
 assert "Self::VerticalTabs," in module, "the vertical tab list is routed by the same array"
+assert "Self::GitHistory," in module, "the history popup is routed by the same array"
 assert "Self::ReadAloudProxy,\n    ];" in module, "the Read Aloud proxy is routed by the same array"
 assert "pub mod filter_field;" in mod_rs
 PY58B'
@@ -6857,8 +7018,14 @@ assert "fn toggle_tab_lock(&mut self, tab_id: TabId, cx: &mut Context<Self>) {" 
 # Iteration 64 replaced the literal ground expression with `tab_ground`, which is the theme own
 # surface plus this tab own colour label. The invariant the original assertion protected -- no wash,
 # no read-only anywhere in the strip -- is unchanged and is still asserted above.
-assert "bg(tab_ground(active, tab_color))" in tabs, (
-    "a tab ground is the theme surface plus this tab colour label, and nothing else"
+# Iteration 91 moved the colour out of the ground: `tab_ground` now answers the active flag alone and
+# the label is a stripe (ADR-0153), so what this pins is that the strip still paints its ground
+# through the one helper and never inlines a literal.
+assert "bg(tab_ground(active))" in tabs, (
+    "a tab ground is the theme surface and nothing else"
+)
+assert "bg(tab_label_stripe(color, active))" in tabs, (
+    "and the tab own colour is a faded stripe inside it, not a second ground"
 )
 assert "topbar_surface" not in tabs, (
     "the tab strip must not borrow the header read-only wash; a locked tab and read-only are different"
@@ -7199,7 +7366,7 @@ assert "a forward selection ends on the caret" in halves, (
 )
 PY64C'
 
-check "Iteration 64 a tab carries a persisted colour label and its ground is a wash of it" bash -c 'python3 -S - <<"PY64D"
+check "Iteration 64 a tab carries a persisted colour label, its ground answers only the active flag and the label is a stripe (iteration 91)" bash -c 'python3 -S - <<"PY64D"
 from pathlib import Path
 import re
 model_rs = re.sub(
@@ -7249,20 +7416,51 @@ def flat(chunk):
     return re.sub(r"\s+", " ", chunk)
 
 w = flat(window)
-assert "fn tab_ground(active: bool, color: Option<TreeLabelColor>) -> Rgba {" in w, (
+# Iteration 91, item 2 retired the wash this guard was written against: the label is a stripe now
+# and the ground answers only *which tab is active*. The assertions follow the superseding record
+# (ADR-0153) rather than being deleted, so the "one helper decides a tab ground" claim survives.
+assert "fn tab_ground(active: bool) -> Rgba {" in w, (
     "one helper decides a tab ground"
 )
-assert "const TAB_LABEL_TINT_ALPHA: f32 = 0.14;" in w, "an inactive tab takes a weaker tint of the label"
-assert "const TAB_LABEL_TINT_ALPHA_ACTIVE: f32 = 0.30;" in w, "the active one takes a little more"
-assert "let Some(color) = color else { return base; };" in w, (
-    "an unlabelled tab must be the theme surface unchanged, byte for byte"
+assert "TAB_LABEL_TINT_ALPHA" not in w, (
+    "a label must not tint a tab ground any more: that is the colour change on inactivity the"
+    " reader asked to remove"
 )
-assert "base.blend(tint)" in w, "a label is composited over that surface, never painted as one"
+assert "fn tint_tab_ground" not in w, "the blend is gone with the tint"
+# Iteration 91 second correction (ADR-0164): the stripe is faded and a hairline. The fade is
+# composited into the tab own ground -- an opaque answer, decided here rather than left to the
+# compositor -- and the active tab carries the stronger of the two.
+assert "pub(super) const TAB_LABEL_STRIPE_WIDTH: f32 = 1.5;" in w, (
+    "a labelled tab paints a hairline stripe"
+)
+assert "fn tab_label_stripe(color: TreeLabelColor, active: bool) -> Rgba {" in w, (
+    "one helper decides the colour of the stripe, from the swatch and the state"
+)
+assert "pub(super) const TAB_LABEL_STRIPE_ALPHA: f32 = 0.28;" in w
+assert "pub(super) const TAB_LABEL_STRIPE_ALPHA_ACTIVE: f32 = 0.62;" in w
+stripe = method("tab_label_stripe")
+assert "tab_ground(active).blend(faded_swatch(color, active))" in stripe, (
+    "the stripe is the swatch faded into the ground it is drawn on, not a translucent quad"
+)
+assert "fn faded_swatch(color: TreeLabelColor, active: bool) -> Rgba {" in w
+assert "fn vertical_tab_label_stripe(color: TreeLabelColor, active: bool) -> Rgba {" in w, (
+    "a vertical row composites over the sidebar grounds, which are not the strip own"
+)
 
 tabs = flat(method("render_tabbar"))
 assert "let tab_color = tab.color;" in tabs, "the strip must read the label"
-assert ".bg(tab_ground(active, tab_color))" in tabs, (
-    "and paint the ground through the helper"
+assert ".bg(tab_ground(active))" in tabs, (
+    "and paint the ground through the helper, from the active flag alone"
+)
+assert ".when_some(tab_color, |row, color| {" in tabs, (
+    "the label is a conditional child, so an unlabelled tab is unchanged"
+)
+assert ".h(px(TAB_LABEL_STRIPE_WIDTH))" in tabs, "the stripe runs along the top edge of the tab"
+assert ".bg(tab_label_stripe(color, active))" in tabs, (
+    "and is painted in the faded colour of the label, stronger on the tab being read"
+)
+assert "border_t_" not in tabs, (
+    "a border would add height: the reader asked for a stripe inside the tab, not a thicker tab"
 )
 assert "read_only" not in tabs, "the strip still says nothing about read-only"
 assert "topbar_surface" not in tabs, "and still borrows no header wash"
@@ -8185,19 +8383,22 @@ assert "before.rfind(" in starts, "the pass rule no longer locates the line star
 # sides from drifting apart again, which is the defect this iteration fixed.
 plan_start = app.index("pub fn capitalization_plan(")
 plan = app[plan_start : app.index("\n#[cfg(test)]", plan_start)]
-# Pinned in three parts, because rustfmt puts a line break between the `=` and the call: the
-# binding, the whole qualified call with its argument and its closing parenthesis, and the refusal
-# that consumes it. A boundary rule that grew its own copy of the question would have to name the
-# shared one to pass, one that asked about different text would lose the argument, and one that
-# bound the answer and then ignored it would lose the third pin.
-assert "let opens_sentence =" in plan, (
-    "the boundary rule no longer binds the block question to its own decision"
+# Iteration 91 moved the question into one predicate both callers ask (`word_opens_sentence`), so the
+# binding this guard used to pin is gone and the pins are now: the refusal that consumes the answer,
+# the predicate itself, and the block question inside it. A boundary rule that grew its own copy of
+# the question would have to name the shared one to pass, one that asked about different text would
+# lose the argument, and a predicate that stopped asking `line_prefix_opens_block` would lose the
+# third pin -- which is the one that keeps a single Enter and a list marker opening a block.
+assert "if !word_opens_sentence(source, word_start) {" in plan, (
+    "the boundary rule no longer asks the shared block rule, or asks it about other text"
 )
-assert (
-    "inkvault_core::spelling::line_prefix_opens_block(&before[line_start..word_start])" in plan
-), "the boundary rule keeps its own copy of the block question, or asks it about other text"
-assert "if !opens_sentence {" in plan, (
-    "the boundary rule no longer refuses on the block question it just bound"
+assert "pub fn word_opens_sentence(source: &str, word_start: usize) -> bool {" in app, (
+    "the shared predicate is missing, so the two callers cannot be asking one rule"
+)
+opens_start = app.index("pub fn word_opens_sentence(")
+opens = app[opens_start : app.index("\npub fn ", opens_start + 1)]
+assert "inkvault_core::spelling::line_prefix_opens_block(&before[line_start..])" in opens, (
+    "the shared predicate keeps the block question, and asks it about the line prefix"
 )
 # The replaced rule, pinned out of the *whole* file rather than out of the function body: the
 # sentence that stated it was a doc comment above the function, which a body slice never reads.
@@ -8560,7 +8761,10 @@ assert "font_filter_bounds: Rc<RefCell<Option<Bounds<Pixels>>>>," in settings, (
 )
 assert "fn font_filter_utf16_for_point" in settings, "a press places the caret"
 filter_field = Path("crates/app/src/ui/filter_field.rs").read_text()
-assert "pub const ALL: [Self; 5] = [" in filter_field, "the workspace routes five fields"
+assert "pub const COUNT: usize = 6;" in filter_field, "the workspace routes six fields"
+assert "pub const ALL: [Self; Self::COUNT] = [" in filter_field, (
+    "the array is sized from COUNT, which is what the workspace sizes its slots from"
+)
 assert "FontPicker" not in filter_field, (
     "the picker is not a workspace target: a variant there would index past the slot arrays"
 )
@@ -9588,8 +9792,9 @@ PY87B'
 
 check "Iteration 87 an undo after a caret move still vetoes the correction" bash -c '
   gq -q "the_caret_leaving_the_correction_drops_the_mark_and_keeps_the_memory" crates/app/src/spelling/popup_state.rs &&
-  gq -q "an_edit_inside_the_departed_record_vetoes_and_clears_it" crates/app/src/spelling/popup_state.rs &&
-  gq -q "the_veto_reads_the_mark_then_the_departed_memory_and_only_its_own_document" crates/app/src/spelling/popup_state.rs &&
+  gq -q "a_second_correction_does_not_evict_the_first_from_the_memory" crates/app/src/spelling/popup_state.rs &&
+  gq -q "an_edit_inside_a_departed_record_vetoes_and_clears_only_that_record" crates/app/src/spelling/popup_state.rs &&
+  gq -q "the_veto_offers_the_mark_then_the_departed_memory_and_only_its_own_document" crates/app/src/spelling/popup_state.rs &&
   gq -q "a_reset_drops_the_applied_correction_and_its_departed_memory" crates/app/src/spelling/popup_state.rs &&
   python3 -S - <<"PY87C"
 from pathlib import Path
@@ -9599,32 +9804,44 @@ window = Path("crates/app/src/ui/window/spelling.rs").read_text(encoding="utf-8"
 # Item 4. Two jobs, two slots: `applied` is the mark the reader can see, `departed` is the memory the
 # veto reads after the caret has left. One field doing both is what made `cmd+z` depend on where the
 # caret happened to be.
-assert "pub departed: Option<AppliedCorrection>," in state
+# Iteration 91 second correction (ADR-0162): the memory is a bounded stack, newest first, and the
+# veto answers the record the undo actually restored -- not the newest one, which is what left an
+# older correction unrecognisable when a newer one had evicted it.
+assert "pub departed: VecDeque<AppliedCorrection>," in state
+assert "pub const DEPARTED_CAPACITY: usize = 32;" in state
 assert "pub applied: Option<AppliedCorrection>," in state
-# The caret move must *move* the record, not drop it, and it must not suppress anything on the way
-# out -- leaving a correction is not a veto (ADR-0093 D1).
+# The caret move must *push* the record onto the memory, not drop it, and it must not suppress
+# anything on the way out -- leaving a correction is not a veto (ADR-0093 D1).
 caret = popup[popup.index("pub fn on_caret(") :]
 caret = caret[: caret.index("\n}", 10)]
-assert "state.departed = state.applied.take();" in caret
+assert "state.departed.push_front(record);" in caret
+assert "state.departed.truncate(DEPARTED_CAPACITY);" in caret
+assert ".departed" in caret and ".retain(" in caret
+assert "kept.range != record.range || kept.corrected != record.corrected" in caret, (
+    "a record that leaves the mark twice is kept once, by its range and its correction"
+)
 # Nothing may be suppressed on the way out. The assertion names the suppression *store* rather than
 # the word, because the comment above the line says "nothing is suppressed here either" and a bare
 # word search would fail on the sentence that documents the rule.
 assert "state.suppressed" not in caret, "leaving a correction must not suppress the word"
 # The order is stated once, in one function, and the veto calls it rather than re-deriving it.
 assert "pub enum CorrectionSlot {" in popup
-assert "Mark," in popup and "Departed," in popup
-assert "pub fn correction_for_veto(" in popup
+assert "Mark," in popup and "Departed(usize)," in popup
+assert "pub fn corrections_for_veto(" in popup
 assert "pub fn take_correction(" in popup
 veto = window[window.index("fn veto_taken_back_correction(") :]
 veto = veto[: veto.index("\n    fn ", 10)]
-assert "popup_state::correction_for_veto" in veto
+assert "popup_state::corrections_for_veto" in veto
 assert "popup_state::take_correction" in veto
+assert "original_restored" in veto and "corrected_stands" in veto, (
+    "the answer is the record whose original the undo put back, not merely one whose correction left"
+)
 assert "self.spelling.applied" not in veto, "the veto must not read the mark on its own"
 PY87C'
 
 check "Iteration 87 every bundled theme keeps the tab ground contract" bash -c '
   gq -q "every_built_in_variant_keeps_the_tab_ground_contract" crates/app/src/theme/loader.rs &&
-  gq -q "a_label_tints_the_inactive_tab_more_weakly_than_the_active_one" crates/app/src/ui/window/chrome_helpers.rs &&
+  gq -q "a_tab_ground_answers_only_the_active_flag_and_the_label_is_a_faded_stripe" crates/app/src/ui/window/chrome_helpers.rs &&
   gq -q "a_vertical_tab_row_borrows_the_sidebar_grounds" crates/app/src/ui/window/chrome_helpers.rs &&
   python3 -S - <<"PY87D"
 from pathlib import Path
@@ -9633,7 +9850,10 @@ test = loader[loader.index("fn every_built_in_variant_keeps_the_tab_ground_contr
 # Iteration 88 replaced the bar-based contract with the shelf contract: the active tab is the editor,
 # and the inactive one is darker than it. The strip paints `BG_EDITOR` itself, so `tab_bar_background`
 # is the top command bar role and no longer belongs in this test.
-assert "MIN_TAB_DELTA" in test
+assert "MIN_TAB_DELTA_LSTAR" in test, "the floor is perceptual, in CIE L*"
+assert "fn linear(" in test and "powf(2.4)" in test, (
+    "L* is defined on linear luminance, not on the gamma-encoded channels"
+)
 for field in (
     "colors.tab_active_background",
     "colors.tab_inactive_background",
@@ -9648,10 +9868,17 @@ assert "the active tab is not the editor" in test, "clause 1s message"
 assert "the inactive tab is not darker" in test, "clause 2s message"
 assert "cannot be told apart from the active one" in test, "clause 3s message"
 assert "not paler than the strip" not in test, "the paler-than-the-bar clause is retired"
-# The tint half of the contract lives with the tinting function, and the direction matters: an
-# inactive tab must be tinted more weakly than an active one. The vertical row takes the sidebar
-# two grounds but the same tint pair.
-assert "TAB_LABEL_TINT_ALPHA" in Path("crates/app/src/ui/window/chrome_helpers.rs").read_text(encoding="utf-8")
+# The tint half of the contract lived with the tinting function, and the direction mattered: an
+# inactive tab was tinted more weakly than an active one. Iteration 91 retired the tint (ADR-0153),
+# so there is no pair to keep in step any more -- what survives is the ground contract above and the
+# stripe, which is asserted by its own test and by the absence of the constants that would bring the
+# wash back.
+helpers = Path("crates/app/src/ui/window/chrome_helpers.rs").read_text(encoding="utf-8")
+assert "TAB_LABEL_TINT_ALPHA" not in helpers, "the tint is retired, not merely unused"
+assert "fn tab_label_stripe(color: TreeLabelColor, active: bool) -> Rgba {" in helpers, (
+    "the label is a stripe now, and the theme contract is about the ground alone"
+)
+assert "TAB_LABEL_STRIPE_ALPHA" in helpers, "the stripe is faded (ADR-0164)"
 PY87D'
 
 check "Iteration 87 the tab speaker names only the note that is speaking" bash -c '
@@ -9701,26 +9928,30 @@ event = event[: event.index("\n            Event::", 10)]
 assert "collect_dot_run_edits" in event, "the rule must be wired into the text event"
 PY87F'
 
-check "Iteration 87 an unpainted row is revealed in one step" bash -c '
-  gq -q "an_unpainted_row_is_revealed_in_one_idempotent_step" crates/app/src/ui/window/tests.rs &&
-  gq -q "unpainted_row_reveal_delta" crates/app/src/ui/window/editor_scroll.rs &&
+check "Iteration 87 an unpainted row is revealed in one step, by the painted window" bash -c '
+  gq -q "an_unpainted_row_lands_by_the_painted_window_and_is_settled_inside_it" crates/app/src/ui/window/tests.rs &&
+  gq -q "unpainted_row_landing" crates/app/src/ui/window/editor_scroll.rs &&
   python3 -S - <<"PY87G"
 import re
 from pathlib import Path
 scroll = Path("crates/app/src/ui/window/editor_scroll.rs").read_text(encoding="utf-8")
 window = __import__("window_source").text()
-# Item 8. One delta computed from the state, so a second tick with the same state moves nothing --
-# which is what makes it one correction rather than the three the reader saw.
-assert "pub(super) fn unpainted_row_reveal_delta(" in scroll
+# Item 8, restated by the iteration 91 second correction (ADR-0163): one step, decided by the
+# window of blocks the last frame measured whole -- not by a row count divided out of one
+# estimated row height, which answered "already visible" for a caret below the fold on any note
+# that soft-wraps. The loop the original guard refused stays refused; the search is anchored to a
+# line start so the prose in the comments is not mistaken for it.
+assert "pub(super) fn unpainted_row_landing(" in scroll
+assert "pub(super) struct EditorPaintedWindow {" in scroll
+assert "unpainted_row_reveal_delta" not in scroll, "the estimate is retired from the reveal"
 reveal = window[window.index("fn reveal_active_caret(") :]
 reveal = reveal[: reveal.index("\n    fn ", 10)]
-assert "unpainted_row_reveal_delta(" in reveal
-# The old shape stepped one guessed row per frame and relied on the next frame to notice; that loop is
-# the bug. The search is anchored to a line start so the prose in the comments -- "while the caret is
-# comfortably inside it" -- is not mistaken for the loop that was removed.
+assert "unpainted_row_landing(" in reveal
+assert "editor_painted_window()" in reveal
 assert re.search(r"\n\s*while\b", reveal) is None, "the stepped correction must be gone"
-assert "EDITOR_SCROLL_FALLBACK_ROW_HEIGHT" in reveal, "the fallback row height is still the unit"
-assert "top.item_ix" in reveal, "the delta is measured against the list own top index"
+assert "EDITOR_SCROLL_FALLBACK_ROW_HEIGHT" not in reveal, (
+    "the fallback estimate is no unit of the reveal any more"
+)
 PY87G'
 
 check "Iteration 87 the vertical tab list is the tab strip in another orientation" bash -c '
@@ -9756,7 +9987,9 @@ assert "Self::VerticalTabs => \"vertical-tabs-filter\"," in field
 assert "Self::VerticalTabs => \"Filter tabs…\"," in field
 assert "Self::VerticalTabs => 2," in field
 assert "Self::GitChanges => 3," in field
-assert "pub const ALL: [Self; 5] = [" in field
+# Iteration 91 sized the array from `COUNT` (the window keeps one slot per target) and added the
+# history popup as the sixth target.
+assert "pub const ALL: [Self; Self::COUNT] = [" in field
 
 # The renderer: it paints from the one tab model and calls the strip own operations. Asserting the
 # operation names is the point -- a second implementation of "close this tab" is the thing this item
@@ -9774,14 +10007,16 @@ for operation in (
     "tab_insertion_before(tab_id)",
     "set_tab_drag_hover(tab_id, *hovered)",
     "ContextMenuTarget::Tab(tab_id)",
-    "vertical_tab_ground(active, tab_color)",
+    "vertical_tab_ground(active)",
     "self.tab_display_label(file_id)",
     "self.vertical_tabs_filter.matches(&label)",
 ):
     assert operation in vertical, operation + " is missing from the vertical list"
 # And it stands on the sidebar ground, with the active row on the selected ground (iteration 88,
 # item 2). The strip editor-ground contract is about the strip; a right-pane list is a sidebar.
-assert ".bg(BG_SIDEBAR)" in vertical
+# Iteration 91 moved both grounds into the helper, so what the renderer names is the pair rather than
+# the sidebar literal -- and the pair itself is asserted where it is decided.
+assert ".bg(vertical_tab_ground(active))" in vertical
 assert "row.hover(|style| style.bg(BG_HOVER))" in vertical, (
     "hover is a refinement of the inactive row only"
 )
@@ -10026,8 +10261,16 @@ model = Path("crates/app/src/theme/model.rs").read_text(encoding="utf-8")
 # first, then the padlock.
 strip = window[window.index("fn render_tabbar("):]
 strip = strip[: strip.index("\n    fn ", 10)]
-assert strip.count(".bg(BG_EDITOR)") >= 2, (
-    "the strip outer block and the tab row both have to stand on the editor ground"
+# Iteration 91 changed *which* ground this is (ADR-0153): the strip paints the inactive tab ground and
+# the row paints through `tab_ground(active)`, whose active arm is the editor ground the theme
+# contract pins (`every_built_in_variant_keeps_the_tab_ground_contract`). The invariant this guard was
+# written for -- the strip and the row stand on a theme ground, never on the command bar role -- is
+# unchanged, and the pair itself is asserted in `chrome_helpers.rs`.
+assert strip.count(".bg(BG_TAB_INACTIVE)") >= 1, (
+    "the strip outer block stands on the tab strip ground"
+)
+assert ".bg(tab_ground(active))" in strip, (
+    "and the tab row stands on the ground its active flag names"
 )
 assert ".bg(BG_TAB_BAR)" not in strip, "the strip no longer paints the top command bar role"
 speaker = strip.index("icons::TTS_SPEAKER")
@@ -10038,8 +10281,10 @@ assert speaker < lock, "the speaker must lead the padlock in the horizontal stri
 # every other list in the pane uses, and hover only on the rows that are not selected.
 vertical = window[window.index("fn render_vertical_tabs("):]
 vertical = vertical[: vertical.index("\n    fn ", 10)]
-assert ".bg(BG_SIDEBAR)" in vertical, "the list ground is the sidebar"
-assert "vertical_tab_ground(active, tab_color)" in vertical, "the row ground is the sidebar pair"
+# Iteration 91 moved the pair behind `vertical_tab_ground(active)`, so the renderer names the helper
+# and the helper names the two grounds -- both are asserted, which is what keeps "the list ground is
+# the sidebar" true without pinning a literal into the row.
+assert ".bg(vertical_tab_ground(active))" in vertical, "the list ground is the sidebar pair"
 assert "BG_SELECTED.rgba()" in chrome and "BG_SIDEBAR.rgba()" in chrome, (
     "the vertical row helper must take the selected and sidebar grounds"
 )
@@ -10049,19 +10294,29 @@ assert ".when(!active, |row| row.hover(|style| style.bg(BG_HOVER)))" in vertical
 assert vertical.index("icons::TTS_SPEAKER") < vertical.index("icons::LOCK"), (
     "the vertical row keeps the speaker before the padlock"
 )
-# The fallback variant is the same contract as the bundled themes.
-assert "tab_inactive_background: rgba(0x181c20ff)," in model
+# The emergency palettes are the same contract as the bundled themes, at the same values.
+assert "tab_inactive_background: rgba(0x111518ff)," in model
+assert "tab_inactive_background: rgba(0xe9ebecff)," in model
 
-# Every bundled variant: active is the editor, inactive is darker, and in a dark family the inactive
-# ground is the sidebar surface itself.
+# Every bundled variant: active is the editor, inactive is darker, and the pair is six points of
+# CIE L* apart (iteration 91 second correction, ADR-0164). The earlier clause that tied a dark
+# inactive ground to the sidebar surface is retired: the floor is the statement now, and on Horizon
+# Dark it sits *below* the sidebar, which is exactly the separation the reader asked for.
 def channel(value):
     return int(value, 16) / 255.0
 
-def luminance(hex_color):
-    r = channel(hex_color[1:3])
-    g = channel(hex_color[3:5])
-    b = channel(hex_color[5:7])
-    return 0.2126 * r + 0.7152 * g + 0.0722 * b
+def linear(channel_value):
+    return channel_value / 12.92 if channel_value <= 0.04045 else (
+        ((channel_value + 0.055) / 1.055) ** 2.4
+    )
+
+def lightness(hex_color):
+    y = (
+        0.2126 * linear(channel(hex_color[1:3]))
+        + 0.7152 * linear(channel(hex_color[3:5]))
+        + 0.0722 * linear(channel(hex_color[5:7]))
+    )
+    return 116.0 * y ** (1.0 / 3.0) - 16.0 if y > 0.008856 else 903.3 * y
 
 for path in sorted(glob.glob("crates/app/assets/themes/inkvault-*.json")):
     family = json.loads(Path(path).read_text(encoding="utf-8"))
@@ -10072,11 +10327,11 @@ for path in sorted(glob.glob("crates/app/assets/themes/inkvault-*.json")):
         editor = style["editor.background"]
         name = theme["name"]
         assert active.upper() == editor.upper(), name + ": the active tab is not the editor ground"
-        assert luminance(inactive) < luminance(active), name + ": the inactive tab is not darker"
-        if theme.get("appearance") == "dark":
-            assert inactive.upper() == style["sidebar.background"].upper(), (
-                name + ": the dark inactive ground must be the sidebar surface"
-            )
+        assert lightness(inactive) < lightness(active), name + ": the inactive tab is not darker"
+        step = lightness(active) - lightness(inactive)
+        assert step >= 5.85, (
+            name + ": the inactive tab is only " + str(round(step, 2)) + " L* below the active one"
+        )
 PY88A'
 
 check "Iteration 88 the pointer reaches the block end from the last glyph right half" bash -c '
@@ -10372,6 +10627,557 @@ assert "- Status:" in report
 for number in range(145, 153):
     assert "ADR-0%d" % number in report, number
 PY90I'
+
+# --- Iteration 91 -----------------------------------------------------------
+#
+# Eight guards, one per delivered item (item 7's root cause is in the pinned `gpui` and item 8 is
+# research, so neither has a code guard; both are reported instead). Each one asserts the rule the
+# ADR of the same iteration states, at the place the ADR names it.
+
+check "Iteration 91 the history filter narrows the list by what the row paints" bash -c 'python3 -S - <<"PY91A"
+from pathlib import Path
+import re
+
+
+def flat(chunk):
+    return re.sub(r"\s+", " ", chunk)
+
+
+def read(rel):
+    return Path(rel).read_text(encoding="utf-8")
+
+
+def fn_body(text, name):
+    # The function `name` from `fn name(` to the next item marker. A `\n    }` marker would stop at
+    # the first nested block, which is how a guard ends up asserting about a prefix of the function
+    # it names.
+    start = text.index("fn " + name + "(")
+    rest = text[start + 1:]
+    end = len(rest)
+    for marker in ("\n    fn ", "\n    pub fn ", "\n    pub(super) fn ", "\n    pub(crate) fn ",
+                   "\nfn ", "\n}"):
+        found = rest.find(marker)
+        if found != -1:
+            end = min(end, found)
+    return text[start:start + 1 + end]
+
+
+field = read("crates/app/src/ui/filter_field.rs")
+assert "    GitHistory,\n" in field, "the popup field is a filter target like the others"
+assert "pub const COUNT: usize = 6;" in field
+assert "pub const ALL: [Self; Self::COUNT] = [" in field, (
+    "ALL is sized from COUNT, or the window per-target arrays and the enum disagree"
+)
+block = field.split("pub const ALL: [Self; Self::COUNT] = [")[1].split("];")[0]
+for target in ("Sidebar", "Outline", "VerticalTabs", "GitChanges", "GitHistory",
+               "ReadAloudProxy"):
+    assert target in block, target
+for literal in ("\"git-history-filter\"", "\"git-history-filter-input\"",
+                "\"git-history-filter-text\"", "\"git-history-filter-clear\"",
+                "\"Filter by date or message…\"", "\"Clear the history filter\""):
+    assert literal in field, literal
+
+git = read("crates/app/src/ui/window/git.rs")
+rows = fn_body(git, "git_history_rows")
+assert "let needle = filter.trim().to_lowercase();" in rows
+assert "git_history_date_label(&entry.committed_at)" in rows, (
+    "the filter compares the date the row paints, not the raw timestamp"
+)
+assert "entry.subject.to_lowercase().contains(&needle)" in rows
+assert "entry.oid" not in rows and "entry.author" not in rows, (
+    "the filter compares what the row paints: a sha or an author would narrow the list for a"
+    " reason the reader cannot see"
+)
+assert ".map(|(index, _)| index)" in rows, (
+    "the projection is indices into the unfiltered list, so a row can still be previewed"
+)
+
+popup = fn_body(git, "render_git_history_popup")
+assert "self.render_filter_field(FilterTarget::GitHistory, cx)" in popup, (
+    "the popup reuses the shared control rather than growing its own editor"
+)
+assert "let visible_indices = self.git_history_visible_rows();" in popup
+assert "|entry_ix| entries.get(*entry_ix)" in popup, (
+    "a row resolves through the projection, so index 0 is the newest visible commit"
+)
+assert "\"No revisions match the filter.\"" in popup, (
+    "a query that matches nothing must not read as a note with no history"
+)
+assert ".child(entry.subject.clone())" in popup, (
+    "the row paints the subject the filter compares, or the match is invisible"
+)
+assert "git_history_date_label(&entry.committed_at)" in popup
+assert "show_history_scrollbar = history_scope_matches && row_count > max_visible_rows" in popup, (
+    "the scrollbar follows the visible count, not the unfiltered one"
+)
+
+source = __import__("window_source").text()
+w = flat(source)
+assert (
+    "fn git_history_filter_holds_keyboard(&self) -> bool { self.git.history_open"
+    " && self.git_history_filter.focused }" in w
+), "a field whose surface is gone cannot own the keyboard"
+assert (
+    "if target == FilterTarget::GitHistory { return"
+    " self.git_history_filter_holds_keyboard(); }" in w
+), "the popup focus is resolved against whether the popup is still on screen"
+assert source.count("!self.git_history_filter_holds_keyboard()") == 3, (
+    "every keyboard gate the changed-files filter closes must close for the popup field too"
+)
+keys = fn_body(source, "handle_filter_key")
+assert "\"up\" | \"down\" if target == FilterTarget::GitHistory => {" in keys, (
+    "the arrows must reach the list while the field has the keyboard"
+)
+assert "self.step_git_history_preview(event.keystroke.key == \"down\", cx);" in keys
+assert "the_history_filter_matches_the_painted_date_and_the_subject" in git
+assert "the_history_projection_is_ordered_indices_into_the_unfiltered_list" in git
+PY91A'
+
+check "Iteration 91 a vertical tab keeps the sidebar grounds and wears its colour on the inner edge" bash -c 'python3 -S - <<"PY91B"
+from pathlib import Path
+import re
+
+
+def flat(chunk):
+    return re.sub(r"\s+", " ", chunk)
+
+
+def read(rel):
+    return Path(rel).read_text(encoding="utf-8")
+
+
+def fn_body(text, name):
+    # The function `name` from `fn name(` to the next item marker. A `\n    }` marker would stop at
+    # the first nested block, which is how a guard ends up asserting about a prefix of the function
+    # it names.
+    start = text.index("fn " + name + "(")
+    rest = text[start + 1:]
+    end = len(rest)
+    for marker in ("\n    fn ", "\n    pub fn ", "\n    pub(super) fn ", "\n    pub(crate) fn ",
+                   "\nfn ", "\n}"):
+        found = rest.find(marker)
+        if found != -1:
+            end = min(end, found)
+    return text[start:start + 1 + end]
+
+
+window = __import__("window_source").text()
+w = flat(window)
+assert "pub(super) fn vertical_tab_ground(active: bool) -> Rgba {" in w
+assert "BG_SELECTED.rgba()" in w and "BG_SIDEBAR.rgba()" in w, (
+    "a vertical tab keeps the sidebar grounds it borrowed in iteration 88"
+)
+start = window.index("fn render_vertical_tabs(")
+end = window.index("fn right_pane_outline(")
+vertical = flat(window[start:end])
+assert ".bg(vertical_tab_ground(active))" in vertical
+assert ".w(px(TAB_LABEL_STRIPE_WIDTH))" in vertical, "the stripe is a width on a vertical edge"
+assert ".right(px(0.0))" in vertical, "on the inner right edge, right of the close cross"
+assert ".bg(vertical_tab_label_stripe(color, active))" in vertical
+assert "border_r_" not in vertical, "a border would narrow the row; the stripe is painted inside"
+helpers = read("crates/app/src/ui/window/chrome_helpers.rs")
+assert "fn tab_ground(active: bool) -> Rgba {" in helpers
+assert "if active {" in helpers
+assert "TAB_LABEL_TINT_ALPHA" not in helpers
+PY91B'
+
+check "Iteration 91 the settings row states the date of the last commit Git reports" bash -c 'python3 -S - <<"PY91C"
+from pathlib import Path
+import re
+
+
+def flat(chunk):
+    return re.sub(r"\s+", " ", chunk)
+
+
+def read(rel):
+    return Path(rel).read_text(encoding="utf-8")
+
+
+def fn_body(text, name):
+    # The function `name` from `fn name(` to the next item marker. A `\n    }` marker would stop at
+    # the first nested block, which is how a guard ends up asserting about a prefix of the function
+    # it names.
+    start = text.index("fn " + name + "(")
+    rest = text[start + 1:]
+    end = len(rest)
+    for marker in ("\n    fn ", "\n    pub fn ", "\n    pub(super) fn ", "\n    pub(crate) fn ",
+                   "\nfn ", "\n}"):
+        found = rest.find(marker)
+        if found != -1:
+            end = min(end, found)
+    return text[start:start + 1 + end]
+
+
+command = read("crates/app/src/git/command.rs")
+head = fn_body(command, "head_commit")
+assert "\"log\", \"-1\", \"--format=%cI\"" in head, (
+    "the date comes from Git in the same form the history list asks for, or the two disagree"
+)
+assert "\"does not have any commits yet\"" in head
+assert "Ok((!trimmed.is_empty()).then(|| trimmed.to_owned()))" in head
+assert "pub use command::head_commit;" in read("crates/app/src/git/mod.rs")
+
+settings = read("crates/app/src/ui/window/settings.rs")
+clause = fn_body(settings, "last_commit_clause")
+assert "if self.settings.git_auto_commit_interval_minutes == 0 {" in clause, (
+    "the reader asked for the fact where the timer is enabled, and nowhere else"
+)
+assert "Some(format!(\"Last commit: {}.\", git_history_date_label(at)))" in clause, (
+    "the same date label the history popup paints"
+)
+assert "Some(\"No commits yet.\".to_owned())" in clause, (
+    "never and unknown are different facts"
+)
+assert "self.last_commit.as_ref()?" in clause, (
+    "an unanswered read leaves the row as it was rather than inventing a date"
+)
+assert "let auto_commit_note = match self.last_commit_clause() {" in settings
+assert "Self::setting_row( &self.settings, \"Automatic Git commits\", auto_commit_note, )" in flat(
+    settings
+)
+request = fn_body(settings, "request_last_commit")
+assert "crate::git::head_commit(&root)" in request
+assert "settings.last_commit = answer.ok().map(" in request
+assert "self.request_last_commit(cx);" in settings, (
+    "and it is asked for where the section paints"
+)
+PY91C'
+
+check "Iteration 91 a large reveal lands on a row index and travels the app own tween" bash -c 'python3 -S - <<"PY91D"
+from pathlib import Path
+import re
+
+
+def flat(chunk):
+    return re.sub(r"\s+", " ", chunk)
+
+
+def read(rel):
+    return Path(rel).read_text(encoding="utf-8")
+
+
+def fn_body(text, name):
+    # The function `name` from `fn name(` to the next item marker. A `\n    }` marker would stop at
+    # the first nested block, which is how a guard ends up asserting about a prefix of the function
+    # it names.
+    start = text.index("fn " + name + "(")
+    rest = text[start + 1:]
+    end = len(rest)
+    for marker in ("\n    fn ", "\n    pub fn ", "\n    pub(super) fn ", "\n    pub(crate) fn ",
+                   "\nfn ", "\n}"):
+        found = rest.find(marker)
+        if found != -1:
+            end = min(end, found)
+    return text[start:start + 1 + end]
+
+
+scroll = read("crates/app/src/ui/window/editor_scroll.rs")
+landing = fn_body(scroll, "reveal_landing_offset")
+assert "-> Option<ListOffset>" in landing
+assert "if delta.abs() <= 0.5 {" in landing, (
+    "a sub-row delta is not a landing; the shaped pass keeps it"
+)
+assert "target_ix.saturating_sub(fully_visible_blocks.saturating_sub(1 + margin_rows))" in landing, (
+    "downward: the row arrives at the bottom, keeping the measured window above it"
+)
+assert "target_ix.saturating_sub(margin_rows)" in landing
+assert "offset_in_item: px(0.0)," in landing, (
+    "a landing is a row index, so it does not depend on a measured distance"
+)
+assert "viewport_height" not in landing and "row_height" not in landing, (
+    "no row-height estimate may reach the landing"
+)
+windowed = fn_body(scroll, "unpainted_row_landing")
+assert "if target_ix >= window.first_ix && target_ix <= window.last_ix {" in windowed, (
+    "a caret inside the painted window is settled, not scrolled"
+)
+assert ".fully_visible" in windowed
+assert "target_ix - keep" in windowed
+assert "target_ix - margin" in windowed
+window = __import__("window_source").text()
+painted = fn_body(window, "editor_painted_window")
+assert "viewport_bottom + 0.5" in painted, (
+    "overdraw past the fold does not count as visible"
+)
+reveal = fn_body(window, "reveal_active_caret")
+coarse = reveal.split("if let Some(delta) = coarse_reveal_scroll_delta(")[1].split(
+    "// `None` here")[0]
+assert "scroll_by" not in coarse, (
+    "the coarse path must not resolve a distance through a height summary"
+)
+assert "reveal_landing_offset(" in coarse
+assert "window.fully_visible" in coarse
+assert "self.request_animated_editor_reveal(target);" in coarse
+unpainted = reveal.split("match unpainted_row_landing(")[1].split("CaretReveal::Settled,")[0]
+assert "scroll_by" not in unpainted, "nor may the unpainted path"
+assert "self.request_animated_editor_reveal(target);" in unpainted
+assert "CaretReveal::Moved" in unpainted
+assert reveal.count("self.editor_list.scroll_by(") == 1, (
+    "exactly one path keeps a raw scroll_by: the shaped, measured one, and its comment says so"
+)
+assert reveal.count("self.request_animated_editor_reveal(target);") == 2
+queue = fn_body(window, "request_animated_editor_reveal")
+assert "if already_queued {" in queue, (
+    "the per-frame re-ask must not restart the tween every frame"
+)
+assert "self.request_animated_editor_scroll_to_offset(target, None);" in queue
+tests = read("crates/app/src/ui/window/tests.rs")
+assert "a_reveal_lands_on_the_row_index_rather_than_on_a_measured_distance" in tests
+assert "an_unpainted_row_lands_by_the_painted_window_and_is_settled_inside_it" in tests
+PY91D'
+
+check "Iteration 91 a reverted correction suppresses its own word" bash -c 'python3 -S - <<"PY91E"
+from pathlib import Path
+import re
+
+
+def flat(chunk):
+    return re.sub(r"\s+", " ", chunk)
+
+
+def read(rel):
+    return Path(rel).read_text(encoding="utf-8")
+
+
+def fn_body(text, name):
+    # The function `name` from `fn name(` to the next item marker. A `\n    }` marker would stop at
+    # the first nested block, which is how a guard ends up asserting about a prefix of the function
+    # it names.
+    start = text.index("fn " + name + "(")
+    rest = text[start + 1:]
+    end = len(rest)
+    for marker in ("\n    fn ", "\n    pub fn ", "\n    pub(super) fn ", "\n    pub(crate) fn ",
+                   "\nfn ", "\n}"):
+        found = rest.find(marker)
+        if found != -1:
+            end = min(end, found)
+    return text[start:start + 1 + end]
+
+
+state = read("crates/app/src/models/spelling_state.rs")
+revert = fn_body(state, "revert")
+assert "for word in &applied.suppressed_words {" in revert, (
+    "the record naming the vetoed words is consumed here, so the suppression must happen here"
+)
+assert "self.suppressed.insert((applied.document_id, word.clone()));" in revert
+assert revert.count("self.applied = Some(applied);") == 3, (
+    "policy, document and no-op all give the record back: a refusal keeps it"
+)
+assert "a_reverted_correction_suppresses_its_word_and_a_refusal_keeps_the_record" in state
+assert "a_locked_editor_refuses_the_revert_and_keeps_the_record" in state
+PY91E'
+
+check "Iteration 91 the sentence rule runs inside the correction" bash -c 'python3 -S - <<"PY91F"
+from pathlib import Path
+import re
+
+
+def flat(chunk):
+    return re.sub(r"\s+", " ", chunk)
+
+
+def read(rel):
+    return Path(rel).read_text(encoding="utf-8")
+
+
+def fn_body(text, name):
+    # The function `name` from `fn name(` to the next item marker. A `\n    }` marker would stop at
+    # the first nested block, which is how a guard ends up asserting about a prefix of the function
+    # it names.
+    start = text.index("fn " + name + "(")
+    rest = text[start + 1:]
+    end = len(rest)
+    for marker in ("\n    fn ", "\n    pub fn ", "\n    pub(super) fn ", "\n    pub(crate) fn ",
+                   "\nfn ", "\n}"):
+        found = rest.find(marker)
+        if found != -1:
+            end = min(end, found)
+    return text[start:start + 1 + end]
+
+
+state = read("crates/app/src/models/spelling_state.rs")
+opens = fn_body(state, "word_opens_sentence")
+assert "line_prefix_opens_block(" in opens, "one predicate decides what opens a sentence"
+assert "is_ascii_digit()" in opens, "an ordinal list marker is not a sentence end"
+owed = fn_body(state, "suggestion_with_owed_case")
+assert "if opens_sentence || word.chars().next().is_some_and(char::is_uppercase) {" in owed, (
+    "the sentence rule and the case the reader already typed are one condition"
+)
+assert "with_initial_capital(suggestion)" in owed, (
+    "the case is applied by the one function that knows how to skip decoration"
+)
+cap = fn_body(state, "capitalization_plan")
+assert "if !word_opens_sentence(source, word_start) {" in cap, (
+    "the two rules must not keep two copies of what opens a sentence"
+)
+spelling = read("crates/app/src/ui/window/spelling.rs")
+plan = fn_body(spelling, "system_plan_from")
+assert "suggestion_with_owed_case(" in plan, (
+    "the capital is part of the correction, because the || chain never reaches the"
+    " capitalisation pass after a landed correction"
+)
+assert "word_opens_sentence(&source, range.start.0)" in plan
+assert "a_landed_correction_carries_the_capital_the_sentence_rule_owes_it" in state
+assert "a_word_opens_a_sentence_after_a_period_a_line_or_a_marker" in state
+PY91F'
+
+check "Iteration 91 emphasis needs flanking and a backslash escapes" bash -c 'python3 -S - <<"PY91G"
+from pathlib import Path
+import re
+
+
+def flat(chunk):
+    return re.sub(r"\s+", " ", chunk)
+
+
+def read(rel):
+    return Path(rel).read_text(encoding="utf-8")
+
+
+def fn_body(text, name):
+    # The function `name` from `fn name(` to the next item marker. A `\n    }` marker would stop at
+    # the first nested block, which is how a guard ends up asserting about a prefix of the function
+    # it names.
+    start = text.index("fn " + name + "(")
+    rest = text[start + 1:]
+    end = len(rest)
+    for marker in ("\n    fn ", "\n    pub fn ", "\n    pub(super) fn ", "\n    pub(crate) fn ",
+                   "\nfn ", "\n}"):
+        found = rest.find(marker)
+        if found != -1:
+            end = min(end, found)
+    return text[start:start + 1 + end]
+
+
+builder = read("crates/core/src/display_map/builder.rs")
+escaped = fn_body(builder, "is_escaped")
+assert "backslashes % 2 == 1" in escaped, (
+    "only an odd run escapes: two are one literal backslash"
+)
+assert "next.is_ascii_punctuation().then_some(next)" in builder, (
+    "only punctuation is escapable; a backslash before a letter stays text"
+)
+hugs = fn_body(builder, "delimiter_hugs_its_text")
+assert "neighbour.is_some_and(|character| !character.is_whitespace())" in hugs, (
+    "a star with a space beside it is arithmetic, not emphasis"
+)
+closing = fn_body(builder, "find_closing_delimiter")
+assert "is_escaped(text, *candidate)" in closing, "an escaped star closes nothing"
+assert "delimiter_hugs_its_text(text, *candidate, true)" in closing
+project = fn_body(builder, "project_escape")
+assert "push_marker_or_hidden(out, text, cursor, cursor + 1, base, reveal_backslash);" in project, (
+    "the backslash is hidden, not deleted, so the caret can bring it back"
+)
+assert "\"\\\\\"]" in builder, "next_special must stop at a backslash or a run swallows it"
+assert "if marker != \"`\" && !delimiter_hugs_its_text(text, content_start, false) {" in builder, (
+    "the backtick keeps the old rule: a spaced code span is still a code span"
+)
+golden = read("crates/core/tests/display_map_golden.rs")
+for test in (
+    "a_delimiter_separated_by_spaces_is_not_emphasis",
+    "a_backslash_escapes_its_character_and_returns_on_reveal",
+    "an_escaped_star_cannot_close_emphasis",
+):
+    assert test in golden, test
+PY91G'
+
+check "Iteration 91 the decision records, worklog and report are bundled" bash -c 'python3 -S - <<"PY91H"
+from pathlib import Path
+import re
+
+
+def flat(chunk):
+    return re.sub(r"\s+", " ", chunk)
+
+
+def read(rel):
+    return Path(rel).read_text(encoding="utf-8")
+
+
+def fn_body(text, name):
+    # The function `name` from `fn name(` to the next item marker. A `\n    }` marker would stop at
+    # the first nested block, which is how a guard ends up asserting about a prefix of the function
+    # it names.
+    start = text.index("fn " + name + "(")
+    rest = text[start + 1:]
+    end = len(rest)
+    for marker in ("\n    fn ", "\n    pub fn ", "\n    pub(super) fn ", "\n    pub(crate) fn ",
+                   "\nfn ", "\n}"):
+        found = rest.find(marker)
+        if found != -1:
+            end = min(end, found)
+    return text[start:start + 1 + end]
+
+
+adrs = [
+    "0153-iteration-91-a-tabs-colour-is-a-stripe-and-its-ground-answers-only-the-active-flag.md",
+    "0154-iteration-91-the-git-history-popups-filter-compares-what-its-rows-paint.md",
+    "0155-iteration-91-the-last-commit-is-gits-answer-and-settings-asks-for-it.md",
+    "0156-iteration-91-a-caret-reveal-lands-on-an-index.md",
+    "0157-iteration-91-the-veto-is-recorded-where-the-record-is-consumed.md",
+    "0158-iteration-91-the-sentence-rule-runs-inside-the-correction.md",
+    "0159-iteration-91-a-large-hunk-is-aligned-by-a-diff.md",
+    "0160-iteration-91-emphasis-needs-flanking-and-a-backslash-escapes.md",
+    "0161-iteration-91-the-line-breaker-is-vendored-and-a-closing-mark-is-glued-to-its-word.md",
+    "0162-iteration-91-the-veto-reads-a-stack-and-answers-the-record-the-undo-restored.md",
+    "0163-iteration-91-a-reveal-is-measured-by-the-painted-window.md",
+    "0164-iteration-91-a-tab-stripe-is-faded-and-its-grounds-are-six-lstar-apart.md",
+    "0165-iteration-91-the-line-breaker-stays-upstream-and-the-closing-mark-is-left-to-upstream.md",
+]
+index = read("docs/adr/README.md")
+for name in adrs:
+    text = read("docs/adr/" + name)
+    assert "- Status: Accepted" in text, name
+    assert "- Date: 2026-10-21" in text, name
+    assert name in index, name + " is not indexed"
+changelog = read("CHANGELOG.md")
+assert "## Iteration 91 " in changelog
+assert Path("docs/working/inkvault-iteration-91-worklog.md").is_file()
+report = read("docs/iteration_reports/inkvault-iteration-91-report.md")
+assert "- Status:" in report
+for number in range(153, 166):
+    assert "ADR-0%d" % number in report, number
+PY91H'
+
+check "Iteration 91 the line breaker stays upstream and the vendored patch is gone" bash -c 'python3 -S - <<"PY91I"
+from pathlib import Path
+import re
+
+
+def flat(chunk):
+    return re.sub(r"\s+", " ", chunk)
+
+
+def read(rel):
+    return Path(rel).read_text(encoding="utf-8")
+
+
+manifest = read("Cargo.toml")
+assert "[patch.crates-io]" not in manifest, (
+    "a patch section is how a vendored dependency comes back unnoticed (ADR-0165)"
+)
+assert "vendor/gpui" not in manifest and "vendor" not in manifest
+assert not Path("vendor").is_dir(), "the vendored tree was removed by ADR-0165, not renamed"
+reversal = read(
+    "docs/adr/0165-iteration-91-the-line-breaker-stays-upstream-and-the-closing-mark-is-left-to-upstream.md"
+)
+fw = flat(reversal)
+assert "- Status: Accepted" in reversal
+assert "Supersedes: ADR-0161" in reversal, (
+    "the reversal names what it replaces, with a quote of the replaced clause"
+)
+assert "The crate is vendored, and exactly one condition changes" in fw, (
+    "the superseded decision is quoted verbatim, so the history cannot be quietly lost"
+)
+assert "[patch.crates-io] gpui = { path = " in fw
+original = read(
+    "docs/adr/0161-iteration-91-the-line-breaker-is-vendored-and-a-closing-mark-is-glued-to-its-word.md"
+)
+assert "- Status: Accepted" in original, (
+    "ADR-0161 stays accepted as history; only ADR-0165 answers the question the reader asks now"
+)
+PY91I'
 
 # --- Worker: report and stop -------------------------------------------------
 #

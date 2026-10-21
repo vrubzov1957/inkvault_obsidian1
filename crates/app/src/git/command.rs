@@ -1019,6 +1019,35 @@ pub fn history_file(root: &Path, path: &str, limit: usize) -> Result<Vec<GitHist
     parse::parse_history(&output.stdout)
 }
 
+/// The date of the commit `HEAD` points at, or `None` when the branch has no commits yet
+/// (iteration 91, item 3).
+///
+/// `%cI` is the same strict-ISO form [`history_file`] asks for, so the settings row and the Git
+/// history popup paint one format from one formatter (`git_history_date_label`) instead of each
+/// inventing its own reading of a Git date.
+///
+/// A branch with no commits is **not** an error. `git log` exits non-zero on an unborn branch with
+/// "does not have any commits yet", and that is a fact the row should state, not a failure to
+/// report — the same rule [`history_file`] already follows.
+pub fn head_commit(root: &Path) -> Result<Option<String>, String> {
+    let mut command = git_command(root);
+    command.args(["--no-optional-locks", "log", "-1", "--format=%cI"]);
+    let output = run(command)?;
+    if !output.status.success() {
+        let message = stderr_message(&output);
+        if message.contains("does not have any commits yet")
+            || message.contains("bad default revision")
+        {
+            return Ok(None);
+        }
+        return Err(message);
+    }
+    let text = String::from_utf8(output.stdout)
+        .map_err(|_| "Git log returned a date that is not valid UTF-8".to_owned())?;
+    let trimmed = text.trim();
+    Ok((!trimmed.is_empty()).then(|| trimmed.to_owned()))
+}
+
 pub fn read_historical_file(root: &Path, path: &str, oid: &str) -> Result<String, String> {
     let mut tree = git_command(root);
     tree.args(["--no-optional-locks", "ls-tree", "-z", oid, "--"]);

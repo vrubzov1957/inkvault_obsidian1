@@ -156,3 +156,25 @@ Changes to the architectural rules in the implementation handbook require an ADR
 - [ADR-0150: Iteration 90 sixth — a caret that touches a hidden run's end reveals it](0150-iteration-90-a-caret-that-touches-a-hidden-runs-end-reveals-it.md)
 - [ADR-0151: Iteration 90 seventh — the header's name never shrinks, and its text moves the window](0151-iteration-90-the-header-name-never-shrinks-and-header-text-moves-the-window.md)
 - [ADR-0152: Iteration 90 eighth — creation and its follow-up are two acts](0152-iteration-90-creation-and-its-follow-up-are-two-acts.md)
+- [ADR-0153: Iteration 91 — a tab's colour is a stripe, and its ground answers only the active flag](0153-iteration-91-a-tabs-colour-is-a-stripe-and-its-ground-answers-only-the-active-flag.md)
+- [ADR-0154: Iteration 91 second — the Git history popup's filter compares what its rows paint](0154-iteration-91-the-git-history-popups-filter-compares-what-its-rows-paint.md)
+- [ADR-0155: Iteration 91 third — the last commit is Git's answer, and Settings asks for it](0155-iteration-91-the-last-commit-is-gits-answer-and-settings-asks-for-it.md)
+- [ADR-0156: Iteration 91 fourth — a caret reveal lands on an index, and it travels with the tween](0156-iteration-91-a-caret-reveal-lands-on-an-index.md)
+- [ADR-0157: Iteration 91 fifth — the veto is recorded where the record is consumed](0157-iteration-91-the-veto-is-recorded-where-the-record-is-consumed.md)
+- [ADR-0158: Iteration 91 sixth — the sentence rule runs inside the correction, not after it](0158-iteration-91-the-sentence-rule-runs-inside-the-correction.md)
+- [ADR-0159: Iteration 91 seventh — a large hunk is aligned by a diff, and the cell limit bounds the diff](0159-iteration-91-a-large-hunk-is-aligned-by-a-diff.md)
+- [ADR-0160: Iteration 91 eighth — emphasis needs flanking, and a backslash escapes](0160-iteration-91-emphasis-needs-flanking-and-a-backslash-escapes.md)
+- [ADR-0161](0161-iteration-91-the-line-breaker-is-vendored-and-a-closing-mark-is-glued-to-its-word.md) —
+  iteration 91: the line breaker is vendored, and a closing mark is glued to its word.
+- [ADR-0162](0162-iteration-91-the-veto-reads-a-stack-and-answers-the-record-the-undo-restored.md) —
+  iteration 91: the veto reads a stack of departed corrections, and answers the one the undo
+  restored. Supersedes the one-slot clause of ADR-0157.
+- [ADR-0163](0163-iteration-91-a-reveal-is-measured-by-the-painted-window.md) — iteration 91: a
+  reveal is measured by the painted window, not by an estimated row. Supersedes the row-count clause
+  of ADR-0156.
+- [ADR-0164](0164-iteration-91-a-tab-stripe-is-faded-and-its-grounds-are-six-lstar-apart.md) —
+  iteration 91: a tab's stripe is faded, and the tab grounds are six points of L* apart. Supersedes
+  the stripe clause of ADR-0153 and the 4/255 channel floor.
+- [ADR-0165](0165-iteration-91-the-line-breaker-stays-upstream-and-the-closing-mark-is-left-to-upstream.md) —
+  iteration 91: the line breaker stays upstream, and the vendored gpui is removed. Supersedes
+  ADR-0161.

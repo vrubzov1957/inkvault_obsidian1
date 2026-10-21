@@ -1,5 +1,72 @@
 # Changelog
 
+## Iteration 91 — a tab's colour becomes a stripe, the history popup gets a filter, and the caret lands where it says — 2026-10-21
+
+- **The tab strip is one colour, and a tab's own colour is a two-pixel stripe.** Every tab is the
+  strip's own ground, the active one is the theme's lighter active surface, and the custom label moved
+  out of the ground into a `TAB_LABEL_STRIPE_WIDTH`-tall band painted **inside** the tab's top edge —
+  so a labelled tab is exactly as tall as an unlabelled one, and an inactive tab's colour and
+  saturation no longer change. Vertical tabs keep the sidebar grounds and carry the same stripe along
+  their inner right edge, right of the close cross. `TAB_LABEL_TINT_ALPHA*` and `tint_tab_ground` are
+  gone; no theme file changed. (ADR-0153, supersedes ADR-0131's colour-label bullet and ADR-0081's
+  tint)
+- **The Git history popup has a filter.** It is the same `FilterField` the sidebar, the outline, the
+  vertical tabs and the changed-files panel already use — same caret, same UTF-16 selection, same IME,
+  same drag, same cross — and it narrows the list by the **date the row paints** (`2026-10-21 18:42`)
+  and by the commit subject, which the row now paints too, so a match is never invisible. ↑/↓ step the
+  list without leaving the field, and a query that matches nothing says so instead of reading as a note
+  with no history. (ADR-0154)
+- **Settings says when the vault was last committed.** Where the timed global commit is enabled, the
+  "Automatic Git commits" row now states `Last commit: <date> <time>`, or "No commits yet". The date is
+  Git's own answer (`git log -1 --format=%cI`), labelled by the same function the history list uses, and
+  it is re-read when the interval changes. (ADR-0155)
+- **A caret reveal that moves more than a few pixels lands exactly.** The coarse and unpainted paths of
+  `reveal_active_caret` used `scroll_by`, which resolves a distance through the measured-height lower
+  bound and lands *short* — that is the "typed eight lines and the caret is still off screen" report.
+  They now convert the answer into a named `ListOffset` and travel it with the app's own nine-frame
+  tween, guarded so the per-frame re-ask cannot restart the animation. The one remaining `scroll_by` is
+  the shaped, sub-row correction, and its comment says why. (ADR-0156)
+- **`Cmd+Z` no longer needs two presses.** The veto consumed the record that names the words it had to
+  suppress, so the next boundary keystroke re-landed the same correction; the suppression now happens
+  inside `revert`, and a refusal gives the record back instead of dropping it. (ADR-0157, supersedes
+  iteration 90's "a locked editor refuses the revert and drops the record")
+- **A platform correction of a sentence-opening word lands capitalised.** The capitalisation pass never
+  ran for it — `after_spelling_edit`'s `||` chain stops at a landed correction — and the correction
+  itself only capitalised when the source word already was. The capital is now part of the correction:
+  one shared predicate (`word_opens_sentence`), one shared case function, one edit, one undo entry.
+  (ADR-0158)
+- **A large preview hunk is aligned by a real diff.** Above the quadratic budget the markdown-cleanup
+  preview paired the hunk index-for-index, so one deleted line made every later row compare two
+  unrelated lines. Myers now names the equal lines and the runs between them are paired positionally —
+  the block model VS Code and `git diff` both use — with a bounded trace so a document-wide rewrite
+  cannot allocate gigabytes. It lives on the **host** side of the boundary, in
+  `crates/app/src/plugins/transform.rs`, because that is where the preview is built. (ADR-0159)
+- **`*` with a space beside it is arithmetic, and a backslash escapes.** Emphasis and strong emphasis now
+  require the opening delimiter to hug the text and the closing one to be preceded by it (a code span
+  keeps its old rule, because `` ` code ` `` is a code span everywhere); `\*` is a literal star, an odd
+  run of backslashes escapes, and the backslash stays hidden until the caret touches the character it
+  protects. (ADR-0160)
+- **Second round: `Cmd+Z` answers the record the undo actually restored.** A second, newer silent
+  correction used to evict the older one from the single-slot memory, so the undo reached it with
+  nothing to recognise and the correction re-landed — editable only from the second press. The
+  memory is now a bounded stack (32 entries, newest first), and the veto matches the record whose
+  original the undo put back. (ADR-0162)
+- **Second round: the caret reveal is measured by the painted window.** The unpainted path declared a
+  caret "already visible" by dividing the viewport height by one estimated row; on soft-wrapped notes
+  the viewport holds fewer blocks, so a caret just below the fold stayed outside while the request was
+  cancelled. The landing now reads the block range the last frame actually painted and how many of
+  those blocks fit whole. (ADR-0163)
+- **Second round: the tab stripe is a faded hint, and the grounds are 6 L\* apart.** The stripe is
+  1.5 px, composited into the tab's own ground (0.28 alpha inactive, 0.62 active), and every bundled
+  theme's inactive tab ground was re-floored at six points of CIE L\* on linear channels — the active
+  tab no longer drowns on dark themes, and the stripe hints instead of shouting. (ADR-0164)
+- **Two defects are reported, not patched.** Closing quotes still wrap onto their own line: the break
+  candidate is chosen by `gpui 0.2.2`'s `LineWrapper` (`line_wrapper.rs:98-101`). A vendored
+  one-condition patch (ADR-0161) was built during the iteration and then removed on the reader's
+  decision — the carrying cost of a forked dependency outweighs a detached quote on overflow
+  (ADR-0165). Whether the spelling user dictionary belongs in a vault file is answered as research in
+  the iteration report, not as code.
+
 ## Iteration 90 — the console stops flashing, Git stops guessing the repository, and the caret follows the reader — 2026-10-21
 
 - **No terminal window flashes at startup on Windows.** Git was started from three places and one of

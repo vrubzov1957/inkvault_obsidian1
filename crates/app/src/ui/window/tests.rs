@@ -1435,79 +1435,112 @@ fn the_coarse_reveal_leaves_room_and_is_idempotent() {
     );
 }
 
-/// Iteration 87, item 8: the row an edit created is revealed in **one** step, and the step is
-/// idempotent.
+/// Iteration 91, second correction: a row the capture has not painted is revealed by the **painted
+/// window**, and the answer is settled exactly when the caret's index is inside it.
 ///
-/// The defect: the fallback nudged the viewport by a single estimated row per frame while the row
-/// stayed unpainted, so a multi-line paste below the fold was revealed in as many corrections as the
-/// paste had lines, each one a repaint the reader watched. Nothing in the state said "that was
-/// enough", so the nudge was not idempotent either.
+/// The defect this replaces: the earlier pass compared the caret's index against a row count divided
+/// out of one estimated row height, which is a statement about a document whose every block is one
+/// visual row. On a note that soft-wraps, the viewport holds fewer blocks than that quotient, so a
+/// caret just below the fold was answered "already visible" — the reveal declared itself settled,
+/// the request was cancelled, and the caret stayed outside no matter how long the reader kept
+/// typing. That is the report's shape: eight Enters, a jump, and a caret that never comes back.
 ///
-/// The numbers here are the proof of both properties, not a description of them: the viewport is
-/// exactly twenty rows tall, so applying the delta makes the target row the last visible one, and the
-/// *next* call — with the top index the scroll produced — computes exactly zero.
+/// The window is a measurement, so the test states it as one: a viewport that showed eight whole
+/// blocks keeps seven of them (plus the margin's two) above the caret's block, whatever those blocks
+/// individually weigh.
 #[test]
-fn an_unpainted_row_is_revealed_in_one_idempotent_step() {
-    let row = 29.0_f32;
-    let visible_rows = 20.0_f32;
-    let viewport = row * visible_rows;
-    let margin = 0.0_f32;
-    // A ten-line paste lands ten rows below the fold: one delta covering all of them, sized so the
-    // caret's row ends at the viewport's bottom edge.
-    let top = 100_usize;
-    let target = 130_usize;
-    let delta = unpainted_row_reveal_delta(target, top, row, viewport, margin);
+fn an_unpainted_row_lands_by_the_painted_window_and_is_settled_inside_it() {
+    let landing = |offset: Option<ListOffset>| {
+        offset.map(|offset| (offset.item_ix, f32::from(offset.offset_in_item)))
+    };
+    // Eight whole blocks were on screen; the caret sits on a row below the last painted one.
+    let window = EditorPaintedWindow {
+        first_ix: 100,
+        last_ix: 107,
+        fully_visible: 8,
+    };
+    // The landing keeps `8 - 1 - 2 = 5` blocks above the caret's, so the caret's block is the last
+    // visible one with two blocks of room under it — a run of eight blocks that fit once and
+    // therefore fit again.
     assert_eq!(
-        delta,
-        (target - top) as f32 * row + row - viewport,
-        "the delta is whole rows plus the shortfall that puts the row's bottom edge on the viewport's"
+        landing(unpainted_row_landing(120, &window, 2)),
+        Some((115, 0.0))
     );
-    assert!(
-        delta > 9.0 * row,
-        "one step for ten rows, not one row per frame: {delta}"
-    );
-    // Idempotence: the scroll the delta performs leaves the top index at `target - visible_rows + 1`,
-    // and asking again from there moves nothing.
-    let next_top = target - (visible_rows as usize) + 1;
+    // A row above the painted run arrives `margin` blocks below the top edge.
     assert_eq!(
-        unpainted_row_reveal_delta(target, next_top, row, viewport, margin),
-        0.0,
-        "the second tick with the state the first produced moves nothing"
+        landing(unpainted_row_landing(90, &window, 2)),
+        Some((88, 0.0))
     );
-    // A row that is merely unpainted but already inside the viewport needs no scroll at all — the
-    // old nudge moved the view for these too, which is the drift it was reported as.
+    // A margin larger than the distance saturates rather than wrapping above the note's start.
     assert_eq!(
-        unpainted_row_reveal_delta(105, 100, row, viewport, margin),
-        0.0
+        landing(unpainted_row_landing(1, &window, 2)),
+        Some((0, 0.0))
     );
-    // The row is the first visible one: the caret is on screen.
+    // Inside the painted run — including the two ends — the caret is on screen already, however the
+    // row came to be unpainted: the current frame invalidated it, and the next one paints it.
+    // (`ListOffset` has no `PartialEq`, so "none" is asked rather than compared.)
+    assert!(unpainted_row_landing(100, &window, 2).is_none());
+    assert!(unpainted_row_landing(104, &window, 2).is_none());
+    assert!(unpainted_row_landing(107, &window, 2).is_none());
+    // A viewport that showed no whole block (one block taller than the window) still reveals: the
+    // caret's own block becomes the first visible one rather than the viewport refusing to move.
+    let window = EditorPaintedWindow {
+        first_ix: 40,
+        last_ix: 44,
+        fully_visible: 0,
+    };
     assert_eq!(
-        unpainted_row_reveal_delta(100, 100, row, viewport, margin),
-        0.0
+        landing(unpainted_row_landing(50, &window, 2)),
+        Some((50, 0.0))
     );
-    // A row above the viewport goes to the top edge, in one step.
-    assert_eq!(
-        unpainted_row_reveal_delta(90, 100, row, viewport, margin),
-        -10.0 * row
-    );
-    // A viewport that has not been laid out yet is not a measurement.
-    assert_eq!(unpainted_row_reveal_delta(130, 100, row, 0.0, margin), 0.0);
+}
 
-    // The margin is room beyond the caret, and it is still idempotent: after the scroll the target
-    // is inside the visible row window, so the next call answers zero rather than adding another
-    // margin. Pixel equality would never reach zero and would drift two rows per frame.
-    let margin = 2.0 * row;
-    let with_margin = unpainted_row_reveal_delta(target, top, row, viewport, margin);
-    assert_eq!(with_margin, delta + margin);
+/// Iteration 91, item 4: the reveal lands on an **index**, and that is what makes it exact.
+///
+/// The defect the delta alone could not fix: `ListState::scroll_by` resolves its distance through the
+/// list's measured-height summary, and a virtual list measures only what it paints, so the summary is
+/// a lower bound on the document. A distance that crosses unpainted rows therefore lands *short* —
+/// above the row it was asked to reveal — which is the report exactly: eight Enters, the editor
+/// jumps, and the caret is still outside the viewport.
+///
+/// The run a landing keeps above the caret is the painted window's own count, not a quotient of the
+/// viewport by one row height: the coarse pass knows the caret's own painted height, and dividing by
+/// *it* on a note that wraps keeps more blocks above the caret than the viewport can show, which put
+/// the caret's row back below the bottom edge — "revealed, and still outside".
+#[test]
+fn a_reveal_lands_on_the_row_index_rather_than_on_a_measured_distance() {
+    // Eight whole blocks were on screen.
+    let fully_visible = 8_usize;
+    let target = 130_usize;
+    // `ListOffset` is not `PartialEq`, so each landing is compared as the pair it is.
+    let landing = |offset: Option<ListOffset>| {
+        offset.map(|offset| (offset.item_ix, f32::from(offset.offset_in_item)))
+    };
+    // Downward, no margin: the caret's row is the last visible one, i.e. seven blocks above it.
     assert_eq!(
-        unpainted_row_reveal_delta(target, next_top + 2, row, viewport, margin),
-        0.0,
-        "the margin does not accumulate: the row window, not the pixel offset, is the state"
+        landing(reveal_landing_offset(target, 290.0, fully_visible, 0)),
+        Some((target - 7, 0.0))
     );
-    // An upward reveal never becomes a downward one, however large the margin is.
+    // With the two-row margin the reveal keeps, the row arrives two blocks above the bottom edge.
     assert_eq!(
-        unpainted_row_reveal_delta(90, 100, row, viewport, viewport),
-        -10.0 * row
+        landing(reveal_landing_offset(target, 290.0, fully_visible, 2)),
+        Some((target - 5, 0.0))
+    );
+    // Upward: the row arrives at the top, with the margin above it.
+    assert_eq!(
+        landing(reveal_landing_offset(90, -290.0, fully_visible, 2)),
+        Some((88, 0.0))
+    );
+    // A window larger than the distance saturates rather than wrapping above the note's start.
+    assert_eq!(
+        landing(reveal_landing_offset(1, 290.0, fully_visible, 0)),
+        Some((0, 0.0))
+    );
+    // No move is "nothing to travel to" — and may not be read as a settled caret, which is why the
+    // answer is an `Option` rather than a zero offset.
+    assert_eq!(
+        landing(reveal_landing_offset(target, 0.0, fully_visible, 0)),
+        None
     );
 }
 

@@ -69,7 +69,32 @@ pub struct SettingsWindow {
     repo_size: Option<crate::git::RepoDiskReport>,
     /// Whether that read is in flight, so a repaint of the section cannot start a second walk.
     repo_size_in_flight: bool,
+    /// When the vault was last committed, once this window's own read has answered
+    /// (iteration 91, item 3).
+    ///
+    /// The row that turns the timer on has to say when the last commit was, and that is a fact Git
+    /// already knows — remembering "the moment this app last committed" would be wrong the first
+    /// time the reader committed from a terminal and would be lost on restart. Measured here for
+    /// the same reason as [`Self::repo_size`]: the workspace has no way to tell this window that a
+    /// number arrived.
+    last_commit: Option<LastCommit>,
+    /// Whether that read is in flight, so a repaint cannot start a second `git log`.
+    last_commit_in_flight: bool,
     _theme_appearance_subscription: gpui::Subscription,
+}
+
+/// What Git said about the vault's last commit (iteration 91, item 3).
+///
+/// Two different facts share one row, and only one of them is worth stating: "the branch has no
+/// commits yet" is an answer, while "this window has not asked yet" is not. They are therefore
+/// different values rather than the same `None` — a row that guessed "no commits yet" before the
+/// worker answered would be wrong on every repository that has them.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum LastCommit {
+    /// Git answered: the branch has no commits.
+    NoneYet,
+    /// Git answered with the commit's date, in the `%cI` form the history list also uses.
+    At(String),
 }
 
 /// The font picker's empty-state text (iteration 80, item 1).
@@ -517,6 +542,8 @@ impl SettingsWindow {
             target_shell,
             repo_size: None,
             repo_size_in_flight: false,
+            last_commit: None,
+            last_commit_in_flight: false,
             _theme_appearance_subscription: theme_appearance_subscription,
         }
     }
@@ -1956,6 +1983,57 @@ impl SettingsWindow {
             .then(|| workspace.vault.root.native.clone())
     }
 
+    /// Ask Git when the vault was last committed, off the UI thread (iteration 91, item 3).
+    ///
+    /// Same route and same reasoning as [`Self::request_repo_size`]: a read-only `git log -1` with
+    /// `--no-optional-locks`, spawned on the background executor because a process spawn on the UI
+    /// thread is felt even when the process is fast.
+    ///
+    /// Asked once per section visit rather than once per window: the reader can turn the timer on,
+    /// commit, and look again, and a number frozen at the first answer would then be wrong. The
+    /// interval's own control clears [`Self::last_commit`] when it is clicked, which is the one
+    /// moment the reader is looking straight at this row.
+    fn request_last_commit(&mut self, cx: &mut Context<Self>) {
+        if self.last_commit.is_some() || self.last_commit_in_flight {
+            return;
+        }
+        let Some(root) = self.target_repo_root(cx) else {
+            return;
+        };
+        self.last_commit_in_flight = true;
+        cx.spawn(async move |this, cx| {
+            let task =
+                gpui::background_executor().spawn(async move { crate::git::head_commit(&root) });
+            let answer = task.await;
+            let _ = this.update(cx, move |settings, cx| {
+                settings.last_commit_in_flight = false;
+                // A read that failed leaves the clause out: the row then says what it always said,
+                // which is better than stating a date the app could not read.
+                settings.last_commit = answer.ok().map(|at| match at {
+                    Some(at) => LastCommit::At(at),
+                    None => LastCommit::NoneYet,
+                });
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// The clause the automatic-commit row adds when the timer is on (iteration 91, item 3).
+    ///
+    /// `None` when the timer is off — the reader asked for this fact *where the timed commit is
+    /// enabled*, and a sentence about a timer that is off is noise — and when Git has not answered
+    /// yet, because "unknown" and "never" are different facts.
+    fn last_commit_clause(&self) -> Option<String> {
+        if self.settings.git_auto_commit_interval_minutes == 0 {
+            return None;
+        }
+        match self.last_commit.as_ref()? {
+            LastCommit::At(at) => Some(format!("Last commit: {}.", git_history_date_label(at))),
+            LastCommit::NoneYet => Some("No commits yet.".to_owned()),
+        }
+    }
+
     /// The measured size of the repository, with the re-init advice when it is worth giving.
     ///
     /// Never a button. Re-initialising throws away the history the vault was paying to keep, and a
@@ -3094,6 +3172,19 @@ impl SettingsWindow {
             SettingsSection::FilesAndLinks => {
                 let auto_commit =
                     git_auto_commit_interval_label(self.settings.git_auto_commit_interval_minutes);
+                // The row that turns the timer on also states when the vault was last committed
+                // (iteration 91, item 3): a reader deciding whether a five-minute timer is doing
+                // anything needs the date of the last commit, and it belongs next to the control
+                // rather than in a second place they have to find.
+                let auto_commit_note = match self.last_commit_clause() {
+                    Some(clause) => format!(
+                        "Off by default. When enabled, commit only paths reported by Git as \
+                         changed. {clause}"
+                    ),
+                    None => "Off by default. When enabled, commit only paths reported by Git as \
+                             changed."
+                        .to_owned(),
+                };
                 card = card
                     .child(
                         Self::setting_row(
@@ -3117,7 +3208,7 @@ impl SettingsWindow {
                         Self::setting_row(
                             &self.settings,
                             "Automatic Git commits",
-                            "Off by default. When enabled, commit only paths reported by Git as changed.",
+                            auto_commit_note,
                         )
                         .child(Self::control_button(
                             &self.settings,
@@ -3128,6 +3219,10 @@ impl SettingsWindow {
                                     next_git_auto_commit_interval(
                                         this.settings.git_auto_commit_interval_minutes,
                                     );
+                                // The date is re-read the next time this section paints: the reader
+                                // has just changed the timer, so the clause is the one thing on
+                                // this row they are looking at.
+                                this.last_commit = None;
                                 this.apply_to_workspace(cx);
                                 cx.notify();
                             }),
@@ -3669,6 +3764,7 @@ impl Render for SettingsWindow {
         // per frame for every section would be a cost paid by readers who never open this one.
         if self.section == SettingsSection::FilesAndLinks {
             self.request_repo_size(cx);
+            self.request_last_commit(cx);
         }
         let content = self.section_content(cx);
         let font_picker = self.render_standalone_font_picker(window, cx);

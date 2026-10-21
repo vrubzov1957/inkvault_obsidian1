@@ -8,6 +8,7 @@
 //! are never both set**, and there is at most one pending request.
 
 use crate::models::spelling_state::AppliedCorrection;
+use crate::models::spelling_state::DEPARTED_CAPACITY;
 use crate::models::{DismissedWord, PendingRequest, ShownProposal, SpellingState};
 use inkvault_core::{
     DocumentId, SourceOffset,
@@ -386,18 +387,28 @@ pub fn on_edit(state: &mut SpellingState, old_range: &Range<SourceOffset>) -> bo
         state.applied = None;
         changed = true;
     }
-    // The departed record is memory of the same correction, so an edit that rewrites *it* is the
+    // The departed records are memory of the same correction, so an edit that rewrites *one* is the
     // same veto — and it must be taken out of the memory too, or a later `cmd+z` would find a record
     // whose text no longer spells the correction and could only fail closed (iteration 87, item 4).
-    if let Some(departed) = state.departed.as_ref()
-        && overlaps(old_range, &departed.range)
+    // Every record is examined, not just the newest: the stack holds one entry per correction the
+    // reader has left, and an edit can land on any of them.
+    if state
+        .departed
+        .iter()
+        .any(|record| overlaps(old_range, &record.range))
     {
-        for word in &departed.suppressed_words {
-            state
-                .suppressed
-                .insert((departed.document_id, word.clone()));
+        for record in state
+            .departed
+            .iter()
+            .filter(|record| overlaps(old_range, &record.range))
+        {
+            for word in &record.suppressed_words {
+                state.suppressed.insert((record.document_id, word.clone()));
+            }
         }
-        state.departed = None;
+        state
+            .departed
+            .retain(|record| !overlaps(old_range, &record.range));
         changed = true;
     }
     if old_range.start != old_range.end && state.dismissed.take().is_some() {
@@ -406,47 +417,58 @@ pub fn on_edit(state: &mut SpellingState, old_range: &Range<SourceOffset>) -> bo
     changed
 }
 
-/// Where an undo-able correction is being kept (iteration 87, item 4).
+/// Where an undo-able correction is being kept (iteration 87, item 4; indexed since iteration 91).
 ///
-/// The two slots answer two different questions about the same correction: [`Self::Mark`] is the one
+/// The two places answer two different questions about the same correction: [`Self::Mark`] is the one
 /// the reader can still see and `Escape` can take back out, [`Self::Departed`] is the memory of one
 /// whose caret has moved on. An undo consults both — in that order, because when both exist the mark
-/// is the newer — and the veto needs to know which one it answered from in order to clear it.
+/// is the newer — and the veto needs to know which one it answered from in order to clear exactly
+/// that one.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CorrectionSlot {
     Mark,
-    Departed,
+    /// An entry of [`SpellingState::departed`], newest first.
+    Departed(usize),
 }
 
-/// The correction an undo could have taken back, and which slot it came from.
+/// Every correction an undo could have taken back, in the order the undo would reach them.
 ///
-/// The one place the two slots are ordered, so the veto and its tests cannot disagree about which
-/// record answers first.
+/// The one place the two places are ordered, so the veto and its tests cannot disagree about which
+/// record answers first. All of them are offered rather than just the newest, because the newest
+/// record need not be the one the undo reached: a correction that landed later in the document sits
+/// at the front of the memory while the undo is still working backwards through an earlier one, and
+/// the reader's report — "it reverts, then applies itself again, and only the second press sticks" —
+/// is exactly that record being invisible.
 #[must_use]
-pub fn correction_for_veto(
+pub fn corrections_for_veto(
     state: &SpellingState,
     document_id: DocumentId,
-) -> Option<(CorrectionSlot, &AppliedCorrection)> {
+) -> Vec<(CorrectionSlot, AppliedCorrection)> {
+    let mut candidates = Vec::with_capacity(1 + state.departed.len());
     if let Some(applied) = state.applied.as_ref()
         && applied.document_id == document_id
     {
-        return Some((CorrectionSlot::Mark, applied));
+        candidates.push((CorrectionSlot::Mark, applied.clone()));
     }
-    state
-        .departed
-        .as_ref()
-        .filter(|departed| departed.document_id == document_id)
-        .map(|departed| (CorrectionSlot::Departed, departed))
+    candidates.extend(
+        state
+            .departed
+            .iter()
+            .enumerate()
+            .filter(|(_, record)| record.document_id == document_id)
+            .map(|(index, record)| (CorrectionSlot::Departed(index), record.clone())),
+    );
+    candidates
 }
 
-/// Empty the slot [`correction_for_veto`] answered from.
+/// Empty the slot [`corrections_for_veto`] answered from.
 pub fn take_correction(
     state: &mut SpellingState,
     slot: CorrectionSlot,
 ) -> Option<AppliedCorrection> {
     match slot {
         CorrectionSlot::Mark => state.applied.take(),
-        CorrectionSlot::Departed => state.departed.take(),
+        CorrectionSlot::Departed(index) => state.departed.remove(index),
     }
 }
 
@@ -500,7 +522,20 @@ pub fn on_caret(state: &mut SpellingState, caret: SourceOffset) -> bool {
             // correction and the deferred pass landed it again a moment later. What the caret
             // leaving really means is "the underline is no longer where the eye is" — it is not a
             // rejection (ADR-0093 D1), so nothing is suppressed here either.
-            state.departed = state.applied.take();
+            //
+            // It is pushed onto the memory rather than replacing it (iteration 91, second
+            // correction): a second correction landing while the first is still in the undo stack
+            // used to evict the first, and the undo then had nothing to recognise when it finally
+            // reached it. One entry per correction, newest first, and the record that arrives twice
+            // (the caret leaving, coming back, leaving again) is kept once.
+            let record = state.applied.take();
+            if let Some(record) = record {
+                state.departed.retain(|kept| {
+                    kept.range != record.range || kept.corrected != record.corrected
+                });
+                state.departed.push_front(record);
+                state.departed.truncate(DEPARTED_CAPACITY);
+            }
             changed = true;
         }
     }
@@ -684,7 +719,8 @@ pub fn reset(state: &mut SpellingState) -> bool {
     let shown = state.shown.take().is_some();
     let pending = state.pending.take().is_some();
     let applied = state.applied.take().is_some();
-    let departed = state.departed.take().is_some();
+    let departed = !state.departed.is_empty();
+    state.departed.clear();
     let dismissed = state.dismissed.take().is_some();
     shown || pending || applied || departed || dismissed
 }
@@ -1093,11 +1129,11 @@ mod tests {
             "still within slack"
         );
         assert!(state.applied.is_some());
-        assert!(state.departed.is_none(), "nothing has left the mark yet");
+        assert!(state.departed.is_empty(), "nothing has left the mark yet");
         assert!(on_caret(&mut state, SourceOffset(21)));
         assert!(state.applied.is_none(), "the mark goes");
         assert_eq!(
-            state.departed.as_ref().map(|d| d.range.clone()),
+            state.departed.front().map(|d| d.range.clone()),
             Some(SourceOffset(10)..SourceOffset(16)),
             "and the memory of it stays, so an undo can still recognise it"
         );
@@ -1107,50 +1143,134 @@ mod tests {
         );
     }
 
-    /// An edit inside the departed record is the same veto as an edit inside the mark, and it clears
-    /// the memory too — a record whose text no longer spells the correction can only fail closed.
+    /// Iteration 91, second correction: the memory is a **stack**, not a slot.
+    ///
+    /// The reader reported `cmd+z` needing two presses with this shape: a correction lands, a
+    /// *second* correction lands while the first is still in the undo stack, and the caret then
+    /// leaves the second one. With one slot the second record replaced the first, so the undo that
+    /// finally reached the first correction found nothing to recognise, the deferred apply landed it
+    /// again, and only the next press stuck. One entry per correction, newest first, and a record
+    /// that arrives twice is kept once.
     #[test]
-    fn an_edit_inside_the_departed_record_vetoes_and_clears_it() {
+    fn a_second_correction_does_not_evict_the_first_from_the_memory() {
         let mut state = SpellingState::new();
-        state.departed = Some(applied(SourceOffset(10)..SourceOffset(16), &["тчерез"]));
+        state.applied = Some(applied(SourceOffset(0)..SourceOffset(6), &["тчерез"]));
+        assert!(on_caret(&mut state, SourceOffset(40)));
+        assert_eq!(state.departed.len(), 1);
+
+        state.applied = Some(applied(SourceOffset(20)..SourceOffset(26), &["потмо"]));
+        assert!(on_caret(&mut state, SourceOffset(40)));
+        assert_eq!(
+            state.departed.len(),
+            2,
+            "the older correction is still reachable by the undo"
+        );
+        assert_eq!(
+            state.departed.front().map(|d| d.range.clone()),
+            Some(SourceOffset(20)..SourceOffset(26)),
+            "newest first, which is the order the undo reaches them in"
+        );
+        assert_eq!(
+            state.departed.back().map(|d| d.range.clone()),
+            Some(SourceOffset(0)..SourceOffset(6))
+        );
+
+        // The same record leaving the mark twice (caret out, back, out) is one entry.
+        state.applied = Some(applied(SourceOffset(20)..SourceOffset(26), &["потмо"]));
+        assert!(on_caret(&mut state, SourceOffset(40)));
+        assert_eq!(
+            state.departed.len(),
+            2,
+            "a repeat is not a second correction"
+        );
+    }
+
+    /// An edit inside a departed record is the same veto as an edit inside the mark, and it clears
+    /// that record — a record whose text no longer spells the correction can only fail closed. The
+    /// others stay: an edit is evidence about one window, not about every correction in the stack.
+    #[test]
+    fn an_edit_inside_a_departed_record_vetoes_and_clears_only_that_record() {
+        let mut state = SpellingState::new();
+        state
+            .departed
+            .push_back(applied(SourceOffset(10)..SourceOffset(16), &["тчерез"]));
+        state
+            .departed
+            .push_back(applied(SourceOffset(30)..SourceOffset(36), &["потмо"]));
         assert!(!on_edit(&mut state, &(SourceOffset(0)..SourceOffset(4))));
-        assert!(state.departed.is_some(), "an edit elsewhere leaves it");
+        assert_eq!(state.departed.len(), 2, "an edit elsewhere leaves them");
         assert!(on_edit(&mut state, &(SourceOffset(12)..SourceOffset(14))));
-        assert!(state.departed.is_none());
+        assert_eq!(state.departed.len(), 1, "only the record it rewrote goes");
+        assert_eq!(
+            state.departed.front().map(|d| d.range.clone()),
+            Some(SourceOffset(30)..SourceOffset(36))
+        );
         assert!(
             state.is_suppressed(DocumentId(1), "тчерез"),
             "the words are suppressed by the same rule as the mark's"
         );
+        assert!(
+            !state.is_suppressed(DocumentId(1), "серее"),
+            "the record that stayed is not suppressed by an edit it never saw"
+        );
     }
 
-    /// Iteration 87, item 4: the veto's own order, in one place. The mark answers first (it is the
-    /// newer record), the departed memory second, and neither answers for a document that is not the
-    /// one being undone.
+    /// Iteration 87, item 4, restated for the stack (iteration 91): the veto's own order, in one
+    /// place. The mark answers first (it is the newer record), the departed memory after it newest
+    /// first, and none of them answers for a document that is not the one being undone.
     #[test]
-    fn the_veto_reads_the_mark_then_the_departed_memory_and_only_its_own_document() {
+    fn the_veto_offers_the_mark_then_the_departed_memory_and_only_its_own_document() {
         let mut state = SpellingState::new();
-        assert!(correction_for_veto(&state, DocumentId(1)).is_none());
-        state.departed = Some(applied(SourceOffset(0)..SourceOffset(6), &["тчерез"]));
+        assert!(corrections_for_veto(&state, DocumentId(1)).is_empty());
+        state
+            .departed
+            .push_back(applied(SourceOffset(0)..SourceOffset(6), &["тчерез"]));
         assert_eq!(
-            correction_for_veto(&state, DocumentId(1)).map(|(slot, _)| slot),
-            Some(CorrectionSlot::Departed),
-            "a correction whose caret has left is still the one an undo takes back"
+            corrections_for_veto(&state, DocumentId(1))
+                .into_iter()
+                .map(|(slot, _)| slot)
+                .collect::<Vec<_>>(),
+            vec![CorrectionSlot::Departed(0)],
+            "a correction whose caret has left is still one an undo can take back"
         );
         assert!(
-            correction_for_veto(&state, DocumentId(2)).is_none(),
+            corrections_for_veto(&state, DocumentId(2)).is_empty(),
             "another document has nothing to veto"
         );
         state.applied = Some(applied(SourceOffset(20)..SourceOffset(26), &["тчерез"]));
-        let (slot, record) = correction_for_veto(&state, DocumentId(1)).expect("the mark");
-        assert_eq!(slot, CorrectionSlot::Mark, "the newer record answers first");
-        assert_eq!(record.range, SourceOffset(20)..SourceOffset(26));
+        state
+            .departed
+            .push_front(applied(SourceOffset(30)..SourceOffset(36), &["потмо"]));
+        let offered = corrections_for_veto(&state, DocumentId(1));
         assert_eq!(
-            take_correction(&mut state, slot).map(|record| record.range),
+            offered
+                .iter()
+                .map(|(slot, record)| (*slot, record.range.start.0))
+                .collect::<Vec<_>>(),
+            vec![
+                (CorrectionSlot::Mark, 20),
+                (CorrectionSlot::Departed(0), 30),
+                (CorrectionSlot::Departed(1), 0),
+            ],
+            "the mark first, then the memory newest first"
+        );
+        assert_eq!(
+            take_correction(&mut state, CorrectionSlot::Mark).map(|record| record.range),
             Some(SourceOffset(20)..SourceOffset(26))
         );
         assert!(
-            state.applied.is_none() && state.departed.is_some(),
+            state.applied.is_none() && state.departed.len() == 2,
             "only the slot that answered is cleared"
+        );
+        assert_eq!(
+            take_correction(&mut state, CorrectionSlot::Departed(0))
+                .map(|record| record.range.start.0),
+            Some(30)
+        );
+        assert_eq!(
+            state.departed.front().map(|record| record.range.start.0),
+            Some(0),
+            "and the older one is still there for the undo that reaches it next"
         );
     }
 
@@ -1158,11 +1278,13 @@ mod tests {
     fn a_reset_drops_the_applied_correction_and_its_departed_memory() {
         let mut state = SpellingState::new();
         state.applied = Some(applied(SourceOffset(0)..SourceOffset(6), &["тчерез"]));
-        state.departed = Some(applied(SourceOffset(20)..SourceOffset(26), &["тчерез"]));
+        state
+            .departed
+            .push_back(applied(SourceOffset(20)..SourceOffset(26), &["тчерез"]));
         assert!(reset(&mut state));
         assert!(state.applied.is_none());
         assert!(
-            state.departed.is_none(),
+            state.departed.is_empty(),
             "a document change, an IME composition or a mode change is not an undo"
         );
     }

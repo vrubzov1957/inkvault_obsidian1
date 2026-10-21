@@ -822,3 +822,111 @@ fn a_collapsed_list_marker_follows_the_substitution_constant() {
         assert_eq!(block.visible_text(), "- item");
     }
 }
+
+/// Iteration 91, item 10: a delimiter only means formatting when it **hugs** its text.
+///
+/// `a * b * c` is arithmetic. The projection used to make `b` italic, which is the "курсив даже
+/// когда `*` стоит с пробелами по бокам" the reader reported; every editor they compared against
+/// treats the spaced star as an ordinary character.
+#[test]
+fn a_delimiter_separated_by_spaces_is_not_emphasis() {
+    let spaced = build_display_map("a * b * c", Revision(60), 99);
+    assert_eq!(spaced.blocks[0].visible_text(), "a * b * c");
+    assert!(
+        !spaced.blocks[0].runs.iter().any(|run| matches!(
+            run,
+            VisualRun::Text {
+                style: TextStyleId::Emphasis,
+                ..
+            }
+        )),
+        "a spaced star is arithmetic: {:?}",
+        spaced.blocks[0].runs
+    );
+
+    let spaced_strong = build_display_map("a ** b ** c", Revision(61), 99);
+    assert!(
+        !spaced_strong.blocks[0].runs.iter().any(|run| matches!(
+            run,
+            VisualRun::Text {
+                style: TextStyleId::Strong,
+                ..
+            }
+        )),
+        "a spaced double star is arithmetic too: {:?}",
+        spaced_strong.blocks[0].runs
+    );
+
+    // The hugging form keeps working on both sides of the rule.
+    let hugged = build_display_map("a *b* c", Revision(62), 99);
+    assert!(hugged.blocks[0].runs.iter().any(|run| matches!(
+        run,
+        VisualRun::Text { style: TextStyleId::Emphasis, text, .. } if text == "b"
+    )));
+    // An opening delimiter hugging text and a closing one preceded by a space is not a pair.
+    let half = build_display_map("a *b * c", Revision(63), 99);
+    assert!(
+        !half.blocks[0].runs.iter().any(|run| matches!(
+            run,
+            VisualRun::Text {
+                style: TextStyleId::Emphasis,
+                ..
+            }
+        )),
+        "the closing star is preceded by a space, so it closes nothing: {:?}",
+        half.blocks[0].runs
+    );
+}
+
+/// Iteration 91, item 10: `\*` is a literal star, and the backslash is hidden until the caret
+/// touches the character it protects.
+#[test]
+fn a_backslash_escapes_its_character_and_returns_on_reveal() {
+    use inkvault_core::display_map::build_display_map_with_cursor;
+
+    let source = r"a \*b\* c";
+    let inactive = build_display_map(source, Revision(64), 99);
+    assert_eq!(
+        inactive.blocks[0].visible_text(),
+        "a *b* c",
+        "the backslashes are escapes, not text"
+    );
+    assert!(
+        !inactive.blocks[0].runs.iter().any(|run| matches!(
+            run,
+            VisualRun::Text {
+                style: TextStyleId::Emphasis,
+                ..
+            }
+        )),
+        "an escaped star is not a delimiter: {:?}",
+        inactive.blocks[0].runs
+    );
+
+    // The caret on the escaped star brings *that* backslash back and leaves the other hidden.
+    let star = source.find('*').expect("the source has a star");
+    let touched = build_display_map_with_cursor(source, Revision(65), 0, Some(SourceOffset(star)));
+    assert_eq!(
+        touched.blocks[0].visible_text(),
+        r"a \*b* c",
+        "the touched escape is shown, the untouched one stays hidden"
+    );
+}
+
+/// An escaped closing delimiter closes nothing, so the opening one has no partner.
+#[test]
+fn an_escaped_star_cannot_close_emphasis() {
+    let map = build_display_map(r"*a \*", Revision(66), 99);
+    assert_eq!(map.blocks[0].visible_text(), "*a *");
+    assert!(
+        !map.blocks[0].runs.iter().any(|run| matches!(
+            run,
+            VisualRun::Text {
+                style: TextStyleId::Emphasis,
+                ..
+            }
+        )),
+        "the only closing candidate is escaped: {:?}",
+        map.blocks[0].runs
+    );
+}

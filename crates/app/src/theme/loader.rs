@@ -625,27 +625,46 @@ mod tests {
     ///    strip instead of lifting off it, so the reader reads the strip as the top of the note and
     ///    the inactive tabs as the places they are not;
     /// 3. **the inactive tab is distinct from the active one** — a tab the reader cannot tell apart
-    ///    from the note is a tab they cannot find. The 4/255 floor is the smallest difference that
-    ///    survives 8-bit rounding; Catppuccin Mocha's sidebar and editor are only nine units apart,
-    ///    so a larger floor would be a rule no faithful port of that palette could satisfy.
+    ///    from the note is a tab they cannot find. The floor is a **perceptual** one (six points of
+    ///    CIE L*), because a channel-difference floor is the wrong measure on a dark ground: the
+    ///    reader reported insufficient contrast on Horizon Dark, whose pair cleared the old 4/255
+    ///    floor at 10/255 while still reading as two shades of black. L* is compressive in exactly
+    ///    the way the eye is, so one number works for a near-black palette and for a white one, and
+    ///    it is the same measure the tab stripe's fade is judged by.
     ///
-    /// The strip's *own* ground is the editor's (`BG_EDITOR` in `render_tabbar`), which is why the
-    /// bar colour is no longer part of this contract: `tab_bar.background` is the top command bar's
-    /// role again, and Horizon Bright's chrome reading white is a fact about the bar, not the strip.
+    /// The strip's *own* ground is the inactive tab's (`BG_TAB_INACTIVE` in `render_tabbar`), which
+    /// is why the bar colour is no longer part of this contract: `tab_bar.background` is the top
+    /// command bar's role again, and Horizon Bright's chrome reading white is a fact about the bar,
+    /// not the strip.
     #[test]
     fn every_built_in_variant_keeps_the_tab_ground_contract() {
-        /// The smallest channel difference that is not a rounding artefact (4/255).
-        const MIN_TAB_DELTA: f32 = 0.015;
-        fn luminance(color: gpui::Rgba) -> f32 {
-            // Rec. 709 on the channels the theme states. Every tab ground is opaque, so the alpha
-            // plays no part in the comparison.
-            0.2126 * color.r + 0.7152 * color.g + 0.0722 * color.b
+        /// The smallest step that reads as an edge rather than as a shade of the same surface.
+        const MIN_TAB_DELTA_LSTAR: f32 = 6.0;
+        /// Rounding to 8 bits can give back a hair less than the arithmetic asked for.
+        const ROUNDING_SLACK: f32 = 0.15;
+        /// The channel's sRGB transfer function: L* is defined on **linear** luminance, and
+        /// computing it on the gamma-encoded channels the theme states would compress the dark end
+        /// and report a near-black pair as further apart than the eye sees it.
+        fn linear(channel: f32) -> f32 {
+            if channel <= 0.040_45 {
+                channel / 12.92
+            } else {
+                ((channel + 0.055) / 1.055).powf(2.4)
+            }
         }
-        fn max_delta(left: gpui::Rgba, right: gpui::Rgba) -> f32 {
-            (left.r - right.r)
-                .abs()
-                .max((left.g - right.g).abs())
-                .max((left.b - right.b).abs())
+        /// Rec. 709 luminance on the linearized channels. Every tab ground is opaque, so the alpha
+        /// plays no part in the comparison.
+        fn luminance(color: gpui::Rgba) -> f32 {
+            0.2126 * linear(color.r) + 0.7152 * linear(color.g) + 0.0722 * linear(color.b)
+        }
+        /// CIE L*, the lightness axis: 0 is black, 100 is white, and equal steps look equal.
+        fn lightness(color: gpui::Rgba) -> f32 {
+            let y = luminance(color);
+            if y > 0.008_856 {
+                116.0 * y.cbrt() - 16.0
+            } else {
+                903.3 * y
+            }
         }
         let bundle = load_builtin_registry();
         for meta in bundle.registry.list() {
@@ -667,9 +686,11 @@ mod tests {
                 meta.name
             );
             assert!(
-                max_delta(inactive, active) >= MIN_TAB_DELTA,
-                "{}: the inactive tab cannot be told apart from the active one",
-                meta.name
+                lightness(active) - lightness(inactive) >= MIN_TAB_DELTA_LSTAR - ROUNDING_SLACK,
+                "{}: the inactive tab cannot be told apart from the active one ({} L* apart, {} needed)",
+                meta.name,
+                lightness(active) - lightness(inactive),
+                MIN_TAB_DELTA_LSTAR
             );
         }
     }
