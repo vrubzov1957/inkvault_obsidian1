@@ -62,6 +62,51 @@ pub(super) fn windows_caption_cluster(window: &Window) -> Option<gpui::Div> {
     }
 }
 
+/// A leaf region that asks the window manager to move the window.
+///
+/// `width` of `0.0` means `flex_1`: the pad takes whatever the row has left, which is the blank
+/// space beside the breadcrumb. The element must have no children — gpui answers `WM_NCHITTEST`
+/// from control-area hitboxes in paint order, and a drag region that contains a button would answer
+/// `HTCAPTION` for the button too, so a wrapped button stops minimizing, maximizing and closing.
+///
+/// **The one builder for every drag region in the app**, on both platforms: the top bar's pads and
+/// traffic-light pad, the breadcrumb's pads, and a floating caption's pad all come from here. That
+/// is what makes the rule checkable — a second place that spells out `WindowControlArea::Drag` is a
+/// place that can grow a child, and `no_drag_region_wraps_a_child` fails on it.
+pub(super) fn drag_pad(id: &'static str, width: f32) -> gpui::Stateful<gpui::Div> {
+    let pad = div()
+        .id(id)
+        .h_full()
+        .min_w(rems(0.0 / 16.0))
+        .window_control_area(WindowControlArea::Drag);
+    if width > 0.0 {
+        pad.w(rems(width / 16.0)).flex_none()
+    } else {
+        pad.flex_1()
+    }
+}
+
+/// A blank region that fills whatever space its row has left and asks the window manager to move
+/// the window — the empty-breadcrumb placeholder, which is the whole of an untitled bar.
+///
+/// A separate builder from [`drag_pad`] only because it is `flex_1` with a minimum width rather
+/// than a fixed one; the rule it obeys is the same, and so is the guard: a drag region is a leaf.
+pub(super) fn drag_fill(id: &'static str, min_width: f32) -> gpui::Stateful<gpui::Div> {
+    div()
+        .id(id)
+        .flex_1()
+        .min_w(rems(min_width / 16.0))
+        .h_full()
+        .window_control_area(WindowControlArea::Drag)
+}
+
+/// How much blank header a floating caption offers as a drag handle, at 100% scaling.
+///
+/// Wide enough to hit without aiming, narrow enough that it stays in the corner where a title bar's
+/// empty space would be; the window's content starts below the caption row.
+#[cfg(target_os = "windows")]
+const WINDOWS_FLOATING_DRAG_WIDTH: f32 = 96.0;
+
 /// One caption button.
 ///
 /// No click handler, by design: the control area is the handler. `danger` only tints the hover
@@ -96,6 +141,12 @@ pub(super) fn caption_button(
 ///
 /// The root of both the landing and the settings window is `relative`, which is what lets the
 /// cluster float above their content instead of displacing it.
+///
+/// The drag pad in front of the buttons is what makes these windows movable at all. They have no
+/// top bar, so the floating cluster is their only header; without a leaf drag region the reader can
+/// resize them from every edge and never move them. The pad is a sibling of the buttons rather than
+/// a wrapper around them — a wrapper would answer `HTCAPTION` for the buttons too, and they would
+/// stop minimizing, maximizing and closing.
 #[cfg(target_os = "windows")]
 pub(super) fn floating_windows_caption(window: &Window) -> Option<gpui::Div> {
     windows_caption_cluster(window).map(|cluster| {
@@ -105,6 +156,11 @@ pub(super) fn floating_windows_caption(window: &Window) -> Option<gpui::Div> {
             .right_0()
             .h(rems(WINDOWS_FLOATING_CAPTION_HEIGHT / 16.0))
             .flex_none()
+            .flex()
+            .child(drag_pad(
+                "floating-caption-drag",
+                WINDOWS_FLOATING_DRAG_WIDTH,
+            ))
             .child(cluster)
     })
 }

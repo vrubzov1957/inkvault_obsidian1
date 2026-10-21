@@ -214,14 +214,18 @@ pub(super) fn source_offset_for_pointer(
     {
         return task_marker.start;
     }
-    let edge = match scope {
-        PointerScope::WholeRow => layout.block_edge_for_pointer(position),
-        PointerScope::Segment => PointerEdge::Within,
-    };
     let interior = layout
         .index_for_position(position)
         .unwrap_or_else(|nearest| nearest)
         .min(layout.len());
+    let edge = match scope {
+        PointerScope::WholeRow => pointer_edge_beyond_glyphs(
+            layout.block_edge_for_pointer(position),
+            interior,
+            layout.len(),
+        ),
+        PointerScope::Segment => PointerEdge::Within,
+    };
     pointer_source_offset(block, layout.len(), visible_offset, interior, edge)
 }
 
@@ -250,6 +254,32 @@ pub(super) fn pointer_source_offset(
                 .min(block.visible_text().len());
             visible_byte_to_source(block, visible)
         }
+    }
+}
+
+/// A pointer the interior hit test could not place is past the block's glyphs, and that is the
+/// block's end.
+///
+/// The edge classifier is geometric and speaks only for the last visual row; a layout whose row
+/// count disagrees with the painted one — a phantom wrap boundary at the end of the line, a block
+/// whose last row is the one *after* the glyphs — then answers `Within` for a pointer that is
+/// visibly past the word. The interior hit test is the authority on "past the glyphs": it clamps
+/// to the layout's length, and no byte of the visible text is at that index. The reader's
+/// `**Proxy**` is exactly this case: clicking right of `y` must reach `block.source.end` even when
+/// the trailing `**` paints no width to aim at.
+///
+/// Whole-row only. A table cell is measured as a segment, and a pointer past a cell's own text is
+/// still between the row's glyphs — the next cell is painted beside it — so widening it to the
+/// row's end would move a divider click to the wrong column.
+pub(super) fn pointer_edge_beyond_glyphs(
+    edge: PointerEdge,
+    interior_local: usize,
+    layout_len: usize,
+) -> PointerEdge {
+    if edge == PointerEdge::Within && interior_local.min(layout_len) >= layout_len {
+        PointerEdge::After
+    } else {
+        edge
     }
 }
 
@@ -372,6 +402,52 @@ mod tests {
         assert_eq!(
             pointer_source_offset(&block, 5, 0, 5, PointerEdge::After),
             SourceOffset(5)
+        );
+    }
+
+    /// The reader's report: with the stars hidden, a click past the `y` must reach the end of the
+    /// block even when the edge classifier could not name the last row. The interior hit test
+    /// clamps to the layout's length, which is not a byte of the visible text, and that is the
+    /// signal: the pointer is past the word, so the answer is the block's own end.
+    #[test]
+    fn a_pointer_past_the_visible_glyphs_reaches_the_block_end() {
+        let edge = pointer_edge_beyond_glyphs(PointerEdge::Within, 5, 5);
+        assert_eq!(edge, PointerEdge::After);
+        assert_eq!(
+            pointer_source_offset(&proxy_block(), 5, 0, 5, edge),
+            SourceOffset(PROXY_SOURCE_LEN),
+            "past the last glyph is after the hidden `**`, not before it"
+        );
+        assert_eq!(
+            pointer_edge_beyond_glyphs(PointerEdge::Within, 9, 5),
+            PointerEdge::After,
+            "an interior index beyond the layout clamps to the same end"
+        );
+    }
+
+    /// A segment (table cell) is never widened: a divider click must stay in the aimed column.
+    #[test]
+    fn a_segment_keeps_its_own_edge_rule() {
+        assert_eq!(
+            pointer_edge_beyond_glyphs(PointerEdge::Within, 3, 3),
+            PointerEdge::After,
+            "the helper states the whole-row rule"
+        );
+        // The call site is what narrows it to WholeRow; a cell passes `Within` straight through.
+        assert_eq!(
+            pointer_source_offset(&proxy_block(), 5, 0, 3, PointerEdge::Within),
+            SourceOffset(5)
+        );
+    }
+
+    /// The left half of the last glyph is still the interior byte: the reader who aims at the
+    /// letter gets the caret beside it, not past the hidden run.
+    #[test]
+    fn the_left_half_of_the_last_glyph_stays_before_the_hidden_run() {
+        assert_eq!(
+            pointer_source_offset(&proxy_block(), 5, 0, 4, PointerEdge::Within),
+            SourceOffset(6),
+            "`y` starts at source byte 6"
         );
     }
 

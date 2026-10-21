@@ -1387,11 +1387,12 @@ fn an_unpainted_row_is_revealed_in_one_idempotent_step() {
     let row = 29.0_f32;
     let visible_rows = 20.0_f32;
     let viewport = row * visible_rows;
+    let margin = 0.0_f32;
     // A ten-line paste lands ten rows below the fold: one delta covering all of them, sized so the
     // caret's row ends at the viewport's bottom edge.
     let top = 100_usize;
     let target = 130_usize;
-    let delta = unpainted_row_reveal_delta(target, top, row, viewport);
+    let delta = unpainted_row_reveal_delta(target, top, row, viewport, margin);
     assert_eq!(
         delta,
         (target - top) as f32 * row + row - viewport,
@@ -1405,22 +1406,45 @@ fn an_unpainted_row_is_revealed_in_one_idempotent_step() {
     // and asking again from there moves nothing.
     let next_top = target - (visible_rows as usize) + 1;
     assert_eq!(
-        unpainted_row_reveal_delta(target, next_top, row, viewport),
+        unpainted_row_reveal_delta(target, next_top, row, viewport, margin),
         0.0,
         "the second tick with the state the first produced moves nothing"
     );
     // A row that is merely unpainted but already inside the viewport needs no scroll at all — the
     // old nudge moved the view for these too, which is the drift it was reported as.
-    assert_eq!(unpainted_row_reveal_delta(105, 100, row, viewport), 0.0);
+    assert_eq!(
+        unpainted_row_reveal_delta(105, 100, row, viewport, margin),
+        0.0
+    );
     // The row is the first visible one: the caret is on screen.
-    assert_eq!(unpainted_row_reveal_delta(100, 100, row, viewport), 0.0);
+    assert_eq!(
+        unpainted_row_reveal_delta(100, 100, row, viewport, margin),
+        0.0
+    );
     // A row above the viewport goes to the top edge, in one step.
     assert_eq!(
-        unpainted_row_reveal_delta(90, 100, row, viewport),
+        unpainted_row_reveal_delta(90, 100, row, viewport, margin),
         -10.0 * row
     );
     // A viewport that has not been laid out yet is not a measurement.
-    assert_eq!(unpainted_row_reveal_delta(130, 100, row, 0.0), 0.0);
+    assert_eq!(unpainted_row_reveal_delta(130, 100, row, 0.0, margin), 0.0);
+
+    // The margin is room beyond the caret, and it is still idempotent: after the scroll the target
+    // is inside the visible row window, so the next call answers zero rather than adding another
+    // margin. Pixel equality would never reach zero and would drift two rows per frame.
+    let margin = 2.0 * row;
+    let with_margin = unpainted_row_reveal_delta(target, top, row, viewport, margin);
+    assert_eq!(with_margin, delta + margin);
+    assert_eq!(
+        unpainted_row_reveal_delta(target, next_top + 2, row, viewport, margin),
+        0.0,
+        "the margin does not accumulate: the row window, not the pixel offset, is the state"
+    );
+    // An upward reveal never becomes a downward one, however large the margin is.
+    assert_eq!(
+        unpainted_row_reveal_delta(90, 100, row, viewport, viewport),
+        -10.0 * row
+    );
 }
 
 /// Iteration 63 correction: the thumb's progress and a drag's target are the two directions of
@@ -2179,5 +2203,111 @@ fn a_click_on_the_last_glyph_s_right_half_reaches_the_block_end() {
         pointer_edge_in_band(500.0, 100.0, 112.0, 0, 2),
         PointerEdge::Within,
         "a continuation row's margin is a row edge, not a block edge"
+    );
+}
+
+/// Iteration 89, item 7: a document shorter than the viewport must not flash a scrollbar while an
+/// edit's new row is still unpainted.
+///
+/// The defect is the age of the evidence, not the arithmetic. `visible_units` is summed over the
+/// rows the previous prepaint painted, `total_units` is this frame's line count, so pressing Enter
+/// on a short note reports "ten of eleven lines visible" for exactly one frame — a scrollable
+/// document by the unit arithmetic and a document that fits by every pixel on screen.
+///
+/// The list's measured maximum offset settles it: zero means every measured row fits, which is a
+/// statement about the same prepaint seen from the other side. The fitting frame therefore answers
+/// `visible == total`, and the thumb is not drawn — not a shorter thumb, none at all.
+#[test]
+fn a_document_that_fits_its_viewport_never_flashes_a_scrollbar() {
+    let stale = editor_scrollbar_frame_units(
+        11.0,
+        10.0,
+        0.0,
+        Some((0.0, 10.0, false)),
+        EditorPositionAuthority::Measured,
+    );
+    assert!(
+        stale.visible_units < stale.total_units,
+        "the capture is one row short of the projection — the one-frame flash"
+    );
+    let fits = editor_scrollbar_frame_content_fits(stale, 0.0);
+    assert_eq!(fits.visible_units, fits.total_units);
+    assert!(
+        vertical_scrollbar_geometry(800.0, fits.visible_units / fits.total_units, 0.0, 20.0)
+            .is_none(),
+        "nothing to drag: the bar is absent, not short"
+    );
+    // A document that really does scroll keeps the measurement it was given: the reconciliation is
+    // not a clamp on the estimate, and a stale visible count on a long note still describes a track.
+    let scrollable = editor_scrollbar_frame_content_fits(stale, 120.0);
+    assert_eq!(scrollable.visible_units, 10.0);
+    assert!(
+        vertical_scrollbar_geometry(
+            800.0,
+            scrollable.visible_units / scrollable.total_units,
+            0.0,
+            20.0
+        )
+        .is_some(),
+        "a note with scrollable distance left keeps its bar"
+    );
+    // A list that has not been laid out answers with no number at all, and no number is not a
+    // measurement that the document fits.
+    assert_eq!(
+        editor_scrollbar_frame_content_fits(stale, f32::NAN).visible_units,
+        10.0
+    );
+}
+
+/// Iteration 89, item 4: no drag region may wrap a child.
+///
+/// Windows answers `WM_NCHITTEST` from control-area hitboxes in paint order, and a region that
+/// carries `HTCAPTION` **and** contains a button answers for the button too — the button stops
+/// minimizing, maximizing and closing. The rule is structural, so the guard is a scan of the one
+/// file that builds control areas: every `WindowControlArea::Drag` must sit in a function that
+/// creates no children, and no other window file may spell one out at all.
+#[test]
+fn no_drag_region_wraps_a_child() {
+    let caption = include_str!("caption.rs");
+    let lines: Vec<&str> = caption.lines().collect();
+    let mut drag_regions = 0;
+    for (index, line) in lines.iter().enumerate() {
+        // The prose above each pad names the area it creates; only the builder is the claim.
+        if line.trim_start().starts_with("//") || !line.contains("WindowControlArea::Drag") {
+            continue;
+        }
+        drag_regions += 1;
+        let start = (0..=index)
+            .rev()
+            .find(|&candidate| {
+                let trimmed = lines[candidate].trim_start();
+                trimmed.starts_with("fn ")
+                    || trimmed.starts_with("pub(super) fn ")
+                    || trimmed.starts_with("pub(crate) fn ")
+            })
+            .expect("every control area is built inside a function");
+        let end = ((start + 1)..lines.len())
+            .find(|&candidate| lines[candidate] == "}")
+            .expect("a top-level function closes at column zero");
+        let body = lines[start..=end].join("\n");
+        assert!(
+            !body.contains(".child("),
+            "{} builds a drag region around a child, which makes the child stop answering: {body}",
+            lines[start]
+        );
+    }
+    assert!(
+        drag_regions >= 2,
+        "the fixed pad and the filler are the drag regions this guards"
+    );
+    // Buttons name their area through a parameter, so the scan above is exactly the drag regions.
+    assert!(
+        caption.contains(".window_control_area(area)"),
+        "the caption buttons are still control areas, not handlers"
+    );
+    let window = include_str!("mod.rs");
+    assert!(
+        !window.contains(".window_control_area("),
+        "control areas are built in caption.rs only, where the no-child rule is checked"
     );
 }

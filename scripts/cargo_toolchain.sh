@@ -28,13 +28,22 @@ print() {
 }
 
 # `C:\Users\me\.cargo\bin` as a path this shell can stat. Windows answers in its own spelling and the
-# shell has to be able to test the file.
+# shell has to be able to test the file. The conversion belongs to the shell's own tool: `cygpath -u`
+# in Git Bash/MSYS2 (`/c/Users/...`), `wslpath -u` in WSL (`/mnt/c/Users/...`). The hand-written
+# `/mnt` branch is the fallback for a WSL without `wslpath`, and it is the one that must not be used
+# on MSYS2, where `/mnt/c` is not a mount and the answer would name a file that does not exist.
 to_shell_path() {
-    local path="$1"
+    local path="$1" drive rest
     case "$path" in
     [A-Za-z]:*)
-        local drive="${path:0:1}"
-        local rest="${path:2}"
+        if command -v cygpath >/dev/null 2>&1; then
+            cygpath -u -- "$path" 2>/dev/null && return 0
+        fi
+        if command -v wslpath >/dev/null 2>&1; then
+            wslpath -u -- "$path" 2>/dev/null && return 0
+        fi
+        drive="${path:0:1}"
+        rest="${path:2}"
         rest="${rest#[\\/]}"
         printf '/mnt/%s/%s\n' \
             "$(printf '%s' "$drive" | tr 'A-Z' 'a-z')" \

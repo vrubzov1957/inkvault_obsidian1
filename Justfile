@@ -1,5 +1,13 @@
 set shell := ["bash", "-eu", "-o", "pipefail", "-c"]
 
+# GPUI 0.2.2 compiles its shaders with `fxc.exe` from the Windows SDK while building for Windows,
+# and only looks for it in `$GPUI_FXC_PATH`, on `PATH` and at one hard-coded SDK version. Exporting
+# the resolved path once, here, is what makes *every* recipe that compiles GPUI work on a host the
+# dependency does not know: `just test` and `just clippy` compile it too, and a per-recipe prefix on
+# the four recipes that happened to be edited is how that gap stayed invisible. The script prints
+# nothing off Windows, so the export is harmless on macOS and Linux.
+export GPUI_FXC_PATH := `bash ./scripts/windows_fxc.sh`
+
 default:
     @just --list
 
@@ -11,15 +19,9 @@ bootstrap:
     cargo install --locked cargo-about --version 0.9.2
     cargo install --locked cargo-packager --version 0.11.8
 
-# GPUI 0.2.2 compiles its shaders with `fxc.exe` from the Windows SDK while building for Windows,
-# and only looks for it in `$GPUI_FXC_PATH`, on `PATH` and at one hard-coded SDK version.
-# scripts/windows_fxc.sh finds the installed one; it prints nothing off Windows, so these recipes stay
-# correct on macOS and Linux without a branch.
-#
-# scripts/cargo_toolchain.sh answers the same question about cargo itself: on a WSL shell, which has
+# scripts/cargo_toolchain.sh answers the toolchain question the same way: on a WSL shell, which has
 # no Rust of its own, it points at the Windows rustup shims that interop can run.
 dev *args:
-    export GPUI_FXC_PATH="$(bash ./scripts/windows_fxc.sh)"; \
     export INKVAULT_RUSTC_BIN="$(bash ./scripts/cargo_toolchain.sh --rustc)"; \
     $(bash ./scripts/cargo_toolchain.sh) run -p inkvault-app --locked -- {{args}}
 
@@ -28,7 +30,6 @@ dev *args:
 # 3-5 seconds (4 seconds by default), including process CPU/RSS, render-stage timings, cache misses,
 # materialized rows and InkVault-owned paint submissions.
 debug-dev *args:
-    export GPUI_FXC_PATH="$(bash ./scripts/windows_fxc.sh)"; \
     export INKVAULT_RUSTC_BIN="$(bash ./scripts/cargo_toolchain.sh --rustc)"; \
     INKVAULT_RENDER_TELEMETRY=1 INKVAULT_RENDER_TELEMETRY_INTERVAL_MS="${INKVAULT_RENDER_TELEMETRY_INTERVAL_MS:-4000}" \
     $(bash ./scripts/cargo_toolchain.sh) run -p inkvault-app --locked -- --diagnostics {{args}}
@@ -36,7 +37,6 @@ debug-dev *args:
 # Release-shaped diagnostics for meaningful CPU/FPS comparisons with packaged editors.
 # `debug-dev` keeps debug assertions while using modest workspace/dependency optimization.
 perf-dev *args:
-    export GPUI_FXC_PATH="$(bash ./scripts/windows_fxc.sh)"; \
     export INKVAULT_RUSTC_BIN="$(bash ./scripts/cargo_toolchain.sh --rustc)"; \
     INKVAULT_RENDER_TELEMETRY=1 INKVAULT_RENDER_TELEMETRY_INTERVAL_MS="${INKVAULT_RENDER_TELEMETRY_INTERVAL_MS:-4000}" \
     $(bash ./scripts/cargo_toolchain.sh) run -p inkvault-app --profile profiling --locked -- --diagnostics {{args}}
@@ -114,7 +114,6 @@ check:
     just deny
 
 build-release:
-    export GPUI_FXC_PATH="$(bash ./scripts/windows_fxc.sh)"; \
     export INKVAULT_RUSTC_BIN="$(bash ./scripts/cargo_toolchain.sh --rustc)"; \
     $(bash ./scripts/cargo_toolchain.sh) build --workspace --release --locked
 

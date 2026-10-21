@@ -780,10 +780,29 @@ mod tests {
                 "https://example.com/a.png".to_owned()
             ))
         );
+        // "Absolute" is the platform's spelling, and only the answer is being asserted: `/tmp/...`
+        // is root-relative on Windows, where `is_absolute` is false and an absolute target is a
+        // drive path. The rule itself is "the reader's own path, kept as written", in both spellings.
+        #[cfg(unix)]
+        let absolute = PathBuf::from("/tmp/a.gif");
+        #[cfg(windows)]
+        let absolute = PathBuf::from(r"C:\tmp\a.gif");
         assert_eq!(
-            resolve_image_target("/tmp/a.gif", None),
-            Some(InlineImageSource::File(PathBuf::from("/tmp/a.gif")))
+            resolve_image_target(absolute.to_str().unwrap(), None),
+            Some(InlineImageSource::File(absolute))
         );
+        // A root-relative spelling that is not absolute in this platform's eyes is a relative path,
+        // and with no note to resolve it against there is nothing to paint.
+        assert_eq!(resolve_image_target("/tmp/a.gif", None), {
+            #[cfg(unix)]
+            {
+                Some(InlineImageSource::File(PathBuf::from("/tmp/a.gif")))
+            }
+            #[cfg(windows)]
+            {
+                None
+            }
+        });
     }
 
     #[test]

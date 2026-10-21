@@ -1,5 +1,41 @@
 # Changelog
 
+## Iteration 89 — the Windows pipeline builds, the spelling host stays resident, and the viewport tells the truth — 2026-10-21
+
+- **`just package-windows` now works from PowerShell, Git Bash and WSL.** It used to die two
+  different ways depending on the shell it was typed in: a WSL-launched `bash` converted `/mnt/c/...`
+  by hand and dropped the separator after the drive letter (`C:Program Files\...`), which GPUI
+  rejects with `Failed to find fxc.exe`; and on a cold tree the architecture was read from
+  `platform.machine()` *before* the binary existed, so Git Bash named the folder `dist/windows-AMD64/`
+  while the archive inside it was `InkVault-windows-x86_64.zip` — a tree that could never pass its
+  own verification. Path conversion is now the shell's own tool (`cygpath`/`wslpath`), the SDK search
+  no longer assumes `C:`, the architecture is read from the PE header **after** the build and
+  canonicalised either way, and the Justfile exports `GPUI_FXC_PATH` once for every recipe.
+- **The Windows spell check keeps one host process instead of launching PowerShell per pass.**
+  645 ms → 215 ms for a pass on this host, with a request timeout that kills and restarts a hung
+  host and a shutdown call on the worker's own exit path so no `powershell.exe` outlives it.
+  (ADR-0141)
+- **The window can be moved by its header on Windows.** Every drag region is now a leaf built by
+  `caption.rs` — the top bar's pad, the breadcrumb's two pads, the empty-breadcrumb placeholder and
+  the landing/settings floating caption — and a source guard fails the build if a drag region ever
+  wraps a child again or appears outside that file. Measured on the running window: blank header
+  answers `HTCAPTION`, the three caption buttons answer their own codes, and every control between
+  them still answers `HTCLIENT`. (ADR-0142)
+- **The caret reaches the very end of a line whose trailing markers are hidden.** With the stars
+  collapsed, a click past the last glyph of `**Proxy**` — and one on the glyph's right half — lands
+  at `block.source.end`; the interior hit test, not the band classifier, is the authority on "past
+  the glyphs". Table dividers keep their column. (ADR-0144)
+- **A caret that lands outside the viewport is revealed in one idempotent step, with room to spare.**
+  The reveal uses the caret's own painted block height, leaves two rows beyond it and is stated
+  against the visible row window so the room cannot accumulate; the precise pass's budget went four
+  frames → eight, so a multi-line paste is no longer abandoned before its rows exist.
+- **A document shorter than the viewport no longer flashes a scrollbar when it grows.** The bar is
+  withheld while the list's own measured maximum scroll offset is zero — the one-frame-old capture
+  used to report the freshly created row as scrollable distance. (ADR-0143)
+- **Two tests that assumed macOS now ask the platform**: an absolute image path (`Path::is_absolute`
+  is false for `/tmp/a.gif` on Windows) and the correction popup's keep hint (`keep_hint()` is
+  `⌥↩` or `Alt+Enter`). The suite is 648 green on this Windows host.
+
 ## Iteration 88 — the tab strip joins the note, the vertical list joins the sidebar, and the last caret position answers — 2026-10-20
 
 - **The horizontal tab strip stands on the editor's ground.** Its outer block and its row of tabs

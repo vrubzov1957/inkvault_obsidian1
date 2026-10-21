@@ -116,6 +116,39 @@ pub(super) fn editor_scrollbar_frame_units(
     }
 }
 
+/// Withdraw a scrollbar whose track the list itself says has nowhere to go.
+///
+/// The reader's report (iteration 89, item 7): a document shorter than the viewport flashes a
+/// scrollbar for one frame on every Enter or paste. The cause is not the thumb's arithmetic but the
+/// age of the evidence — `visible_units` is summed over the rows the previous prepaint **painted**,
+/// while `total_units` is the projection's line count from *this* frame. An edit that creates a row
+/// therefore reports `visible = total - 1` for exactly one frame, which is a scrollable document by
+/// the unit arithmetic and a document that fits by every pixel on screen.
+///
+/// The list is the authority that can settle it, because its summary is the same previous prepaint
+/// seen from the other side: when every row it has measured fits in the viewport, the maximum
+/// scroll offset is zero, and a scrollbar with no track is not "one line hidden" — it is a
+/// measurement saying there is nothing below. So the fitting frame answers `visible = total`, which
+/// is the honest statement (all of the document is visible), and the thumb is not drawn.
+///
+/// A stale *visible* count on a document that really does scroll is untouched: there the measured
+/// maximum offset is positive and the units pass through. That is why this is a reconciliation and
+/// not a clamp on the estimate — a short document and a long one are told apart by a measurement,
+/// never by a guess about which authority to trust.
+#[must_use]
+pub(super) fn editor_scrollbar_frame_content_fits(
+    frame: EditorScrollbarFrameUnits,
+    measured_max_offset: f32,
+) -> EditorScrollbarFrameUnits {
+    if !measured_max_offset.is_finite() || measured_max_offset > 0.5 {
+        return frame;
+    }
+    EditorScrollbarFrameUnits {
+        visible_units: frame.total_units,
+        ..frame
+    }
+}
+
 /// How far the **coarse** caret reveal may move the viewport to show one painted row, if at all.
 ///
 /// This is the pass that runs when the shaped layout for the caret's line is not available — the
@@ -200,18 +233,35 @@ pub(super) fn unpainted_row_reveal_delta(
     top_ix: usize,
     row_height: f32,
     viewport_height: f32,
+    margin: f32,
 ) -> f32 {
     let row_height = row_height.max(1.0);
     if viewport_height <= 0.5 {
         return 0.0;
     }
-    match target_ix.cmp(&top_ix) {
-        std::cmp::Ordering::Greater => {
-            let rows = (target_ix - top_ix) as f32;
-            (rows * row_height + row_height - viewport_height).max(0.0)
-        }
-        std::cmp::Ordering::Less => -((top_ix - target_ix) as f32 * row_height),
-        std::cmp::Ordering::Equal => 0.0,
+    // `margin` is room left beyond the caret's row, on the side it came from. It is what makes a
+    // paste whose caret lands several rows below the fold visible in the same step as one that
+    // lands one row below: the target is not "the row's edge exactly on the viewport's edge",
+    // which leaves the next keystroke needing another scroll and a larger estimate landing the
+    // caret just off screen. It is bounded by the caller and is zero for the exact-row test.
+    let margin = margin.max(0.0).min(viewport_height * 0.5);
+    // Idempotence is stated against the row *window*, not against the exact pixels: once the
+    // target index is one of the rows the viewport covers, the answer is zero however much slack
+    // the margin left. Pixel equality would never reach zero with a margin, and every frame would
+    // add another margin — the stepped correction this function replaced.
+    let visible_rows = (viewport_height / row_height).floor().max(1.0);
+    let below = target_ix as isize - top_ix as isize;
+    if below >= 0 && (below as f32) < visible_rows {
+        return 0.0;
+    }
+    if below > 0 {
+        let rows = below as f32;
+        (rows * row_height + row_height - viewport_height + margin).max(0.0)
+    } else {
+        // Never turn an upward reveal into a downward scroll: the margin may not exceed the
+        // distance the row is above, or "leave room above" would move the viewport the wrong way.
+        let above = -below as f32;
+        (-(above * row_height) + margin).min(-(above * row_height))
     }
 }
 

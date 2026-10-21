@@ -56,25 +56,31 @@ config_field() {
 # `CARGO_TARGET_DIR=/mnt/d/...` would silently build into `\mnt\d\...` on it. `cygpath` and `wslpath`
 # are the tools for each case; the `/mnt` rewrite is the fallback for a WSL without `wslpath`.
 to_native_path() {
-    local path="$1"
-    case "$(uname -s)" in
-    MINGW* | MSYS* | CYGWIN*)
-        cygpath -w "$path" 2>/dev/null || printf '%s\n' "$path"
+    local path="$1" rest
+    case "$path" in
+    [A-Za-z]:[\\/]* | [A-Za-z]:\\)
+        printf '%s\n' "$(printf '%s' "$path" | tr '/' '\\')"
+        return 0
+        ;;
+    esac
+    # Ask the shell's own converter first: `cygpath -w` in Git Bash/MSYS2, `wslpath -w` in WSL.
+    # Choosing by `uname -s` instead is how a Git Bash shell once got the WSL branch, or the other
+    # way round -- what matters is which tool can see the path, not which kernel the shell reports.
+    if command -v cygpath >/dev/null 2>&1; then
+        cygpath -w -- "$path" 2>/dev/null && return 0
+    fi
+    if command -v wslpath >/dev/null 2>&1; then
+        wslpath -w -- "$path" 2>/dev/null && return 0
+    fi
+    case "$path" in
+    /mnt/[a-zA-Z]/*)
+        rest="${path#/mnt/}"
+        # `%s:\\%s` -- the separator after the drive letter is part of the path, and leaving it out
+        # produces `C:Users\...`, which Windows resolves relative to the current directory on C:.
+        printf '%s:\\%s\n' "${rest%%/*}" "$(printf '%s' "${rest#*/}" | tr '/' '\\')"
         ;;
     *)
-        if command -v wslpath >/dev/null 2>&1; then
-            wslpath -w "$path"
-        else
-            case "$path" in
-            /mnt/[a-zA-Z]/*)
-                local rest="${path#/mnt/}"
-                printf '%s:%s\n' "${rest%%/*}" "$(printf '%s' "${rest#*/}" | tr '/' '\\')"
-                ;;
-            *)
-                printf '%s\n' "$path"
-                ;;
-            esac
-        fi
+        printf '%s\n' "$path"
         ;;
     esac
 }
@@ -168,22 +174,36 @@ case "$out_dir" in
 *) out_dir="$root/$out_dir" ;;
 esac
 
-# The architecture follows the binary that was built, not the shell: `uname -m` under MSYS reports the
-# emulated environment, not the machine cargo targeted. The executable header is the only trustworthy
-# source, and it is read anyway for the PE check below, so the folder is named from it.
-arch="$(py "$root/scripts/windows_artifacts.py" arch "$root/target/release/inkvault.exe")"
-platform_dir="$out_dir/windows-$arch"
-archive="$platform_dir/$product_name-windows-$arch.zip"
-program_dir="$platform_dir/$product_name"
-install_txt="$platform_dir/INSTALL.txt"
-# The instructions name the files by name, not by the path this build happened to write them to: the
-# recipient reads INSTALL.txt next to the artifacts, and an absolute build-machine path is both noise
-# and wrong once the folder has been moved.
-archive_name="${archive##*/}"
+binary="$root/target/release/inkvault.exe"
 
 # ---------------------------------------------------------------------------
 # Build
 # ---------------------------------------------------------------------------
+
+# Read a failed build's log and say what the reader can actually do about it. A dependency's build
+# script panics mention neither the product nor the fix, so the two failures a Windows host is most
+# likely to hit are translated here; everything else names the log and the failing crate.
+diagnose_build_failure() {
+    local log="$1"
+    if grep -qi 'Failed to find fxc.exe' "$log" 2>/dev/null; then
+        printf '\npackage-windows: the graphics dependency could not find the Windows shader compiler (fxc.exe).\n' >&2
+        printf '  Install the Windows SDK, then re-run this recipe:\n' >&2
+        printf '    winget install --id Microsoft.VisualStudio.2022.BuildTools -e --accept-package-agreements\n' >&2
+        printf '    (or Visual Studio Installer -> Desktop development with C++ -> Windows 10/11 SDK)\n' >&2
+        printf '  If the SDK is already installed, point the build at the compiler directly:\n' >&2
+        printf '    GPUI_FXC_PATH="C:\\Program Files (x86)\\Windows Kits\\10\\bin\\<version>\\x64\\fxc.exe" just package-windows\n' >&2
+        printf '  `bash scripts/windows_fxc.sh` prints what this script resolved, and prints nothing when it\n' >&2
+        printf '  found no SDK. Do not set GPUI_FXC_PATH to an empty string: an unset value is handled.\n' >&2
+    elif grep -qiE 'link\.exe|LINK : fatal error|MSVC|Visual Studio Build Tools' "$log" 2>/dev/null; then
+        printf '\npackage-windows: the MSVC linker is missing or unreachable.\n' >&2
+        printf '  Install the Visual Studio Build Tools with the C++ workload:\n' >&2
+        printf '    winget install --id Microsoft.VisualStudio.2022.BuildTools -e --accept-package-agreements\n' >&2
+        printf '  Then open a new shell so the MSVC environment is picked up.\n' >&2
+    elif grep -qi 'error: could not compile' "$log" 2>/dev/null; then
+        printf '\npackage-windows: the build failed; the first error above names the crate and the file.\n' >&2
+    fi
+    printf '  Full build log: %s\n' "$log" >&2
+}
 
 if [ "$verify_only" -eq 0 ]; then
     # Keep the executable where the packaging step expects it. A globally configured CARGO_TARGET_DIR
@@ -194,14 +214,55 @@ if [ "$verify_only" -eq 0 ]; then
     # GPUI 0.2.2 compiles its shaders with `fxc.exe` from the Windows SDK, and only looks for it in
     # three fixed places that a stock SDK installation matches none of. Resolved here so a host with
     # any installed SDK builds, rather than failing with "Failed to find fxc.exe" from inside a
-    # dependency's build script. `just dev` and `just build-release` do the same thing.
+    # dependency's build script. The Justfile exports the same value for every other recipe.
     fxc="$(bash "$root/scripts/windows_fxc.sh")"
-    [ -n "$fxc" ] || die "fxc.exe was not found. Install the Windows SDK (Visual Studio Build Tools includes it), or point GPUI_FXC_PATH at an existing fxc.exe."
+    if [ -z "$fxc" ]; then
+        die "fxc.exe was not found, so the graphics dependency cannot compile its shaders.
+    Install the Windows SDK (Visual Studio Build Tools includes it):
+      winget install --id Microsoft.VisualStudio.2022.BuildTools -e --accept-package-agreements
+    or point the build at an existing compiler:
+      GPUI_FXC_PATH='C:\Program Files (x86)\Windows Kits\10\bin\<version>\x64\fxc.exe' just package-windows
+    Run `bash scripts/windows_fxc.sh` to see what this host resolves (nothing means no SDK was found)."
+    fi
     export GPUI_FXC_PATH="$fxc"
 
+    printf 'Building %s %s for Windows\n' "$product_name" "$version"
+    mkdir -p "$root/target/logs"
+    build_log="$root/target/logs/package-windows-build.log"
+    # `--locked` keeps the release binary identical to the one CI builds. The log is kept because a
+    # release build is minutes long and the actionable line is often hundreds of lines above the end.
+    if ! "$cargo_bin" build -p inkvault-app --release --locked 2>&1 | tee "$build_log"; then
+        diagnose_build_failure "$build_log"
+        exit 1
+    fi
+fi
+
+# ---------------------------------------------------------------------------
+# Verify the executable and resolve the architecture
+# ---------------------------------------------------------------------------
+
+[ -f "$binary" ] || die "$binary not found; run \`just package-windows\` (or this script without --verify-only)"
+
+# The architecture follows the binary that was built, not the shell and not the host: `uname -m` under
+# MSYS reports the emulated environment, and `platform.machine()` answers `AMD64` there but `x86_64`
+# under WSL. Reading it *after* the build is what makes it exact -- before the build the file does not
+# exist and any answer is the host's, which is how a cold tree produced `dist/windows-AMD64/` next to
+# an `InkVault-windows-x86_64.zip`. `windows_artifacts.py` canonicalises the answer either way.
+arch="$(py "$root/scripts/windows_artifacts.py" arch "$binary")"
+platform_dir="$out_dir/windows-$arch"
+archive="$platform_dir/$product_name-windows-$arch.zip"
+program_dir="$platform_dir/$product_name"
+install_txt="$platform_dir/INSTALL.txt"
+# The instructions name the files by name, not by the path this build happened to write them to: the
+# recipient reads INSTALL.txt next to the artifacts, and an absolute build-machine path is both noise
+# and wrong once the folder has been moved.
+archive_name="${archive##*/}"
+
+if [ "$verify_only" -eq 0 ]; then
     # Remove this platform's previous deliverables so a stale artifact can never be mistaken for the
     # one that is about to be produced. Only InkVault's own outputs are touched, never the `dist/`
-    # folder itself, so an artifact built for another platform survives.
+    # folder itself, so an artifact built for another platform survives. This runs after the build,
+    # so a failed build leaves the previous, working package in place.
     # Windows refuses to remove a directory a process is running from, and `rm -rf` reports that as
     # "Device or resource busy", which says nothing about the cause. Almost always it is a copy of
     # InkVault launched from the folder that is being replaced.
@@ -210,18 +271,7 @@ if [ "$verify_only" -eq 0 ]; then
             die "could not replace $program_dir. If InkVault is running from that folder, close it and re-run."
     fi
     rm -f "$archive" "$archive.sha256" "$install_txt"
-
-    printf 'Building %s %s for Windows %s\n' "$product_name" "$version" "$arch"
-    # `--locked` keeps the release binary identical to the one CI builds.
-    "$cargo_bin" build -p inkvault-app --release --locked
 fi
-
-# ---------------------------------------------------------------------------
-# Verify the executable
-# ---------------------------------------------------------------------------
-
-binary="$root/target/release/inkvault.exe"
-[ -f "$binary" ] || die "$binary not found; run \`just package-windows\` (or this script without --verify-only)"
 
 # A wrong-architecture or non-Windows binary is the one packaging mistake that would otherwise reach a
 # recipient as a "this app won't start" bug, so it is checked before anything is written.

@@ -166,7 +166,10 @@ const CARET_BLINK: Duration = Duration::from_millis(530);
 // The new block is normally laid out on the very next frame; the small budget covers a frame that
 // was spent on an unrelated re-projection without ever letting a broken state request frames
 // forever.
-const CARET_REVEAL_PRECISE_FRAMES: u8 = 4;
+// Eight frames, not four: a paste that creates several rows below the fold spends its first
+// frames with the caret's block unpainted, and the budget used to expire before the row had ever
+// been laid out — the "sometimes the caret stays off screen" half of the report.
+const CARET_REVEAL_PRECISE_FRAMES: u8 = 8;
 const CARET_ENTER_SCROLL_FRAMES: u8 = 8;
 const CARET_ENTER_SCROLL_FRAME: Duration = Duration::from_millis(14);
 const SESSION_WRITE_DELAY: Duration = Duration::from_secs(1);
@@ -413,6 +416,15 @@ const TOP_CHROME_COLLAPSED_WIDTH: f32 = 200.0;
 const SEARCH_MIN_INDEXED_QUERY_CHARS: usize = 3;
 const GIT_HISTORY_POPUP_GAP: f32 = 4.0;
 const EDITOR_SCROLL_FALLBACK_ROW_HEIGHT: f32 = 29.0;
+
+/// How much room a reveal leaves beyond the caret's own row, in rows.
+///
+/// Two rows, not the minimum: a paste or an arrow key that lands the caret exactly on the viewport's
+/// bottom edge needs another scroll on the very next keystroke, and the frame in which the row is
+/// still unpainted is exactly when an underestimate lands the caret just off screen. The value is
+/// capped by [`unpainted_row_reveal_delta`] at half a viewport and is stated against the visible
+/// row *window*, so it cannot accumulate from frame to frame.
+const CARET_REVEAL_MARGIN_ROWS: f32 = 2.0;
 // Drag-selection edge autoscroll. The band is measured inward from the editor viewport edge: a
 // selection drag that reaches it scrolls continuously, so pulling the pointer past the bottom of the
 // window extends the selection instead of stopping at the last painted row. Speed ramps from zero at
@@ -6526,11 +6538,22 @@ impl WorkspaceWindow {
                         // again. The delta is the caret's final row against the list's own top index,
                         // which is a fact this frame already has.
                         let top = self.editor_list.logical_scroll_top();
+                        // The caret's *own* block height when a previous frame painted it — a
+                        // wrapped paragraph is several visual rows tall, and the global estimate is
+                        // one row. Sizing a paste by the estimate undershoots exactly on the notes
+                        // that wrap, which is what left the caret below the viewport.
+                        let row_height = self
+                            .editor_block_line_height(item_ix)
+                            .unwrap_or(
+                                EDITOR_SCROLL_FALLBACK_ROW_HEIGHT * self.app.settings.ui_zoom,
+                            )
+                            .max(1.0);
                         let delta = unpainted_row_reveal_delta(
                             item_ix,
                             top.item_ix,
-                            EDITOR_SCROLL_FALLBACK_ROW_HEIGHT * self.app.settings.ui_zoom,
+                            row_height,
                             viewport_bottom - viewport_top,
+                            CARET_REVEAL_MARGIN_ROWS * row_height,
                         );
                         if delta.abs() > 0.5 {
                             self.editor_list.scroll_by(px(delta));
@@ -12971,13 +12994,32 @@ impl WorkspaceWindow {
     ) -> EditorScrollbarFrameUnits {
         let (total_units, stable_visible_units, stable_top_units) =
             self.editor_scrollbar_units(viewport_height, item_count);
-        editor_scrollbar_frame_units(
+        let frame = editor_scrollbar_frame_units(
             total_units,
             stable_visible_units,
             stable_top_units,
             self.editor_scrollbar_observed_units(item_count),
             self.editor_position_authority(),
-        )
+        );
+        // The capture is one prepaint old, so a row an edit has just created is not in it yet and
+        // the units briefly describe a document one line longer than the one that was painted.
+        // The list's own measured extent answers the question the units cannot -- does anything
+        // scroll at all -- and `max_offset_for_scrollbar` is that answer from the same prepaint
+        // (iteration 89, item 7).
+        editor_scrollbar_frame_content_fits(frame, self.editor_list_measured_scroll_px())
+    }
+
+    /// The list's own measured scrollable distance, in pixels — zero when every measured row fits.
+    ///
+    /// **This is not an extent and not a position**, and it is deliberately the only place the value
+    /// is read (the source guard counts the occurrences): the scrollbar's extent and position are
+    /// whole-document source units, because GPUI measures only the rows it has laid out and a pixel
+    /// maximum describes the rendered band rather than the note (ADR-0074). What the number *does*
+    /// answer, from the same prepaint as the capture, is the one question units cannot: is there
+    /// scrollable distance at all? Zero means every measured row fits, so a bar built from a
+    /// one-frame-old capture — an edit's new row not yet painted — has nothing to describe.
+    fn editor_list_measured_scroll_px(&self) -> f32 {
+        f32::from(self.editor_list.max_offset_for_scrollbar().height)
     }
 
     fn editor_scrollbar_target_offset(
@@ -19700,20 +19742,10 @@ impl WorkspaceWindow {
     fn render_document_breadcrumbs(&mut self, cx: &mut Context<Self>) -> gpui::Stateful<gpui::Div> {
         let weak = cx.entity().downgrade();
         let Some(file_id) = self.vault.active_file() else {
-            return div()
-                .flex_1()
-                .min_w(rems(24.0 / 16.0))
-                .h_full()
-                .id("breadcrumb-empty")
-                .window_control_area(WindowControlArea::Drag);
+            return drag_fill("breadcrumb-empty", 24.0);
         };
         let Some(node) = self.vault.tree.node(file_id) else {
-            return div()
-                .flex_1()
-                .min_w(rems(24.0 / 16.0))
-                .h_full()
-                .id("breadcrumb-empty")
-                .window_control_area(WindowControlArea::Drag);
+            return drag_fill("breadcrumb-empty", 24.0);
         };
         let parts = breadcrumb_parts(node.relative_path.0.as_str(), 72);
         let modified = relative_modified_label(node.modified);
@@ -19851,7 +19883,29 @@ impl WorkspaceWindow {
                     .child(icons::icon(icons::TTS_SPEAKER, 12.0, ICON_MUTED)),
             );
         }
-        trail
+        // The middle of the bar is blank on both sides of the centred breadcrumb, and that blank is
+        // what a reader reaches for when they want to move the window. The pads are flexible
+        // siblings of the trail, not a region around it: gpui's non-client hit test walks control
+        // areas in paint order and a parent drag region wins over every child button, so only a leaf
+        // in genuinely empty space may carry it. The trail keeps its own double click (read-only).
+        #[cfg(target_os = "windows")]
+        {
+            div()
+                .id("breadcrumb-row")
+                .flex_1()
+                .min_w(rems(0.0 / 16.0))
+                .h_full()
+                .flex()
+                .items_center()
+                .overflow_hidden()
+                .child(drag_pad("breadcrumb-drag-left", 0.0))
+                .child(trail.flex_none())
+                .child(drag_pad("breadcrumb-drag-right", 0.0))
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            trail
+        }
     }
 
     fn render_topbar(&mut self, window: &Window, cx: &mut Context<Self>) -> gpui::Div {
@@ -19885,17 +19939,16 @@ impl WorkspaceWindow {
             // vault selector, and the bar's own padding is the inset Windows expects.
             #[cfg(not(target_os = "windows"))]
             {
-                chrome = chrome.child(
-                    div()
-                        .w(rems(76.0 / 16.0))
-                        .h_full()
-                        .flex_none()
-                        .window_control_area(WindowControlArea::Drag),
-                );
+                chrome = chrome.child(drag_pad("traffic-light-drag", 76.0));
             }
             #[cfg(target_os = "windows")]
             {
-                chrome = chrome.pl_2();
+                // Windows has no traffic lights, but it does need a native drag handle: without one
+                // the bar is a canvas of hitboxes and the window cannot be moved at all. The pad is
+                // a leaf with no children, which is the only shape that works -- a drag region that
+                // *contains* a button wins the non-client hit test over it and the button stops
+                // answering. The breadcrumb row has the matching pads on both sides of its content.
+                chrome = chrome.pl_2().child(drag_pad("topbar-drag-left", 12.0));
             }
             // The vault selector is one of the rows a profile may own, so it is added rather than
             // always present. The pad above stays either way: it is the native drag region the

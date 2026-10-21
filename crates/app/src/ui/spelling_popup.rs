@@ -496,9 +496,15 @@ mod tests {
     #[test]
     fn the_accessibility_label_names_the_correction_and_both_keys() {
         let inputs = inputs("через", bounds(0.0, 100.0, 40.0, 20.0), viewport());
+        // The keystroke hint is the platform's own glyph — `⌥↩` on macOS, `Alt+Enter` where the
+        // reader has an Alt key — so the assertion asks the label for it rather than spelling one
+        // platform's chord into the expectation.
         assert_eq!(
             inputs.accessibility_label(),
-            "Correction: через. Escape to undo, ⌥↩ to keep."
+            format!(
+                "Correction: через. Escape to undo, {} to keep.",
+                keep_hint()
+            )
         );
     }
 
