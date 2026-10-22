@@ -32,7 +32,10 @@
   audits the catalogs (dead keys, duplicate keys, computed ids, placeholder parity) and the audit runs
   it; `scripts/i18n_task.py` exports the whole corpus as one self-describing file — the ids, the
   translation rules, the required answer format and a glossary — and validates the answer back into
-  the catalog. (ADR-0180)
+  the catalog. **The Russian catalog is written: 507/507 message ids**, so `available()` is two long
+  and the Settings row appears on its own; `--coverage` (run by the audit) refuses a catalog that
+  does not translate every message id the source draws, so a label added without a translation is
+  named the day it lands rather than a year later. (ADR-0180)
 - **A Windows build no longer warns about `MacosTrafficLights`.** The variant is `cfg`-gated for dead
   code where it cannot be constructed; the packaging path is otherwise unchanged.
 

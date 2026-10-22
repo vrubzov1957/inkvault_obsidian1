@@ -342,13 +342,17 @@ def export(language: str, out: Path) -> int:
 
 
 def extract_payload(path: Path) -> tuple[list[str], list[str]]:
-    """The lines of the payload block, and every problem found while finding it."""
-    text = path.read_text(encoding="utf-8")
-    lines = text.splitlines()
-    try:
-        start = next(i for i, line in enumerate(lines) if line.startswith("```jsonl"))
-    except StopIteration:
-        return [], [f"{path}: no `{FENCE_OPEN}` block found"]
+    """The payload lines, whether the file is the exported Markdown or a bare JSONL file.
+
+    The exported task keeps its rules and its payload in one file, and the importer finds the block by
+    its fence marker so the translator may annotate the rest of the document freely. A translator that
+    answers with a bare ``.jsonl`` — one object per line, no prose — is answering correctly too, so a
+    file with no fence is read whole: the format is the contract, not the wrapper.
+    """
+    lines = path.read_text(encoding="utf-8").splitlines()
+    if not any(line.startswith("```jsonl") for line in lines):
+        return [line for line in lines if line.strip()], []
+    start = next(i for i, line in enumerate(lines) if line.startswith("```jsonl"))
     payload = []
     for line in lines[start + 1 :]:
         if line.startswith(FENCE_CLOSE):

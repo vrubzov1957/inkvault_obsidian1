@@ -24,6 +24,13 @@ the only files this script guards are the others: `crates/app/assets/locales/<co
    exactly the same names. A translation that drops a slot renders the number nowhere; one that
    invents a slot renders the literal `{name}`. Both are visible only in the right language at the
    right moment, which is exactly the kind of defect a guard is for.
+
+`--coverage` is invariant 6 as a separate mode, because it fails in ordinary development rather than
+on a broken file: **a shipped catalog must translate every message id the source draws.** A new label
+added without a translation is a defect the reader sees in the wrong language, and this is what names
+it the day it lands instead of a year later. A language still being written does not belong in
+`assets/locales/` yet — the directory is what the binary embeds, and the fallback rule means an
+absent file is safe while a half-file is a promise the audit now enforces.
 """
 
 from __future__ import annotations
@@ -183,6 +190,37 @@ def check() -> int:
     return 0
 
 
+def coverage() -> int:
+    """Invariant 6: a shipped catalog translates every message id the source draws.
+
+    A gap is not a broken file — the fallback rule makes it safe — but it is a label the reader sees
+    in the wrong language, and `--report` does not fail, so it is exactly the kind of drift that
+    waits a year to be noticed. This mode is the audit's answer: it names the catalog and the ids it
+    is missing, and it fails, so a label added without a translation is caught the day it lands.
+    """
+    used = message_ids()
+    failures: list[str] = []
+    for path in sorted(CATALOG_ROOT.glob("*.json")):
+        catalog = load(path)
+        missing = sorted(msgid for msgid in used if msgid not in catalog)
+        if not missing:
+            continue
+        shown = missing[:10]
+        failures.append(f"{path.name}: {len(missing)} untranslated message id(s)")
+        for msgid in shown:
+            failures.append(f"  {msgid!r}")
+        if len(missing) > len(shown):
+            failures.append(f"  … and {len(missing) - len(shown)} more")
+
+    if failures:
+        for failure in failures:
+            print(f"FAIL {failure}", file=sys.stderr)
+        print(f"{len(failures)} coverage failure(s)", file=sys.stderr)
+        return 1
+    print(f"ok: every catalog covers all {len(used)} message ids")
+    return 0
+
+
 def report() -> int:
     used = message_ids()
     print(f"{len(used)} message ids in the source")
@@ -197,10 +235,13 @@ def report() -> int:
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--check", action="store_true")
+    parser.add_argument("--coverage", action="store_true")
     parser.add_argument("--report", action="store_true")
     args = parser.parse_args()
     if args.report:
         return report()
+    if args.coverage:
+        return coverage()
     return check()
 
 

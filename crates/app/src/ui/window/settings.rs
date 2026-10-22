@@ -2898,9 +2898,10 @@ impl SettingsWindow {
                     tr("Hidden")
                 };
                 // The language row is the one row in this section that may not be drawn at all: a
-                // picker with a single option is not a choice. Today every catalog but English's is
-                // empty, so `available()` is one long and the row is not built; the moment a catalog
-                // holds a message it appears here, with no code change and no flag to find.
+                // picker with a single option is not a choice. The question is asked of the layer,
+                // which answers from the catalogs the binary embeds — with the Russian catalog
+                // written, `available()` is two long and the row is here; a language added before
+                // its catalog exists stays invisible until it can change a word.
                 if crate::i18n::available().len() > 1 {
                     card = card
                         .child(self.render_language_row(cx))

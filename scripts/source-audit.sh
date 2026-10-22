@@ -11296,6 +11296,15 @@ check "Iteration 94 every locale catalog parses, no key is dead and no message i
   python3 -S scripts/i18n_catalog.py --check
 '
 
+# Coverage is the drift detector, and it is a separate guard because it fails in ordinary development
+# rather than on a broken file: a label added without a translation is safe at runtime (the fallback
+# shows English) and invisible in every test, which is how a label stays untranslated for a year.
+# This guard is what names it the day it lands -- and a language still being translated does not
+# belong in `assets/locales/` yet, because that directory is what the binary embeds.
+check "Iteration 94 every catalog translates every message id the source draws" bash -c '
+  python3 -S scripts/i18n_catalog.py --coverage
+'
+
 # The layer itself. Three of these assertions are the design and one is the failure mode that
 # motivated it: a label nobody translated comes back as its id, and its id is a finished English
 # sentence, so there is no path from a missing translation to a blank label or a `key.like.this`.

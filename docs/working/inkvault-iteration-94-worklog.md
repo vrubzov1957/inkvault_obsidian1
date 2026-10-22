@@ -343,3 +343,63 @@ Round trip verified end to end, then reverted:
 
 The file is at `/tmp/inkvault-i18n-ru/TRANSLATION-TASK.md` (regenerate with
 `python3 scripts/i18n_task.py --export --language ru --out <dir>`).
+
+---
+
+## 10. The translation landed
+
+The translator's answer came back as a bare JSONL file (`tmp/deepseek_jsonl_20261022_cdc254.txt`,
+506 newlines = 507 objects, the last without a trailing newline). The importer was taught that shape:
+**a file with no fence is read whole**, because the format is the contract, not the wrapper.
+
+### 10.1 Acceptance — what was checked before the merge
+
+Mechanical, all 507:
+
+| Check | Result |
+|---|---|
+| every id known, none duplicated, every `ru` a non-empty string | pass (importer) |
+| `{placeholder}` sets agree with the id | pass (importer) |
+| `ru` identical to the id (a copy-paste masquerading as a translation) | 0 |
+| `ru` with no Cyrillic at all | 0 |
+| `...` where the English has `…` | 0 |
+| `--` where the English has `—` | 0 |
+| English curly quotes left un-russified | 0 |
+| non-breaking spaces introduced | 0 |
+| terminal period added where the id has none / dropped where it has one | 0 / 0 |
+| `KEEP_VERBATIM` terms (InkVault, Git, Markdown, macOS, PT Sans, TTS, …) surviving inside a translation | pass, sampled across ten terms |
+| glossary adherence (vault → хранилище, note → заметка, plugin → плагин, theme → тема, folder → папка) | pass, sampled |
+| `ё` written where the word has it | 51 strings use it, none avoid it inconsistently |
+
+Judgement calls, read rather than computed: 152 strings are more than 1.3× the English length, but
+nearly all of that is short words where Russian is structurally longer (`Stop` → `Остановить`); on
+sentences ≥ 25 characters the worst ratio is 1.68 (`Historical preview is read-only` → `Исторический
+предпросмотр доступен только для чтения`), which reads correctly and sits in a status line. Accepted.
+
+### 10.2 What was re-enabled, and what the landing broke
+
+- **The Settings row is back without a code change** — `available()` is two long, so the
+  `available().len() > 1` gate opens by itself. That was the design; this is it working.
+- **One test broke, and it was the test's fault.** `the_active_language_only_ever_becomes_one_this_
+  build_can_draw` asserted `set_language(Ru)` demotes to English — an assertion about the *data*,
+  not the rule. It now walks `Language::ALL` and asserts the rule: the request resolves to itself
+  when `is_available`, and to English when it is not. When the catalog was empty it took the demotion
+  branch; today it takes the other, and neither is special.
+- **The module docs said `ru.json` is `{}` deliberately** — true at delivery, false now. Rewritten.
+  Same for the call-site comment above the language row. The ADR is **not** touched: it is frozen,
+  and it records the decision at acceptance; the data change it anticipated is recorded here.
+- **The importer accepts a bare JSONL answer** (no fence, no prose). The exported task file remains
+  the canonical shape for a translator agent, because the rules and the payload travel together.
+
+### 10.3 The drift guard
+
+`scripts/i18n_catalog.py --coverage` — invariant 6, and the answer to "how do we notice a label that
+lands without a translation": **every shipped catalog must translate every message id the source
+draws.** It names the catalog and the missing ids and fails. The unified audit (`scripts/source-audit.sh`)
+runs it as its own guard next to the honesty guard (`--check`), so there is still one gate and one
+place to look; a language still being translated stays out of `assets/locales/`, because that
+directory is what the binary embeds and the fallback makes an *absent* file safe while a half-file is
+a promise.
+
+Probed: removing one key from `ru.json` → `FAIL ru.json: 1 untranslated message id(s)` naming the id;
+restored, `ok: every catalog covers all 507 message ids`.

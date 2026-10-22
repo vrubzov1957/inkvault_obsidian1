@@ -22,19 +22,17 @@
 //! catalog entry that no `tr` call uses any more, every duplicate key, and every translation whose
 //! `{slots}` disagree with its message id.
 //!
-//! ## What ships today
-//!
-//! `ru.json` is `{}` — an empty catalog, deliberately. The layer, the extraction tooling and every
-//! call site are finished, and a translation is now a data change rather than a code change; until one
-//! arrives, [`available`] reports English alone and the Settings row that would hold the picker is not
-//! drawn at all. That is the point of [`is_available`]: a language is offered when its catalog can
-//! change something, never before.
-//!
 //! ## Where the catalogs live
 //!
 //! `crates/app/assets/locales/<code>.json`, embedded with `include_str!`. The core owns
 //! [`Language`] because the preference is persisted in `AppSettings`; it does not own the strings,
 //! because the core has no interface.
+//!
+//! The Russian catalog is written and complete — `scripts/i18n_task.py` is the round trip that
+//! handed the corpus to a translator and merged the answer back, and
+//! `scripts/i18n_catalog.py --check` (run by the audit) is what keeps a new label from silently
+//! joining the interface without a translation: the audit refuses a catalog that does not cover
+//! every message id the source draws.
 //!
 //! ## Why a leaked table
 //!
@@ -396,14 +394,32 @@ mod tests {
     /// The one test that touches the process-wide setting, and the only one that may: a second test
     /// doing this would interleave with it and flake, because the tests in this binary run in
     /// threads. It restores the default before it returns.
+    ///
+    /// The rule is pinned, not the catalog's contents: whatever is requested, the answer is the
+    /// request when this build can draw it and English when it cannot. When `ru.json` was `{}` the
+    /// Russian request took the demotion branch; the day a translation landed — this day — it took
+    /// the other one, and a test asserting either branch by name would have broken for the wrong
+    /// reason. `is_available` is what decides, and it is tested against the catalog directly.
     #[test]
     fn the_active_language_only_ever_becomes_one_this_build_can_draw() {
         assert_eq!(language(), Language::En);
-        // `ru.json` is empty in this build, so the request is demoted -- and the demotion is the
-        // subject of the test, not an accident of the fixture.
-        set_language(Language::Ru);
-        assert_eq!(language(), Language::En);
-        assert_eq!(tr("Cancel"), "Cancel");
+        for request in Language::ALL.iter().copied() {
+            set_language(request);
+            let expected = if is_available(request) {
+                request
+            } else {
+                Language::En
+            };
+            assert_eq!(
+                language(),
+                expected,
+                "{} did not resolve the way the rule says",
+                request.code()
+            );
+            // `tr` reads the table of the language it reports: a label drawn this frame is drawn in
+            // the language the setting names, never in the one the previous frame named.
+            assert_eq!(tr("Cancel"), tr_in(language(), "Cancel"));
+        }
         set_language(Language::En);
         assert_eq!(language(), Language::En);
     }
