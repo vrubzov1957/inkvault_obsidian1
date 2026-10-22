@@ -16,7 +16,7 @@ because this host cannot take a screenshot (see §7).
 | 2 | The find bar's caret shifts the text by a couple of pixels | Fixed. The caret slot was one pixel wide **in flow**, so the tail run was always a pixel right of where the shaping put it and stepped sideways as the caret crossed a glyph. The slot is zero-width with the bar painted absolutely inside it — the shape the app's four other single-line fields use. (ADR-0177) |
 | 3 | Light = the classic light, dark = **Horizon Dark** | Done. A fresh profile resolves to `InkVault Light` / `Horizon Dark`; a stored `InkVault Classic Dark` is migrated by schema 14, and only while the file is older than the schema, so a deliberate choice afterwards sticks. (ADR-0178) |
 | 4 | The top-left inset above the vault selector must go in macOS fullscreen | Fixed. The corner was answered by two `cfg` blocks in the renderer plus a constant, none of which could see `is_fullscreen`; it is one function returning `pad` / `padding` / `clearance`, asked once per frame. macOS fullscreen is 0/8/0. The renderer has no `cfg` left. (ADR-0179) |
-| 5 | Prepare localization and route every label through it; English stays active | Done. `tr("Editor width")` — the message id is the English sentence, so an untranslated message falls back to a finished English sentence. 508 call sites converted; `ru.json` ships as `{}` on purpose and the Settings row is not drawn until a catalog holds a message. (ADR-0180) |
+| 5 | Prepare localization and route every label through it; English stays active | Done. `tr("Editor width")` — the message id is the English sentence, so an untranslated message falls back to a finished English sentence. 615 call sites converted; `ru.json` ships as `{}` on purpose and the Settings row is not drawn until a catalog holds a message. (ADR-0180) |
 
 ## 2. Evidence and measurements
 
@@ -42,7 +42,7 @@ because this host cannot take a screenshot (see §7).
   Windows keeps 12/8/0, Linux keeps 76/0/76. Only the fullscreen arm is new: 0/8/0.
 - **The catalog is auditable.** `scripts/i18n_catalog.py --check` parses every catalog, refuses a
   dead key, a duplicate key, a computed `tr` id and a placeholder set that disagrees with its message
-  id. `--report` prints coverage: `508 message ids`, `ru: 0/508 (0%)`.
+  id. `--report` prints coverage: `507 message ids`, `ru: 0/507 (0%)`.
 
 ## 3. Changed and new files
 
@@ -103,8 +103,8 @@ because this host cannot take a screenshot (see §7).
 | `cargo clippy --workspace --all-targets --all-features --locked -- -D warnings` | clean **after** fixing one `collapsible_if` in `git/command.rs` that iteration 93 left behind |
 | `cargo test --workspace --locked` | all test binaries pass |
 | `bash scripts/source-audit.sh` | **PASS=958 FAIL=0** (954 before this iteration + 4 new) |
-| `python3 scripts/i18n_catalog.py --check` | `ok: 508 message ids, 1 catalog(s)` |
-| `python3 scripts/i18n_catalog.py --report` | `ru: 0/508 (0%)` |
+| `python3 scripts/i18n_catalog.py --check` | `ok: 507 message ids, 1 catalog(s)` |
+| `python3 scripts/i18n_catalog.py --report` | `ru: 0/507 (0%)` |
 | `python3 scripts/audit-quote-check.py scripts/source-audit.sh` | `OK` |
 | `cargo deny` | **not-run** — not installed on this host |
 
@@ -145,7 +145,7 @@ probed by changing one ADR's date, and passed again after the restore.
 ## 7. What was not done, and the limits of what was
 
 - **The Russian catalog is empty, by instruction.** `ru.json` is `{}`. Everything needed to fill it
-  exists: 508 ids, an extractor, a checker, a coverage report. Filling it is a data change and needs
+  exists: 507 ids, an extractor, a checker, a coverage report. Filling it is a data change and needs
   no code edit — and the Settings row will appear on its own the moment it holds one message.
 - **~40 user-facing status notices in `settings.rs` are still built with `format!`** (theme status,
   plugin status, dictionary results, credential-store messages). They are the remaining 7% of the

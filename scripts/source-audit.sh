@@ -11431,6 +11431,59 @@ for number in range(176, 181):
     assert "ADR-0%d" % number in report, number
 PY94D'
 
+# The translator handoff is a round trip, so the guard runs it: export the whole corpus into a
+# temporary directory, compare the payload against the checker's own inventory, and import it back.
+# A handoff file that silently loses an id is a translation nobody can paste back, and the failure
+# would only surface when the translator's answer is rejected -- the worst possible moment to find it.
+check "Iteration 94 the translator handoff exports every id and reads it back" bash -c 'python3 -S - <<"PY94E"
+import json
+import shutil
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+import i18n_catalog as catalog
+
+work = Path(tempfile.mkdtemp(prefix="inkvault-i18n-task-"))
+try:
+    export = subprocess.run(
+        [sys.executable, "-S", "scripts/i18n_task.py", "--export", "--language", "ru", "--out", str(work)],
+        capture_output=True,
+        text=True,
+    )
+    assert export.returncode == 0, export.stderr
+    task = work / "TRANSLATION-TASK.md"
+    assert task.is_file(), "the export wrote no task file"
+
+    lines = task.read_text(encoding="utf-8").splitlines()
+    start = next(i for i, line in enumerate(lines) if line.startswith("```jsonl"))
+    payload = []
+    for line in lines[start + 1 :]:
+        if line.startswith("```"):
+            break
+        payload.append(json.loads(line))
+    exported = [entry["id"] for entry in payload]
+    expected = catalog.message_ids()
+    assert len(exported) == len(set(exported)), "an id appears twice in the payload"
+    assert set(exported) == expected, (
+        "the payload and the source disagree: %d missing, %d unknown"
+        % (len(expected - set(exported)), len(set(exported) - expected))
+    )
+    assert all(entry["ru"] == "" for entry in payload), "the payload ships pre-filled"
+
+    # The importer must accept the file it produced: an empty value is untranslated, not an error.
+    check = subprocess.run(
+        [sys.executable, "-S", "scripts/i18n_task.py", "--import", str(task), "--language", "ru", "--dry-run"],
+        capture_output=True,
+        text=True,
+    )
+    assert check.returncode == 0, check.stderr
+    assert "0/%d translated" % len(expected) in check.stdout, check.stdout
+finally:
+    shutil.rmtree(work, ignore_errors=True)
+PY94E'
+
 # --- Worker: report and stop -------------------------------------------------
 #
 # A worker has run its stripe and printed nothing. The sentinel carries the number of guards

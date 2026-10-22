@@ -169,7 +169,7 @@ paragraphs around it.
 | Consequence | Why it matters here |
 |---|---|
 | A missing translation cannot become a blank label | The fallback is the id, and the id is a finished English sentence. There is no failure mode that shows `settings.editor_width` or nothing. |
-| English needs no file | English is the identity function, so there is no `en.json` to drift from the source. The source *is* the English catalog — 508 ids, counted by `scripts/i18n_catalog.py`. |
+| English needs no file | English is the identity function, so there is no `en.json` to drift from the source. The source *is* the English catalog — 507 ids, counted by `scripts/i18n_catalog.py`. |
 | A label keeps its text beside its code | A wording change is a one-line edit, not a two-file edit. |
 | The ~950 existing guards survive | Many of them assert on UI *text* (`grep -q "Preparing…"`). `tr("Preparing…")` still contains the literal, so the bulk conversion did not invalidate the audit. Nine guards did need re-pinning, all because the call shape changed, not the text. |
 
@@ -196,7 +196,7 @@ there is nothing to migrate.
 
 `ru.json` is `{}`. The user's instruction was explicit: translating the Russian catalog now costs time
 and buys nothing while the English text is still moving. So the layer, the tooling, the setting and
-all 508 call sites are finished, and a translation is now a **data change**. Until one arrives:
+all 507 message ids (615 call sites) are finished, and a translation is now a **data change**. Until one arrives:
 
 - `available()` is one long, so the Settings row is **not built at all** — a picker with one option is
   not a choice. The moment a catalog holds a message the row appears, with no code change and no flag
@@ -211,7 +211,7 @@ list.
 ### 7.4 The conversion — and the tooling defects it found
 
 `scripts/i18n_convert.py` wraps UI literals in `tr("…")`; `scripts/i18n_catalog.py --check` audits the
-catalogs. Both were written because 508 call sites across ~30 files is not a hand edit. The
+catalogs. Both were written because 615 call sites across 19 files is not a hand edit. The
 conversion was developed **entirely in a throwaway worktree** (`/Users/user/Dev/inkvault-i18n-probe`,
 branch `i18n-probe`) on the user's instruction, and applied to `main` only once that tree was green on
 every gate and the remaining work was cosmetic. `diff -r` between the two trees was byte-identical
@@ -247,7 +247,7 @@ in a doc comment — which is why it strips comments before scanning.
 All three were mutation-probed (one at a time, with a backup and a restore, and never while an audit
 ran): a dead key in `ru.json`, `.unwrap_or(msgid)` → `.unwrap_or("")`, and re-inserting the raw-click
 assignment each turned **its own** guard red and no other. `ru.json` is `{}` again and
-`python3 scripts/i18n_catalog.py --check` reports `ok: 508 message ids, 1 catalog(s)`.
+`python3 scripts/i18n_catalog.py --check` reports `ok: 507 message ids, 1 catalog(s)`.
 
 One guard-writing trap, hit again: the first version of the layer guard had
 `` `&'static str` `` in a **comment inside the heredoc**, which closed the `bash -c` string and turned
@@ -273,8 +273,8 @@ visibly in the first translation rather than silently in the code.
 | `bash scripts/source-audit.sh` (probe worktree) | 954/954 PASS |
 | `diff -r` probe tree ↔ main | byte-identical apart from the new `editor_block.rs` tests |
 | `cargo check -p inkvault-app --all-targets` (main, after the Language row) | 3 errors → fixed: `render_language_row` returned `Stateful<Div>` where `setting_row` returns `Div`; two `&[("name", active_name)]` borrowed a `String` as `&str` (`active_name.as_str()`); and a redundant `self.settings.language = language;` was removed from `choose_language` rather than kept as dead code. Re-check: clean. |
-| `python3 scripts/i18n_catalog.py --check` | `ok: 508 message ids, 1 catalog(s)` |
-| `python3 scripts/i18n_catalog.py --report` | `ru: 0/508 (0%)` |
+| `python3 scripts/i18n_catalog.py --check` | `ok: 507 message ids, 1 catalog(s)` |
+| `python3 scripts/i18n_catalog.py --report` | `ru: 0/507 (0%)` |
 | three iteration-94 guards, run in isolation | 3/3 PASS |
 | mutation probes on all three | each turned its own guard red; files restored (`ru.json` is `{}`) |
 | `python3 scripts/audit-quote-check.py scripts/source-audit.sh` | `OK` (after the `&'static str` comment was reworded) |
@@ -290,7 +290,7 @@ visibly in the first translation rather than silently in the code.
 | `cargo clippy --workspace --all-targets --all-features --locked -- -D warnings` | **red at first** — `collapsible_if` in `crates/app/src/git/command.rs:1312`, iteration 93's copy-boundary code, untouched by this iteration. Fixed as a `let` chain; green afterwards. |
 | `cargo test --workspace --locked` | all test binaries pass |
 | `bash scripts/source-audit.sh` | **957/957** after the first run reported 3 failures |
-| `python3 scripts/i18n_catalog.py --check` | `ok: 508 message ids, 1 catalog(s)` |
+| `python3 scripts/i18n_catalog.py --check` | `ok: 507 message ids, 1 catalog(s)` |
 | `python3 scripts/audit-quote-check.py scripts/source-audit.sh` | `OK` |
 | `bash scripts/source-audit.sh` (after the docs guard) | **958/958** |
 
@@ -310,3 +310,36 @@ and probed by changing one ADR's date: it failed, and passed again after the res
 removed after `diff -r` showed `main` holding the newer version of every file that differed (the probe
 had the pre-`tr_args` snapshot of both scripts). Nothing unique to it survived; the gates it was
 created to validate are the ones recorded above.
+
+---
+
+## 9. The translator handoff, and the id that was not a message
+
+`scripts/i18n_task.py` is the other half of "a translation is a data change": `--export` writes one
+self-describing Markdown file (the ids, the rules, the exact answer format, a glossary), `--import`
+reads it back, validates it and writes `crates/app/assets/locales/<code>.json`.
+
+**The export found a defect in the checker.** It reported **508** ids where the source draws **507**:
+`i18n/mod.rs` holds `tr_args("Saved {n} notes", …)` in a *test*, and `message_ids()` scanned the layer
+as if it were a call site. A translator would have been handed a fixture, and every coverage figure
+was one too high. `message_ids()` now skips `crates/app/src/i18n/` for the same reason
+`computed_calls()` already did, so `--check`, `--report` and `--export` agree on 507.
+
+Measured, after the fix: **507 message ids**, **615 call sites** in **19 files**, **4** ids with a
+placeholder. The 4 are the whole plural problem — `Active now: {name}`, `Previewing {name} — not
+applied yet`, `Previewing {mode} mode — Apply keeps this selection.`, `Preview selection changed to
+{name}. The currently active appearance updates immediately.`
+
+Round trip verified end to end, then reverted:
+
+| Step | Result |
+|---|---|
+| `--export` | 507 lines, 4 with placeholders |
+| `--import` on the untouched file, `--dry-run` | `0/507 translated (0%)`, 507 named as untranslated |
+| `--import` with one translation that drops `{name}` | `FAIL line 6: 'Active now: {name}' has slots ['name'] but the translation has []`, nothing written |
+| `--import` with all 507 filled by a synthetic value | `507/507 (100%)`, `ru.json` written |
+| `i18n_catalog.py --check` on that catalog | `ok: 507 message ids, 1 catalog(s)`; `--report` → `ru: 507/507 (100%)` |
+| `git checkout crates/app/assets/locales/ru.json` | back to `{}` — the synthetic catalog was a test, not a translation |
+
+The file is at `/tmp/inkvault-i18n-ru/TRANSLATION-TASK.md` (regenerate with
+`python3 scripts/i18n_task.py --export --language ru --out <dir>`).

@@ -25,12 +25,14 @@
   fullscreen 0/8/0, Windows 12/8/0, Linux 76/0/76. The renderer has no `cfg` left. (ADR-0179)
 - **The interface is translatable, and English stays the active language.** `tr("Editor width")` — the
   message id *is* the English sentence, so a message no catalog holds falls back to a finished English
-  sentence rather than to a blank label or a raw key, and English needs no catalog file. 508 call
+  sentence rather than to a blank label or a raw key, and English needs no catalog file. 615 call
   sites were converted; `crates/app/assets/locales/ru.json` ships as `{}` on purpose, and the Settings
   row that will hold the picker is not drawn until a catalog holds a message. The layer reads one
   relaxed atomic and hands out `&'static str` from a table leaked once. `scripts/i18n_catalog.py`
   audits the catalogs (dead keys, duplicate keys, computed ids, placeholder parity) and the audit runs
-  it. (ADR-0180)
+  it; `scripts/i18n_task.py` exports the whole corpus as one self-describing file — the ids, the
+  translation rules, the required answer format and a glossary — and validates the answer back into
+  the catalog. (ADR-0180)
 - **A Windows build no longer warns about `MacosTrafficLights`.** The variant is `cfg`-gated for dead
   code where it cannot be constructed; the packaging path is otherwise unchanged.
 

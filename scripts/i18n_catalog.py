@@ -87,8 +87,18 @@ def strip_comments(text: str) -> str:
 
 
 def message_ids() -> set[str]:
+    """Every message id the interface draws.
+
+    The layer's own directory is skipped, for the same reason [`computed_calls`] skips it: `tr_args`
+    forwards its own id to `tr`, and `i18n/mod.rs` also holds ids in its **tests** — a fixture like
+    `Saved {n} notes` is not a string any reader can see. Counting it would put a test in front of a
+    translator (which is how `scripts/i18n_task.py --export` found this) and would make every
+    coverage figure one too high.
+    """
     ids: set[str] = set()
     for path in SOURCE_ROOT.rglob("*.rs"):
+        if "i18n" in path.parts:
+            continue
         ids.update(TR_LITERAL.findall(strip_comments(path.read_text(encoding="utf-8"))))
     return ids
 

@@ -22,7 +22,7 @@ change rather than a code change.
 | Consequence | Why it decides the design |
 |---|---|
 | A missing translation cannot become a blank label | The fallback is the id, and the id is a finished English sentence. There is no failure mode that shows `settings.editor_width` or nothing at all — which matters most in exactly the state this build ships in, where *every* message is missing from the catalog. |
-| English needs no file | English is the identity function, so there is no `en.json` to fall out of step with the source. The source **is** the English catalog: 508 ids, counted by `scripts/i18n_catalog.py`. |
+| English needs no file | English is the identity function, so there is no `en.json` to fall out of step with the source. The source **is** the English catalog: 507 ids, counted by `scripts/i18n_catalog.py`. |
 | A label keeps its text beside its code | A wording change is a one-line edit, not a two-file edit, and the reviewer sees the sentence in the diff. |
 | The existing audit survives | Many of the ~950 guards assert on UI *text* (`grep -q "Preparing…"`). `tr("Preparing…")` still contains the literal. A key-based catalog would have invalidated all of them at once. |
 
