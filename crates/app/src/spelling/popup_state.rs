@@ -303,10 +303,18 @@ pub fn begin_request(
 ) -> u64 {
     // `shown` and `pending` are mutually exclusive, so opening a request closes the popup.
     state.shown = None;
-    // A new boundary supersedes the correction before it (ADR-0090). This is what makes the undo
-    // affordance *temporary*: the reader has moved on to the next word, and a mark they can no longer
-    // see under their caret is a mark they will not use.
-    state.applied = None;
+    // A new boundary retires the mark (ADR-0090): the underline belongs where the eye is, and the
+    // reader who has typed past a correction should not still see it marked.
+    //
+    // It is **retired, not dropped** (iteration 92, item 2). Dropping it here was the last route to
+    // the reader's oldest defect: the first keystroke after a correction opens a request for the next
+    // word, and that keystroke used to erase the only record naming the correction. `cmd+z` several
+    // presses later then reverted the correction with nothing to recognise it, nothing was
+    // suppressed, and the pass already in flight (ADR-0092) landed it again — "it reverts, then
+    // applies itself, and only the second press sticks". The memory exists for exactly this: `cmd+z`
+    // can reach a correction from anywhere (ADR-0130), so the record goes where `on_caret` puts one
+    // whose underline the caret has left.
+    retire_applied(state);
     state.next_request_id = state.next_request_id.wrapping_add(1);
     let request_id = state.next_request_id;
     state.pending = Some(PendingRequest {
@@ -495,6 +503,27 @@ pub fn forget_plan_overlapping(state: &mut SpellingState, range: &Range<SourceOf
     true
 }
 
+/// Move the mark into the memory, once, newest first.
+///
+/// The one place a correction stops being the mark and becomes something `cmd+z` can still
+/// recognise. Two callers ask for it — the caret leaving ([`on_caret`]) and a new request retiring
+/// the mark ([`begin_request`]) — and they must agree about the record's identity, or the same
+/// correction could be remembered twice under two different spellings of its range.
+fn remember_departed(state: &mut SpellingState, record: AppliedCorrection) {
+    state
+        .departed
+        .retain(|kept| kept.range != record.range || kept.corrected != record.corrected);
+    state.departed.push_front(record);
+    state.departed.truncate(DEPARTED_CAPACITY);
+}
+
+/// Retire the mark, if there is one.
+fn retire_applied(state: &mut SpellingState) {
+    if let Some(record) = state.applied.take() {
+        remember_departed(state, record);
+    }
+}
+
 /// The caret moved. Closes the popup once the caret has left the window (handbook §8.5).
 ///
 /// The applied correction is judged the same way and against its **own** range — the one the text
@@ -530,11 +559,7 @@ pub fn on_caret(state: &mut SpellingState, caret: SourceOffset) -> bool {
             // (the caret leaving, coming back, leaving again) is kept once.
             let record = state.applied.take();
             if let Some(record) = record {
-                state.departed.retain(|kept| {
-                    kept.range != record.range || kept.corrected != record.corrected
-                });
-                state.departed.push_front(record);
-                state.departed.truncate(DEPARTED_CAPACITY);
+                remember_departed(state, record);
             }
             changed = true;
         }
@@ -1183,6 +1208,50 @@ mod tests {
             2,
             "a repeat is not a second correction"
         );
+    }
+
+    /// Iteration 92, item 2 — the route iteration 91's stack did not close.
+    ///
+    /// The reader's sequence, as state: a correction is applied, the reader types the next word (so a
+    /// request opens for it), and several `cmd+z` presses later the undo reaches the correction. When
+    /// the request **dropped** the mark, the veto found no candidate and the deferred apply landed the
+    /// correction again within a frame — "it reverts, then applies itself, and the second press
+    /// sticks". `begin_request` retires the mark into the memory now, so the candidate survives the
+    /// keystroke that opens the next request.
+    #[test]
+    fn opening_a_request_for_the_next_word_keeps_the_previous_correction_vetoable() {
+        let mut state = SpellingState::new();
+        state.applied = Some(applied(SourceOffset(20)..SourceOffset(30), &["потмо"]));
+        let document = DocumentId(1);
+        assert_eq!(
+            corrections_for_veto(&state, document)
+                .into_iter()
+                .filter(|(_, record)| record.range.start.0 == 20)
+                .count(),
+            1
+        );
+
+        // The reader typed the first letter of the next word: a request opens, the mark retires.
+        begin_request(&mut state, document, SourceOffset(40)..SourceOffset(42));
+        assert!(
+            state.applied.is_none(),
+            "the mark belongs where the eye is, and the eye moved"
+        );
+        assert_eq!(
+            state.departed.len(),
+            1,
+            "and the memory keeps it, or the undo reaches a correction nothing recognises"
+        );
+        assert!(
+            corrections_for_veto(&state, document)
+                .iter()
+                .any(|(_, record)| record.range.start.0 == 20),
+            "the veto still has a candidate after the keystroke"
+        );
+
+        // A second request does not duplicate it.
+        begin_request(&mut state, document, SourceOffset(42)..SourceOffset(44));
+        assert_eq!(state.departed.len(), 1, "one record, not one per keystroke");
     }
 
     /// An edit inside a departed record is the same veto as an edit inside the mark, and it clears

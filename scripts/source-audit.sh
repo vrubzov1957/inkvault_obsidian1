@@ -2337,9 +2337,9 @@ check "Iteration 33 Spotlight surface height resets between sessions and pins it
 # 17 GiB dependency rebuild.
 check "Iteration 33 repository clean recipes separate workspace artifacts from a full target wipe" bash -c '
   gq -q "^clean:" Justfile &&
-  gq -q "cargo clean --workspace --locked" Justfile &&
+  gq -q "clean --workspace --locked" Justfile &&
   gq -q "^clean-full:" Justfile &&
-  gq -q "cargo clean --locked" Justfile &&
+  gq -q "clean --locked" Justfile &&
   gq -q "plugins/read-aloud/target" Justfile &&
   gq -q "sdk/rust/inkvault-plugin-sdk/target" Justfile &&
   gq -q "build-script-build" Justfile
@@ -8996,16 +8996,24 @@ start = s.index("fn maybe_dispatch_minimap(")
 body = s[start:]
 body = body[: body.index("\n    fn ", 1)]
 assert "let columns_changed = self" in body
-assert "if document_changed || columns_changed {" in body, (
-    "a width change is as structural as a document change"
+# Iteration 92, item 3 supersedes the iteration-81 clearing rule: a width change must *rebuild* in
+# the same frame, but the old snapshot stays on screen until the replacement arrives. Clearing it
+# was what made the minimap band vanish for a frame on every sidebar toggle and window drag.
+assert "if document_changed {" in body, (
+    "only a document change invalidates the snapshot outright"
+)
+document_branch = body[body.index("if document_changed {"):]
+document_branch = document_branch[: document_branch.index("if document_changed || columns_changed {")]
+assert "self.minimap_snapshot = None;" in document_branch, (
+    "a snapshot from another document may not stay on screen"
 )
 branch = body[body.index("if document_changed || columns_changed {"):]
 branch = branch[: branch.index("} else if self.minimap_dispatch_due.is_none()")]
-assert "self.minimap_snapshot = None;" in branch, (
-    "a snapshot taken at the old width may not stay on screen"
-)
 assert "self.minimap_dispatch_due = Some(Instant::now());" in branch, (
     "the re-model is dispatched now, not after the typing debounce"
+)
+assert "self.minimap_snapshot = None;" not in branch, (
+    "a width change keeps the stale band until the rebuild lands"
 )
 PY81FU2'
 
@@ -9814,12 +9822,18 @@ assert "pub applied: Option<AppliedCorrection>," in state
 # anything on the way out -- leaving a correction is not a veto (ADR-0093 D1).
 caret = popup[popup.index("pub fn on_caret(") :]
 caret = caret[: caret.index("\n}", 10)]
-assert "state.departed.push_front(record);" in caret
-assert "state.departed.truncate(DEPARTED_CAPACITY);" in caret
-assert ".departed" in caret and ".retain(" in caret
-assert "kept.range != record.range || kept.corrected != record.corrected" in caret, (
+# Iteration 92 moved the "push once, newest first" mechanics into `remember_departed`; the caret
+# path and `begin_request` must share it rather than growing a second spelling of the same rule.
+remember = popup[popup.index("fn remember_departed(") :]
+remember = remember[: remember.index("\n}", 10)]
+assert ".departed" in remember and ".retain(" in remember
+assert "state.departed.push_front(record);" in remember
+assert "state.departed.truncate(DEPARTED_CAPACITY);" in remember
+assert "kept.range != record.range || kept.corrected != record.corrected" in remember, (
     "a record that leaves the mark twice is kept once, by its range and its correction"
 )
+assert "remember_departed(state, record);" in caret
+assert ".departed" not in caret, "the caret path uses the one memory helper"
 # Nothing may be suppressed on the way out. The assertion names the suppression *store* rather than
 # the word, because the comment above the line says "nothing is suppressed here either" and a bare
 # word search would fail on the sentence that documents the rule.
@@ -10385,23 +10399,27 @@ check "Iteration 90 every Git launch is one program that hides the console" bash
   python3 -S - <<"PY90A"
 from pathlib import Path
 
-command = Path("crates/app/src/git/command.rs").read_text(encoding="utf-8")
+source = Path("crates/app/src/git/command.rs").read_text(encoding="utf-8")
+command = source.split("#[cfg(test)]")[0]
 paths = Path("crates/app/src/platform/paths.rs").read_text(encoding="utf-8")
 
 # The reader saw an empty terminal window at every launch: the startup probe was the one Git launch
-# that did not go through the console-hiding constructor, and it is the first process the app spawns.
-assert command.count("Command::new(\"git\")") == 1, "Git is started in one place"
+# that did not go through a console-hiding constructor, and it is the first process the app spawns.
+# Iteration 92 stopped launching the bare name at all: one resolver answers the executable, and both
+# the version probe and every later command start that path through a constructor that hides the
+# console.
+assert "Command::new(\"git\")" not in command, "no launch uses the bare name"
 constructor = command.split("fn git_program() -> Command {")[1].split("\n}\n")[0]
 assert "hide_console_window(&mut command)" in constructor
 assert "GIT_TERMINAL_PROMPT" in constructor
-# Both bare launches of the baseline now ask the constructor.
-probe = command.split("pub fn probe_repo")[1].split("\nfn user_home_directory")[0]
-assert "git_program()" in probe and "Command::new" not in probe
-lfs = command.split("pub fn git_lfs_available")[1].split("\n}\n")[0]
-assert "git_program()" in lfs and "Command::new" not in lfs
+probe = command.split("fn probe_git_version(program: &Path) -> bool {")[1].split("\n}\n")[0]
+assert "Command::new(program)" in probe
+assert "hide_console_window(&mut command)" in probe
+assert "GIT_TERMINAL_PROMPT" in probe
 # Repository discovery is anchored twice: the process working directory and the -C argument, and the
 # argument is the spelling Git for Windows can chdir into.
 git_command = command.split("pub(super) fn git_command(root: &Path) -> Command {")[1].split("\n}\n")[0]
+assert "git_program()" in git_command
 assert "command.current_dir(root);" in git_command
 assert "external_tool_path(root)" in git_command
 assert "pub fn external_tool_path(path: &Path) -> Option<PathBuf>" in paths

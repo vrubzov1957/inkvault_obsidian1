@@ -178,3 +178,13 @@ Changes to the architectural rules in the implementation handbook require an ADR
 - [ADR-0165](0165-iteration-91-the-line-breaker-stays-upstream-and-the-closing-mark-is-left-to-upstream.md) —
   iteration 91: the line breaker stays upstream, and the vendored gpui is removed. Supersedes
   ADR-0161.
+- [ADR-0166](0166-iteration-92-git-is-resolved-once-and-its-absence-is-a-sidebar-state.md) —
+  iteration 92: Git is resolved once, and its absence is a sidebar state rather than an error.
+- [ADR-0167](0167-iteration-92-a-width-change-keeps-the-minimap-band-until-the-rebuild.md) —
+  iteration 92: a width change reconciles at paint time and keeps the old minimap band until the
+  rebuild arrives. Supersedes the clearing clause of ADR-0081.
+- [ADR-0168](0168-iteration-92-a-request-retires-the-correction-so-one-undo-reverts-it.md) —
+  iteration 92: opening a request retires the applied correction, so one `Cmd+Z` reverts it.
+- [ADR-0169](0169-iteration-92-the-debug-bridge-is-a-development-socket-not-a-release-feature.md) —
+  iteration 92: the debug bridge is a closed JSON-line development socket, installed only in debug
+  builds.

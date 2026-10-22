@@ -2293,6 +2293,14 @@ pub struct WorkspaceWindow {
     save_worker: SaveWorker,
     git_worker: GitWorker,
     git: GitUiState,
+    /// The reader hid the sidebar's "Git is not installed" notice for this session (iteration 92,
+    /// item 1). Session-scoped on purpose: a persistent preference would hide the one notice that
+    /// explains why version history is absent, and it can only appear while the state is `Missing`.
+    git_missing_notice_dismissed: bool,
+    /// What the last completed frame shaped at, for the debug bridge's snapshot (iteration 92, item
+    /// 4). A `Cell` because `render_editor` samples it while holding a shared borrow of the
+    /// workspace for the row builder, and four numbers per frame is not worth a mutable borrow.
+    debug_frame: std::cell::Cell<DebugFrame>,
     minimap_worker: MinimapWorker,
     inline_image_worker: InlineImageWorker,
     inline_image_cache: Rc<RefCell<InlineImageCache>>,
@@ -2529,6 +2537,14 @@ pub struct WorkspaceWindow {
     /// The list caches what it measured; a width change makes all of it wrong, and this is how the
     /// change is noticed — see `sync_editor_list`.
     editor_list_wrap_columns: usize,
+    /// Whether this frame's `sync_editor_list` threw the list's measured rows away because the wrap
+    /// width changed.
+    ///
+    /// A reset list has no measurement for one prepaint, and `max_offset_for_scrollbar` answers zero
+    /// in that gap. Zero normally means "the document fits" and withdraws the scrollbar; on a width
+    /// change it means "there is no measurement yet", and treating it as the former made the bar
+    /// vanish for exactly the frame the text reflowed (iteration 92, item 3).
+    editor_list_remeasured_for_width: bool,
     /// Intrinsic height of the Spotlight result rows, in CSS pixels, captured from the previous
     /// prepaint. Zero until the surface has been laid out once.
     spotlight_results_content_height: Rc<Cell<f32>>,
@@ -2797,6 +2813,11 @@ mod find;
 // needs importing; the row formatting helpers stay private to it.
 mod trash_panel;
 
+// The window's half of the development control channel (iteration 92, item 4): one state snapshot
+// and the commands that need a `&mut Window`. Only reachable while `--debug-bridge` is listening.
+mod debug;
+use debug::DebugFrame;
+
 // Network images (iteration 82, item H): the per-note prompt, the three answers, and the rewrite
 // that lands when the reader asks for local copies. Inherent methods resolve by type, so nothing
 // needs importing; the pending-job record is named here because the field holds it.
@@ -2872,6 +2893,10 @@ impl WorkspaceWindow {
         let theme_appearance_subscription = window.observe_window_appearance(|window, cx| {
             theme::on_system_appearance(window.appearance(), cx);
         });
+        // Width changes are not handled here. `Window::bounds_changed` already refreshes the window,
+        // and a sidebar toggle never reaches this observer at all; the editor reconciles its painted
+        // width with the width it shaped at in the paint pass instead (see the canvas in
+        // `EditorSurface::render`).
         let window_activation_subscription =
             cx.observe_window_activation(window, |this, window, cx| {
                 if window.is_window_active() {
@@ -2885,9 +2910,43 @@ impl WorkspaceWindow {
                     }
                 }
             });
+        // The window's own handle, resolved once for the development control channel (iteration 92,
+        // item 4). A command has to reach the window the reader is looking at, and the handle is the
+        // only thing that can hand it a `&mut Window` for keystrokes and resizes.
+        let debug_window = window.window_handle();
         cx.spawn(async move |this, cx| {
             loop {
                 Timer::after(EVENT_PUMP).await;
+                // Development commands are drained before the tick, so a script's `type` and the
+                // tick that reacts to it are one pump apart instead of one pump plus a frame.
+                while crate::debug_bridge::installed() {
+                    let Some(request) = crate::debug_bridge::take_command() else {
+                        break;
+                    };
+                    let answer = match &request.command {
+                        crate::debug_bridge::Command::State => {
+                            match this.update(cx, |workspace, _| workspace.debug_snapshot()) {
+                                Ok(state) => serde_json::json!({ "ok": true, "state": state }),
+                                Err(error) => {
+                                    serde_json::json!({ "ok": false, "error": error.to_string() })
+                                }
+                            }
+                        }
+                        crate::debug_bridge::Command::Quit => {
+                            let _ = this.update(cx, |_, cx| cx.quit());
+                            serde_json::json!({ "ok": true })
+                        }
+                        command => match cx.update_window(debug_window, |_root, window, cx| {
+                            super::window::debug::apply_window_command(command, window, cx)
+                        }) {
+                            Ok(answer) => answer,
+                            Err(error) => {
+                                serde_json::json!({ "ok": false, "error": error.to_string() })
+                            }
+                        },
+                    };
+                    crate::debug_bridge::reply(request, answer);
+                }
                 if this
                     .update(cx, |workspace, cx| {
                         if workspace.tick(cx) {
@@ -3008,6 +3067,8 @@ impl WorkspaceWindow {
             save_worker: SaveWorker::spawn(64),
             git_worker,
             git,
+            git_missing_notice_dismissed: false,
+            debug_frame: std::cell::Cell::new(DebugFrame::default()),
             minimap_worker,
             inline_image_worker,
             inline_image_cache: Rc::new(RefCell::new(InlineImageCache::default())),
@@ -3115,6 +3176,7 @@ impl WorkspaceWindow {
             editor_pointer_rows_offset: Rc::new(RefCell::new(None)),
             editor_wrap_columns: Rc::new(Cell::new(0)),
             editor_list_wrap_columns: 0,
+            editor_list_remeasured_for_width: false,
             spotlight_results_content_height: Rc::new(Cell::new(0.0)),
             ime_document: None,
             ime_marked_range: None,
@@ -10292,20 +10354,24 @@ impl WorkspaceWindow {
             let document_changed = self
                 .minimap_observed_signature
                 .is_none_or(|(observed_document, _, _)| observed_document != document_id);
-            // A **width** change is as structural as a document change (iteration 81, item 1). The
+            // A **width** change is as structural as a document change (iteration 81, item 1): the
             // snapshot's row model is built by wrapping at `max_columns`, so a snapshot taken at the
-            // old width describes a differently wrapped document: keeping it on screen while the
-            // text has already reflowed is exactly the reported half-second desync between the text
-            // and the minimap band / scrollbar thumb. So a columns change drops the stale snapshot
-            // and dispatches now, the same way opening another note does. The 400 ms debounce stays
-            // what it was for: typing, where the next keystroke is about to make this snapshot
-            // obsolete.
+            // old width describes a differently wrapped document. The replacing snapshot has to be
+            // rebuilt and is dispatched immediately below. The **stale one is kept on screen until
+            // it arrives**, which is the difference between a band that is briefly a row or two off
+            // and a band that disappears for a frame: dropping it here made the position indicator
+            // blink on every sidebar toggle, fullscreen and window drag (iteration 92, item 3). The
+            // painter clamps the band into the snapshot it is given, so an old row model can still
+            // place the marker honestly while the worker catches up. The 400 ms debounce stays what
+            // it was for: typing, where the next keystroke is about to make a snapshot obsolete.
             let columns_changed = self
                 .minimap_observed_signature
                 .is_some_and(|(_, _, observed_columns)| observed_columns != signature.2);
             self.minimap_observed_signature = Some(signature);
-            if document_changed || columns_changed {
+            if document_changed {
                 self.minimap_snapshot = None;
+            }
+            if document_changed || columns_changed {
                 self.minimap_dispatch_due = Some(Instant::now());
             } else if self.minimap_dispatch_due.is_none() {
                 self.minimap_dispatch_due = Some(Instant::now() + MINIMAP_UPDATE_DELAY);
@@ -13208,6 +13274,12 @@ impl WorkspaceWindow {
         // The list's own measured extent answers the question the units cannot -- does anything
         // scroll at all -- and `max_offset_for_scrollbar` is that answer from the same prepaint
         // (iteration 89, item 7).
+        if self.editor_list_remeasured_for_width {
+            // `reset` discarded every measured row, so the list's zero maximum offset this frame is
+            // the absence of a measurement, not a document that fits. Keep the bar the units
+            // describe; the next prepaint measures the new width and answers honestly.
+            return frame;
+        }
         editor_scrollbar_frame_content_fits(frame, self.editor_list_measured_scroll_px())
     }
 
@@ -17824,7 +17896,17 @@ impl WorkspaceWindow {
                     .flex()
                     .flex_col()
                     .when_some(filter, |sidebar, filter| sidebar.child(filter))
-                    .child(file_surface)
+                    // The list owns the leftover height; the callout and toolbar below it are
+                    // ordinary rows. Without this wrapper the list's own `h_full` was resolved
+                    // against the whole sidebar and pushed those rows past its bottom edge, which
+                    // is how a missing-Git callout could exist and never be seen.
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_h(rems(0.0 / 16.0))
+                            .overflow_hidden()
+                            .child(file_surface),
+                    )
                     .when_some(git_callout, |sidebar, callout| sidebar.child(callout))
                     .when(shell.sidebar_actions_visible, |sidebar| {
                         sidebar.child(toolbar)
@@ -20881,6 +20963,7 @@ impl WorkspaceWindow {
             && self.editor_list_wrap_columns != 0
             && self.editor_list_wrap_columns != columns;
         self.editor_list_wrap_columns = columns;
+        self.editor_list_remeasured_for_width = width_changed;
 
         if document_changed || width_changed {
             self.editor_list.reset(block_count);
@@ -24890,14 +24973,26 @@ impl Render for EditorSurface {
         } else {
             available_content_width
         };
-        // Publish the wrap width this frame's rows are about to be shaped at, in columns, for every
-        // readout that has to model wrapping (the minimap's row model, and through it nothing else —
-        // the scrollbar now measures instead of modelling). This is the *same* `readable_width` and
-        // the *same* `ch_advance` the row builder below uses, so a readout reading it describes the
-        // wrap the glyphs actually have. See `editor_wrap_columns`.
-        workspace
-            .editor_wrap_columns
-            .set(editor_wrap_columns(readable_width, ch_advance));
+        // The wrap width this frame's rows are about to be shaped at, in columns. Computed once and
+        // used for the publication below, the debug frame, and the paint-time reconciliation, so the
+        // three cannot disagree about the width the glyphs were given.
+        let shaped_wrap_columns = editor_wrap_columns(readable_width, ch_advance);
+        // Publish it for every readout that has to model wrapping (the minimap's row model, and
+        // through it nothing else — the scrollbar now measures instead of modelling). This is the
+        // *same* `readable_width` and the *same* `ch_advance` the row builder below uses, so a
+        // readout reading it describes the wrap the glyphs actually have. See `editor_wrap_columns`.
+        workspace.editor_wrap_columns.set(shaped_wrap_columns);
+        // The frame's own width, kept for the debug bridge (iteration 92, item 4). This is the width
+        // the rows below are about to be shaped at, so a latency measurement reads the shape the
+        // reader saw rather than the inputs of a frame that has not been built yet.
+        let previous_frame = workspace.debug_frame.get();
+        workspace.debug_frame.set(DebugFrame {
+            frames: previous_frame.frames.wrapping_add(1),
+            readable_width,
+            viewport_width,
+            painted_viewport_width: previous_frame.painted_viewport_width,
+            wrap_columns: shaped_wrap_columns,
+        });
         let fast_path_width = if viewport_width > 1.0 {
             readable_width
         } else {
@@ -25311,6 +25406,13 @@ impl Render for EditorSurface {
         let context_rows = workspace.editor_pointer_rows.clone();
         let context_map = map.clone();
         let scroll_follow_weak = workspace_weak.clone();
+        // Values for the paint-time width reconciliation below. The list's measured rows belong to
+        // `list_wrap_columns`; this frame shaped at `shaped_wrap_columns`. A mismatch means the next
+        // `sync_editor_list` has a remeasure to do, and the frame that does it must be scheduled even
+        // though this frame's painted width already matches.
+        let list_wrap_columns = workspace.editor_list_wrap_columns;
+        let shaped_viewport_width = viewport_width;
+        let reflow_weak = workspace_weak.clone();
         let mut editor_scroll_surface = div()
             .id("editor-scroll-surface")
             .relative()
@@ -25455,6 +25557,46 @@ impl Render for EditorSurface {
                 },
             )
             .child(editor_list.w_full().h_full())
+            // The one place the editor learns its **real** width. Everything above this runs before
+            // layout, so the rows were shaped at the width the previous prepaint measured; on a
+            // widening — a window drag, a sidebar toggle, leaving fullscreen — that old width is
+            // still valid inside the new container, so nothing overflows and nothing else asks for
+            // another frame. The text then kept the old wrap until an unrelated repaint, which is
+            // the measured 180–555 ms of stale wrapping (iteration 92, item 3). Comparing the
+            // painted bounds with the width this frame shaped at, and requesting exactly one
+            // follow-up frame on a mismatch, makes the reflow land on the very next frame. A
+            // mismatch against the list's own measured-rows width schedules the frame that lets
+            // `sync_editor_list` remeasure, so the scrollbar extent catches up in the same breath.
+            .child(
+                canvas(
+                    |_, _, _| (),
+                    move |bounds, _, window, app| {
+                        let painted_viewport_width = f32::from(bounds.size.width);
+                        if let Some(workspace) = reflow_weak.upgrade() {
+                            // Recorded for the snapshot, so a probe can tell "the width changed in
+                            // this frame" from "the frame that reshapes exists".
+                            workspace.update(app, |workspace, _| {
+                                let mut frame = workspace.debug_frame.get();
+                                frame.painted_viewport_width = painted_viewport_width;
+                                workspace.debug_frame.set(frame);
+                            });
+                        }
+                        let width_is_stale = painted_viewport_width > 1.0
+                            && (shaped_viewport_width <= 1.0
+                                || (painted_viewport_width - shaped_viewport_width).abs() > 0.5);
+                        let list_is_stale =
+                            list_wrap_columns != 0 && list_wrap_columns != shaped_wrap_columns;
+                        if width_is_stale || list_is_stale {
+                            window.request_animation_frame();
+                        }
+                    },
+                )
+                .absolute()
+                .top(rems(0.0 / 16.0))
+                .right(rems(0.0 / 16.0))
+                .bottom(rems(0.0 / 16.0))
+                .left(rems(0.0 / 16.0)),
+            )
             .child(crate::ui::editor_viewport_paint::overlay(viewport_scene));
         if editor_accepts_platform_input {
             let input_entity = workspace_entity.clone();

@@ -456,7 +456,16 @@ pub fn prepare_external_and_open(
         // a concurrent process fails closed instead of updating the shared cache and only then
         // discovering the lock conflict. Scan/index happen after import below.
         let prepared = prepare_external_workspace(&paths).map_err(|error| error.to_string())?;
-        debug_assert_eq!(prepared.root, root.native);
+        // `prepare_external_workspace` answers the path the platform directory gave it, while
+        // `VaultRoot::open` canonicalizes: on Windows that is the difference between `C:\…` and the
+        // verbatim `\\?\C:\…`, so comparing them raw makes every debug build panic when a file is
+        // opened from outside a vault. Compare the same form, as the managed-workspace branch above
+        // already does.
+        let prepared_root = prepared
+            .root
+            .canonicalize()
+            .unwrap_or_else(|_| prepared.root.clone());
+        debug_assert_eq!(prepared_root, root.native);
         let mut init = prepare_workspace_from_locked_root(root, lock, metadata, clear_cache)?;
         sync_external_document_languages(&mut init, &prepared.session)?;
         init.external_session = Some(prepared.session);

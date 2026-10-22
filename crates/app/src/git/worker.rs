@@ -10,9 +10,18 @@ use std::{path::PathBuf, thread};
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum GitRepoState {
     Probing,
+    /// No Git executable is installed (or none of the places this app looks has one). Version
+    /// history is the only thing missing: every note, save, search and export works without it.
+    ///
+    /// Distinct from [`Self::Unavailable`] because the reader's action is different — install Git
+    /// and press Retry, rather than read a failure — and because the window has to be able to say
+    /// so once at startup rather than only inside the Git panel.
+    Missing,
     Unavailable(String),
     NotRepository,
-    InheritedRepository { top_level: PathBuf },
+    InheritedRepository {
+        top_level: PathBuf,
+    },
     Ready,
     Error(String),
 }

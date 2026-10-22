@@ -1,5 +1,46 @@
 # Changelog
 
+## Iteration 92 — Git becomes optional, one undo reverts an autocorrection, and the resize frame stops blinking — 2026-10-22
+
+- **Git is no longer a hidden requirement.** One cached resolver checks `INKVAULT_GIT`, the bare
+  `git` name, then the platform install locations (`%ProgramFiles%\Git`, Scoop, Chocolatey,
+  `/opt/homebrew/bin`, `/usr/local/bin`, …), and adopts the first candidate that answers
+  `git --version` with Git's own line. When nothing answers, the app still starts, edits and saves;
+  `probe_repo` returns `GitRepoState::Missing` instead of a launch error, and every Git surface can
+  explain itself. (ADR-0166)
+- **The missing-Git notice is a sidebar callout.** It sits in the file surface in the callout style
+  the other repository notices use, says Git is unavailable and that history, diffs and commits need
+  it, offers `Download Git`, and can be hidden for the session. The editor-column alert is gone: it
+  clipped its actions at narrow widths and took width from the note. Installing Git needs a restart
+  because the executable answer is cached, so the guidance says restart rather than offering a Retry
+  that would usually be a no-op. (ADR-0166)
+- **One `Cmd+Z` reverts an autocorrection.** Opening a request for the next word used to leave the
+  applied correction in place; the next boundary keystroke moved it to the departed memory, but the
+  undo had already passed the point where the veto could see it, so the correction landed again.
+  `begin_request` now retires the applied record through the same `remember_departed` helper the
+  caret-leaving path uses, and the one-press regression is pinned. (ADR-0168)
+- **A width change reflows on the next frame, not up to half a second later.** The editor's rows
+  were shaped at the previous list width and nothing asked for another frame unless the container
+  overflowed. A paint-time reconciliation canvas compares the painted width with the shaped width,
+  requests exactly one follow-up frame, and also covers the list's measured-row width, so the
+  scrollbar extent catches up in the same breath. (ADR-0167)
+- **The minimap band stays painted through a resize.** A column change used to clear the snapshot
+  and rebuild it, which left the band absent for a frame on every sidebar toggle and window drag.
+  The snapshot is now cleared only on a document change; a column change keeps the old band on
+  screen while dispatching the rebuild immediately. The scrollbar suppresses its "content fits"
+  answer on the remeasure frame, so the thumb no longer disappears before the new extent arrives.
+  (ADR-0167, supersedes the clearing clause of ADR-0081)
+- **A small development-only harness can drive and read the window.** `--debug-bridge PORT` installs
+  a closed JSON-line socket (`state`, `type`, `key`, `click`, `resize`, `quit`); text and keys go
+  through the real input path, and `state` exposes the painted width, wrap columns, scrollbar,
+  minimap rows, Git and spelling records. `tools/ux-probe/ux_probe.py` is the standard-library
+  client, including a Win32 screenshot path. `install` refuses to run in a release build, and
+  unknown protocol fields are errors. (ADR-0169)
+- **Every Just recipe resolves `cargo` and `rustc` the same way.** The toolchain resolver that only
+  `dev` and `build-release` used now serves `fmt`, `clippy`, `test`, `clean`, `spelling-*`,
+  plugin, packaging and verification recipes, so a WSL shell and Git Bash run the same toolchain.
+  `cargo deny` remains unrun on this host because `cargo-deny` is not installed.
+
 ## Iteration 91 — a tab's colour becomes a stripe, the history popup gets a filter, and the caret lands where it says — 2026-10-21
 
 - **The tab strip is one colour, and a tab's own colour is a two-pixel stripe.** Every tab is the

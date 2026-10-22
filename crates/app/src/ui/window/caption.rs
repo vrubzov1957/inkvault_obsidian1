@@ -117,7 +117,7 @@ pub(super) fn drag_text(
     id: &'static str,
     text: impl Into<gpui::SharedString>,
     text_size: gpui::Pixels,
-    color: gpui::Hsla,
+    color: impl Into<gpui::Hsla>,
 ) -> gpui::Stateful<gpui::Div> {
     div()
         .id(id)

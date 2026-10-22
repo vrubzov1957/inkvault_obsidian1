@@ -7,11 +7,293 @@ use std::{
     io::Read,
     path::{Path, PathBuf},
     process::{Command, Output, Stdio},
+    sync::{Mutex, OnceLock},
     thread,
     time::{Duration, Instant},
 };
 
 const GIT_COMMAND_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// How long one candidate gets to answer `--version` while the executable is being looked for.
+///
+/// Shorter than a Git command's own timeout on purpose: this runs before the first frame's Git
+/// state is known, it is allowed to try several paths, and a Git that cannot print its version in
+/// five seconds is not a Git this app can drive. A candidate that hangs is left behind and the
+/// next one is tried, so a broken shim on `PATH` cannot hold the app at the loading state.
+const GIT_LOOKUP_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// The name Git is launched by when the reader's `PATH` has it.
+const GIT_PROGRAM_NAME: &str = "git";
+
+/// Where the Git executable is for this process.
+///
+/// The app shells out to Git (the architecture record is
+/// `docs/architecture/inkvault-git-integration-research-v1.md`), so Git is the only external
+/// program it needs — and that requirement used to be implicit: one bare `Command::new` call, and a raw
+/// `io::Error` for a reader who has none. Two ordinary readers do not have one:
+///
+/// * a fresh Windows install, where Git is a separate download;
+/// * **every macOS GUI launch**, because LaunchServices starts an application with
+///   `PATH=/usr/bin:/bin:/usr/sbin:/sbin` — Homebrew's `git` lives in `/opt/homebrew/bin`, so a
+///   reader who installed Git and can run it in a terminal still has a Git the app cannot find.
+///
+/// So the launch path is resolved **once** from the reader's `PATH` *and* from the locations a
+/// desktop install puts it, and "no Git at all" becomes a state the window can explain instead of
+/// an error string that only the Git panel ever showed.
+///
+/// This keeps Git a process rather than a linked library. The alternative (`gix`) was researched
+/// and rejected for this milestone: it would have to reimplement LFS, `rev-parse`'s own worktree
+/// rules, `%cI`, rename detection and the porcelain status the app already parses — a second Git
+/// with divergent semantics, for a dependency that is a five-minute install on Windows and one
+/// command on macOS. The record is ADR-0166.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum GitBinary {
+    /// The program to launch, in a spelling a process launcher accepts.
+    Found(PathBuf),
+    /// Nothing answered `--version`. The candidates that were tried are kept so the diagnosis can
+    /// name them instead of saying "unavailable".
+    Missing { searched: Vec<String> },
+}
+
+/// The reader's explicit choice of Git executable.
+///
+/// A portable install the reader unzipped somewhere, or a version they keep beside the app, is a
+/// path nothing else can guess. Read from the environment rather than from the settings file
+/// because it has to be known before the settings are loaded — the first Git probe is dispatched
+/// while the window is being built.
+const GIT_OVERRIDE_VARIABLE: &str = "INKVAULT_GIT";
+
+/// The process-wide answer, so a session with no Git pays one failed lookup instead of one per
+/// probe, per keystroke and per changed file.
+fn lookup_cell() -> &'static Mutex<Option<GitBinary>> {
+    static RESOLVED: OnceLock<Mutex<Option<GitBinary>>> = OnceLock::new();
+    RESOLVED.get_or_init(|| Mutex::new(None))
+}
+
+/// The Git executable, resolving it on first use.
+#[must_use]
+pub fn git_binary() -> GitBinary {
+    let mut guard = lookup_cell()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Some(answer) = guard.as_ref() {
+        return answer.clone();
+    }
+    let answer = resolve_git_binary(&GitSearch::from_environment(), probe_git_version);
+    if let GitBinary::Missing { searched } = &answer {
+        tracing::warn!(
+            target: "inkvault::git",
+            tried = ?searched,
+            "no Git executable answered --version"
+        );
+    }
+    *guard = Some(answer.clone());
+    answer
+}
+
+/// The reader-facing sentence for a session with no Git.
+///
+/// One copy for every Git surface: two sentences about the same fact is how a reader ends up
+/// believing there are two problems. It asks for a restart rather than a Retry because the
+/// executable answer is cached for the process; the download link beside it opens the page for
+/// this platform.
+#[must_use]
+pub fn git_missing_guidance() -> &'static str {
+    if cfg!(target_os = "windows") {
+        "Git is not installed. Version history, diffs and commits need it. Install Git, then \
+         restart InkVault."
+    } else if cfg!(target_os = "macos") {
+        "Git is not installed, or it is installed somewhere InkVault does not look. Install it with \
+         `xcode-select --install` or `brew install git`, then restart InkVault."
+    } else {
+        "Git is not installed. Install it with your package manager (for example \
+         `sudo apt install git`), then restart InkVault."
+    }
+}
+
+/// Where to send a reader who has no Git.
+#[must_use]
+pub fn git_download_url() -> &'static str {
+    if cfg!(target_os = "windows") {
+        "https://git-scm.com/download/win"
+    } else if cfg!(target_os = "macos") {
+        "https://git-scm.com/download/mac"
+    } else {
+        "https://git-scm.com/download/linux"
+    }
+}
+
+/// The places Git is looked for, as values rather than as reads of the process environment, so the
+/// order is testable without a host that happens to have those directories.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(super) struct GitSearch {
+    /// `INKVAULT_GIT`, when set: a path, or a bare program name.
+    override_program: Option<PathBuf>,
+    /// Directories that hold a `git` a GUI launch's `PATH` does not contain.
+    directories: Vec<PathBuf>,
+}
+
+impl GitSearch {
+    /// The real search for this process.
+    fn from_environment() -> Self {
+        Self {
+            override_program: std::env::var_os(GIT_OVERRIDE_VARIABLE)
+                .filter(|value| !value.is_empty())
+                .map(PathBuf::from),
+            directories: platform_git_directories(),
+        }
+    }
+}
+
+/// The executable's file name on this platform.
+fn git_executable_name() -> &'static str {
+    if cfg!(target_os = "windows") {
+        "git.exe"
+    } else {
+        GIT_PROGRAM_NAME
+    }
+}
+
+/// Every program that is tried, in order.
+///
+/// The order is the reader's own answer first (an explicit override, then `PATH`), then the
+/// desktop-install locations. A wrong override falls through rather than failing the session: the
+/// reader's mistake should cost them the override, not version history.
+fn candidate_programs(search: &GitSearch) -> Vec<PathBuf> {
+    let mut candidates = Vec::with_capacity(2 + search.directories.len());
+    if let Some(program) = search.override_program.as_ref() {
+        candidates.push(program.clone());
+    }
+    candidates.push(PathBuf::from(GIT_PROGRAM_NAME));
+    for directory in &search.directories {
+        candidates.push(directory.join(git_executable_name()));
+    }
+    let mut seen = Vec::with_capacity(candidates.len());
+    candidates.retain(|candidate| {
+        if seen.contains(candidate) {
+            return false;
+        }
+        seen.push(candidate.clone());
+        true
+    });
+    candidates
+}
+
+/// Resolve among the candidates, using `probe` for the "does this program answer" question.
+fn resolve_git_binary(search: &GitSearch, probe: impl Fn(&Path) -> bool) -> GitBinary {
+    let candidates = candidate_programs(search);
+    for candidate in &candidates {
+        if probe(candidate) {
+            return GitBinary::Found(candidate.clone());
+        }
+    }
+    GitBinary::Missing {
+        searched: candidates
+            .iter()
+            .map(|candidate| candidate.display().to_string())
+            .collect(),
+    }
+}
+
+/// Whether one candidate is a Git that runs.
+///
+/// `--version` is the question because every Git since 1.0 answers it, it needs no repository, and
+/// it is the one call that cannot be perturbed by the reader's configuration. The first line is
+/// checked as well as the exit status: a directory called `git` on `PATH`, a wrapper that prints an
+/// error and exits zero, or an unrelated program with the same name must not be adopted as Git and
+/// then fail on every later command.
+fn probe_git_version(program: &Path) -> bool {
+    let mut command = Command::new(program);
+    command
+        .arg("--version")
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("LC_ALL", "C")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    crate::platform::hide_console_window(&mut command);
+    let Ok(mut child) = command.spawn() else {
+        return false;
+    };
+    let started = Instant::now();
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) if started.elapsed() >= GIT_LOOKUP_TIMEOUT => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return false;
+            }
+            Ok(None) => thread::sleep(Duration::from_millis(5)),
+            Err(_) => return false,
+        }
+    };
+    if !status.success() {
+        return false;
+    }
+    let mut stdout = String::new();
+    if let Some(mut pipe) = child.stdout.take() {
+        let _ = pipe.read_to_string(&mut stdout);
+    }
+    stdout.trim_start().starts_with("git version")
+}
+
+/// The directories a desktop install puts Git in, for this platform.
+///
+/// Only the ones that exist are kept, so the candidate list a diagnosis prints names real paths.
+/// Environment-driven rather than hard-coded to `C:` — the project already learned that lesson with
+/// the shader compiler lookup (`scripts/windows_fxc.sh`), where an assumed drive made a correct
+/// install invisible.
+fn platform_git_directories() -> Vec<PathBuf> {
+    let mut directories = Vec::new();
+    let join = |base: &std::ffi::OsStr, rest: &[&str]| {
+        let mut path = PathBuf::from(base);
+        for part in rest {
+            path.push(part);
+        }
+        path
+    };
+    if cfg!(target_os = "windows") {
+        for variable in ["ProgramFiles", "ProgramFiles(x86)"] {
+            if let Some(base) = std::env::var_os(variable) {
+                directories.push(join(&base, &["Git", "cmd"]));
+                directories.push(join(&base, &["Git", "bin"]));
+            }
+        }
+        if let Some(base) = std::env::var_os("LOCALAPPDATA") {
+            directories.push(join(&base, &["Programs", "Git", "cmd"]));
+        }
+        if let Some(base) = std::env::var_os("USERPROFILE") {
+            directories.push(join(&base, &["scoop", "apps", "git", "current", "cmd"]));
+        }
+        if let Some(base) = std::env::var_os("ProgramData") {
+            directories.push(join(&base, &["chocolatey", "bin"]));
+        }
+    } else if cfg!(target_os = "macos") {
+        // `/opt/homebrew` is Apple Silicon's prefix and `/usr/local` the Intel one; the App Store
+        // command line tools live where the LaunchServices PATH already looks, but listing it keeps
+        // the diagnosis complete.
+        for directory in [
+            "/opt/homebrew/bin",
+            "/usr/local/bin",
+            "/opt/local/bin",
+            "/usr/bin",
+        ] {
+            directories.push(PathBuf::from(directory));
+        }
+    } else {
+        for directory in [
+            "/usr/bin",
+            "/usr/local/bin",
+            "/snap/bin",
+            "/var/lib/flatpak/exports/bin",
+        ] {
+            directories.push(PathBuf::from(directory));
+        }
+    }
+    directories.retain(|directory| directory.is_dir());
+    directories
+}
 
 /// The one way this app starts Git.
 ///
@@ -30,7 +312,15 @@ const GIT_COMMAND_TIMEOUT: Duration = Duration::from_secs(30);
 ///   for Windows cannot use a verbatim path. [`crate::platform::paths::external_tool_path`] rewrites
 ///   it into the plain form.
 fn git_program() -> Command {
-    let mut command = Command::new("git");
+    // A resolved path when there is one, and the plain name when there is not: the fallback keeps
+    // the ordinary error path (a failed spawn, which every caller already reports) instead of
+    // inventing a second failure mode here. `probe_repo` is the gate that turns "no Git at all"
+    // into `GitRepoState::Missing` before any other command is asked to run.
+    let program = match git_binary() {
+        GitBinary::Found(program) => program,
+        GitBinary::Missing { .. } => PathBuf::from(GIT_PROGRAM_NAME),
+    };
+    let mut command = Command::new(program);
     command
         .env("GIT_TERMINAL_PROMPT", "0")
         .env("GIT_LITERAL_PATHSPECS", "1")
@@ -125,13 +415,12 @@ pub(super) fn stderr_message(output: &Output) -> String {
 }
 
 pub fn probe_repo(root: &Path) -> GitRepoState {
-    let version = git_program().arg("--version").output();
-    match version {
-        Err(error) => return GitRepoState::Unavailable(format!("Git is not available: {error}")),
-        Ok(output) if !output.status.success() => {
-            return GitRepoState::Unavailable(stderr_message(&output));
-        }
-        Ok(_) => {}
+    // The executable is answered once per process. `Missing` is a *state*, not an error: the app is
+    // fully usable without Git, and the window can explain how to get version history. No process is
+    // spawned here when the lookup already failed, so a machine without Git is not asked to launch a
+    // program that does not exist on every probe.
+    if let GitBinary::Missing { .. } = git_binary() {
+        return GitRepoState::Missing;
     }
 
     let mut command = git_command(root);
@@ -1644,23 +1933,153 @@ mod tests {
 
     /// One constructor starts Git, and it hides the console. The reader's startup terminal window
     /// was `probe_repo`'s `git --version`, which was the one launch that did not go through it.
+    ///
+    /// Since iteration 92 the program name is a *resolved path* rather than a literal, so the guard
+    /// counts the process launches instead of the string `"git"`: the constructor and the lookup
+    /// probe are the only two, and both must hide the console.
     #[test]
     fn every_git_launch_goes_through_the_console_hiding_constructor() {
         let source = include_str!("command.rs");
-        let launches = source.matches("Command::new(\"git\")").count();
+        // Only the production half: this test mentions `Command::new(` itself, and counting the
+        // literal it is written with would make the guard answer to its own source.
+        let production = source
+            .split("#[cfg(test)]")
+            .next()
+            .unwrap_or_else(|| panic!("command.rs has a production half"));
+        // Both production calls pass the resolved program, and the older `Command::new("git")`
+        // survives only in the module comment above.
+        let launches = production.matches("Command::new(program)").count();
         assert_eq!(
-            launches, 1,
-            "Git is started in one place; a second Command::new(\"git\") is a launch that can \
-             forget CREATE_NO_WINDOW and flash a console window on Windows"
+            launches, 2,
+            "Git is started in exactly two places -- the constructor and the version probe -- \
+             because a third is a launch that can forget CREATE_NO_WINDOW and flash a console window \
+             on Windows"
         );
-        let constructor = source
-            .split("fn git_program() -> Command {")
+        for function in [
+            "fn git_program() -> Command {",
+            "fn probe_git_version(program: &Path) -> bool {",
+        ] {
+            let body = source
+                .split(function)
+                .nth(1)
+                .and_then(|rest| rest.split("\n}\n").next())
+                .unwrap_or_else(|| panic!("{function} has a body"));
+            assert!(
+                body.contains("hide_console_window"),
+                "{function} must hide the console window"
+            );
+        }
+    }
+
+    // ---- The Git executable lookup (iteration 92, item 1) ----
+
+    fn search(override_program: Option<&str>, directories: &[&str]) -> GitSearch {
+        GitSearch {
+            override_program: override_program.map(PathBuf::from),
+            directories: directories.iter().map(PathBuf::from).collect(),
+        }
+    }
+
+    /// A reader who names their own Git means it. The override is asked first, before the PATH
+    /// answer and before every desktop-install directory.
+    #[test]
+    fn an_explicit_git_override_is_asked_before_the_path() {
+        let candidates = candidate_programs(&search(
+            Some("D:/tools/git/cmd/git.exe"),
+            &["/usr/bin", "/opt/homebrew/bin"],
+        ));
+        assert_eq!(
+            candidates
+                .first()
+                .map(|path| path.to_string_lossy().into_owned()),
+            Some("D:/tools/git/cmd/git.exe".to_owned())
+        );
+        assert_eq!(candidates.get(1), Some(&PathBuf::from(GIT_PROGRAM_NAME)));
+    }
+
+    /// The macOS GUI case, stated as a test: a launch whose PATH has no Homebrew still finds the
+    /// Homebrew Git, because the desktop directories are candidates in their own right.
+    #[test]
+    fn a_desktop_install_is_a_candidate_without_a_path_entry() {
+        // The candidate carries this platform's executable name, so the expectation is built with
+        // the same join rather than with a literal that only holds on one host.
+        let homebrew = PathBuf::from("/opt/homebrew/bin").join(git_executable_name());
+        let candidates = candidate_programs(&search(None, &["/opt/homebrew/bin"]));
+        assert_eq!(candidates, vec![PathBuf::from(GIT_PROGRAM_NAME), homebrew]);
+
+        let program_files = PathBuf::from("C:/Program Files/Git/cmd").join(git_executable_name());
+        let windows = candidate_programs(&GitSearch {
+            override_program: None,
+            directories: vec![PathBuf::from("C:/Program Files/Git/cmd")],
+        });
+        assert!(windows.contains(&program_files));
+    }
+
+    /// A candidate that does not answer is left behind and the next one is asked; the answer is a
+    /// path, not "the first name that looked plausible".
+    #[test]
+    fn the_first_candidate_that_answers_version_is_the_one_used() {
+        let search = search(None, &["/usr/bin", "/opt/homebrew/bin"]);
+        let homebrew = PathBuf::from("/opt/homebrew/bin").join(git_executable_name());
+        let answer = resolve_git_binary(&search, |program| program == homebrew.as_path());
+        assert_eq!(answer, GitBinary::Found(homebrew));
+    }
+
+    /// Nothing at all is a *state* the window can explain, and the diagnosis names what was tried —
+    /// "Git unavailable" with no candidates is the message that made this defect hard to report.
+    #[test]
+    fn no_answer_is_missing_with_the_searched_candidates_and_install_guidance() {
+        let answer = resolve_git_binary(&search(None, &["/opt/homebrew/bin"]), |_| false);
+        match &answer {
+            GitBinary::Missing { searched } => {
+                assert_eq!(searched.len(), 2, "the PATH name and the directory");
+                assert!(searched[0] == GIT_PROGRAM_NAME);
+            }
+            other => panic!("expected a missing answer, got {other:?}"),
+        }
+        let guidance = git_missing_guidance();
+        assert!(
+            guidance.contains("Git is not installed"),
+            "the alert has to say what is missing: {guidance}"
+        );
+        assert!(
+            guidance.contains("restart InkVault"),
+            "and what the reader can do about it: {guidance}"
+        );
+        assert!(git_download_url().starts_with("https://"));
+    }
+
+    /// The probe must not adopt a program that is merely *called* git. A wrapper that prints an
+    /// error and exits zero, or a directory on PATH, would otherwise become "Git" and fail on the
+    /// first real command.
+    #[test]
+    fn the_version_probe_rejects_a_program_whose_first_line_is_not_gits() {
+        let source = include_str!("command.rs");
+        let probe = source
+            .split("fn probe_git_version(program: &Path) -> bool {")
             .nth(1)
             .and_then(|rest| rest.split("\n}\n").next())
-            .expect("the constructor has a body");
+            .expect("the probe has a body");
         assert!(
-            constructor.contains("hide_console_window"),
-            "the one Git constructor must hide the console window"
+            probe.contains("starts_with(\"git version\")"),
+            "the exit status alone is not an identity: the first line has to be Git's own"
+        );
+    }
+
+    /// A machine without Git answers the probe without spawning anything: the answer is cached, and
+    /// `probe_repo` reads it before it builds a command. This is the "does not launch a program that
+    /// does not exist on every keystroke" half of the fix.
+    #[test]
+    fn the_missing_answer_is_cached_so_a_probe_does_not_spawn_again() {
+        let source = include_str!("command.rs");
+        let probe = source
+            .split("pub fn probe_repo(root: &Path) -> GitRepoState {")
+            .nth(1)
+            .and_then(|rest| rest.split("\n\n    let mut command").next())
+            .expect("probe_repo has a body");
+        assert!(
+            probe.contains("GitBinary::Missing") && probe.contains("GitRepoState::Missing"),
+            "probe_repo must answer the missing state before it builds a command"
         );
     }
 

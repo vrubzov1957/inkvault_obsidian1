@@ -1658,6 +1658,13 @@ impl WorkspaceWindow {
     }
 
     pub(super) fn render_git_sidebar_callout(&self, cx: &mut Context<Self>) -> Option<gpui::Div> {
+        // A session without Git speaks once, in the same slot as the other repository states. The
+        // notice explains a missing *tool*, so it belongs beside the file list rather than above the
+        // note, where it competed with the document and clipped its own actions on a narrow window.
+        if matches!(self.git.repo_state, GitRepoState::Missing) {
+            return (!self.git_missing_notice_dismissed)
+                .then(|| self.render_git_missing_callout(cx));
+        }
         let (message, action) = match &self.git.repo_state {
             GitRepoState::NotRepository => (
                 "Version history is available with Git. Initialize this vault?".to_owned(),
@@ -1673,7 +1680,8 @@ impl WorkspaceWindow {
             GitRepoState::Unavailable(message) | GitRepoState::Error(message) => {
                 (format!("Git unavailable: {message}"), false)
             }
-            GitRepoState::Probing | GitRepoState::Ready => return None,
+            // `Missing` was answered above; the remaining states have nothing to say in the sidebar.
+            GitRepoState::Missing | GitRepoState::Probing | GitRepoState::Ready => return None,
         };
         let mut row = div()
             .mx_2()
@@ -1719,6 +1727,72 @@ impl WorkspaceWindow {
             );
         }
         Some(row)
+    }
+
+    /// The missing-Git notice in the file sidebar (iteration 92, item 1).
+    ///
+    /// It shares the sidebar callout's colours and width, so it reads as information about this
+    /// vault rather than as an application-level failure banner. The note is left alone: the missing
+    /// program does not change the document, and `Hide` removes the notice for the rest of the
+    /// session. A restart is the reliable remedy because the executable lookup is cached for the
+    /// process; the download link is the other half of the instruction.
+    fn render_git_missing_callout(&self, cx: &mut Context<Self>) -> gpui::Div {
+        let install_url = crate::git::git_download_url();
+        div()
+            .flex_none()
+            .mx_2()
+            .mb_2()
+            .p_2()
+            .rounded_md()
+            .bg(BG_TAB)
+            .border_1()
+            .border_color(BORDER)
+            .flex()
+            .flex_col()
+            .gap_2()
+            .text_size(ui_text_px(&self.app.settings, 10.5))
+            .text_color(TEXT_MUTED)
+            .child(crate::git::git_missing_guidance().to_owned())
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        div()
+                            .id("git-missing-download")
+                            .h(rems(26.0 / 16.0))
+                            .px_2()
+                            .rounded_md()
+                            .border_1()
+                            .border_color(ACCENT)
+                            .text_color(ACCENT)
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .cursor_pointer()
+                            .hover(|style| style.bg(BG_HOVER))
+                            .child("Download Git")
+                            .on_click(cx.listener(move |_, _, _, cx| cx.open_url(install_url))),
+                    )
+                    .child(
+                        div()
+                            .id("git-missing-hide")
+                            .h(rems(26.0 / 16.0))
+                            .px_2()
+                            .rounded_md()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .cursor_pointer()
+                            .hover(|style| style.bg(BG_HOVER))
+                            .child("Hide")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.git_missing_notice_dismissed = true;
+                                cx.notify();
+                            })),
+                    ),
+            )
     }
 
     pub(super) fn rail_git_changes_button(
