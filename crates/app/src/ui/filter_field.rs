@@ -16,6 +16,7 @@
 //! row would be a parallel mechanism for something that already works. What that target does *not*
 //! have is a list: [`FilterField::matches`] and [`FilterField::match_range`] are never asked of it.
 
+use crate::i18n::tr;
 use std::ops::Range;
 
 use crate::ui::window::text_utf16::{utf8_offset_for_utf16_in_str, word_range_utf16};
@@ -178,12 +179,12 @@ impl FilterTarget {
     #[must_use]
     pub fn clear_tooltip(self) -> &'static str {
         match self {
-            Self::Sidebar => "Clear the name filter",
-            Self::Outline => "Clear the heading filter",
-            Self::VerticalTabs => "Clear the tab filter",
-            Self::GitChanges => "Clear the changed-files filter",
-            Self::GitHistory => "Clear the history filter",
-            Self::ReadAloudProxy => "Clear the proxy address",
+            Self::Sidebar => tr("Clear the name filter"),
+            Self::Outline => tr("Clear the heading filter"),
+            Self::VerticalTabs => tr("Clear the tab filter"),
+            Self::GitChanges => tr("Clear the changed-files filter"),
+            Self::GitHistory => tr("Clear the history filter"),
+            Self::ReadAloudProxy => tr("Clear the proxy address"),
         }
     }
 

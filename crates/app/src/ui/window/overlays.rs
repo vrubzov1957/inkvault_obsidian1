@@ -5,6 +5,7 @@
 //! back by `mod.rs`, and the methods resolve by type, so no call site moves.
 
 use super::*;
+use crate::i18n::tr;
 
 /// The element id of one profile row in the document menu. Static per profile, so the id is a
 /// constant the tests and the guards can name rather than a formatted string.
@@ -21,9 +22,9 @@ pub(super) fn profile_menu_row_id(profile: ShellProfile) -> &'static str {
 /// needs: a bare "Notes" beside "Show source" would read as another toggle.
 pub(super) fn profile_menu_row_label(profile: ShellProfile) -> &'static str {
     match profile {
-        ShellProfile::Standard => "Profile: Standard",
-        ShellProfile::Code => "Profile: Code",
-        ShellProfile::Notes => "Profile: Notes",
+        ShellProfile::Standard => tr("Profile: Standard"),
+        ShellProfile::Code => tr("Profile: Code"),
+        ShellProfile::Notes => tr("Profile: Notes"),
     }
 }
 
@@ -802,7 +803,7 @@ impl WorkspaceWindow {
                     panel = panel
                         .child(
                             item_base(CONTEXT_MENU_ADD_TO_DICTIONARY_ID)
-                                .child("Add to Dictionary")
+                                .child(tr("Add to Dictionary"))
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.add_context_menu_word_to_dictionary(cx);
                                     cx.notify();
@@ -820,7 +821,7 @@ impl WorkspaceWindow {
                     )))
                     .child(
                         item_base("context-copy")
-                            .child("Copy")
+                            .child(tr("Copy"))
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.context_menu = None;
                                 this.copy_editor_selection(cx);
@@ -829,7 +830,7 @@ impl WorkspaceWindow {
                     )
                     .child(
                         item_base("context-paste")
-                            .child("Paste")
+                            .child(tr("Paste"))
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.context_menu = None;
                                 this.paste_editor_clipboard(cx);
@@ -838,7 +839,7 @@ impl WorkspaceWindow {
                     )
                     .child(
                         item_base("context-paste-plain-text")
-                            .child("Paste as Plain Text")
+                            .child(tr("Paste as Plain Text"))
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.context_menu = None;
                                 this.paste_editor_clipboard_literal(cx);
@@ -848,7 +849,7 @@ impl WorkspaceWindow {
                     .child(div().h(rems(1.0 / 16.0)).my_1().bg(BORDER))
                     .child(
                         item_base("context-select-all")
-                            .child("Select All")
+                            .child(tr("Select All"))
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.context_menu = None;
                                 this.select_all_editor();
@@ -862,14 +863,18 @@ impl WorkspaceWindow {
                 let read_only_checked = self.app.settings.read_only_mode;
                 panel = panel
                     .child(
-                        checked_row("context-document-reading", "Reading mode", reading_checked)
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.context_menu = None;
-                                this.toggle_reading_mode(cx);
-                            })),
+                        checked_row(
+                            "context-document-reading",
+                            tr("Reading mode"),
+                            reading_checked,
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.context_menu = None;
+                            this.toggle_reading_mode(cx);
+                        })),
                     )
                     .child(
-                        checked_row("context-document-source", "Show source", source_checked)
+                        checked_row("context-document-source", tr("Show source"), source_checked)
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.context_menu = None;
                                 this.toggle_show_markdown_source(cx);
@@ -879,11 +884,15 @@ impl WorkspaceWindow {
                     // place and read the same way, not because it is one of them: it changes what the
                     // editor will accept, and leaves what it draws alone.
                     .child(
-                        checked_row("context-document-read-only", "Read-only", read_only_checked)
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.context_menu = None;
-                                this.toggle_read_only_mode(cx);
-                            })),
+                        checked_row(
+                            "context-document-read-only",
+                            tr("Read-only"),
+                            read_only_checked,
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.context_menu = None;
+                            this.toggle_read_only_mode(cx);
+                        })),
                     )
                     .child(div().h(rems(1.0 / 16.0)).my_1().bg(BORDER))
                     .child(
@@ -972,7 +981,7 @@ impl WorkspaceWindow {
                                 .gap_2()
                                 .text_color(ERROR)
                                 .child(div().w(rems(1.0)).flex_none())
-                                .child("Delete file")
+                                .child(tr("Delete file"))
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     this.context_menu = None;
                                     let external =
@@ -1014,7 +1023,7 @@ impl WorkspaceWindow {
                             .flex_none()
                             .text_size(scaled_ui_text_px(ui_font_size, 11.0))
                             .text_color(TEXT_MUTED)
-                            .child("Label"),
+                            .child(tr("Label")),
                     )
                     .child(
                         div()
@@ -1083,7 +1092,7 @@ impl WorkspaceWindow {
                 panel = panel
                     .child(
                         item_base("context-tab-reveal")
-                            .child("Reveal in File Manager")
+                            .child(tr("Reveal in File Manager"))
                             .when(tab_file.is_none(), |row| row.opacity(0.4))
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 if let Some(file_id) = tab_file {
@@ -1100,7 +1109,7 @@ impl WorkspaceWindow {
                             // The row carries a checkmark, so the label names the *state* the tab is
                             // in rather than the action a click would take. "Unlock"/"Lock" read as
                             // commands next to a tick that already says which one is true.
-                            if locked { "Locked" } else { "Unlocked" },
+                            if locked { tr("Locked") } else { tr("Unlocked") },
                             locked,
                         )
                         .on_click(cx.listener(move |this, _, _, cx| {
@@ -1111,7 +1120,7 @@ impl WorkspaceWindow {
                     .child(div().h(rems(1.0 / 16.0)).my_1().bg(BORDER))
                     .child(
                         item_base("context-tab-close")
-                            .child("Close")
+                            .child(tr("Close"))
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.context_menu = None;
                                 this.request_close_tab(tab_id, cx);
@@ -1119,7 +1128,7 @@ impl WorkspaceWindow {
                     )
                     .child(
                         item_base("context-tab-close-right")
-                            .child("Close to the Right")
+                            .child(tr("Close to the Right"))
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.context_menu = None;
                                 this.request_close_tabs_to_the_right(tab_id, cx);
@@ -1127,7 +1136,7 @@ impl WorkspaceWindow {
                     )
                     .child(
                         item_base("context-tab-close-others")
-                            .child("Close Others")
+                            .child(tr("Close Others"))
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.context_menu = None;
                                 this.request_close_other_tabs(tab_id, cx);
@@ -1165,7 +1174,10 @@ impl WorkspaceWindow {
                     )
                     .child(
                         item_base("context-sort-modified-newest")
-                            .child(checked(TreeSortMode::ModifiedNewest, "Modified · newest"))
+                            .child(checked(
+                                TreeSortMode::ModifiedNewest,
+                                tr("Modified · newest"),
+                            ))
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.set_sidebar_sort(view, TreeSortMode::ModifiedNewest);
                                 cx.notify();
@@ -1173,7 +1185,10 @@ impl WorkspaceWindow {
                     )
                     .child(
                         item_base("context-sort-modified-oldest")
-                            .child(checked(TreeSortMode::ModifiedOldest, "Modified · oldest"))
+                            .child(checked(
+                                TreeSortMode::ModifiedOldest,
+                                tr("Modified · oldest"),
+                            ))
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.set_sidebar_sort(view, TreeSortMode::ModifiedOldest);
                                 cx.notify();
@@ -1181,7 +1196,7 @@ impl WorkspaceWindow {
                     )
                     .child(
                         item_base("context-sort-created-newest")
-                            .child(checked(TreeSortMode::CreatedNewest, "Created · newest"))
+                            .child(checked(TreeSortMode::CreatedNewest, tr("Created · newest")))
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.set_sidebar_sort(view, TreeSortMode::CreatedNewest);
                                 cx.notify();
@@ -1189,7 +1204,7 @@ impl WorkspaceWindow {
                     )
                     .child(
                         item_base("context-sort-created-oldest")
-                            .child(checked(TreeSortMode::CreatedOldest, "Created · oldest"))
+                            .child(checked(TreeSortMode::CreatedOldest, tr("Created · oldest")))
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.set_sidebar_sort(view, TreeSortMode::CreatedOldest);
                                 cx.notify();
@@ -1197,7 +1212,7 @@ impl WorkspaceWindow {
                     )
                     .child(
                         item_base("context-sort-manual")
-                            .child(checked(TreeSortMode::Manual, "Manual"))
+                            .child(checked(TreeSortMode::Manual, tr("Manual")))
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.set_sidebar_sort(view, TreeSortMode::Manual);
                                 cx.notify();
@@ -1227,7 +1242,7 @@ impl WorkspaceWindow {
                             .flex_none()
                             .text_size(scaled_ui_text_px(ui_font_size, 11.0))
                             .text_color(TEXT_MUTED)
-                            .child("Label"),
+                            .child(tr("Label")),
                     )
                     .child(
                         div()
@@ -1287,7 +1302,7 @@ impl WorkspaceWindow {
                     panel = panel
                         .child(
                             item_base("context-open-new-tab")
-                                .child("Open in New Tab")
+                                .child(tr("Open in New Tab"))
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     this.context_menu = None;
                                     this.search.pending_jump = None;
@@ -1297,15 +1312,17 @@ impl WorkspaceWindow {
                         )
                         .child(div().h(rems(1.0 / 16.0)).my_1().bg(BORDER));
                 }
-                panel = panel.child(item_base("context-new-note").child("New Note").on_click(
-                    cx.listener(move |this, _, _, cx| {
-                        this.context_menu = None;
-                        this.vault.selected_node = Some(file_id);
-                        this.spawn_create_with_parent(false, note_parent.clone());
-                        this.show_notice("Creating note…");
-                        cx.notify();
-                    }),
-                ));
+                panel = panel.child(
+                    item_base("context-new-note")
+                        .child(tr("New Note"))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.context_menu = None;
+                            this.vault.selected_node = Some(file_id);
+                            this.spawn_create_with_parent(false, note_parent.clone());
+                            this.show_notice("Creating note…");
+                            cx.notify();
+                        })),
+                );
                 // A managed mirror is named by an opaque, identity-bearing path, so a folder it lives
                 // in and its own name are not the reader's to change: New Folder, Rename, Move and
                 // Trash would each rewrite that identity (ADR-0010). They are withheld in the
@@ -1313,54 +1330,55 @@ impl WorkspaceWindow {
                 // status cross, which runs the export-or-discard transaction. New Note stays, because
                 // a new unsourced mirror is deliberately allowed there.
                 if self.external_workspace.is_none() {
-                    panel =
-                        panel
-                            .child(
-                                item_base("context-new-folder")
-                                    .child("New Folder")
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.context_menu = None;
-                                        this.vault.selected_node = Some(file_id);
-                                        this.spawn_create_with_parent(true, folder_parent.clone());
-                                        this.show_notice("Creating folder…");
-                                        cx.notify();
-                                    })),
-                            )
-                            .child(div().h(rems(1.0 / 16.0)).my_1().bg(BORDER))
-                            .child(item_base("context-rename").child("Rename").on_click(
-                                cx.listener(move |this, _, window, cx| {
+                    panel = panel
+                        .child(
+                            item_base("context-new-folder")
+                                .child(tr("New Folder"))
+                                .on_click(cx.listener(move |this, _, _, cx| {
                                     this.context_menu = None;
-                                    let surface = match view {
-                                        SidebarFileView::Tree => RenameSurface::Tree,
-                                        SidebarFileView::Flat => RenameSurface::Flat,
-                                    };
-                                    this.begin_rename_on(file_id, surface);
-                                    window.focus(&this.focus_handle);
+                                    this.vault.selected_node = Some(file_id);
+                                    this.spawn_create_with_parent(true, folder_parent.clone());
+                                    this.show_notice("Creating folder…");
                                     cx.notify();
-                                }),
-                            ))
-                            .child(
-                                item_base("context-move")
-                                    .child("Move…")
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.context_menu = None;
-                                        this.begin_move(file_id, cx);
-                                        cx.notify();
-                                    })),
-                            )
-                            .child(item_base("context-trash").child("Move to Trash").on_click(
-                                cx.listener(move |this, _, _, cx| {
+                                })),
+                        )
+                        .child(div().h(rems(1.0 / 16.0)).my_1().bg(BORDER))
+                        .child(item_base("context-rename").child(tr("Rename")).on_click(
+                            cx.listener(move |this, _, window, cx| {
+                                this.context_menu = None;
+                                let surface = match view {
+                                    SidebarFileView::Tree => RenameSurface::Tree,
+                                    SidebarFileView::Flat => RenameSurface::Flat,
+                                };
+                                this.begin_rename_on(file_id, surface);
+                                window.focus(&this.focus_handle);
+                                cx.notify();
+                            }),
+                        ))
+                        .child(
+                            item_base("context-move")
+                                .child("Move…")
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.context_menu = None;
+                                    this.begin_move(file_id, cx);
+                                    cx.notify();
+                                })),
+                        )
+                        .child(
+                            item_base("context-trash")
+                                .child(tr("Move to Trash"))
+                                .on_click(cx.listener(move |this, _, _, cx| {
                                     this.context_menu = None;
                                     this.begin_trash(file_id);
                                     cx.notify();
-                                }),
-                            ));
+                                })),
+                        );
                 }
                 panel = panel
                     .child(div().h(rems(1.0 / 16.0)).my_1().bg(BORDER))
                     .child(
                         item_base("context-reveal")
-                            .child("Reveal in File Manager")
+                            .child(tr("Reveal in File Manager"))
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.reveal_in_file_manager(file_id, cx);
                                 cx.notify();
@@ -1518,7 +1536,7 @@ impl WorkspaceWindow {
                                                 this.cancel_external_close_prompt(cx);
                                             }))
                                     })
-                                    .child("Cancel"),
+                                    .child(tr("Cancel")),
                             )
                             .child(
                                 button("external-close-discard")
@@ -1531,7 +1549,7 @@ impl WorkspaceWindow {
                                                 this.discard_external_close_prompt(cx);
                                             }))
                                     })
-                                    .child("Don’t Save"),
+                                    .child(tr("Don’t Save")),
                             )
                             .child(
                                 button("external-close-save")
@@ -1545,7 +1563,7 @@ impl WorkspaceWindow {
                                                 this.confirm_external_close_save(cx);
                                             }))
                                     })
-                                    .child("Save"),
+                                    .child(tr("Save")),
                             ),
                     ),
             )

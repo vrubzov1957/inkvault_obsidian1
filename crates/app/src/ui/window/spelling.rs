@@ -16,6 +16,7 @@
 //! screen before its boundary arrives.
 
 use super::*;
+use crate::i18n::tr;
 use crate::models::spelling_state::{
     capitalization_plan, suggestion_with_owed_case, word_opens_sentence,
 };
@@ -935,7 +936,7 @@ impl WorkspaceWindow {
             }
             AcceptRefusal::Document => {}
             AcceptRefusal::Stale => {
-                self.show_notice("The text changed before the correction was applied");
+                self.show_notice(tr("The text changed before the correction was applied"));
             }
             AcceptRefusal::Internal(error) => {
                 tracing::error!(
@@ -943,7 +944,7 @@ impl WorkspaceWindow {
                     %error,
                     "the correction transaction was refused"
                 );
-                self.show_notice("The correction could not be applied");
+                self.show_notice(tr("The correction could not be applied"));
             }
         }
     }

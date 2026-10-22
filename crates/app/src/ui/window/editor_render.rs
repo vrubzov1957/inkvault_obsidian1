@@ -4,6 +4,7 @@
 //! unchanged.
 
 use super::*;
+use crate::i18n::tr;
 
 /// Which side of the glyphs a decoration layer is painted on.
 ///
@@ -1165,7 +1166,7 @@ pub(super) fn render_editor_block(
                                             copy_text,
                                         ));
                                         let _ = copy_weak.update(app, |this, cx| {
-                                            this.show_notice("Code copied");
+                                            this.show_notice(tr("Code copied"));
                                             this.confirm_code_copy(copy_document, index, cx);
                                             cx.notify();
                                         });
@@ -1244,7 +1245,7 @@ pub(super) fn render_editor_block(
                 ) * font_scale))
                 .text_color(TEXT_MUTED)
                 .cursor(CursorStyle::IBeam)
-                .child("IMAGE · preview unavailable"),
+                .child(tr("IMAGE · preview unavailable")),
         }
     } else if is_hidden_only {
         let row_height = px(if reading_mode {
@@ -1264,8 +1265,11 @@ pub(super) fn render_editor_block(
         row
     } else if is_rule {
         // A rule is a border, not text: there are no glyphs for the selection layer to cover, so a
-        // selected rule is marked by its whole row's ground — the readable column's selection band,
-        // which is exactly the width the paragraph above and below it use (iteration 93, item 8).
+        // selected rule is marked by its whole row's ground — the row is the rule's extent, so the
+        // band is the full width of the readable column and the rule's own height, rather than the
+        // one-space band an empty line gets (an empty line has no width; a rule has all of it).
+        // Iteration 94, item 1: the marker is the row's background and the row's background only, so
+        // nothing about it depends on the text the projection still carries behind the border.
         div()
             .w_full()
             .h(px(if reading_mode {

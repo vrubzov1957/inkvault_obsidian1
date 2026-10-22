@@ -1,0 +1,198 @@
+#!/usr/bin/env python3
+"""Keep the locale catalogs honest.
+
+Iteration 94, item 5. The message id is the English text, so the *source* is the English catalog and
+the only files this script guards are the others: `crates/app/assets/locales/<code>.json`.
+
+    scripts/i18n_catalog.py --check      # every invariant below; exit 1 on the first failure class
+    scripts/i18n_catalog.py --report     # coverage per language, no failure
+
+## The invariants
+
+1. **Every catalog parses, and every value is a non-empty string.** A malformed catalog is caught here
+   rather than at runtime, where it would silently degrade to English.
+2. **No dead key.** Every key in a catalog must appear as a `tr("…")` message id somewhere in
+   `crates/app/src`. A key nothing uses is a translation that can never be displayed — the usual cause
+   is a message id that was reworded, and the usual symptom without this check is a catalog that
+   grows stale for a year without anyone noticing.
+3. **No duplicate key.** JSON parsers keep the last duplicate silently, so a duplicate is a
+   translation that vanishes. Checked on the raw text, before parsing.
+4. **Every `tr` argument is a string literal.** The catalog is the set of message ids the source
+   contains; a computed id (`tr(some_var)`) would be invisible to this script and to every translator,
+   so it is refused.
+5. **Placeholders match.** If a message id contains `{name}` slots, its translation must contain
+   exactly the same names. A translation that drops a slot renders the number nowhere; one that
+   invents a slot renders the literal `{name}`. Both are visible only in the right language at the
+   right moment, which is exactly the kind of defect a guard is for.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import re
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+SOURCE_ROOT = ROOT / "crates/app/src"
+CATALOG_ROOT = ROOT / "crates/app/assets/locales"
+
+TR_LITERAL = re.compile(r'(?<![A-Za-z0-9_])(?:tr|tr_args)\(\s*"((?:[^"\\]|\\.)*)"')
+TR_ANY = re.compile(r"(?<![A-Za-z0-9_])(?:tr|tr_args)\(\s*([^\"\s)]|$)")
+PLACEHOLDER = re.compile(r"\{([A-Za-z0-9_]+)\}")
+KEY_LINE = re.compile(r'^\s*"((?:[^"\\]|\\.)*)"\s*:', re.M)
+
+
+def strip_comments(text: str) -> str:
+    """Blank out `//`, `///`, `//!` and `/* … */`, keeping every line's length and numbering.
+
+    A doc comment that *discusses* the layer (`a tr(match …) would hide nine ids`) is not a call site.
+    Without this the checker reports its own documentation as a computed message id — which is exactly
+    what happened the first time these comments were written.
+    """
+    out: list[str] = []
+    index = 0
+    length = len(text)
+    while index < length:
+        char = text[index]
+        if char == '"':
+            start = index
+            index += 1
+            while index < length:
+                if text[index] == "\\":
+                    index += 2
+                    continue
+                if text[index] == '"':
+                    index += 1
+                    break
+                index += 1
+            out.append(text[start:index])
+            continue
+        if char == "/" and text.startswith("//", index):
+            end = text.find("\n", index)
+            end = length if end < 0 else end
+            out.append(" " * (end - index))
+            index = end
+            continue
+        if char == "/" and text.startswith("/*", index):
+            end = text.find("*/", index + 2)
+            end = length if end < 0 else end + 2
+            out.append("".join("\n" if c == "\n" else " " for c in text[index:end]))
+            index = end
+            continue
+        out.append(char)
+        index += 1
+    return "".join(out)
+
+
+def message_ids() -> set[str]:
+    ids: set[str] = set()
+    for path in SOURCE_ROOT.rglob("*.rs"):
+        ids.update(TR_LITERAL.findall(strip_comments(path.read_text(encoding="utf-8"))))
+    return ids
+
+
+def computed_calls() -> list[str]:
+    """`tr(` calls whose argument is not a string literal, outside the layer itself.
+
+    The layer is exempt on purpose: `tr_args` forwards its own id to `tr`, and that is the one place
+    an id is legitimately a variable. Everywhere else a computed id would be invisible to this script
+    and to a translator, so it is refused rather than tolerated.
+    """
+    offenders: list[str] = []
+    for path in SOURCE_ROOT.rglob("*.rs"):
+        if "i18n" in path.parts:
+            continue
+        text = strip_comments(path.read_text(encoding="utf-8"))
+        for match in TR_ANY.finditer(text):
+            line = text.count("\n", 0, match.start()) + 1
+            offenders.append(f"{path.relative_to(ROOT)}:{line}")
+    return offenders
+
+
+def duplicate_keys(path: Path) -> list[str]:
+    keys = KEY_LINE.findall(path.read_text(encoding="utf-8"))
+    seen: set[str] = set()
+    duplicates: list[str] = []
+    for key in keys:
+        if key in seen and key not in duplicates:
+            duplicates.append(key)
+        seen.add(key)
+    return duplicates
+
+
+def load(path: Path) -> dict[str, str]:
+    data = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(data, dict):
+        raise ValueError("a catalog must be a JSON object of message id to text")
+    for key, value in data.items():
+        if not isinstance(value, str) or not value.strip():
+            raise ValueError(f"{key!r} does not hold a non-empty string")
+    return data
+
+
+def check() -> int:
+    used = message_ids()
+    failures: list[str] = []
+
+    for offender in computed_calls():
+        failures.append(f"{offender}: tr() is called with something that is not a string literal")
+
+    catalogs = sorted(CATALOG_ROOT.glob("*.json"))
+    if not catalogs:
+        failures.append(f"no catalogs under {CATALOG_ROOT.relative_to(ROOT)}")
+
+    for path in catalogs:
+        name = path.name
+        try:
+            catalog = load(path)
+        except (ValueError, json.JSONDecodeError) as error:
+            failures.append(f"{name}: {error}")
+            continue
+        for key in duplicate_keys(path):
+            failures.append(f"{name}: {key!r} appears twice; the later value wins silently")
+        for key, value in catalog.items():
+            if key not in used:
+                failures.append(
+                    f"{name}: {key!r} is not a message id in the source any more (dead translation)"
+                )
+            want = set(PLACEHOLDER.findall(key))
+            have = set(PLACEHOLDER.findall(value))
+            if want != have:
+                failures.append(
+                    f"{name}: {key!r} has slots {sorted(want)} but its translation has {sorted(have)}"
+                )
+
+    if failures:
+        for failure in failures:
+            print(f"FAIL {failure}", file=sys.stderr)
+        print(f"{len(failures)} catalog failure(s)", file=sys.stderr)
+        return 1
+    print(f"ok: {len(used)} message ids, {len(catalogs)} catalog(s)")
+    return 0
+
+
+def report() -> int:
+    used = message_ids()
+    print(f"{len(used)} message ids in the source")
+    for path in sorted(CATALOG_ROOT.glob("*.json")):
+        catalog = load(path)
+        covered = sum(1 for key in used if key in catalog)
+        share = (100.0 * covered / len(used)) if used else 0.0
+        print(f"  {path.stem}: {covered}/{len(used)} ({share:.0f}%)")
+    return 0
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--check", action="store_true")
+    parser.add_argument("--report", action="store_true")
+    args = parser.parse_args()
+    if args.report:
+        return report()
+    return check()
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

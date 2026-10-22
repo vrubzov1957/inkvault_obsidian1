@@ -20,6 +20,9 @@ mod diagnostics;
 mod find_in_file;
 mod font_catalog;
 mod git;
+// The interface's translation layer (iteration 94, item 5). The message id is the English text, so
+// English needs no catalog and every other language falls back to it message by message.
+mod i18n;
 mod image_media;
 mod inline_image;
 mod keymap;

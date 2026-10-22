@@ -16,6 +16,7 @@
 //!   targets, so the question cannot be asked again: the answer becomes part of the text.
 
 use super::*;
+use crate::i18n::tr;
 use crate::image_media::{LocaliseOutcome, LocaliseRequest, MEDIA_DIRECTORY, scan_network_images};
 use inkvault_core::vault::NetworkImagePolicy;
 use std::time::Instant;
@@ -91,7 +92,7 @@ impl WorkspaceWindow {
 
     fn start_image_localise(&mut self, document_id: DocumentId, cx: &mut Context<Self>) {
         if self.image_localise_pending.is_some() {
-            self.show_notice("An image download is already running");
+            self.show_notice(tr("An image download is already running"));
             cx.notify();
             return;
         }
@@ -101,7 +102,7 @@ impl WorkspaceWindow {
         let source: Arc<str> = Arc::from(document.editor.source());
         let targets = scan_network_images(&source);
         if targets.is_empty() {
-            self.show_notice("This note has no network images left");
+            self.show_notice(tr("This note has no network images left"));
             cx.notify();
             return;
         }
@@ -122,7 +123,7 @@ impl WorkspaceWindow {
             .try_send(request)
             .is_err()
         {
-            self.show_notice("The image downloader is busy; try again in a moment");
+            self.show_notice(tr("The image downloader is busy; try again in a moment"));
             cx.notify();
             return;
         }
@@ -175,15 +176,15 @@ impl WorkspaceWindow {
                     .get(&localised.document_id)
                     .map(|document| document.editor.revision());
                 if current != Some(localised.revision) {
-                    self.show_notice(
+                    self.show_notice(tr(
                         "The note changed while its images downloaded; nothing was rewritten",
-                    );
+                    ));
                     return true;
                 }
                 if localised.saved == 0 {
                     self.show_notice(match localised.first_error {
                         Some(error) => format!("No image could be saved: {error}"),
-                        None => "No image could be saved".to_owned(),
+                        None => tr("No image could be saved").to_owned(),
                     });
                     return true;
                 }
@@ -195,7 +196,7 @@ impl WorkspaceWindow {
                     .replace_all_as_transaction(&localised.source)
                     .is_err()
                 {
-                    self.show_notice("The image links could not be rewritten");
+                    self.show_notice(tr("The image links could not be rewritten"));
                     return true;
                 }
                 document.mark_edited();
@@ -323,7 +324,7 @@ impl WorkspaceWindow {
             )
             .child(image_prompt_button(
                 "image-prompt-ignore",
-                "Ignore",
+                tr("Ignore"),
                 false,
                 cx.listener(move |this, _, _, cx| {
                     this.set_image_network_policy(document_id, NetworkImagePolicy::Ignore, cx);
@@ -331,7 +332,7 @@ impl WorkspaceWindow {
             ))
             .child(image_prompt_button(
                 "image-prompt-load",
-                "Load from network",
+                tr("Load from network"),
                 true,
                 cx.listener(move |this, _, _, cx| {
                     this.set_image_network_policy(document_id, NetworkImagePolicy::Load, cx);

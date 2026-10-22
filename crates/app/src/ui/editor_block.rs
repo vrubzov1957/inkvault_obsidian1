@@ -1932,4 +1932,82 @@ mod tests {
         assert!(prepared.image.is_none());
         assert!(prepared.text.contains("IMAGE"));
     }
+
+    /// A selected rule is a row with no glyphs of its own that the selection must still mark, and the
+    /// marking lives on a branch the renderer can only reach while the row does **not** claim to be a
+    /// hidden-only line (iteration 94, item 1).
+    ///
+    /// The renderer asks `is_hidden_only` before `is_rule`, and the two are not interchangeable: a
+    /// hidden-only row is an empty line with a thin height, while a rule is a full-height row carrying
+    /// the border that *is* the rule. If a rule ever started reporting `is_hidden_only`, the border
+    /// would disappear and the document would show a blank line where the author wrote `---`.
+    #[test]
+    fn a_selected_rule_reports_its_own_branch_and_is_marked() {
+        let source = "alpha\n\n---\n\nbeta";
+        let map = inkvault_core::display_map::build_display_map(
+            source,
+            inkvault_core::Revision(1),
+            usize::MAX,
+        );
+        let rule = map
+            .blocks
+            .iter()
+            .find(|block| &source[block.source.start.0..block.source.end.0] == "---")
+            .expect("the map projects the rule row");
+
+        let unselected = prepare(rule, &BlockDecorations::default());
+        assert!(unselected.is_rule, "the rule row knows it is a rule");
+        assert!(
+            !unselected.is_hidden_only && !unselected.is_blank,
+            "a rule must not fall into the empty-line branch, which paints no border: \
+             hidden_only={} blank={}",
+            unselected.is_hidden_only,
+            unselected.is_blank
+        );
+        // Nothing is marked while nothing is selected -- the row is a line, not a highlight.
+        assert!(!unselected.selection_covers_row);
+
+        let decorations = BlockDecorations {
+            selection: Some(SourceOffset(0)..SourceOffset(source.len())),
+            ..BlockDecorations::default()
+        };
+        let selected = prepare(rule, &decorations);
+        assert!(
+            selected.selection_covers_row,
+            "a selection spanning the document covers the rule between its paragraphs"
+        );
+        // A rule owns real bytes, so it reaches the dynamic path through the ordinary overlap rule as
+        // well -- the predicate below is the one the renderer paints from, and it must not depend on
+        // the rule being reachable by the empty-row special case.
+        assert!(selection_covers_block(
+            decorations.selection.as_ref(),
+            &rule.source
+        ));
+    }
+
+    /// A rule row inside a selection the rule is *not* part of stays unmarked: the band is the row's,
+    /// not the document's.
+    #[test]
+    fn a_rule_outside_the_selection_stays_unmarked() {
+        let source = "alpha\n\n---\n\nbeta";
+        let map = inkvault_core::display_map::build_display_map(
+            source,
+            inkvault_core::Revision(1),
+            usize::MAX,
+        );
+        let rule = map
+            .blocks
+            .iter()
+            .find(|block| &source[block.source.start.0..block.source.end.0] == "---")
+            .expect("the map projects the rule row");
+        // The word `alpha` alone, which ends well before the rule begins.
+        let decorations = BlockDecorations {
+            selection: Some(SourceOffset(0)..SourceOffset(5)),
+            ..BlockDecorations::default()
+        };
+        let prepared = prepare(rule, &decorations);
+        assert!(!prepared.selection_covers_row);
+        // The caret on the rule is still painted: a selection is not what puts the cursor there.
+        assert!(prepared.is_rule);
+    }
 }

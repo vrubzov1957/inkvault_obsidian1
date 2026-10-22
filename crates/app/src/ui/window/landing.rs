@@ -4,6 +4,7 @@
 //! helpers it already used when it lived in the parent module.
 
 use super::*;
+use crate::i18n::tr;
 
 #[derive(Clone, Debug)]
 struct VaultManagerMenuState {
@@ -88,8 +89,9 @@ impl LandingWindow {
     ) {
         if let Some(target) = self.target_workspace {
             let Some(target) = target.downcast::<WorkspaceWindow>() else {
-                self.error =
-                    Some("The workspace that opened this manager is no longer available.".into());
+                self.error = Some(
+                    tr("The workspace that opened this manager is no longer available.").into(),
+                );
                 cx.notify();
                 return;
             };
@@ -102,7 +104,8 @@ impl LandingWindow {
                 } else {
                     let _ = this.update(cx, |landing, cx| {
                         landing.error = Some(
-                            "The workspace that opened this manager is no longer available.".into(),
+                            tr("The workspace that opened this manager is no longer available.")
+                                .into(),
                         );
                         cx.notify();
                     });
@@ -255,14 +258,14 @@ impl LandingWindow {
             }))
             .child(
                 item("vault-context-open-window")
-                    .child("Open in New Window")
+                    .child(tr("Open in New Window"))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.open_path_in_new_window(open_path.clone(), cx);
                     })),
             )
             .child(
                 item("vault-context-reveal")
-                    .child("Reveal in File Manager")
+                    .child(tr("Reveal in File Manager"))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.vault_manager_menu = None;
                         cx.reveal_path(&reveal_path);
@@ -272,7 +275,7 @@ impl LandingWindow {
             .child(
                 item("vault-context-remove")
                     .text_color(ERROR)
-                    .child("Remove from list")
+                    .child(tr("Remove from list"))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.remove_recent_vault(&remove_path, cx);
                     })),
@@ -281,13 +284,14 @@ impl LandingWindow {
 
     fn show_sync_mock(&mut self, cx: &mut Context<Self>) {
         self.landing_notice =
-            Some("InkVault Sync is planned; local vaults are available now.".into());
+            Some(tr("InkVault Sync is planned; local vaults are available now.").into());
         cx.notify();
     }
 
     fn show_language_mock(&mut self, cx: &mut Context<Self>) {
-        self.landing_notice =
-            Some("Language switching is not wired yet. UI remains in the current locale.".into());
+        self.landing_notice = Some(
+            tr("Language switching is not wired yet. UI remains in the current locale.").into(),
+        );
         cx.notify();
     }
 
@@ -300,7 +304,7 @@ impl LandingWindow {
                     .py_3()
                     .text_size(ui_text_px(&self.settings, 12.0))
                     .text_color(TEXT_MUTED)
-                    .child("Previously opened vaults will appear here."),
+                    .child(tr("Previously opened vaults will appear here.")),
             );
         } else {
             for (index, path) in self.settings.recent_vaults.iter().cloned().enumerate() {
@@ -470,36 +474,40 @@ impl Render for LandingWindow {
         let vault_context_menu = self.render_vault_manager_context_menu(window, cx);
         let open = Self::landing_action_row(
             &self.settings,
-            "Open folder as Vault",
-            "Choose a folder that contains Markdown files.",
-            "Open",
+            tr("Open folder as Vault"),
+            tr("Choose a folder that contains Markdown files."),
+            tr("Open"),
             "landing-open-vault",
             false,
             cx.listener(Self::open_vault),
         );
         let create = Self::landing_action_row(
             &self.settings,
-            "Create a new Vault",
-            "Choose or create a folder in the system file manager; InkVault will initialize it as a vault.",
-            "Create",
+            tr("Create a new Vault"),
+            tr(
+                "Choose or create a folder in the system file manager; InkVault will initialize it as a vault.",
+            ),
+            tr("Create"),
             "landing-create-vault",
             true,
             cx.listener(Self::open_vault),
         );
         let temporary = Self::landing_action_row(
             &self.settings,
-            "Temporary files",
-            "Open InkVault's managed system Vault for external files and durable unsaved mirrors.",
-            "Open",
+            tr("Temporary files"),
+            tr(
+                "Open InkVault's managed system Vault for external files and durable unsaved mirrors.",
+            ),
+            tr("Open"),
             "landing-open-temporary-vault",
             false,
             cx.listener(Self::open_system_external_vault),
         );
         let sync = Self::landing_action_row(
             &self.settings,
-            "Connect InkVault Sync",
-            "Cloud synchronization will be connected in a later product stage.",
-            "Sign in",
+            tr("Connect InkVault Sync"),
+            tr("Cloud synchronization will be connected in a later product stage."),
+            tr("Sign in"),
             "landing-sync",
             false,
             cx.listener(|this, _, _, cx| this.show_sync_mock(cx)),
@@ -531,7 +539,7 @@ impl Render for LandingWindow {
                             .pb_3()
                             .text_size(ui_text_px(&self.settings, 12.0))
                             .text_color(TEXT_MUTED)
-                            .child("Recent Vaults"),
+                            .child(tr("Recent Vaults")),
                     )
                     .child(
                         div()
@@ -548,7 +556,7 @@ impl Render for LandingWindow {
                             .border_color(BORDER)
                             .text_size(ui_text_px(&self.settings, 10.5))
                             .text_color(TEXT_MUTED)
-                            .child("Local vaults stay on this device unless you connect a sync provider."),
+                            .child(tr("Local vaults stay on this device unless you connect a sync provider.")),
                     ),
             )
             .child(
@@ -618,7 +626,7 @@ impl Render for LandingWindow {
                                             .gap_2()
                                             .text_color(TEXT_MUTED)
                                             .child("?")
-                                            .child("Language"),
+                                            .child(tr("Language")),
                                     )
                                     .child(
                                         div()

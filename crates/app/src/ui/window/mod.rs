@@ -1,3 +1,4 @@
+use crate::i18n::tr;
 use crate::platform::media_session::{
     MediaSession, MediaSessionEvent, MediaSessionMetadata, MediaSessionPlayback,
 };
@@ -858,17 +859,23 @@ enum SettingsSection {
 }
 
 impl SettingsSection {
-    const fn title(self) -> &'static str {
+    /// The section's name in the navigation list.
+    ///
+    /// Not `const fn`, and each arm is wrapped rather than the whole `match`: the language is a runtime
+    /// setting, so a constant cannot hold the answer — and a `tr(match …)` would hide nine message ids
+    /// from `scripts/i18n_catalog.py`, which only sees literals. One `tr` per arm keeps every id
+    /// visible to the extractor and to a translator.
+    fn title(self) -> &'static str {
         match self {
-            Self::General => "General",
-            Self::Appearance => "Appearance",
-            Self::Interface => "Interface",
-            Self::Editor => "Editor",
-            Self::FilesAndLinks => "Files & Links",
-            Self::UserDictionary => "User Dictionary",
-            Self::Hotkeys => "Hotkeys",
-            Self::CorePlugins => "Core Plugins",
-            Self::CommunityPlugins => "Community Plugins",
+            Self::General => tr("General"),
+            Self::Appearance => tr("Appearance"),
+            Self::Interface => tr("Interface"),
+            Self::Editor => tr("Editor"),
+            Self::FilesAndLinks => tr("Files & Links"),
+            Self::UserDictionary => tr("User Dictionary"),
+            Self::Hotkeys => tr("Hotkeys"),
+            Self::CorePlugins => tr("Core Plugins"),
+            Self::CommunityPlugins => tr("Community Plugins"),
         }
     }
 
@@ -910,12 +917,13 @@ enum FontSettingTarget {
 }
 
 impl FontSettingTarget {
-    const fn title(self) -> &'static str {
+    /// The row's name. A runtime lookup for the same reason as [`SettingsSection::title`].
+    fn title(self) -> &'static str {
         match self {
-            Self::Interface => "Interface font",
-            Self::Tree => "File tree font",
-            Self::Editor => "Editor font",
-            Self::Code => "Code block font",
+            Self::Interface => tr("Interface font"),
+            Self::Tree => tr("File tree font"),
+            Self::Editor => tr("Editor font"),
+            Self::Code => tr("Code block font"),
         }
     }
 }
@@ -3497,9 +3505,9 @@ impl WorkspaceWindow {
             && self.read_aloud_session_active()
         {
             self.stop_read_aloud(cx);
-            self.show_notice(
+            self.show_notice(tr(
                 "Read Aloud stopped because the note it was reading is no longer open",
-            );
+            ));
             changed = true;
         }
         let read_aloud_change = self.read_aloud.plan.as_ref().and_then(|plan| {
@@ -3538,7 +3546,7 @@ impl WorkspaceWindow {
                 resume_source,
                 resume_after_keep,
             });
-            self.show_notice("Read Aloud paused because the spoken note changed");
+            self.show_notice(tr("Read Aloud paused because the spoken note changed"));
             changed = true;
         } else if self.read_aloud.follow
             && self
@@ -4116,7 +4124,7 @@ impl WorkspaceWindow {
                             || candidate.mirror_file_name == entry.mirror_file_name
                     }) {
                         Some(
-                            "Managed mirror identity collision; new mirror was not registered"
+                            tr("Managed mirror identity collision; new mirror was not registered")
                                 .to_owned(),
                         )
                     } else {
@@ -4128,12 +4136,12 @@ impl WorkspaceWindow {
                                     %error,
                                     "failed to persist new external mirror metadata"
                                 );
-                                "Mirror exists on disk, but its metadata could not be persisted"
+                                tr("Mirror exists on disk, but its metadata could not be persisted")
                                     .to_owned()
                             })
                     }
                 } else {
-                    Some("Managed mirror was created outside an external workspace".to_owned())
+                    Some(tr("Managed mirror was created outside an external workspace").to_owned())
                 };
                 if let Some(message) = persist_error {
                     self.show_notice(message);
@@ -4204,7 +4212,7 @@ impl WorkspaceWindow {
                             observed_disk: ConflictObservation {
                                 fingerprint: Some(fingerprint),
                                 path: document.native_path.clone(),
-                                message: "File changed outside InkVault".into(),
+                                message: tr("File changed outside InkVault").into(),
                             },
                         };
                     }
@@ -4219,7 +4227,7 @@ impl WorkspaceWindow {
             } => {
                 if self.vault.documents.contains_key(&document_id) {
                     self.reload_document_preserving_view(document_id, decoded, fingerprint);
-                    self.show_notice("Reloaded disk version");
+                    self.show_notice(tr("Reloaded disk version"));
                 }
                 self.close_pending_tabs_for_document(document_id);
                 self.advance_pending_file_operation(document_id);
@@ -4318,7 +4326,7 @@ impl WorkspaceWindow {
             AppEvent::WatcherFailed { message } => {
                 self.show_notice(format!("File watching unavailable: {message}"))
             }
-            AppEvent::WatcherUsingPolling => self.show_notice("Using polling for file changes"),
+            AppEvent::WatcherUsingPolling => self.show_notice(tr("Using polling for file changes")),
             AppEvent::OperationSucceeded { message } => {
                 self.expected_self_rename = None;
                 self.pending_rename_preview = None;
@@ -4355,7 +4363,7 @@ impl WorkspaceWindow {
                     {
                         tracing::warn!(%error, "failed to persist external workspace session");
                         self.show_notice(
-                            "Original file was saved, but external workspace metadata could not be persisted",
+                            tr("Original file was saved, but external workspace metadata could not be persisted"),
                         );
                     } else {
                         self.show_notice(format!(
@@ -4651,9 +4659,9 @@ impl WorkspaceWindow {
                         self.editor.dirty_since.remove(&document_id);
                         self.editor.save_in_flight.remove(&document_id);
                         self.show_notice(if dirty {
-                            "File was deleted outside InkVault; autosave paused"
+                            tr("File was deleted outside InkVault; autosave paused")
                         } else {
-                            "File was deleted outside InkVault"
+                            tr("File was deleted outside InkVault")
                         });
                     }
                 }
@@ -4670,9 +4678,9 @@ impl WorkspaceWindow {
                     };
                     if let Some(error) = external_metadata_error {
                         tracing::warn!(%error, "failed to persist moved external mirror metadata");
-                        self.show_notice(
+                        self.show_notice(tr(
                             "Mirror moved, but its external-link metadata could not be persisted",
-                        );
+                        ));
                     }
                     if self.vault.decorations.rewrite_path_prefix(from, to) {
                         self.mark_decorations_dirty();
@@ -5263,7 +5271,7 @@ impl WorkspaceWindow {
             && self.vault.active_tab_is_locked()
             && self.vault.active_file() != Some(file_id)
         {
-            self.show_notice("Tab is locked — unlock it first");
+            self.show_notice(tr("Tab is locked — unlock it first"));
             return NavigationOutcome::RefusedLocked;
         }
         // Re-selecting the file the current tab already shows is not navigation (iteration 81,
@@ -5381,7 +5389,7 @@ impl WorkspaceWindow {
             self.vault.can_go_forward()
         };
         if has_history && self.vault.active_tab_is_locked() {
-            self.show_notice("Tab is locked — unlock it first");
+            self.show_notice(tr("Tab is locked — unlock it first"));
             return;
         }
         self.capture_active_view_state();
@@ -5881,7 +5889,7 @@ impl WorkspaceWindow {
                 self.pending_git_rename = None;
                 // Cancelled before dispatch: the optimistic name is not coming.
                 self.pending_rename_preview = None;
-                self.show_notice("Rename cancelled");
+                self.show_notice(tr("Rename cancelled"));
             }
             cx.stop_propagation();
             cx.notify();
@@ -6862,7 +6870,7 @@ impl WorkspaceWindow {
                 .map(|document| document.file_id)
         });
         let Some(file_id) = file_id else {
-            self.show_notice("Select a file or folder to rename");
+            self.show_notice(tr("Select a file or folder to rename"));
             return;
         };
         let surface = match self.sidebar_panel_mode {
@@ -6889,7 +6897,7 @@ impl WorkspaceWindow {
             .is_some()
         {
             self.show_notice(
-                "External-file names are owned by the original path; rename the original outside InkVault",
+                tr("External-file names are owned by the original path; rename the original outside InkVault"),
             );
             return;
         }
@@ -7097,12 +7105,12 @@ impl WorkspaceWindow {
 
     fn default_rename_stem(&self, file_id: FileId) -> String {
         let Some(node) = self.vault.tree.node(file_id) else {
-            return "Untitled".into();
+            return tr("Untitled").into();
         };
         let base = if matches!(&node.kind, VaultNodeKind::Folder) {
-            "New Folder"
+            tr("New Folder")
         } else {
-            "Untitled"
+            tr("Untitled")
         };
         let sibling_stem_is_taken = |candidate: &str| {
             self.vault.tree.nodes.iter().any(|sibling| {
@@ -7249,7 +7257,7 @@ impl WorkspaceWindow {
             };
             if self.git_worker.requests.try_send(request).is_err() {
                 self.pending_rename_preview = None;
-                self.show_notice("Git history check is busy; rename was not started");
+                self.show_notice(tr("Git history check is busy; rename was not started"));
                 return false;
             }
             let edit = self.rename_edit.take().expect("rename edit checked above");
@@ -7287,13 +7295,13 @@ impl WorkspaceWindow {
         if self.external_workspace.is_some() && !matches!(&kind, FileOperationKind::Move { .. }) {
             self.pending_rename_preview = None;
             self.show_notice(
-                "Mirror filenames are identity-managed; move mirrors/folders instead of renaming or trashing them",
+                tr("Mirror filenames are identity-managed; move mirrors/folders instead of renaming or trashing them"),
             );
             return;
         }
         if self.pending_file_operation.is_some() || self.pending_vault_switch.is_some() {
             self.pending_rename_preview = None;
-            self.show_notice("Another file operation is waiting for save completion");
+            self.show_notice(tr("Another file operation is waiting for save completion"));
             return;
         }
         let source = kind.source().clone();
@@ -7318,8 +7326,10 @@ impl WorkspaceWindow {
                 })
         }) {
             self.pending_rename_preview = None;
-            self.show_notice("Resolve missing/conflicted affected notes before the file operation");
-            self.show_notice("File operation blocked by unresolved note state");
+            self.show_notice(tr(
+                "Resolve missing/conflicted affected notes before the file operation",
+            ));
+            self.show_notice(tr("File operation blocked by unresolved note state"));
             return;
         }
 
@@ -7353,7 +7363,7 @@ impl WorkspaceWindow {
             if !self.queue_save(document_id, SaveIntent::CloseFlush, None) {
                 self.cancel_pending_file_operation_for(
                     document_id,
-                    "File operation cancelled because the save queue is unavailable",
+                    tr("File operation cancelled because the save queue is unavailable"),
                 );
                 break;
             }
@@ -7591,15 +7601,15 @@ impl WorkspaceWindow {
             None
         } else {
             let Ok(relative) = self.vault.root.relative_utf8(&selected) else {
-                self.show_notice("Move destination must be inside the open vault");
+                self.show_notice(tr("Move destination must be inside the open vault"));
                 return;
             };
             let Some(node) = self.vault.tree.by_path(&relative) else {
-                self.show_notice("Move destination is not a tracked vault folder");
+                self.show_notice(tr("Move destination is not a tracked vault folder"));
                 return;
             };
             if !matches!(&node.kind, VaultNodeKind::Folder) {
-                self.show_notice("Move destination must be a folder");
+                self.show_notice(tr("Move destination must be a folder"));
                 return;
             }
             Some(relative)
@@ -7608,7 +7618,9 @@ impl WorkspaceWindow {
             .as_ref()
             .is_some_and(|folder| path_is_within(folder, &source))
         {
-            self.show_notice("A folder cannot be moved into itself or its descendants");
+            self.show_notice(tr(
+                "A folder cannot be moved into itself or its descendants",
+            ));
             return;
         }
         self.begin_file_operation(FileOperationKind::Move {
@@ -9280,11 +9292,11 @@ impl WorkspaceWindow {
 
     fn enter_current_file_spotlight_scope(&mut self) {
         let Some(file_id) = self.vault.active_file() else {
-            self.show_notice("Open a note before searching the current file");
+            self.show_notice(tr("Open a note before searching the current file"));
             return;
         };
         let Some(path) = self.vault.path_for_file(file_id) else {
-            self.show_notice("The current note path is unavailable");
+            self.show_notice(tr("The current note path is unavailable"));
             return;
         };
         let fallback = self
@@ -10073,7 +10085,7 @@ impl WorkspaceWindow {
             return;
         };
         if !self.open_link_at(offset, cx) {
-            self.show_notice("No link at caret");
+            self.show_notice(tr("No link at caret"));
             cx.notify();
         }
     }
@@ -10183,9 +10195,9 @@ impl WorkspaceWindow {
         self.editor.pending_scroll_line = None;
         self.persist_app_settings();
         self.show_notice(if self.app.settings.reading_mode {
-            "Reading mode enabled"
+            tr("Reading mode enabled")
         } else {
-            "Reading mode disabled"
+            tr("Reading mode disabled")
         });
         cx.notify();
     }
@@ -10201,9 +10213,9 @@ impl WorkspaceWindow {
         self.editor.pending_scroll_line = None;
         self.persist_app_settings();
         self.show_notice(if self.app.settings.show_markdown_source {
-            "Markdown source markers always visible"
+            tr("Markdown source markers always visible")
         } else {
-            "Markdown source markers follow the caret"
+            tr("Markdown source markers follow the caret")
         });
         cx.notify();
     }
@@ -10224,9 +10236,9 @@ impl WorkspaceWindow {
         self.app.settings.read_only_mode = !self.app.settings.read_only_mode;
         self.persist_app_settings();
         self.show_notice(if self.app.settings.read_only_mode {
-            "Read-only mode on. Editing is disabled in every note."
+            tr("Read-only mode on. Editing is disabled in every note.")
         } else {
-            "Read-only mode off. Editing is enabled."
+            tr("Read-only mode off. Editing is enabled.")
         });
         cx.notify();
     }
@@ -10239,9 +10251,9 @@ impl WorkspaceWindow {
         self.editor.pending_scroll_line = Some(top_line);
         self.persist_app_settings();
         self.show_notice(if self.app.settings.limit_editor_width {
-            "Editor width limited to 83 columns"
+            tr("Editor width limited to 83 columns")
         } else {
-            "Editor uses full available width"
+            tr("Editor uses full available width")
         });
         cx.notify();
     }
@@ -10282,11 +10294,11 @@ impl WorkspaceWindow {
     /// looks exactly like an ordinary editor.
     fn show_read_only_edit_notice(&mut self) {
         let message = if self.editor_is_historical_preview() {
-            "Git history preview is read-only. Press Cancel before editing."
+            tr("Git history preview is read-only. Press Cancel before editing.")
         } else if self.app.settings.reading_mode {
-            "Reading mode is read-only. Disable Reading mode before editing."
+            tr("Reading mode is read-only. Disable Reading mode before editing.")
         } else {
-            "Read-only mode is on. Editing is disabled; turn it off from the document menu."
+            tr("Read-only mode is on. Editing is disabled; turn it off from the document menu.")
         };
         self.show_notice(message);
     }
@@ -11872,7 +11884,9 @@ impl WorkspaceWindow {
                 };
                 if let Some(error) = external_metadata_error {
                     tracing::warn!(%error, "failed to persist external mirror save metadata");
-                    self.show_notice("Mirror was saved, but its metadata could not be persisted");
+                    self.show_notice(tr(
+                        "Mirror was saved, but its metadata could not be persisted",
+                    ));
                 }
                 self.refresh_external_quick_open_items();
                 if clean {
@@ -11904,7 +11918,7 @@ impl WorkspaceWindow {
                     .is_some_and(|pending| pending.document_id == document_id)
                 {
                     self.git.pending_commit = None;
-                    self.show_notice("New edits arrived while saving; press Commit again");
+                    self.show_notice(tr("New edits arrived while saving; press Commit again"));
                 } else if flush_latest && !self.editor.save_in_flight.contains_key(&document_id) {
                     let retry_intent = if self.pending_external_exports.contains(&document_id) {
                         SaveIntent::Explicit
@@ -11921,9 +11935,9 @@ impl WorkspaceWindow {
                     };
                     if queued {
                         self.show_notice(if self.pending_external_exports.contains(&document_id) {
-                            "Waiting for the latest edits before saving the original file"
+                            tr("Waiting for the latest edits before saving the original file")
                         } else {
-                            "Waiting for the latest edits to reach disk"
+                            tr("Waiting for the latest edits to reach disk")
                         });
                     } else {
                         self.pending_external_exports.remove(&document_id);
@@ -11935,13 +11949,13 @@ impl WorkspaceWindow {
                         self.pending_tab_close.remove(&document_id);
                         self.cancel_pending_file_operation_for(
                             document_id,
-                            "File operation cancelled because the save queue is unavailable",
+                            tr("File operation cancelled because the save queue is unavailable"),
                         );
                         self.cancel_pending_vault_switch_for(
                             document_id,
-                            "Vault switch cancelled because the save queue is unavailable",
+                            tr("Vault switch cancelled because the save queue is unavailable"),
                         );
-                        self.show_notice("Could not queue the latest edits for durable save");
+                        self.show_notice(tr("Could not queue the latest edits for durable save"));
                     }
                 }
             }
@@ -11975,7 +11989,7 @@ impl WorkspaceWindow {
                         observed_disk: ConflictObservation {
                             fingerprint: observed,
                             path: document.native_path.clone(),
-                            message: "File changed on disk during save".into(),
+                            message: tr("File changed on disk during save").into(),
                         },
                     };
                 }
@@ -12000,14 +12014,14 @@ impl WorkspaceWindow {
                     }
                     self.cancel_pending_file_operation_for(
                         document_id,
-                        "File operation paused because a note has a disk conflict",
+                        tr("File operation paused because a note has a disk conflict"),
                     );
                     self.cancel_pending_vault_switch_for(
                         document_id,
                         if self.external_workspace.is_some() {
-                            "Temporary mirror could not be refreshed safely; switch paused to prevent data loss"
+                            tr("Temporary mirror could not be refreshed safely; switch paused to prevent data loss")
                         } else {
-                            "Vault switch blocked because a note has a disk conflict"
+                            tr("Vault switch blocked because a note has a disk conflict")
                         },
                     );
                 }
@@ -12052,14 +12066,14 @@ impl WorkspaceWindow {
                 }
                 self.cancel_pending_file_operation_for(
                     document_id,
-                    "File operation cancelled because a note could not be saved",
+                    tr("File operation cancelled because a note could not be saved"),
                 );
                 self.cancel_pending_vault_switch_for(
                     document_id,
                     if self.external_workspace.is_some() {
-                        "Temporary mirror could not be saved; switch paused to prevent data loss"
+                        tr("Temporary mirror could not be saved; switch paused to prevent data loss")
                     } else {
-                        "Vault switch cancelled because a note could not be saved"
+                        tr("Vault switch cancelled because a note could not be saved")
                     },
                 );
             }
@@ -12077,7 +12091,7 @@ impl WorkspaceWindow {
         self.context_menu = None;
 
         if path == self.vault.root.native {
-            self.show_notice("This vault is already open");
+            self.show_notice(tr("This vault is already open"));
             cx.notify();
             return;
         }
@@ -12086,7 +12100,9 @@ impl WorkspaceWindow {
             || self.pending_git_rename.is_some()
             || self.git_rename_in_flight.is_some()
         {
-            self.show_notice("Finish the current save/file operation before switching vaults");
+            self.show_notice(tr(
+                "Finish the current save/file operation before switching vaults",
+            ));
             cx.notify();
             return;
         }
@@ -12100,8 +12116,10 @@ impl WorkspaceWindow {
                 )
             })
         {
-            self.show_notice("Resolve conflicted or missing notes before switching vaults");
-            self.show_notice("Vault switch blocked by unresolved note state");
+            self.show_notice(tr(
+                "Resolve conflicted or missing notes before switching vaults",
+            ));
+            self.show_notice(tr("Vault switch blocked by unresolved note state"));
             cx.notify();
             return;
         }
@@ -12147,9 +12165,9 @@ impl WorkspaceWindow {
                 self.cancel_pending_vault_switch_for(
                     document_id,
                     if managed_external {
-                        "Temporary mirror could not be queued for save; switch paused to prevent data loss"
+                        tr("Temporary mirror could not be queued for save; switch paused to prevent data loss")
                     } else {
-                        "Vault switch cancelled because the save queue is unavailable"
+                        tr("Vault switch cancelled because the save queue is unavailable")
                     },
                 );
                 break;
@@ -12245,7 +12263,7 @@ impl WorkspaceWindow {
                 if let Err(error) = replaced {
                     let _ = this.update(cx, |workspace, cx| {
                         workspace.show_notice(format!("Could not switch vault window: {error}"));
-                        workspace.show_notice("Could not switch vault window");
+                        workspace.show_notice(tr("Could not switch vault window"));
                         cx.notify();
                     });
                 }
@@ -12570,7 +12588,9 @@ impl WorkspaceWindow {
                         return;
                     }
                     if path_is_within(&target_node.relative_path, &source_node.relative_path) {
-                        self.show_notice("A folder cannot be moved into itself or its descendants");
+                        self.show_notice(tr(
+                            "A folder cannot be moved into itself or its descendants",
+                        ));
                         cx.notify();
                         return;
                     }
@@ -12585,7 +12605,9 @@ impl WorkspaceWindow {
                 // and a drag that silently changes the sort mode is a surprise. The flat list is
                 // where a drag auto-enables Manual.
                 if self.vault.tree_sort != TreeSortMode::Manual {
-                    self.show_notice("Drag onto a folder to move; enable Manual sort to reorder");
+                    self.show_notice(tr(
+                        "Drag onto a folder to move; enable Manual sort to reorder",
+                    ));
                     cx.notify();
                     return;
                 }
@@ -12642,7 +12664,7 @@ impl WorkspaceWindow {
         }
         self.mark_session_dirty();
         self.persist_vault_metadata();
-        self.show_notice("Manual file order enabled");
+        self.show_notice(tr("Manual file order enabled"));
         cx.notify();
     }
 
@@ -12723,7 +12745,9 @@ impl WorkspaceWindow {
         // never chose. The rail's tree control stays pressable only to say so -- a silently dead button
         // would read as a bug -- so this is the shared notice rather than a switch.
         if self.is_temporary_workspace() {
-            self.show_notice("The file tree view is not available in Temporary files mode.");
+            self.show_notice(tr(
+                "The file tree view is not available in Temporary files mode.",
+            ));
             cx.notify();
             return;
         }
@@ -14058,7 +14082,7 @@ impl WorkspaceWindow {
 
     fn on_save_note(&mut self, _: &SaveNote, _: &mut Window, cx: &mut Context<Self>) {
         if self.editor_is_historical_preview() {
-            self.show_notice("Historical preview is read-only");
+            self.show_notice(tr("Historical preview is read-only"));
             cx.notify();
             return;
         }
@@ -14089,7 +14113,7 @@ impl WorkspaceWindow {
                             if !workspace.queue_save(id, SaveIntent::Explicit, None) {
                                 workspace.pending_external_exports.remove(&id);
                                 workspace.pending_external_save_targets.remove(&id);
-                                workspace.show_notice("Could not queue external-file save");
+                                workspace.show_notice(tr("Could not queue external-file save"));
                             }
                             cx.notify();
                         });
@@ -14105,7 +14129,7 @@ impl WorkspaceWindow {
         if !self.queue_save(id, SaveIntent::Explicit, None) && export_original {
             self.pending_external_exports.remove(&id);
             self.pending_external_save_targets.remove(&id);
-            self.show_notice("Could not queue external-file save");
+            self.show_notice(tr("Could not queue external-file save"));
         }
         cx.notify();
     }
@@ -14699,7 +14723,7 @@ impl WorkspaceWindow {
             .len()
             .saturating_sub(1)
             .saturating_sub(candidates.len());
-        self.request_close_tabs(candidates, skipped_locked, "No other tabs to close", cx);
+        self.request_close_tabs(candidates, skipped_locked, tr("No other tabs to close"), cx);
     }
 
     /// Close the tabs "Close to the Right" would close, starting after `anchor`.
@@ -14711,7 +14735,7 @@ impl WorkspaceWindow {
         let candidates = self.vault.tabs_for_close_to_the_right(anchor);
         let to_the_right = total.saturating_sub(index + 1);
         let skipped_locked = to_the_right.saturating_sub(candidates.len());
-        self.request_close_tabs(candidates, skipped_locked, "No tabs to the right", cx);
+        self.request_close_tabs(candidates, skipped_locked, tr("No tabs to the right"), cx);
     }
 
     /// Run a bulk close through [`Self::request_close_tab`] once per candidate.
@@ -14729,7 +14753,7 @@ impl WorkspaceWindow {
     ) {
         if candidates.is_empty() {
             self.show_notice(if skipped_locked > 0 {
-                "Tab is locked — unlock it first"
+                tr("Tab is locked — unlock it first")
             } else {
                 empty_message
             });
@@ -14764,9 +14788,9 @@ impl WorkspaceWindow {
             return;
         }
         self.show_notice(if was_locked {
-            "Tab unlocked"
+            tr("Tab unlocked")
         } else {
-            "Tab locked — it cannot be closed or navigated away"
+            tr("Tab locked — it cannot be closed or navigated away")
         });
         self.mark_session_dirty();
         cx.notify();
@@ -14788,7 +14812,7 @@ impl WorkspaceWindow {
         }
         self.show_notice(match color {
             Some(color) => format!("Tab labelled {}", tab_label_color_name(color)),
-            None => "Tab label cleared".to_owned(),
+            None => tr("Tab label cleared").to_owned(),
         });
         self.mark_session_dirty();
         cx.notify();
@@ -14801,7 +14825,7 @@ impl WorkspaceWindow {
         // The lock is checked here rather than only in the model so the user is told *why* nothing
         // happened; the model's own refusal stays as the backstop for callers that forget.
         if self.vault.tab_is_locked(tab_id) {
-            self.show_notice("Tab is locked — unlock it first");
+            self.show_notice(tr("Tab is locked — unlock it first"));
             cx.notify();
             return;
         }
@@ -14819,7 +14843,7 @@ impl WorkspaceWindow {
         };
         if let Some(document) = self.vault.documents.get(&document_id) {
             if matches!(document.disk.save_state, SaveState::Conflict { .. }) {
-                self.show_notice("Resolve the disk conflict before closing this tab");
+                self.show_notice(tr("Resolve the disk conflict before closing this tab"));
                 cx.notify();
                 return;
             }
@@ -14829,12 +14853,12 @@ impl WorkspaceWindow {
                     tabs.push(tab_id);
                 }
                 if self.editor.save_in_flight.contains_key(&document_id) {
-                    self.show_notice("Close requested; waiting for the current save");
+                    self.show_notice(tr("Close requested; waiting for the current save"));
                 } else if self.queue_save(document_id, SaveIntent::CloseFlush, None) {
-                    self.show_notice("Close requested; waiting for durable save");
+                    self.show_notice(tr("Close requested; waiting for durable save"));
                 } else {
                     self.pending_tab_close.remove(&document_id);
-                    self.show_notice("Could not queue durable save; tab remains open");
+                    self.show_notice(tr("Could not queue durable save; tab remains open"));
                 }
                 cx.notify();
                 return;
@@ -14961,7 +14985,7 @@ impl WorkspaceWindow {
             match result {
                 Ok((path, created_external_entry)) => {
                     let display_name = if created_external_entry.is_some() {
-                        "Untitled".to_owned()
+                        tr("Untitled").to_owned()
                     } else {
                         path.file_name()
                             .and_then(|n| n.to_str())
@@ -15216,7 +15240,7 @@ impl WorkspaceWindow {
                 }
                 Err(_) => {
                     tracing::warn!("vault session writer panicked");
-                    self.show_notice("Session state writer failed");
+                    self.show_notice(tr("Session state writer failed"));
                     if self.session_dirty_since.is_none() {
                         self.session_dirty_since = Some(Instant::now());
                     }
@@ -15291,7 +15315,7 @@ impl WorkspaceWindow {
                 }
                 Err(_) => {
                     tracing::warn!("vault decorations writer panicked");
-                    self.show_notice("File/folder label writer failed");
+                    self.show_notice(tr("File/folder label writer failed"));
                     if self.decorations_dirty_since.is_none() {
                         self.decorations_dirty_since = Some(Instant::now());
                     }
@@ -15568,13 +15592,13 @@ impl WorkspaceWindow {
                     file_id,
                     strategy: RevealStrategy::CentreIfOffscreen,
                 });
-                self.show_notice("Follow active file enabled");
+                self.show_notice(tr("Follow active file enabled"));
             } else {
-                self.show_notice("Follow active file enabled · no active file");
+                self.show_notice(tr("Follow active file enabled · no active file"));
             }
         } else {
             self.pending_sidebar_reveal = None;
-            self.show_notice("Follow active file disabled");
+            self.show_notice(tr("Follow active file disabled"));
         }
         self.mark_session_dirty();
         cx.notify();
@@ -15946,7 +15970,7 @@ impl WorkspaceWindow {
                     .retain(|_, pending| pending != relative);
                 self.context_menu = None;
                 self.spawn_external_reconcile();
-                self.show_notice("Removed from Temporary files mirror");
+                self.show_notice(tr("Removed from Temporary files mirror"));
                 true
             }
             Err(error) => {
@@ -16061,7 +16085,7 @@ impl WorkspaceWindow {
                 }
                 if !self.queue_managed_mirror_flush(document_id) {
                     self.pending_external_remove_after_save.remove(&document_id);
-                    self.show_notice("Could not save the Temporary mirror before closing");
+                    self.show_notice(tr("Could not save the Temporary mirror before closing"));
                 } else if let Some(active) = self.external_close_prompt.as_mut() {
                     active.waiting = true;
                 }
@@ -17293,7 +17317,9 @@ impl WorkspaceWindow {
             return false;
         }
         if drag.item.section != target.section {
-            self.show_notice("System and Community Plugin rail sections stay separate");
+            self.show_notice(tr(
+                "System and Community Plugin rail sections stay separate",
+            ));
             cx.notify();
             return false;
         }
@@ -18410,7 +18436,7 @@ impl WorkspaceWindow {
         }
         if shown == 0 {
             return right_pane::message_body(
-                "No tab matches the filter",
+                tr("No tab matches the filter"),
                 ui_text_px(&self.app.settings, 11.5),
             );
         }
@@ -18432,10 +18458,10 @@ impl WorkspaceWindow {
     /// statement about the note and not about the filter.
     fn right_pane_outline(&mut self, mode: RightPaneMode) -> RightPaneContent {
         let Some(document_id) = self.vault.active_document else {
-            return RightPaneContent::Empty("No note is open");
+            return RightPaneContent::Empty(tr("No note is open"));
         };
         let Some(document) = self.vault.documents.get(&document_id) else {
-            return RightPaneContent::Empty("No note is open");
+            return RightPaneContent::Empty(tr("No note is open"));
         };
         let revision = document.editor.revision();
         // Both caches are revision-addressed, so a frame that only scrolls or moves the caret clones
@@ -18767,9 +18793,9 @@ impl WorkspaceWindow {
     fn status_right_pane_toggle(&self, cx: &mut Context<Self>) -> gpui::Stateful<gpui::Div> {
         let active = self.right_pane_visible();
         let tooltip = if active {
-            "Hide right pane"
+            tr("Hide right pane")
         } else {
-            "Show right pane"
+            tr("Show right pane")
         };
         div()
             .id("status-toggle-right-pane")
@@ -18798,9 +18824,9 @@ impl WorkspaceWindow {
     fn sidebar_follow_button(&self, cx: &mut Context<Self>) -> gpui::Stateful<gpui::Div> {
         let enabled = self.effective_follow_active_file();
         let tooltip = if enabled {
-            "Stop following active file"
+            tr("Stop following active file")
         } else {
-            "Follow and center active file"
+            tr("Follow and center active file")
         };
         div()
             .id("sidebar-follow-active")
@@ -18842,7 +18868,7 @@ impl WorkspaceWindow {
             .hover(|style| style.bg(BG_HOVER))
             .tooltip(|_, app| {
                 app.new(|_| ControlTooltip {
-                    text: SharedString::from("Sort files"),
+                    text: SharedString::from(tr("Sort files")),
                 })
                 .into()
             })
@@ -18869,9 +18895,9 @@ impl WorkspaceWindow {
                 && self.vault.expanded.contains(node.relative_path.0.as_str())
         });
         let tooltip = if any_expanded {
-            "Collapse all folders"
+            tr("Collapse all folders")
         } else {
-            "Expand all folders"
+            tr("Expand all folders")
         };
         div()
             .id("sidebar-collapse")
@@ -18936,7 +18962,7 @@ impl WorkspaceWindow {
             .hover(|style| style.bg(BG_HOVER))
             .tooltip(|_, app| {
                 app.new(|_| ControlTooltip {
-                    text: SharedString::from("Settings"),
+                    text: SharedString::from(tr("Settings")),
                 })
                 .into()
             })
@@ -19093,7 +19119,7 @@ impl WorkspaceWindow {
             .hover(|style| style.bg(BG_HOVER))
             .tooltip(|_, app| {
                 app.new(|_| ControlTooltip {
-                    text: SharedString::from("More plugin modes"),
+                    text: SharedString::from(tr("More plugin modes")),
                 })
                 .into()
             })
@@ -19210,7 +19236,7 @@ impl WorkspaceWindow {
             .hover(|s| s.bg(BG_HOVER).text_color(TEXT))
             .tooltip(|_, app| {
                 app.new(|_| ControlTooltip {
-                    text: SharedString::from("New note in vault root (Cmd/Ctrl+N)"),
+                    text: SharedString::from(tr("New note in vault root (Cmd/Ctrl+N)")),
                 })
                 .into()
             })
@@ -19240,7 +19266,7 @@ impl WorkspaceWindow {
             .hover(|s| s.bg(BG_HOVER).text_color(TEXT))
             .tooltip(|_, app| {
                 app.new(|_| ControlTooltip {
-                    text: SharedString::from("New folder in vault root"),
+                    text: SharedString::from(tr("New folder in vault root")),
                 })
                 .into()
             })
@@ -19287,7 +19313,7 @@ impl WorkspaceWindow {
             .hover(|style| style.bg(BG_HOVER).text_color(TEXT))
             .tooltip(|_, app| {
                 app.new(|_| ControlTooltip {
-                    text: SharedString::from("Switch vault"),
+                    text: SharedString::from(tr("Switch vault")),
                 })
                 .into()
             })
@@ -19323,9 +19349,9 @@ impl WorkspaceWindow {
     fn status_sidebar_toggle(&self, cx: &mut Context<Self>) -> gpui::Stateful<gpui::Div> {
         let active = self.app.sidebar_visible;
         let tooltip = if active {
-            "Hide sidebar"
+            tr("Hide sidebar")
         } else {
-            "Show sidebar"
+            tr("Show sidebar")
         };
         div()
             .id("status-toggle-sidebar")
@@ -19368,22 +19394,22 @@ impl WorkspaceWindow {
                             "Searching as “{}” · keyboard layout corrected",
                             interpretation.effective_query
                         ),
-                        "Search as typed",
+                        tr("Search as typed"),
                     ),
                     QueryInterpretationKind::TypoSuggestion => {
                         let suggestion = interpretation.suggestion.clone()?;
                         action_suggestion = Some(suggestion.clone());
-                        (format!("Did you mean “{suggestion}”?"), "Search")
+                        (format!("Did you mean “{suggestion}”?"), tr("Search"))
                     }
                     QueryInterpretationKind::TypoFallback => (
                         format!("Showing results for “{}”", interpretation.effective_query),
-                        "Search as typed",
+                        tr("Search as typed"),
                     ),
                     QueryInterpretationKind::Raw => {
                         let remapped = self.search.spotlight_navigation_layout.clone()?;
                         (
                             format!("File matches use keyboard layout “{remapped}”"),
-                            "Search as typed",
+                            tr("Search as typed"),
                         )
                     }
                 }
@@ -19391,7 +19417,7 @@ impl WorkspaceWindow {
                 let remapped = self.search.spotlight_navigation_layout.clone()?;
                 (
                     format!("File matches use keyboard layout “{remapped}”"),
-                    "Search as typed",
+                    tr("Search as typed"),
                 )
             };
         let weak_action = action_suggestion.clone();
@@ -19946,7 +19972,7 @@ impl WorkspaceWindow {
                             .hover(|style| style.bg(BG_HOVER))
                             .tooltip(|_, app| {
                                 app.new(|_| ControlTooltip {
-                                    text: SharedString::from("Regex — regular expression search"),
+                                    text: SharedString::from(tr("Regex — regular expression search")),
                                 })
                                 .into()
                             })
@@ -19974,7 +20000,7 @@ impl WorkspaceWindow {
                             .hover(|style| style.bg(BG_HOVER))
                             .tooltip(|_, app| {
                                 app.new(|_| ControlTooltip {
-                                    text: SharedString::from("Match case"),
+                                    text: SharedString::from(tr("Match case")),
                                 })
                                 .into()
                             })
@@ -20002,7 +20028,7 @@ impl WorkspaceWindow {
                             .hover(|style| style.bg(BG_HOVER))
                             .tooltip(|_, app| {
                                 app.new(|_| ControlTooltip {
-                                    text: SharedString::from("Match whole word"),
+                                    text: SharedString::from(tr("Match whole word")),
                                 })
                                 .into()
                             })
@@ -20031,7 +20057,7 @@ impl WorkspaceWindow {
                             .tooltip(|_, app| {
                                 app.new(|_| ControlTooltip {
                                     text: SharedString::from(
-                                        "Smart Match — keyboard-layout and conservative typo correction",
+                                        tr("Smart Match — keyboard-layout and conservative typo correction"),
                                     ),
                                 })
                                 .into()
@@ -20147,7 +20173,7 @@ impl WorkspaceWindow {
                                         full_modified.clone(),
                                         // A double click is invisible until it is known, and this is
                                         // the only place the file title is named.
-                                        SharedString::from("Double-click: read-only mode"),
+                                        SharedString::from(tr("Double-click: read-only mode")),
                                     ],
                                     FileTooltipPlacement::Breadcrumb,
                                     window,
@@ -20272,6 +20298,12 @@ impl WorkspaceWindow {
         // vertical rule. The traffic-light pad stays an explicit child rather than left padding, so it
         // remains a native drag region; padding is not a hitbox, and a drag region overlapping a button
         // swallows the button's clicks.
+        // What the bar leaves in front of its first control, asked once per frame (iteration 94,
+        // item 4). One answer for every platform: the strip is a native drag region where one is
+        // needed, the clearance is what the system's own window controls own, and the padding is the
+        // bar's own inset where there is no strip. Reading it from the window's own style mask is
+        // what makes macOS fullscreen lose the strip on the frame the transition ends.
+        let lead = topbar_lead(window.is_fullscreen());
         let left_chrome = (!editor_focus_active).then(|| {
             let mut chrome = div()
                 .h_full()
@@ -20281,22 +20313,14 @@ impl WorkspaceWindow {
                 .flex()
                 .items_center()
                 .gap_1();
-            // The pad exists for the system's own traffic lights, which is a macOS fact: gpui asks
-            // for a transparent title bar and the lights are drawn over the app's own pixels. Windows
-            // draws no title bar at all, so the pad there would be 76px of nothing in front of the
-            // vault selector, and the bar's own padding is the inset Windows expects.
-            #[cfg(not(target_os = "windows"))]
-            {
-                chrome = chrome.child(drag_pad("traffic-light-drag", 76.0));
+            if lead.padding > 0.0 {
+                chrome = chrome.pl(rems(lead.padding / 16.0));
             }
-            #[cfg(target_os = "windows")]
-            {
-                // Windows has no traffic lights, but it does need a native drag handle: without one
-                // the bar is a canvas of hitboxes and the window cannot be moved at all. The pad is
-                // a leaf with no children, which is the only shape that works -- a drag region that
-                // *contains* a button wins the non-client hit test over it and the button stops
-                // answering. The breadcrumb row has the matching pads on both sides of its content.
-                chrome = chrome.pl_2().child(drag_pad("topbar-drag-left", 12.0));
+            // The pad is a leaf with no children, which is the only shape that works: a drag region
+            // that *contains* a button wins the non-client hit test over it and the button stops
+            // answering. The breadcrumb row has the matching pads on both sides of its content.
+            if lead.pad > 0.0 {
+                chrome = chrome.child(drag_pad(lead.pad_id, lead.pad));
             }
             // The vault selector is one of the rows a profile may own, so it is added rather than
             // always present. The pad above stays either way: it is the native drag region the
@@ -20317,11 +20341,11 @@ impl WorkspaceWindow {
             .px_3()
             .gap_1();
         if editor_focus_active {
-            // Room for the traffic lights, which the left chrome normally holds open. Windows has no
-            // lights and `controls` already carries its own padding, so it needs nothing here.
-            #[cfg(not(target_os = "windows"))]
-            {
-                controls = controls.pl(rems(76.0 / 16.0));
+            // Room for the system's own window controls, which the left chrome normally holds open.
+            // `clearance`, not `pad`: on Windows the pad is a drag handle and there is nothing to
+            // clear, and macOS fullscreen has neither (iteration 94, item 4).
+            if lead.clearance > 0.0 {
+                controls = controls.pl(rems(lead.clearance / 16.0));
             }
         }
         controls = controls
@@ -20482,7 +20506,7 @@ impl WorkspaceWindow {
                     .items_center()
                     .text_size(ui_text_px(&self.app.settings, 12.5))
                     .text_color(TEXT_MUTED)
-                    .child("No open flow"),
+                    .child(tr("No open flow")),
             );
         } else {
             for tab in self.vault.tabs.clone() {
@@ -21434,7 +21458,9 @@ impl WorkspaceWindow {
                 .track_focus(&self.focus_handle)
                 .text_size(ui_text_px(&self.app.settings, 14.0))
                 .text_color(TEXT_MUTED)
-                .child("Open a Markdown note from the file tree or press Cmd/Ctrl+P");
+                .child(tr(
+                    "Open a Markdown note from the file tree or press Cmd/Ctrl+P",
+                ));
         };
 
         self.prepare_editor_surface(cx);
@@ -21610,7 +21636,7 @@ impl WorkspaceWindow {
                 .child(if matches!(state, InlineImageState::Pending) {
                     "Loading preview…"
                 } else {
-                    "Preview unavailable"
+                    tr("Preview unavailable")
                 }),
         })
     }
@@ -21641,7 +21667,7 @@ impl WorkspaceWindow {
                     .border_color(BORDER)
                     .cursor_pointer()
                     .hover(|s| s.bg(BG_HOVER))
-                    .child("Keep Mine")
+                    .child(tr("Keep Mine"))
                     .on_click(cx.listener(|this, _, _, cx| this.keep_mine(cx))),
             )
             .child(
@@ -21655,7 +21681,7 @@ impl WorkspaceWindow {
                     .border_color(BORDER)
                     .cursor_pointer()
                     .hover(|s| s.bg(BG_HOVER))
-                    .child("Reload Disk")
+                    .child(tr("Reload Disk"))
                     .on_click(cx.listener(|this, _, _, _| this.reload_disk())),
             )
             .child(
@@ -21669,7 +21695,7 @@ impl WorkspaceWindow {
                     .border_color(BORDER)
                     .cursor_pointer()
                     .hover(|s| s.bg(BG_HOVER))
-                    .child("Save Copy")
+                    .child(tr("Save Copy"))
                     .on_click(cx.listener(|this, _, _, cx| this.save_copy(cx))),
             )
     }
@@ -21723,7 +21749,7 @@ impl WorkspaceWindow {
             .vault
             .active_document
             .and_then(|id| self.vault.documents.get(&id))
-            .map_or("Ready", |doc| save_label(&doc.disk.save_state));
+            .map_or(tr("Ready"), |doc| save_label(&doc.disk.save_state));
         let (document_stats, selection_stats) = if readouts
             && let Some(document_id) = self.vault.active_document
             && let Some(document) = self.vault.documents.get(&document_id)
@@ -22181,7 +22207,8 @@ impl WorkspaceWindow {
                 )));
                 let match_count = self.search.highlight_ranges.len();
                 let message = if query.trim().is_empty() {
-                    "Type text to highlight matches in yellow. Enter does not navigate.".to_owned()
+                    tr("Type text to highlight matches in yellow. Enter does not navigate.")
+                        .to_owned()
                 } else if match_count == 1 {
                     "1 match highlighted in the current file".to_owned()
                 } else {
@@ -22209,7 +22236,7 @@ impl WorkspaceWindow {
                     let hint = if indexed_query_ready {
                         "Searching indexed content…"
                     } else {
-                        "Type at least three characters to search this scope"
+                        tr("Type at least three characters to search this scope")
                     };
                     results = results.child(
                         div()
@@ -22224,12 +22251,12 @@ impl WorkspaceWindow {
         } else if query.trim().is_empty() {
             if !commands.is_empty() {
                 results =
-                    results.child(self.render_spotlight_section_header("CURRENT FILE".into()));
+                    results.child(self.render_spotlight_section_header(tr("CURRENT FILE").into()));
                 for command in commands.iter() {
                     results = results.child(self.render_spotlight_row(
                         flat_index,
                         command.spec.title.into(),
-                        "Tab or Enter: highlight matches without navigation".into(),
+                        tr("Tab or Enter: highlight matches without navigation").into(),
                         command.spec.shortcut.into(),
                         &highlight_terms,
                         cx,
@@ -22239,13 +22266,13 @@ impl WorkspaceWindow {
             }
             if !recent_files.is_empty() {
                 results =
-                    results.child(self.render_spotlight_section_header("RECENT FILES".into()));
+                    results.child(self.render_spotlight_section_header(tr("RECENT FILES").into()));
                 for item in recent_files.iter().take(5) {
                     results = results.child(self.render_spotlight_row(
                         flat_index,
                         item.file_name.clone(),
                         self.display_path_item_detail(item),
-                        "Tab: search in file".into(),
+                        tr("Tab: search in file").into(),
                         &highlight_terms,
                         cx,
                     ));
@@ -22253,13 +22280,13 @@ impl WorkspaceWindow {
                 }
             }
             if !recent_queries.is_empty() {
-                results =
-                    results.child(self.render_spotlight_section_header("RECENT SEARCHES".into()));
+                results = results
+                    .child(self.render_spotlight_section_header(tr("RECENT SEARCHES").into()));
                 for recent in recent_queries.iter().take(5) {
                     results = results.child(self.render_spotlight_row(
                         flat_index,
                         recent.clone(),
-                        "Repeat indexed search".into(),
+                        tr("Repeat indexed search").into(),
                         String::new(),
                         &highlight_terms,
                         cx,
@@ -22274,7 +22301,9 @@ impl WorkspaceWindow {
                         .py_5()
                         .text_size(ui_text_px(&self.app.settings, 11.5))
                         .text_color(TEXT_MUTED)
-                        .child("Type to search commands, files, folders, and note content"),
+                        .child(tr(
+                            "Type to search commands, files, folders, and note content",
+                        )),
                 );
             }
         } else {
@@ -22299,12 +22328,12 @@ impl WorkspaceWindow {
                 }
             }
             if !paths.is_empty() {
-                results =
-                    results.child(self.render_spotlight_section_header("FILES & FOLDERS".into()));
+                results = results
+                    .child(self.render_spotlight_section_header(tr("FILES & FOLDERS").into()));
                 for item in paths.iter().take(12) {
                     let scope_hint = match item.kind {
-                        PathItemKind::Markdown => "Tab: search in file",
-                        PathItemKind::Folder => "Tab: search in folder",
+                        PathItemKind::Markdown => tr("Tab: search in file"),
+                        PathItemKind::Folder => tr("Tab: search in folder"),
                     };
                     results = results.child(self.render_spotlight_row(
                         flat_index,
@@ -22320,9 +22349,9 @@ impl WorkspaceWindow {
             results = results.child(self.render_spotlight_section_header("CONTENT".into()));
             if content.is_empty() {
                 let hint = if indexed_query_ready {
-                    "Indexed content results stream in after the fast matches"
+                    tr("Indexed content results stream in after the fast matches")
                 } else {
-                    "Type at least three characters to search note content"
+                    tr("Type at least three characters to search note content")
                 };
                 results = results.child(
                     div()
@@ -22378,7 +22407,7 @@ impl WorkspaceWindow {
             let kind = match scope.kind {
                 SpotlightScopeKind::File => "FILE",
                 SpotlightScopeKind::Folder => "FOLDER",
-                SpotlightScopeKind::CurrentFile => "CURRENT FILE",
+                SpotlightScopeKind::CurrentFile => tr("CURRENT FILE"),
             };
             format!("{kind} {} ›", scope.display_name)
         });
@@ -22587,7 +22616,7 @@ impl WorkspaceWindow {
                                         this.toggle_loose_search();
                                         cx.notify();
                                     }))
-                                    .child("Smart"),
+                                    .child(tr("Smart")),
                             ),
                     )
                     .child(results)
@@ -22603,7 +22632,7 @@ impl WorkspaceWindow {
                             .text_size(ui_text_px(&self.app.settings, 9.5))
                             .text_color(TEXT_MUTED)
                             .child("↑↓ select   Enter open   Tab narrow")
-                            .child("Esc back / close"),
+                            .child(tr("Esc back / close")),
                     ),
             )
     }
@@ -22731,7 +22760,7 @@ impl WorkspaceWindow {
         for (index, path) in paths.into_iter().enumerate() {
             let is_system_temporary = system_temporary.as_ref().is_some_and(|root| root == &path);
             let name = if is_system_temporary {
-                "Temporary files".to_owned()
+                tr("Temporary files").to_owned()
             } else {
                 path.file_name()
                     .and_then(|value| value.to_str())
@@ -22790,7 +22819,7 @@ impl WorkspaceWindow {
                     .items_center()
                     .text_size(ui_text_px(&self.app.settings, 10.5))
                     .text_color(TEXT_MUTED)
-                    .child("No matching vaults"),
+                    .child(tr("No matching vaults")),
             );
         }
 
@@ -23244,7 +23273,7 @@ impl WorkspaceWindow {
                     .border_color(BORDER)
                     .px_5()
                     .child(
-                        Self::settings_row(&self.app.settings, "Version", "InkVault desktop application build.")
+                        Self::settings_row(&self.app.settings, tr("Version"), tr("InkVault desktop application build."))
                             .child(
                                 div()
                                     .flex()
@@ -23258,10 +23287,10 @@ impl WorkspaceWindow {
                                     )
                                     .child(Self::settings_button(
                                         &self.app.settings,
-                                        "Check for updates",
+                                        tr("Check for updates"),
                                         "settings-check-updates",
                                         cx.listener(|this, _, _, cx| {
-                                            this.show_notice("Update service is not connected yet");
+                                            this.show_notice(tr("Update service is not connected yet"));
                                             cx.notify();
                                         }),
                                     )),
@@ -23271,8 +23300,8 @@ impl WorkspaceWindow {
                     .child(
                         Self::settings_row(
                                 &self.app.settings,
-                            "Automatic updates",
-                            "The updater is a planned integration. This control is intentionally a mock for now.",
+                            tr("Automatic updates"),
+                            tr("The updater is a planned integration. This control is intentionally a mock for now."),
                         )
                         .child(
                             div()
@@ -23291,7 +23320,7 @@ impl WorkspaceWindow {
                     )
                     .child(div().h(rems(1.0 / 16.0)).bg(BORDER))
                     .child(
-                        Self::settings_row(&self.app.settings, "Language", "Interface language selection will be connected later.")
+                        Self::settings_row(&self.app.settings, tr("Language"), tr("Interface language selection will be connected later."))
                             .child(
                                 div()
                                     .id("settings-language-mock")
@@ -23308,7 +23337,7 @@ impl WorkspaceWindow {
                                     .items_center()
                                     .justify_between()
                                     .on_click(cx.listener(|this, _, _, cx| {
-                                        this.show_notice("Language switching is not connected yet");
+                                        this.show_notice(tr("Language switching is not connected yet"));
                                         cx.notify();
                                     }))
                                     .child("System")
@@ -23319,8 +23348,8 @@ impl WorkspaceWindow {
                     .child(
                         Self::settings_row(
                             &self.app.settings,
-                            "Smart Match",
-                            "Allow typo correction and RU/EN keyboard-layout recovery. Turn off for strictly literal search.",
+                            tr("Smart Match"),
+                            tr("Allow typo correction and RU/EN keyboard-layout recovery. Turn off for strictly literal search."),
                         )
                         .child(Self::settings_button(
                             &self.app.settings,
@@ -23337,7 +23366,7 @@ impl WorkspaceWindow {
                         .text_size(ui_text_px(&self.app.settings, 15.0))
                         .text_color(TEXT)
                         .mt_2()
-                        .child("Account"),
+                        .child(tr("Account")),
                 ).child(
                     div()
                         .w_full()
@@ -23349,15 +23378,15 @@ impl WorkspaceWindow {
                         .child(
                             Self::settings_row(
                                 &self.app.settings,
-                                "Your account",
-                                "Sync and account services are not connected in this local-first milestone.",
+                                tr("Your account"),
+                                tr("Sync and account services are not connected in this local-first milestone."),
                             )
                             .child(Self::settings_button(
                                         &self.app.settings,
-                                "Sign in",
+                                tr("Sign in"),
                                 "settings-sign-in",
                                 cx.listener(|this, _, _, cx| {
-                                    this.show_notice("Account service is not connected yet");
+                                    this.show_notice(tr("Account service is not connected yet"));
                                     cx.notify();
                                 }),
                             )),
@@ -23376,8 +23405,8 @@ impl WorkspaceWindow {
                         .child(
                             Self::settings_row(
                                 &self.app.settings,
-                                "Color scheme",
-                                "Theme selection, live preview, local JSON install and reload are available in the standalone Settings window.",
+                                tr("Color scheme"),
+                                tr("Theme selection, live preview, local JSON install and reload are available in the standalone Settings window."),
                             )
                             .child(
                                 div()
@@ -23419,8 +23448,8 @@ impl WorkspaceWindow {
                         .child(
                             Self::settings_row(
                                 &self.app.settings,
-                                "Interface font",
-                                "Uses fonts installed on this system for application chrome and controls.",
+                                tr("Interface font"),
+                                tr("Uses fonts installed on this system for application chrome and controls."),
                             )
                             .child(ui_font_button),
                         )
@@ -23428,8 +23457,8 @@ impl WorkspaceWindow {
                         .child(
                             Self::settings_row(
                                 &self.app.settings,
-                                "Interface font size",
-                                "Changes the base size used by workspace chrome independently from the editor and file tree.",
+                                tr("Interface font size"),
+                                tr("Changes the base size used by workspace chrome independently from the editor and file tree."),
                             )
                             .child(
                                 div()
@@ -23466,8 +23495,8 @@ impl WorkspaceWindow {
                         .child(
                             Self::settings_row(
                                 &self.app.settings,
-                                "File tree font",
-                                "Uses an installed font independently from the rest of the interface.",
+                                tr("File tree font"),
+                                tr("Uses an installed font independently from the rest of the interface."),
                             )
                             .child(tree_font_button),
                         )
@@ -23475,8 +23504,8 @@ impl WorkspaceWindow {
                         .child(
                             Self::settings_row(
                                 &self.app.settings,
-                                "File tree font size",
-                                "Changes only file and folder rows, preserving editor typography.",
+                                tr("File tree font size"),
+                                tr("Changes only file and folder rows, preserving editor typography."),
                             )
                             .child(
                                 div()
@@ -23513,12 +23542,12 @@ impl WorkspaceWindow {
                         .child(
                             Self::settings_row(
                                 &self.app.settings,
-                                "Show file sidebar",
-                                "Keeps the file rail and tree available in the workspace.",
+                                tr("Show file sidebar"),
+                                tr("Keeps the file rail and tree available in the workspace."),
                             )
                             .child(Self::settings_button(
                                         &self.app.settings,
-                                if sidebar_on { "Hide" } else { "Show" },
+                                if sidebar_on { tr("Hide") } else { tr("Show") },
                                 "settings-sidebar-visible",
                                 cx.listener(|this, _, _, cx| this.toggle_sidebar(cx)),
                             )),
@@ -23527,12 +23556,12 @@ impl WorkspaceWindow {
                         .child(
                             Self::settings_row(
                                 &self.app.settings,
-                                "Horizontal tabs",
-                                "Show the tab strip below the top command bar. It is the horizontal one: the same open tabs can also be listed vertically in the right pane.",
+                                tr("Horizontal tabs"),
+                                tr("Show the tab strip below the top command bar. It is the horizontal one: the same open tabs can also be listed vertically in the right pane."),
                             )
                             .child(Self::settings_button(
                                 &self.app.settings,
-                                if tabs_on { "Hide" } else { "Show" },
+                                if tabs_on { tr("Hide") } else { tr("Show") },
                                 "settings-tabs-visible",
                                 cx.listener(|this, _, _, cx| {
                                     this.app.settings.show_tabs = !this.app.settings.show_tabs;
@@ -23545,7 +23574,7 @@ impl WorkspaceWindow {
                         .child(
                             Self::settings_row(
                                 &self.app.settings,
-                                "Vertical tabs",
+                                tr("Vertical tabs"),
                                 "List the open tabs down the right pane, where their names have room to be read in full. It is a mode of the right pane, not a second strip — pick it with the icon at the bottom of the pane, and it shows the same tabs, in the same order, with the same close, lock, colour and reorder. Off removes the mode and returns the pane to the outline.",
                             )
                             .child(Self::settings_button(
@@ -23564,7 +23593,7 @@ impl WorkspaceWindow {
                         .child(
                             Self::settings_row(
                                 &self.app.settings,
-                                "Two-line file list",
+                                tr("Two-line file list"),
                                 "Draw the flat file list as two lines per file: the name in bold, then a one-line preview of the note's text. The preview is read in the background, so a large vault never stalls the list.",
                             )
                             .child(Self::settings_button(
@@ -23583,15 +23612,15 @@ impl WorkspaceWindow {
                         .child(
                             Self::settings_row(
                                 &self.app.settings,
-                                "Name filter inputs",
-                                "Show the filter-by-name field above the file tree, the flat file list and the outline headings. The font picker's filter is always visible.",
+                                tr("Name filter inputs"),
+                                tr("Show the filter-by-name field above the file tree, the flat file list and the outline headings. The font picker's filter is always visible."),
                             )
                             .child(Self::settings_button(
                                 &self.app.settings,
                                 if self.app.settings.name_filters_visible {
-                                    "Hide"
+                                    tr("Hide")
                                 } else {
-                                    "Show"
+                                    tr("Show")
                                 },
                                 "settings-name-filters",
                                 cx.listener(|this, _, _, cx| {
@@ -23606,15 +23635,15 @@ impl WorkspaceWindow {
                         .child(
                             Self::settings_row(
                                 &self.app.settings,
-                                "Panel action rows",
-                                "Show the create-file and sort strip under the sidebar's file list, and the mode switcher at the bottom of the right pane.",
+                                tr("Panel action rows"),
+                                tr("Show the create-file and sort strip under the sidebar's file list, and the mode switcher at the bottom of the right pane."),
                             )
                             .child(Self::settings_button(
                                 &self.app.settings,
                                 if self.app.settings.sidebar_actions_visible {
-                                    "Hide"
+                                    tr("Hide")
                                 } else {
-                                    "Show"
+                                    tr("Show")
                                 },
                                 "settings-panel-actions",
                                 cx.listener(|this, _, _, cx| {
@@ -23629,15 +23658,15 @@ impl WorkspaceWindow {
                         .child(
                             Self::settings_row(
                                 &self.app.settings,
-                                "Bottom status bar",
-                                "Show the bar itself: the sidebar toggles it carries go with it. The readouts inside have their own row.",
+                                tr("Bottom status bar"),
+                                tr("Show the bar itself: the sidebar toggles it carries go with it. The readouts inside have their own row."),
                             )
                             .child(Self::settings_button(
                                 &self.app.settings,
                                 if self.app.settings.status_bar_visible {
-                                    "Hide"
+                                    tr("Hide")
                                 } else {
-                                    "Show"
+                                    tr("Show")
                                 },
                                 "settings-status-bar-visible",
                                 cx.listener(|this, _, _, cx| {
@@ -23652,8 +23681,8 @@ impl WorkspaceWindow {
                         .child(
                             Self::settings_row(
                                 &self.app.settings,
-                                "Sidebar width",
-                                "Drag the divider in the workspace, or reset to the handbook default.",
+                                tr("Sidebar width"),
+                                tr("Drag the divider in the workspace, or reset to the handbook default."),
                             )
                             .child(
                                 div()
@@ -23668,7 +23697,7 @@ impl WorkspaceWindow {
                                     )
                                     .child(Self::settings_button(
                                         &self.app.settings,
-                                        "Reset",
+                                        tr("Reset"),
                                         "settings-sidebar-reset",
                                         cx.listener(|this, _, _, cx| {
                                             this.app.settings.sidebar_width = SIDEBAR_DEFAULT_WIDTH;
@@ -23682,12 +23711,12 @@ impl WorkspaceWindow {
                         .child(
                             Self::settings_row(
                                 &self.app.settings,
-                                "Status readouts",
-                                "Show the save/indexing state and the document statistics inside the bottom status bar. The bar itself has its own row under Interface.",
+                                tr("Status readouts"),
+                                tr("Show the save/indexing state and the document statistics inside the bottom status bar. The bar itself has its own row under Interface."),
                             )
                             .child(Self::settings_button(
                                         &self.app.settings,
-                                if status_on { "Hide" } else { "Show" },
+                                if status_on { tr("Hide") } else { tr("Show") },
                                 "settings-status-visible",
                                 cx.listener(|this, _, _, cx| {
                                     this.app.settings.show_status_bar = !this.app.settings.show_status_bar;
@@ -23725,7 +23754,7 @@ impl WorkspaceWindow {
                 let width_label = if self.app.settings.limit_editor_width {
                     "83 columns"
                 } else {
-                    "Full width"
+                    tr("Full width")
                 };
                 let editor_font_button = self.settings_font_button(FontSettingTarget::Editor, cx);
                 let code_font_button = self.settings_font_button(FontSettingTarget::Code, cx);
@@ -23740,8 +23769,8 @@ impl WorkspaceWindow {
                         .child(
                             Self::settings_row(
                                 &self.app.settings,
-                                "Font presets",
-                                "Default: PT Sans notes + PT Mono code. Code-like: PT Mono for both.",
+                                tr("Font presets"),
+                                tr("Default: PT Sans notes + PT Mono code. Code-like: PT Mono for both."),
                             )
                             .child(
                                 div()
@@ -23750,7 +23779,7 @@ impl WorkspaceWindow {
                                     .gap_2()
                                     .child(Self::settings_button(
                                         &self.app.settings,
-                                        "Default",
+                                        tr("Default"),
                                         "settings-font-preset-default",
                                         cx.listener(|this, _, _, cx| {
                                             this.apply_editor_font_preset(false, cx);
@@ -23758,7 +23787,7 @@ impl WorkspaceWindow {
                                     ))
                                     .child(Self::settings_button(
                                         &self.app.settings,
-                                        "Code-like",
+                                        tr("Code-like"),
                                         "settings-font-preset-code-like",
                                         cx.listener(|this, _, _, cx| {
                                             this.apply_editor_font_preset(true, cx);
@@ -23770,8 +23799,8 @@ impl WorkspaceWindow {
                         .child(
                             Self::settings_row(
                                 &self.app.settings,
-                                "System spell checking",
-                                "Editor typo highlighting using macOS AppKit or the Windows Spell Checking API. Misspelled words are marked with a red wavy underline.",
+                                tr("System spell checking"),
+                                tr("Editor typo highlighting using macOS AppKit or the Windows Spell Checking API. Misspelled words are marked with a red wavy underline."),
                             )
                             .child(Self::settings_button(
                                 &self.app.settings,
@@ -23794,8 +23823,8 @@ impl WorkspaceWindow {
                         .child(
                             Self::settings_row(
                                 &self.app.settings,
-                                "Editor font",
-                                "Choose the font family used by rendered Markdown outside fenced code blocks.",
+                                tr("Editor font"),
+                                tr("Choose the font family used by rendered Markdown outside fenced code blocks."),
                             )
                             .child(editor_font_button),
                         )
@@ -23803,8 +23832,8 @@ impl WorkspaceWindow {
                         .child(
                             Self::settings_row(
                                 &self.app.settings,
-                                "Code font",
-                                "Choose the font family used by fenced blocks and whole-document code languages.",
+                                tr("Code font"),
+                                tr("Choose the font family used by fenced blocks and whole-document code languages."),
                             )
                             .child(code_font_button),
                         )
@@ -23812,8 +23841,8 @@ impl WorkspaceWindow {
                         .child(
                             Self::settings_row(
                                 &self.app.settings,
-                                "Editor font size",
-                                "Applies to rendered Markdown text and code without restarting the app.",
+                                tr("Editor font size"),
+                                tr("Applies to rendered Markdown text and code without restarting the app."),
                             )
                             .child(
                                 div()
@@ -23850,8 +23879,8 @@ impl WorkspaceWindow {
                         .child(
                             Self::settings_row(
                                 &self.app.settings,
-                                "Reading mode",
-                                "Global rendered-reading mode. The toolbar book button toggles the same persisted setting for every note.",
+                                tr("Reading mode"),
+                                tr("Global rendered-reading mode. The toolbar book button toggles the same persisted setting for every note."),
                             )
                             .child(Self::settings_button(
                                 &self.app.settings,
@@ -23864,8 +23893,8 @@ impl WorkspaceWindow {
                         .child(
                             Self::settings_row(
                                 &self.app.settings,
-                                "Editor width",
-                                "Keep the readable 83-column cap or use the full editor viewport after gutters and minimap.",
+                                tr("Editor width"),
+                                tr("Keep the readable 83-column cap or use the full editor viewport after gutters and minimap."),
                             )
                             .child(Self::settings_button(
                                 &self.app.settings,
@@ -23878,8 +23907,8 @@ impl WorkspaceWindow {
                         .child(
                             Self::settings_row(
                                 &self.app.settings,
-                                "Show source",
-                                "Always show Markdown syntax markers instead of revealing them only around the caret.",
+                                tr("Show source"),
+                                tr("Always show Markdown syntax markers instead of revealing them only around the caret."),
                             )
                             .child(Self::settings_button(
                                 &self.app.settings,
@@ -23892,8 +23921,8 @@ impl WorkspaceWindow {
                         .child(
                             Self::settings_row(
                                 &self.app.settings,
-                                "Line numbers",
-                                "Keep physical file numbers continuous in the outer gutter; fenced code gets its own local numbers inside the code surface.",
+                                tr("Line numbers"),
+                                tr("Keep physical file numbers continuous in the outer gutter; fenced code gets its own local numbers inside the code surface."),
                             )
                             .child(Self::settings_button(
                                 &self.app.settings,
@@ -23910,8 +23939,8 @@ impl WorkspaceWindow {
                         .child(
                             Self::settings_row(
                                 &self.app.settings,
-                                "Minimap",
-                                "Off, automatic for longer notes, or always visible. Snapshots are prepared asynchronously and typing never waits for them.",
+                                tr("Minimap"),
+                                tr("Off, automatic for longer notes, or always visible. Snapshots are prepared asynchronously and typing never waits for them."),
                             )
                             .child(Self::settings_button(
                                 &self.app.settings,
@@ -23929,8 +23958,8 @@ impl WorkspaceWindow {
                         .child(
                             Self::settings_row(
                                 &self.app.settings,
-                                "Minimap width",
-                                "Reserve a narrow right-hand strip for the document overview when the minimap is visible.",
+                                tr("Minimap width"),
+                                tr("Reserve a narrow right-hand strip for the document overview when the minimap is visible."),
                             )
                             .child(
                                 div()
@@ -23987,8 +24016,8 @@ impl WorkspaceWindow {
                         .child(
                             Self::settings_row(
                                 &self.app.settings,
-                                "File tree sort",
-                                "The sidebar sort button opens the full tree/flat-list sort menu.",
+                                tr("File tree sort"),
+                                tr("The sidebar sort button opens the full tree/flat-list sort menu."),
                             )
                             .child(Self::settings_button(
                                 &self.app.settings,
@@ -24005,7 +24034,7 @@ impl WorkspaceWindow {
                         .child(
                             Self::settings_row(
                                 &self.app.settings,
-                                "Automatic Git commits",
+                                tr("Automatic Git commits"),
                                 "Off by default. Commits the vault's notes and its own config; a \
                                  tick with nothing changed writes no commit at all.",
                             )
@@ -24028,7 +24057,7 @@ impl WorkspaceWindow {
                         .child(
                             Self::settings_row(
                                 &self.app.settings,
-                                "Media in automatic commits",
+                                tr("Media in automatic commits"),
                                 "Off by default. With this on, pictures, PDFs and other attachments \
                                  are committed too, through Git LFS when it is installed.",
                             )
@@ -25913,7 +25942,7 @@ impl Render for WorkspaceWindow {
             // title bar: the caption buttons stop acting and the window cannot be dragged at all
             // (gpui cannot move a window from the app side -- `start_window_move` is a no-op outside
             // X11). Click-to-type still works, because the editor is where the handle now is.
-            .key_context("Workspace")
+            .key_context(tr("Workspace"))
             // `resize_cursor_owned` is resolved once, above the tree, from the band's *paintedness*
             // as well as its hover/drag state: a band that stopped being painted cannot keep the
             // cursor (see the comment at its definition).

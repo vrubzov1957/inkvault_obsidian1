@@ -205,3 +205,18 @@ Changes to the architectural rules in the implementation handbook require an ADR
 - [ADR-0175](0175-iteration-93-the-landing-window-reserves-a-corner-only-where-the-app-draws-over-the-system.md) —
   iteration 93: the landing window reserves the top-left corner only on windowed macOS, where the
   app draws over the system's own controls.
+- [ADR-0176](0176-iteration-94-a-row-with-no-glyphs-is-still-a-row-the-selection-covers.md) —
+  iteration 94: the selection marker is a property of the row, so an empty line and a rule are marked
+  too, and one predicate answers for both the gate and the paint.
+- [ADR-0177](0177-iteration-94-a-caret-annotates-a-position-and-may-not-occupy-layout-space.md) —
+  iteration 94: a caret annotates a position and may not occupy layout space, in every single-line
+  field.
+- [ADR-0178](0178-iteration-94-the-default-appearance-is-a-schema-migration-not-a-first-run-flag.md) —
+  iteration 94: the dark default becomes `Horizon Dark` through a schema-14 migration of exactly the
+  previous default name.
+- [ADR-0179](0179-iteration-94-the-top-bar-asks-one-function-what-the-systems-corner-owns.md) —
+  iteration 94: one function answers what the top bar leaves in front of its first control, so macOS
+  fullscreen loses the traffic-light strip.
+- [ADR-0180](0180-iteration-94-the-message-id-is-the-english-text.md) —
+  iteration 94: the message id is the English text, so a missing translation is a sentence rather
+  than a blank label.

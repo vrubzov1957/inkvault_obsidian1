@@ -5,6 +5,7 @@
 //! `mod.rs` is still callable from here; only what the parent calls back carries `pub(super)`.
 
 use super::*;
+use crate::i18n::tr;
 
 impl WorkspaceWindow {
     /// Put a message on the find readout for [`FIND_EVENT_TTL`].
@@ -157,7 +158,7 @@ impl WorkspaceWindow {
             .get(self.find.active_index)
             .cloned()
         else {
-            self.show_find_event("Nothing to replace", false);
+            self.show_find_event(tr("Nothing to replace"), false);
             cx.notify();
             return;
         };
@@ -183,7 +184,7 @@ impl WorkspaceWindow {
             .get(self.find.active_index)
             .cloned()
         else {
-            self.show_find_event("Nothing to replace", false);
+            self.show_find_event(tr("Nothing to replace"), false);
             cx.notify();
             return;
         };
@@ -238,7 +239,7 @@ impl WorkspaceWindow {
     fn replace_all_find_matches(&mut self, cx: &mut Context<Self>) {
         let ranges = self.live_find_matches().to_vec();
         if ranges.is_empty() {
-            self.show_find_event("Nothing to replace", false);
+            self.show_find_event(tr("Nothing to replace"), false);
             cx.notify();
             return;
         }
@@ -317,7 +318,7 @@ impl WorkspaceWindow {
         // query typed after the result arrived has already invalidated the offsets, and replacing
         // against them would rewrite the wrong text.
         if !self.find_match_set_is_live_for(document_id, revision) {
-            self.show_find_event("Find results are stale; nothing replaced", true);
+            self.show_find_event(tr("Find results are stale; nothing replaced"), true);
             cx.notify();
             return None;
         }
@@ -365,7 +366,7 @@ impl WorkspaceWindow {
                 summary
             }
             Some(Ok(None)) => {
-                self.show_find_event("Nothing to replace", false);
+                self.show_find_event(tr("Nothing to replace"), false);
                 cx.notify();
                 None
             }
@@ -375,7 +376,7 @@ impl WorkspaceWindow {
                 None
             }
             None => {
-                self.show_find_event("Find target document is no longer loaded", true);
+                self.show_find_event(tr("Find target document is no longer loaded"), true);
                 cx.notify();
                 None
             }
@@ -1056,20 +1057,34 @@ impl WorkspaceWindow {
                 }),
             )
             .child(div().flex_none().child(find_field_text_run(&head, shade)))
-            // The caret's slot is *always* here, and only its colour changes.
+            // The caret is painted, never laid out (iteration 94, item 2).
             //
-            // Rendering it conditionally on the blink moved everything after it by a pixel twice a
-            // second. Keying it off `focused` instead fixed the blink but not the focus change: the
-            // slot appeared the moment the field took the keyboard, so the placeholder -- which sits
-            // after the caret -- still stepped sideways when the writer clicked into the field. A
-            // caret whose *presence* is conditional is a caret that moves the text, whatever the
-            // condition is; the only condition that cannot is one on the paint.
+            // It used to be a 1 px slot *in flow*, between the run before the caret and the run
+            // after it. That is a caret whose width belongs to the text: every glyph to its right sat
+            // one pixel off, and each time the caret crossed a glyph that glyph stepped sideways.
+            // The reader saw exactly that — the text shifting by a pixel or two as they typed.
+            //
+            // The box is zero-width and the bar is absolute inside it, which is the same shape the
+            // app's four other single-line fields use (the sidebar filter, the search palette, the
+            // rename field, the settings field). The rule is one rule: a caret occupies no space,
+            // because a caret is an annotation on a position, not a character.
             .child(
                 div()
+                    .relative()
                     .flex_none()
-                    .w(rems(1.0 / 16.0))
+                    .w(px(0.0))
                     .h(px(16.0 * zoom))
-                    .when(show_caret && selection.is_empty(), |caret| caret.bg(TEXT)),
+                    .when(show_caret && selection.is_empty(), |slot| {
+                        slot.child(
+                            div()
+                                .absolute()
+                                .left(px(0.0))
+                                .top(px(0.0))
+                                .w(px(1.0))
+                                .h_full()
+                                .bg(TEXT),
+                        )
+                    }),
             )
             .when(!selected.is_empty(), |row| {
                 row.child(
@@ -1143,9 +1158,9 @@ impl WorkspaceWindow {
     ) -> gpui::Stateful<gpui::Div> {
         let zoom = self.app.settings.ui_zoom;
         let replace_visible = self.find.replace_visible;
-        let query_field = self.render_find_field(FindField::Query, "Find", cx);
-        let replace_field =
-            replace_visible.then(|| self.render_find_field(FindField::Replace, "Replace with", cx));
+        let query_field = self.render_find_field(FindField::Query, tr("Find"), cx);
+        let replace_field = replace_visible
+            .then(|| self.render_find_field(FindField::Replace, tr("Replace with"), cx));
 
         let gap = px(FIND_BAR_GAP * zoom);
         // The columns are read back from the template so the render and the invariant test cannot
@@ -1283,7 +1298,7 @@ impl WorkspaceWindow {
                     .text_size(ui_text_px(&self.app.settings, 11.0))
                     .text_color(TEXT_CHROME)
                     .on_click(cx.listener(|this, _, _, cx| this.reveal_find_match(cx)))
-                    .child("Find"),
+                    .child(tr("Find")),
             )
             .child(
                 square_control("find-next")
@@ -1341,7 +1356,7 @@ impl WorkspaceWindow {
                         .text_size(ui_text_px(&self.app.settings, 11.0))
                         .text_color(TEXT_CHROME)
                         .on_click(cx.listener(|this, _, _, cx| this.replace_active_find_match(cx)))
-                        .child("Replace"),
+                        .child(tr("Replace")),
                 )
                 .child(
                     square_control("find-replace-next")

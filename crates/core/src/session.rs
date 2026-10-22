@@ -27,7 +27,7 @@ pub const MINIMAP_WIDTH_MAX: f32 = 96.0;
 pub const MINIMAP_WIDTH_STEP: f32 = 8.0;
 const LEGACY_MINIMAP_DEFAULT_WIDTH: f32 = 88.0;
 
-pub const APP_SETTINGS_SCHEMA: u32 = 13;
+pub const APP_SETTINGS_SCHEMA: u32 = 14;
 pub const DEFAULT_UI_FONT_FAMILY: &str = "PT Sans";
 pub const DEFAULT_TREE_FONT_FAMILY: &str = "PT Sans";
 pub const DEFAULT_EDITOR_FONT_FAMILY: &str = "PT Sans";
@@ -140,6 +140,56 @@ impl RightPaneMode {
     }
 }
 
+/// The language the interface is drawn in (iteration 94, item 5).
+///
+/// The type lives here, beside [`AppSettings`], because the *preference* is persisted in that file and
+/// the core owns it. The catalogs do not: they are `crates/app/assets/locales/<code>.json`, because
+/// the strings in them are the interface's, and the core has no interface.
+///
+/// A catalog is allowed to be **partial**. Every message id is its own English text, so a language
+/// that has not translated a message falls back to the id and reads as English — which is why the
+/// English table can be empty rather than a copy of the source. That is the whole reason the source
+/// text is the key: a missing translation is a sentence in the wrong language, never a blank label or
+/// a raw key on screen.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Language {
+    /// The source language. Its table is empty by construction.
+    #[default]
+    En,
+    /// Russian.
+    Ru,
+}
+
+impl Language {
+    /// Every language this build ships, in the order a picker presents them.
+    pub const ALL: &'static [Self] = &[Self::En, Self::Ru];
+
+    /// The persisted identifier, and the catalog file's stem (`ru.json`).
+    ///
+    /// Separate from the reader-facing name for the same reason [`RightPaneMode::label`] is separate
+    /// from its serde name: renaming one must not migrate the other.
+    #[must_use]
+    pub const fn code(self) -> &'static str {
+        match self {
+            Self::En => "en",
+            Self::Ru => "ru",
+        }
+    }
+
+    /// The language's name **in that language**, which is never translated.
+    ///
+    /// A reader who has landed in a language they cannot read has to be able to recognise their own
+    /// in the list, so this is the one string in the interface that must not go through `tr`.
+    #[must_use]
+    pub const fn native_name(self) -> &'static str {
+        match self {
+            Self::En => "English",
+            Self::Ru => "Русский",
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TtsRequestMode {
@@ -203,12 +253,28 @@ pub struct ThemeSelection {
     pub dark: String,
 }
 
+/// The dark appearance a fresh profile starts on (iteration 94, item 3).
+///
+/// A name rather than a palette: the palette lives in `assets/themes/inkvault-horizon.json` and the
+/// registry resolves it, so this constant and the theme file are the two ends of one fact. The light
+/// default is unchanged — the reader asked for the classic light to stay — which is why only the
+/// dark name is spelled out here.
+pub const DEFAULT_DARK_APPEARANCE: &str = "Horizon Dark";
+/// The light appearance a fresh profile starts on. Unchanged by iteration 94.
+pub const DEFAULT_LIGHT_APPEARANCE: &str = "InkVault Light";
+/// The dark appearance every build before iteration 94 shipped as the default.
+///
+/// Kept as a named constant because the schema-14 migration has to recognise *exactly* this value:
+/// a stored name that equals the old default is indistinguishable from a name nobody ever chose,
+/// and that is the only case the migration is allowed to touch.
+pub const PREVIOUS_DEFAULT_DARK_APPEARANCE: &str = "InkVault Classic Dark";
+
 impl Default for ThemeSelection {
     fn default() -> Self {
         Self {
             mode: ThemeModePreference::System,
-            light: "InkVault Light".into(),
-            dark: "InkVault Classic Dark".into(),
+            light: DEFAULT_LIGHT_APPEARANCE.into(),
+            dark: DEFAULT_DARK_APPEARANCE.into(),
         }
     }
 }
@@ -332,6 +398,13 @@ impl Default for ReadAloudSettings {
 pub struct AppSettings {
     pub schema: u32,
     pub theme: ThemeSelection,
+    /// The interface language (iteration 94, item 5).
+    ///
+    /// A plain field with the container's `#[serde(default)]`, so a settings file written before this
+    /// existed reads as [`Language::En`] — which is the source language and therefore exactly what
+    /// that file was displaying. No schema bump is needed: the absence of the field and the value
+    /// `en` mean the same thing, and neither one changes what the reader sees.
+    pub language: Language,
     /// Editor font size. The serialized field name is retained for schema-1 compatibility.
     pub font_size: f32,
     pub ui_font_family: String,
@@ -484,6 +557,7 @@ impl Default for AppSettings {
         Self {
             schema: APP_SETTINGS_SCHEMA,
             theme: ThemeSelection::default(),
+            language: Language::default(),
             font_size: DEFAULT_EDITOR_FONT_SIZE,
             ui_font_family: DEFAULT_UI_FONT_FAMILY.into(),
             tree_font_family: DEFAULT_TREE_FONT_FAMILY.into(),
@@ -542,6 +616,16 @@ fn truncate_utf8(value: &mut String, max_bytes: usize) {
 impl AppSettings {
     pub fn normalize(&mut self) {
         if self.schema < APP_SETTINGS_SCHEMA {
+            // Iteration 94 makes `Horizon Dark` the default dark appearance (item 3). Schemas up to
+            // 13 wrote the *previous* default explicitly into every settings file, so a stored
+            // `InkVault Classic Dark` is migrated to the new default. It is the same rule the font
+            // migration below follows: a value that equals the old default is the only one that
+            // cannot be told apart from "never chose", and it is the only one touched. A reader who
+            // picked Classic Dark deliberately — or picks it again after this migration — keeps it,
+            // because `normalize` only runs for an older schema.
+            if self.schema <= 13 && self.theme.dark == PREVIOUS_DEFAULT_DARK_APPEARANCE {
+                self.theme.dark = DEFAULT_DARK_APPEARANCE.into();
+            }
             // Iteration 45 makes "Auto" — no `instructions` field at all — the Read Aloud default.
             // Schemas 11-12 forced the Narrator prose onto every install that had never picked a
             // style, because the field was hidden before schema 11 and that migration wrote the
@@ -1186,7 +1270,9 @@ mod tests {
         assert_eq!(settings.minimap_max_columns, 96);
         assert_eq!(settings.theme.mode, ThemeModePreference::Dark);
         assert_eq!(settings.theme.light, "InkVault Light");
-        assert_eq!(settings.theme.dark, "InkVault Classic Dark");
+        // A legacy `"theme":"dark"` names an *appearance*, not a theme: the file never chose a
+        // palette, so it resolves to this build's default dark appearance (iteration 94, item 3).
+        assert_eq!(settings.theme.dark, DEFAULT_DARK_APPEARANCE);
         assert_eq!(settings.read_aloud.request_mode, TtsRequestMode::Auto);
         assert_eq!(
             settings.last_settings_section,
@@ -1352,6 +1438,51 @@ mod tests {
         custom.normalize();
         assert_eq!(custom.editor_font_family, "Menlo");
         assert_eq!(custom.ui_font_family, "Inter");
+    }
+
+    /// Iteration 94, item 3: a fresh profile starts on the classic light and `Horizon Dark`, and a
+    /// file written by a build that shipped the previous dark default is migrated — while a light
+    /// choice and every other dark choice survive untouched.
+    #[test]
+    fn the_default_dark_appearance_is_horizon_and_the_previous_default_migrates() {
+        let fresh = ThemeSelection::default();
+        assert_eq!(fresh.light, DEFAULT_LIGHT_APPEARANCE);
+        assert_eq!(fresh.dark, DEFAULT_DARK_APPEARANCE);
+        assert_eq!(fresh.dark, "Horizon Dark");
+        assert_eq!(fresh.light, "InkVault Light");
+        assert_eq!(fresh.mode, ThemeModePreference::System);
+
+        // The previous default is migrated, because a stored value equal to it cannot be told apart
+        // from a value nobody ever chose.
+        let mut previous_default = AppSettings {
+            schema: 13,
+            ..AppSettings::default()
+        };
+        previous_default.theme.dark = PREVIOUS_DEFAULT_DARK_APPEARANCE.into();
+        previous_default.normalize();
+        assert_eq!(previous_default.schema, APP_SETTINGS_SCHEMA);
+        assert_eq!(previous_default.theme.dark, "Horizon Dark");
+
+        // Another dark theme is a choice, and a choice is not migrated.
+        let mut chosen = AppSettings {
+            schema: 13,
+            ..AppSettings::default()
+        };
+        chosen.theme.dark = "Catppuccin Mocha".into();
+        chosen.theme.light = "Aurora Day".into();
+        chosen.normalize();
+        assert_eq!(chosen.theme.dark, "Catppuccin Mocha");
+        assert_eq!(chosen.theme.light, "Aurora Day");
+
+        // A file already on the current schema is not re-migrated: picking Classic Dark by hand
+        // after the upgrade has to stick, and this is the assertion that says so.
+        let mut picked_again = AppSettings {
+            schema: APP_SETTINGS_SCHEMA,
+            ..AppSettings::default()
+        };
+        picked_again.theme.dark = PREVIOUS_DEFAULT_DARK_APPEARANCE.into();
+        picked_again.normalize();
+        assert_eq!(picked_again.theme.dark, PREVIOUS_DEFAULT_DARK_APPEARANCE);
     }
 
     #[test]

@@ -1,5 +1,39 @@
 # Changelog
 
+## Iteration 94 — selection marks for rows with no glyphs, a caret that takes no room, new default themes, a fullscreen top bar, and a translation layer — 2026-10-23
+
+- **A selection that crosses empty lines and rules now paints a continuous band.** The marker was a
+  property of the row all along; the *gate* that decided whether a row was prepared with decorations
+  asked a different question, and rejected a zero-length row whenever the selection started at it. It
+  now calls the renderer's own `selection_covers_block`, so a case the gate misses cannot become a row
+  the paint never sees. Nothing is added to the source: an empty row's band is a painted one-space
+  element, and a selected rule is marked by its own row's ground across the readable column.
+  (ADR-0176)
+- **The find bar's caret no longer moves the text.** The slot was one pixel wide *in flow*, so the run
+  after the caret was always a pixel right of where the shaping put it and the tail stepped sideways
+  as the caret crossed a glyph. The slot is zero-width and the bar is painted inside it — the shape
+  the app's four other single-line fields already use. The audit guard that pinned the old width is
+  re-pinned to the opposite. (ADR-0177)
+- **The default dark appearance is Horizon Dark.** A fresh profile, and every profile that never chose
+  a dark appearance, resolves to `InkVault Light` / `Horizon Dark`. A stored `InkVault Classic Dark`
+  is migrated by schema 14, and only while the file is older than the schema — a deliberate choice of
+  Classic Dark afterwards sticks. The light default is unchanged. (ADR-0178)
+- **The macOS fullscreen top bar no longer reserves the traffic-light strip.** The corner was answered
+  by two `cfg` blocks in the renderer plus a constant, none of which could see `is_fullscreen`; it is
+  now one function returning `pad` (a native drag region), `padding` (the bar's own inset) and
+  `clearance` (space the system's controls own), asked once per frame. macOS windowed 76/0/76,
+  fullscreen 0/8/0, Windows 12/8/0, Linux 76/0/76. The renderer has no `cfg` left. (ADR-0179)
+- **The interface is translatable, and English stays the active language.** `tr("Editor width")` — the
+  message id *is* the English sentence, so a message no catalog holds falls back to a finished English
+  sentence rather than to a blank label or a raw key, and English needs no catalog file. 508 call
+  sites were converted; `crates/app/assets/locales/ru.json` ships as `{}` on purpose, and the Settings
+  row that will hold the picker is not drawn until a catalog holds a message. The layer reads one
+  relaxed atomic and hands out `&'static str` from a table leaked once. `scripts/i18n_catalog.py`
+  audits the catalogs (dead keys, duplicate keys, computed ids, placeholder parity) and the audit runs
+  it. (ADR-0180)
+- **A Windows build no longer warns about `MacosTrafficLights`.** The variant is `cfg`-gated for dead
+  code where it cannot be constructed; the packaging path is otherwise unchanged.
+
 ## Iteration 93 — Git history that belongs to one note, a rename field that warns, and a find readout in the status bar — 2026-10-22
 
 - **A note copied from another note no longer inherits its history.** The history popup's `--follow`

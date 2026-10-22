@@ -4,6 +4,7 @@
 //! `mod.rs` is still callable from here; only what the parent calls back carries `pub(super)`.
 
 use super::*;
+use crate::i18n::tr;
 
 impl WorkspaceWindow {
     fn plugin_tts_backend(&self, plugin_id: &str, provider_id: &str) -> Option<PluginTtsBackend> {
@@ -455,7 +456,7 @@ impl WorkspaceWindow {
             .find(|(plugin, _)| plugin.manifest.id == plugin_id)
             .map(|(_, provider)| (provider.id.clone(), provider.name.clone()))
         else {
-            self.show_notice("Enable the TTS plugin before configuring it");
+            self.show_notice(tr("Enable the TTS plugin before configuring it"));
             return false;
         };
         if !matches!(
@@ -473,7 +474,7 @@ impl WorkspaceWindow {
 
     fn read_aloud_status_label(&self) -> String {
         match self.read_aloud.status {
-            PlaybackStatus::Idle => "Ready".into(),
+            PlaybackStatus::Idle => tr("Ready").into(),
             PlaybackStatus::Preparing => match &self.read_aloud_backend {
                 SpeechBackend::Plugin(backend) => {
                     format!(
@@ -483,10 +484,10 @@ impl WorkspaceWindow {
                 }
                 SpeechBackend::System => "Starting system voice…".into(),
             },
-            PlaybackStatus::Playing => "Playing".into(),
-            PlaybackStatus::Paused => "Paused".into(),
-            PlaybackStatus::Error => "Error".into(),
-            PlaybackStatus::Finished => "Finished".into(),
+            PlaybackStatus::Playing => tr("Playing").into(),
+            PlaybackStatus::Paused => tr("Paused").into(),
+            PlaybackStatus::Error => tr("Error").into(),
+            PlaybackStatus::Finished => tr("Finished").into(),
         }
     }
 
@@ -615,7 +616,7 @@ impl WorkspaceWindow {
     fn read_aloud_recording_debug_line(&self) -> String {
         match self.read_aloud_recording.status {
             RecordingStatus::Idle => {
-                "Idle · provider output is rendered independently from playback".into()
+                tr("Idle · provider output is rendered independently from playback").into()
             }
             RecordingStatus::Rendering => {
                 let mut line = format!(
@@ -697,7 +698,7 @@ impl WorkspaceWindow {
             PendingTtsAction::Playback(plan) => {
                 let backend = SpeechBackend::Plugin(Box::new(pending.backend));
                 if !self.start_read_aloud_plan(plan, backend) {
-                    self.show_notice("No readable text at the caret");
+                    self.show_notice(tr("No readable text at the caret"));
                 }
             }
             PendingTtsAction::Recording { plan, file_name } => {
@@ -1035,7 +1036,7 @@ impl WorkspaceWindow {
             }
             _ => {
                 let Some(document_id) = self.vault.active_document else {
-                    self.show_notice("Open a note before Read Aloud");
+                    self.show_notice(tr("Open a note before Read Aloud"));
                     return;
                 };
                 let Some(document) = self.vault.documents.get(&document_id) else {
@@ -1049,7 +1050,7 @@ impl WorkspaceWindow {
                     SpeechChunkPolicy::from_target(self.app.settings.read_aloud.chunk_target_chars),
                 );
                 if plan.segments.is_empty() {
-                    self.show_notice("No readable text at the caret");
+                    self.show_notice(tr("No readable text at the caret"));
                     return;
                 }
                 let backend = match self.read_aloud_backend_from_settings() {
@@ -1069,12 +1070,12 @@ impl WorkspaceWindow {
                     });
                     self.open_read_aloud_panel(cx);
                     self.show_notice(
-                        "Read Aloud needs permission to send the current speech segments to the selected provider",
+                        tr("Read Aloud needs permission to send the current speech segments to the selected provider"),
                     );
                     return;
                 }
                 if !self.start_read_aloud_plan(plan, backend) {
-                    self.show_notice("No readable text at the caret");
+                    self.show_notice(tr("No readable text at the caret"));
                 }
             }
         }
@@ -1089,7 +1090,7 @@ impl WorkspaceWindow {
     ) -> Result<QueuedTtsRender, String> {
         let total = plan.segments.len();
         if total == 0 {
-            return Err("No readable text to render".into());
+            return Err(tr("No readable text to render").into());
         }
         let voice = if self.app.settings.read_aloud.voice.is_empty() {
             backend.provider.default_voice.clone()
@@ -1190,14 +1191,14 @@ impl WorkspaceWindow {
             )));
         }
         if lines.is_empty() {
-            lines.push(SharedString::from("Render queue is empty"));
+            lines.push(SharedString::from(tr("Render queue is empty")));
         }
         lines
     }
 
     fn toggle_read_aloud_recording(&mut self, cx: &mut Context<Self>) {
         let Some(document_id) = self.vault.active_document else {
-            self.show_notice("Open a note before rendering TTS");
+            self.show_notice(tr("Open a note before rendering TTS"));
             return;
         };
         let Some(document) = self.vault.documents.get(&document_id) else {
@@ -1217,13 +1218,15 @@ impl WorkspaceWindow {
             SpeechChunkPolicy::from_target(self.app.settings.read_aloud.chunk_target_chars),
         );
         if plan.segments.is_empty() {
-            self.show_notice("No readable text to render");
+            self.show_notice(tr("No readable text to render"));
             return;
         }
         let backend = match self.read_aloud_backend_from_settings() {
             Ok(SpeechBackend::Plugin(backend)) => *backend,
             Ok(SpeechBackend::System) => {
-                self.show_notice("Render file requires an enabled TTS provider (MP3/WAV output)");
+                self.show_notice(tr(
+                    "Render file requires an enabled TTS provider (MP3/WAV output)",
+                ));
                 return;
             }
             Err(error) => {
@@ -1239,9 +1242,9 @@ impl WorkspaceWindow {
                 action: PendingTtsAction::Recording { plan, file_name },
             });
             self.open_read_aloud_panel(cx);
-            self.show_notice(
+            self.show_notice(tr(
                 "TTS rendering needs permission to send the note to the selected provider",
-            );
+            ));
             return;
         }
         match self.enqueue_read_aloud_recording(plan, backend, file_name) {
@@ -1262,13 +1265,13 @@ impl WorkspaceWindow {
     /// Downloads, which is what made the old cancel gesture a no-op.
     fn cancel_read_aloud_render(&mut self, cx: &mut Context<Self>) {
         let Some(generation) = self.read_aloud_recorder.cancel() else {
-            self.show_notice("No TTS render is running");
+            self.show_notice(tr("No TTS render is running"));
             cx.notify();
             return;
         };
         self.read_aloud_recording.cancel_at(generation);
         self.read_aloud_recording_name = None;
-        self.show_notice("TTS render cancelled");
+        self.show_notice(tr("TTS render cancelled"));
         // Cancelling the active job must not stall the lane behind it.
         self.start_next_read_aloud_render();
         cx.notify();
@@ -1278,7 +1281,7 @@ impl WorkspaceWindow {
         let cleared = self.read_aloud_render_queue.len();
         self.read_aloud_render_queue.clear();
         if cleared == 0 {
-            self.show_notice("TTS render queue is empty");
+            self.show_notice(tr("TTS render queue is empty"));
         } else {
             self.show_notice(format!("Cleared {cleared} queued TTS render(s)"));
         }
@@ -1363,7 +1366,9 @@ impl WorkspaceWindow {
         };
         let Some(document) = self.vault.documents.get(&pending.document_id) else {
             self.stop_read_aloud(cx);
-            self.show_notice("Read Aloud stopped because the note is no longer loaded");
+            self.show_notice(tr(
+                "Read Aloud stopped because the note is no longer loaded",
+            ));
             return;
         };
         let snapshot = document.snapshot();
@@ -1375,9 +1380,9 @@ impl WorkspaceWindow {
         );
         if plan.segments.is_empty() {
             self.stop_read_aloud(cx);
-            self.show_notice(
+            self.show_notice(tr(
                 "Read Aloud stopped because there is no readable text at that position",
-            );
+            ));
             return;
         }
         let backend = self.read_aloud_backend.clone();
@@ -1386,11 +1391,11 @@ impl WorkspaceWindow {
         self.reset_read_aloud_clock();
         self.read_aloud_accepted_stale_revision = None;
         if self.start_read_aloud_plan(plan, backend) {
-            self.show_notice(
+            self.show_notice(tr(
                 "Read Aloud updated to the edited note and restored the current chunk position",
-            );
+            ));
         } else {
-            self.show_notice("Read Aloud could not restore the edited note position");
+            self.show_notice(tr("Read Aloud could not restore the edited note position"));
         }
         cx.notify();
     }
@@ -1436,13 +1441,13 @@ impl WorkspaceWindow {
             self.reset_read_aloud_clock();
             self.read_aloud_worker.resume();
         }
-        self.show_notice("Read Aloud kept the existing immutable speech plan");
+        self.show_notice(tr("Read Aloud kept the existing immutable speech plan"));
         cx.notify();
     }
 
     fn stop_read_aloud_after_document_change(&mut self, cx: &mut Context<Self>) {
         self.stop_read_aloud(cx);
-        self.show_notice("Read Aloud stopped after the note changed");
+        self.show_notice(tr("Read Aloud stopped after the note changed"));
     }
 
     pub(super) fn on_toggle_read_aloud(
@@ -1645,7 +1650,7 @@ impl WorkspaceWindow {
             .child(
                 setting(
                     "SOURCE",
-                    "Click to cycle System and enabled TTS providers.".into(),
+                    tr("Click to cycle System and enabled TTS providers.").into(),
                     backend_name,
                 )
                 .id("read-aloud-provider-setting")
@@ -1657,7 +1662,7 @@ impl WorkspaceWindow {
                 .child(
                     setting(
                         "VOICE",
-                        "Click to cycle voices declared by the selected provider.".into(),
+                        tr("Click to cycle voices declared by the selected provider.").into(),
                         voice,
                     )
                     .id("read-aloud-voice-setting")
@@ -1667,7 +1672,7 @@ impl WorkspaceWindow {
                 .child(
                     setting(
                         "MODEL",
-                        "Click to cycle models declared by the selected provider.".into(),
+                        tr("Click to cycle models declared by the selected provider.").into(),
                         model,
                     )
                     .id("read-aloud-model-setting")
@@ -1683,8 +1688,8 @@ impl WorkspaceWindow {
                 ))
                 .child(
                     setting(
-                        "REQUEST MODE",
-                        "Auto serializes Local OpenAI-compatible/Vox requests and keeps bounded parallel lookahead for remote providers. Sequential and Parallel are explicit overrides.".into(),
+                        tr("REQUEST MODE"),
+                        tr("Auto serializes Local OpenAI-compatible/Vox requests and keeps bounded parallel lookahead for remote providers. Sequential and Parallel are explicit overrides.").into(),
                         self.app.settings.read_aloud.request_mode.label().into(),
                     )
                     .id("read-aloud-request-mode-setting")
@@ -1701,7 +1706,7 @@ impl WorkspaceWindow {
         {
             settings = settings.child(
                 setting(
-                    "READING STYLE",
+                    tr("READING STYLE"),
                     "Click to cycle provider instructions. Auto is the default and sends no instruction at all, so each engine uses its own voice conditioning. Narrator, Neutral, Calm and Expressive are explicit OpenAI-style narration instructions.".into(),
                     read_aloud_style_label(&self.app.settings.read_aloud.style).into(),
                 )
@@ -1719,7 +1724,7 @@ impl WorkspaceWindow {
                     .gap_2()
                     .child(setting(
                         "SPEED",
-                        "Provider capability is applied when supported.".into(),
+                        tr("Provider capability is applied when supported.").into(),
                         format!("{:.2}×", self.app.settings.read_aloud.speed),
                     ))
                     .child(
@@ -1746,8 +1751,8 @@ impl WorkspaceWindow {
                     .justify_between()
                     .gap_2()
                     .child(setting(
-                        "CHUNK TARGET",
-                        "Shared playback/recording target; safe min/max and provider cap are derived automatically.".into(),
+                        tr("CHUNK TARGET"),
+                        tr("Shared playback/recording target; safe min/max and provider cap are derived automatically.").into(),
                         format!("{} chars", self.app.settings.read_aloud.chunk_target_chars),
                     ))
                     .child(
@@ -1770,7 +1775,7 @@ impl WorkspaceWindow {
             .child(
                 setting(
                     "FOLLOW",
-                    "Manual editor scrolling disables follow while playback is active.".into(),
+                    tr("Manual editor scrolling disables follow while playback is active.").into(),
                     if self.read_aloud.follow {
                         "On".into()
                     } else {
@@ -1796,7 +1801,7 @@ impl WorkspaceWindow {
                 div()
                     .text_size(ui_text_px(&self.app.settings, 10.0))
                     .text_color(TEXT_MUTED)
-                    .child("BUFFER DEBUG"),
+                    .child(tr("BUFFER DEBUG")),
             );
         for offset in 0..3 {
             buffer_debug = buffer_debug.child(
@@ -1835,7 +1840,7 @@ impl WorkspaceWindow {
                     div()
                         .text_size(ui_text_px(&self.app.settings, 10.0))
                         .text_color(TEXT_MUTED)
-                        .child("BACKGROUND RECORD"),
+                        .child(tr("BACKGROUND RECORD")),
                 )
                 .child(
                     div()
@@ -1871,7 +1876,7 @@ impl WorkspaceWindow {
                         div()
                             .text_size(ui_text_px(&self.app.settings, 12.5))
                             .text_color(TEXT)
-                            .child("Read Aloud"),
+                            .child(tr("Read Aloud")),
                     )
                     .child(
                         div()
@@ -2002,10 +2007,10 @@ impl WorkspaceWindow {
             window.request_animation_frame();
         }
         let transport_icon = match self.read_aloud.status {
-            PlaybackStatus::Paused => (icons::TTS_PLAY, "Resume"),
-            PlaybackStatus::Error => (icons::TTS_RETRY, "Retry the current chunk"),
-            PlaybackStatus::Preparing | PlaybackStatus::Playing => (icons::TTS_PAUSE, "Pause"),
-            _ => (icons::TTS_PLAY, "Read aloud from the caret"),
+            PlaybackStatus::Paused => (icons::TTS_PLAY, tr("Resume")),
+            PlaybackStatus::Error => (icons::TTS_RETRY, tr("Retry the current chunk")),
+            PlaybackStatus::Preparing | PlaybackStatus::Playing => (icons::TTS_PAUSE, tr("Pause")),
+            _ => (icons::TTS_PLAY, tr("Read aloud from the caret")),
         };
         // Accent means *sound is being made*: red while the voice plays, and red on the spinner
         // the moment the reader presses play (the spinner only ever shows on the way into
@@ -2251,9 +2256,9 @@ impl WorkspaceWindow {
                     .text_size(ui_text_px(&self.app.settings, 9.5))
                     .text_color(if render_active { LINK } else { TEXT_MUTED })
                     .child(if render_active {
-                        "Rendering to file"
+                        tr("Rendering to file")
                     } else {
-                        "Render queue"
+                        tr("Render queue")
                     })
                     .child(
                         div()
@@ -2271,7 +2276,7 @@ impl WorkspaceWindow {
                                 .rounded_sm()
                                 .cursor_pointer()
                                 .hover(|style| style.bg(BG_HOVER))
-                                .child("Cancel render")
+                                .child(tr("Cancel render"))
                                 .on_click(
                                     cx.listener(|this, _, _, cx| this.cancel_read_aloud_render(cx)),
                                 ),
@@ -2285,7 +2290,7 @@ impl WorkspaceWindow {
                                 .rounded_sm()
                                 .cursor_pointer()
                                 .hover(|style| style.bg(BG_HOVER))
-                                .child("Clear queue")
+                                .child(tr("Clear queue"))
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.clear_read_aloud_render_queue(cx)
                                 })),
@@ -2324,7 +2329,7 @@ impl WorkspaceWindow {
                                 icon_button(
                                     "read-aloud-previous-paragraph",
                                     icons::TTS_PREVIOUS_PARAGRAPH,
-                                    "Previous paragraph",
+                                    tr("Previous paragraph"),
                                     ICON_MUTED,
                                 )
                                 .on_click(
@@ -2337,7 +2342,7 @@ impl WorkspaceWindow {
                                 icon_button(
                                     "read-aloud-previous",
                                     icons::TTS_PREVIOUS,
-                                    "Previous chunk",
+                                    tr("Previous chunk"),
                                     ICON_MUTED,
                                 )
                                 .on_click(
@@ -2351,7 +2356,7 @@ impl WorkspaceWindow {
                                 icon_button(
                                     "read-aloud-next",
                                     icons::TTS_NEXT,
-                                    "Next chunk",
+                                    tr("Next chunk"),
                                     ICON_MUTED,
                                 )
                                 .on_click(
@@ -2364,7 +2369,7 @@ impl WorkspaceWindow {
                                 icon_button(
                                     "read-aloud-next-paragraph",
                                     icons::TTS_NEXT_PARAGRAPH,
-                                    "Next paragraph",
+                                    tr("Next paragraph"),
                                     ICON_MUTED,
                                 )
                                 .on_click(
@@ -2479,7 +2484,7 @@ impl WorkspaceWindow {
                         icon_button(
                             "read-aloud-player-follow",
                             icons::TTS_FOLLOW,
-                            "Follow the voice",
+                            tr("Follow the voice"),
                             follow_color,
                         )
                         .on_click(cx.listener(|this, _, _, cx| {
@@ -2490,7 +2495,7 @@ impl WorkspaceWindow {
                         icon_button(
                             "read-aloud-player-render",
                             icons::TTS_DOWNLOAD,
-                            "Render this note to an audio file",
+                            tr("Render this note to an audio file"),
                             if render_jobs > 0 || render_active {
                                 LINK
                             } else {
@@ -2511,7 +2516,7 @@ impl WorkspaceWindow {
                         icon_button(
                             "read-aloud-player-settings",
                             icons::SETTINGS,
-                            "Read Aloud settings",
+                            tr("Read Aloud settings"),
                             ICON_MUTED,
                         )
                         .on_click(cx.listener(|this, _, _, cx| this.open_read_aloud_settings(cx))),
@@ -2522,7 +2527,7 @@ impl WorkspaceWindow {
                         icon_button(
                             "read-aloud-player-minimize",
                             icons::READ_ALOUD_MINIMIZE,
-                            "Minimise — keep playing",
+                            tr("Minimise — keep playing"),
                             ICON_MUTED,
                         )
                         .on_click(cx.listener(|this, _, _, cx| this.minimize_read_aloud_panel(cx))),
@@ -2531,7 +2536,7 @@ impl WorkspaceWindow {
                         icon_button(
                             "read-aloud-player-close",
                             icons::CLOSE,
-                            "Stop and remove the player",
+                            tr("Stop and remove the player"),
                             ICON_MUTED,
                         )
                         .on_click(cx.listener(|this, _, _, cx| this.close_read_aloud_panel(cx))),
@@ -2584,7 +2589,7 @@ impl WorkspaceWindow {
                         div()
                             .text_size(ui_text_px(&self.app.settings, 13.5))
                             .text_color(TEXT)
-                            .child("Allow Read Aloud network access?"),
+                            .child(tr("Allow Read Aloud network access?")),
                     )
                     .child(
                         div()
@@ -2613,7 +2618,7 @@ impl WorkspaceWindow {
                                     .cursor_pointer()
                                     .hover(|style| style.bg(BG_HOVER))
                                     .text_size(ui_text_px(&self.app.settings, 10.5))
-                                    .child("Cancel")
+                                    .child(tr("Cancel"))
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.cancel_pending_tts_consent(cx)
                                     })),
@@ -2631,7 +2636,7 @@ impl WorkspaceWindow {
                                     .hover(|style| style.bg(ACCENT.with_alpha(0.30)))
                                     .text_size(ui_text_px(&self.app.settings, 10.5))
                                     .text_color(TEXT)
-                                    .child("Allow for this provider")
+                                    .child(tr("Allow for this provider"))
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.approve_pending_tts_consent(cx)
                                     })),
@@ -2689,7 +2694,7 @@ impl WorkspaceWindow {
                         div()
                             .text_size(ui_text_px(&self.app.settings, 13.5))
                             .text_color(TEXT)
-                            .child("The note changed during Read Aloud"),
+                            .child(tr("The note changed during Read Aloud")),
                     )
                     .child(
                         div()
@@ -2709,14 +2714,14 @@ impl WorkspaceWindow {
                             .gap_2()
                             .child(
                                 button("read-aloud-change-stop")
-                                    .child("Stop")
+                                    .child(tr("Stop"))
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.stop_read_aloud_after_document_change(cx)
                                     })),
                             )
                             .child(
                                 button("read-aloud-change-keep")
-                                    .child("Keep Old Text")
+                                    .child(tr("Keep Old Text"))
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.keep_read_aloud_plan_after_document_change(cx)
                                     })),
@@ -2725,7 +2730,7 @@ impl WorkspaceWindow {
                                 button("read-aloud-change-refresh")
                                     .bg(ACCENT.with_alpha(0.22))
                                     .border_color(ACCENT)
-                                    .child("Update & Continue")
+                                    .child(tr("Update & Continue"))
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.refresh_read_aloud_after_document_change(cx)
                                     })),

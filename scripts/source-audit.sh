@@ -577,7 +577,7 @@ check "mouse move extends editor selection" grep_q 'extend_editor_selection' cra
 check "editor context menu exists" grep_q 'ContextMenuTarget::Editor' crates/app/src/ui/window
 check "editor context menu exposes clipboard actions" grep_q 'context-(cut|copy|paste|select-all)' crates/app/src/ui/window
 check "clipboard shortcuts remain cross-platform" grep_q 'KeyBinding::new\("ctrl-c", Copy' crates/app/src/keymap.rs
-check "code copy gives transient feedback" grep_q 'show_notice\("Code copied"\)' crates/app/src/ui/window
+check "code copy gives transient feedback" grep_q 'show_notice\(tr\("Code copied"\)\)' crates/app/src/ui/window
 check "fenced code blank-line regression test exists" grep_q 'fenced_code_keeps_blank_lines_in_one_block_and_propagates_language' crates/core/tests/display_map_golden.rs
 check "fenced code close-marker regression test exists" grep_q 'fenced_code_only_closes_with_matching_marker_and_sufficient_width' crates/core/tests/display_map_golden.rs
 check "fenced code accepts indented fences while rejecting invalid backtick info" grep_q 'fenced_code_accepts_indented_fences_but_rejects_backticks_in_info_string' crates/core/tests/display_map_golden.rs
@@ -893,6 +893,8 @@ PY57C'
 # that sat outside the lock entirely: the find bar replaces through one function for all four of its
 # buttons, and a spelling suggestion rewrites the misspelled word in the editor.
 check "the read-only lock refuses every editor change and shows the lock in the chrome" bash -c 'python3 -S - <<"PY57B"
+import re
+
 from pathlib import Path
 w = __import__("window_source").text()
 c = Path("crates/core/src/session.rs").read_text(encoding="utf-8")
@@ -931,8 +933,13 @@ assert "editor_list_document = None" not in toggle, toggle
 assert "pending_scroll" not in toggle, toggle
 # The document menu row, offered beside the two presentation toggles. The whole call is pinned, because the
 # invariant is that the row *reports* the lock: an assertion on `checked_row("context-document-read-only"`
-# alone is satisfied by a row whose checked state is hard-coded.
-assert "checked_row(\"context-document-read-only\", \"Read-only\", read_only_checked)" in w, "the document menu reports the lock"
+# alone is satisfied by a row whose checked state is hard-coded. The pin is taken over whitespace-flattened
+# source rather than one line: iteration 94 moved the label through `tr(...)`, rustfmt split the call across
+# five lines, and a single-line pin was then failing on a formatting change rather than on a broken row.
+flat_w = re.sub(r"\s+", " ", w)
+assert (
+    "checked_row( \"context-document-read-only\", tr(\"Read-only\"), read_only_checked, )" in flat_w
+), "the document menu reports the lock"
 assert "this.toggle_read_only_mode(cx);" in w, "the menu row toggles the lock"
 # The breadcrumb carries the same glyph a locked tab does, so the signal needs no words. Pinned inside the
 # breadcrumb body rather than across the file: the toggle tests the same setting, so a file-wide check
@@ -2020,7 +2027,7 @@ check "Iteration 23 report is bundled" test -f docs/iteration_reports/inkvault-i
 
 # Iteration 24: integrated virtual title, presentation toggles, new defaults, optional tabs,
 # unified left sidebar, metadata-owned managed-file search/display, and safe hover-X discard.
-check "Iteration 24 presentation toggles survive the current settings schema" bash -c 'gq -q "pub limit_editor_width: bool" crates/core/src/session.rs && gq -q "pub show_markdown_source: bool" crates/core/src/session.rs && gq -q "pub show_tabs: bool" crates/core/src/session.rs && gq -q "DEFAULT_UI_FONT_FAMILY: &str = \"PT Sans\"" crates/core/src/session.rs && gq -q "DEFAULT_CODE_FONT_FAMILY: &str = \"PT Mono\"" crates/core/src/session.rs && gq -q "APP_SETTINGS_SCHEMA: u32 = 13" crates/core/src/session.rs'
+check "Iteration 24 presentation toggles survive the current settings schema" bash -c 'gq -q "pub limit_editor_width: bool" crates/core/src/session.rs && gq -q "pub show_markdown_source: bool" crates/core/src/session.rs && gq -q "pub show_tabs: bool" crates/core/src/session.rs && gq -q "DEFAULT_UI_FONT_FAMILY: &str = \"PT Sans\"" crates/core/src/session.rs && gq -q "DEFAULT_CODE_FONT_FAMILY: &str = \"PT Mono\"" crates/core/src/session.rs && gq -q "APP_SETTINGS_SCHEMA: u32 = 14" crates/core/src/session.rs'
 check "Iteration 24 Show source is a cached projection presentation mode" bash -c 'gq -q "build_display_map_with_source_mode" crates/core/src/display_map/builder.rs crates/core/src/display_map/mod.rs crates/app/src/models/editor_view_state.rs && gq -q "show_source" crates/app/src/models/editor_view_state.rs && gq -q "projection_cache_distinguishes_show_source_mode" crates/app/src/models/editor_view_state.rs && gq -q "show_source_projection_reuses_cache_across_caret_motion" crates/app/src/models/editor_view_state.rs && gq -q "show_source_mode_keeps_markdown_markers_and_fences_visible_without_caret_focus" crates/core/tests/display_map_golden.rs'
 check "Iteration 24 width toggle reuses measured readable column and viewport" bash -c 'gq -q "limit_editor_width" crates/app/src/ui/window && gq -q "available_content_width" crates/app/src/ui/window && gq -q "readable_width_cap" crates/app/src/ui/window'
 check "Iteration 24 title lives in first virtual row and uses shaped hit testing" bash -c 'gq -q "render_inline_title_block" crates/app/src/ui/window && gq -q "let inline_title = (index == 0)" crates/app/src/ui/window && gq -A220 "fn render_inline_title_block" crates/app/src/ui/window | grep -q "rename_cursor_for_position" && gq -A20 "fn rename_cursor_for_position" crates/app/src/ui/window | grep -q "index_for_position" && ! gq -q "root.child(inline_title).child(body)" crates/app/src/ui/window'
@@ -2538,7 +2545,7 @@ assert "EDITOR_SCROLL_FALLBACK_ROW_HEIGHT" not in reveal, (
 PYVNAV'
 check "Iteration 38 filename editing has one caret, normalized fallback empty names and native click selection semantics" bash -c 'gq -q "fn default_rename_stem" crates/app/src/ui/window && gq -q "normalize_rename_stem" crates/app/src/ui/window && gq -q "edit.value.is_empty()" crates/app/src/ui/window && gq -q "workspace.rename_edit.is_none()" crates/app/src/ui/window && gq -q "fn rename_cursor_for_position" crates/app/src/ui/window && gq -q "fn rename_word_range" crates/app/src/ui/window && gq -q "event.click_count >= 3" crates/app/src/ui/window && gq -q "event.click_count == 2" crates/app/src/ui/window && gq -q "rename_double_click_word_range_is_utf8_safe_and_reaches_first_byte" crates/app/src/ui/window'
 check "Iteration 38 metadata tooltips avoid the hovered file or breadcrumb with bounded custom placement" bash -c 'gq -q "fn begin_file_tooltip" crates/app/src/ui/window && gq -q "fn render_file_tooltip_overlay" crates/app/src/ui/window && gq -A110 "fn render_file_tooltip_overlay" crates/app/src/ui/window | grep -q "FileTooltipPlacement::Sidebar" && gq -A110 "fn render_file_tooltip_overlay" crates/app/src/ui/window | grep -q "FileTooltipPlacement::Breadcrumb" && gq -q "trail-{index}" crates/app/src/ui/window'
-check "Iteration 38 macOS spelling is asynchronous revision-bound and uses wavy GPUI decoration" bash -c 'gq -q "APP_SETTINGS_SCHEMA: u32 = 13" crates/core/src/session.rs && gq -q "pub spellcheck: bool" crates/core/src/session.rs && test -f crates/app/src/spellcheck.rs && gq -q "MIN_PASS_INTERVAL" crates/app/src/spellcheck.rs && gq -q "NSSpellChecker" crates/app/src/platform/macos.rs && gq -q "spellcheck_revision == Some(revision)" crates/app/src/ui/window && gq -A12 "fn decoration_underline" crates/app/src/ui/editor_block.rs | grep -q "wavy: true" && gq -q "a_wave_and_a_selection_are_separate_layers" crates/app/src/ui/editor_block.rs'
+check "Iteration 38 macOS spelling is asynchronous revision-bound and uses wavy GPUI decoration" bash -c 'gq -q "APP_SETTINGS_SCHEMA: u32 = 14" crates/core/src/session.rs && gq -q "pub spellcheck: bool" crates/core/src/session.rs && test -f crates/app/src/spellcheck.rs && gq -q "MIN_PASS_INTERVAL" crates/app/src/spellcheck.rs && gq -q "NSSpellChecker" crates/app/src/platform/macos.rs && gq -q "spellcheck_revision == Some(revision)" crates/app/src/ui/window && gq -A12 "fn decoration_underline" crates/app/src/ui/editor_block.rs | grep -q "wavy: true" && gq -q "a_wave_and_a_selection_are_separate_layers" crates/app/src/ui/editor_block.rs'
 check "Iteration 38 global create is root-scoped while folder context menus provide the parent" bash -c 'gq -A8 "fn spawn_create" crates/app/src/ui/window | grep -q "spawn_create_with_parent(folder, None)" && gq -q "fn context_create_parent" crates/app/src/ui/window && gq -q "spawn_create_with_parent(false, note_parent.clone())" crates/app/src/ui/window && gq -q "spawn_create_with_parent(true, folder_parent.clone())" crates/app/src/ui/window'
 check "Iteration 38 tree toolbar toggles all folders and exposes action tooltips" bash -c 'gq -q "Collapse all folders" crates/app/src/ui/window && gq -q "Expand all folders" crates/app/src/ui/window && gq -A60 "fn collapse_tree_button" crates/app/src/ui/window | grep -q "this.vault.expanded.clear()" && gq -A60 "fn collapse_tree_button" crates/app/src/ui/window | grep -q "collect()" && gq -A30 "fn tree_sort_button" crates/app/src/ui/window | grep -q "tooltip" && gq -A35 "fn new_note_button" crates/app/src/ui/window | grep -q "tooltip" && gq -A35 "fn new_folder_button" crates/app/src/ui/window | grep -q "tooltip"'
 # Iteration 62 replaced the content-space click mapping (`minimap_click_progress`, which named a row in
@@ -2993,7 +3000,7 @@ assert ".min_h(ui_px(&self.app.settings, 0.0))" in body, "a flex item refuses to
 assert ".max_h(ui_px(&self.app.settings, 400.0))" in body, "the bound keeps a long command list inside the dialog"
 assert ".overflow_y_scroll()" in body, "a bound is only useful if the viewport scrolls"
 PY49C'
-check "Iteration 49 the separator command is bound and inserts a lone rule" bash -c 'gq -q "InsertSeparator," crates/app/src/commands.rs && gq -q "KeyBinding::new(\"cmd-alt-h\", InsertSeparator" crates/app/src/keymap.rs && gq -q "KeyBinding::new(\"ctrl-alt-h\", InsertSeparator" crates/app/src/keymap.rs && gq -q "fn on_insert_separator" crates/app/src/ui/window && gq -q "fn apply_markdown_separator" crates/app/src/ui/window && gq -q "on_action(cx.listener(Self::on_insert_separator))" crates/app/src/ui/window && gq -q "MenuItem::action(\"Insert Separator\", InsertSeparator)" crates/app/src/platform/app_menu.rs && gq -q "pub fn insert_markdown_separator" crates/core/src/document/editor_adapter.rs && gq -q "fn is_thematic_break_line" crates/core/src/document/editor_adapter.rs && gq -Fq "fn separator_lands_between_blank_lines_on_a_content_line(" crates/core/src/document/editor_adapter.rs && gq -Fq "fn separator_adds_no_blank_line_when_the_neighbourhood_already_has_one(" crates/core/src/document/editor_adapter.rs && gq -Fq "fn separator_is_inert_on_a_line_that_already_holds_a_break(" crates/core/src/document/editor_adapter.rs'
+check "Iteration 49 the separator command is bound and inserts a lone rule" bash -c 'gq -q "InsertSeparator," crates/app/src/commands.rs && gq -q "KeyBinding::new(\"cmd-alt-h\", InsertSeparator" crates/app/src/keymap.rs && gq -q "KeyBinding::new(\"ctrl-alt-h\", InsertSeparator" crates/app/src/keymap.rs && gq -q "fn on_insert_separator" crates/app/src/ui/window && gq -q "fn apply_markdown_separator" crates/app/src/ui/window && gq -q "on_action(cx.listener(Self::on_insert_separator))" crates/app/src/ui/window && gq -q "MenuItem::action(tr(\"Insert Separator\"), InsertSeparator)" crates/app/src/platform/app_menu.rs && gq -q "pub fn insert_markdown_separator" crates/core/src/document/editor_adapter.rs && gq -q "fn is_thematic_break_line" crates/core/src/document/editor_adapter.rs && gq -Fq "fn separator_lands_between_blank_lines_on_a_content_line(" crates/core/src/document/editor_adapter.rs && gq -Fq "fn separator_adds_no_blank_line_when_the_neighbourhood_already_has_one(" crates/core/src/document/editor_adapter.rs && gq -Fq "fn separator_is_inert_on_a_line_that_already_holds_a_break(" crates/core/src/document/editor_adapter.rs'
 check "Iteration 49 links are underlined and web destinations open in the system browser" bash -c 'gq -q "pub fn external_link_at" crates/core/src/links.rs && gq -q "fn is_external_target" crates/core/src/links.rs && gq -q "TextStyleId::Link" crates/app/src/ui/editor_block.rs && gq -q "wavy: false" crates/app/src/ui/editor_block.rs && gq -q "enum LinkDestination" crates/app/src/ui/window && gq -q "LinkDestination::External" crates/app/src/ui/window && gq -q "cx.open_url(&url)" crates/app/src/ui/window && ! gq -q "open_internal_link_at" crates/app/src/ui/window && gq -Fq "fn external_link_at_is_the_complement_of_the_vault_link_lookup(" crates/core/tests/link_resolution.rs && gq -Fq "fn external_link_at_refuses_schemes_that_are_not_web_destinations(" crates/core/tests/link_resolution.rs'
 check "Iteration 49 the sidebar search shows progress while a query is in flight" bash -c 'gq -q "pub search_in_flight: bool" crates/app/src/models/search_state.rs && gq -q "search_in_flight: false," crates/app/src/models/search_state.rs && gq -q "fn loading_spinner_glyph" crates/app/src/ui/window && gq -q "const SPINNER_GLYPH_STEP: Duration" crates/app/src/ui/window && gq -q "self.search.search_in_flight = true;" crates/app/src/ui/window && gq -q "self.search.search_in_flight = false;" crates/app/src/ui/window && gq -q "child(loading_spinner_glyph())" crates/app/src/ui/window && gq -A400 "fn render_global_search" crates/app/src/ui/window | grep -q "child(loading_spinner_glyph())" && gq -A4 "if self.search_is_busy()" crates/app/src/ui/window | grep -q "changed = true;"'
 check "Iteration 49 a search row keeps its match on screen and its hover card carries the note" bash -c 'gq -q "fn excerpt_around_ranges_to_width" crates/app/src/ui/window && gq -q "fn match_centred_char_window" crates/app/src/ui/window && gq -q "pub fn search_preview_excerpt" crates/app/src/ui/search_panel.rs && gq -q "pub const SEARCH_PREVIEW_CONTEXT_CHARS: usize = 200;" crates/app/src/ui/search_panel.rs && gq -q "pub const SEARCH_PREVIEW_CONTEXT_LINES: usize = 5;" crates/app/src/ui/search_panel.rs && gq -q "fn begin_search_result_tooltip" crates/app/src/ui/window && gq -q "fn attach_file_tooltip_preview" crates/app/src/ui/window && gq -q "file_tooltip_pending_preview" crates/app/src/ui/window && gq -q "const TOOLTIP_PREVIEW_LINE_CHARS: usize" crates/app/src/ui/window && gq -q "fn search_result_tooltip_key" crates/app/src/ui/window && gq -Fq "fn match_centred_window_never_clips_the_front_of_a_long_match(" crates/app/src/ui/window && gq -Fq "fn preview_caps_context_by_characters_as_well_as_lines(" crates/app/src/ui/search_panel.rs && gq -Fq "fn preview_centres_on_the_hint_and_reports_the_match_inside_it(" crates/app/src/ui/search_panel.rs'
@@ -3232,7 +3239,7 @@ assert (
 ), "a flagged word with no correction still draws its Add to Dictionary row"
 assert (
     "item_base(CONTEXT_MENU_ADD_TO_DICTIONARY_ID)" in arm
-    and ".child(\"Add to Dictionary\")" in arm
+    and ".child(tr(\"Add to Dictionary\"))" in arm
     and "add_context_menu_word_to_dictionary" in arm
 ), "the add row belongs to the spelling block"
 assert (
@@ -3852,11 +3859,27 @@ from pathlib import Path
 
 s = __import__("window_source").text()
 start = s.index("\"context-tab-lock\"")
-call = s[s.rindex("checked_row(", 0, start) : s.index(")", start)]
+# The call is sliced by paren balance, not to the next `)`. Iteration 94 put a `tr(...)` inside the
+# label argument, and the first `)` after the row id is now the one that closes `tr(` -- a slice to it
+# cuts the call in half and the guard then reports the *else* branch as missing.
+def balanced(text, open_index):
+    depth = 0
+    for index in range(open_index, len(text)):
+        if text[index] == "(":
+            depth += 1
+        elif text[index] == ")":
+            depth -= 1
+            if depth == 0:
+                return text[open_index : index + 1]
+    return text[open_index:]
+
+
+call_start = s.rindex("checked_row_trailing(", 0, start)
+call = balanced(s, s.index("(", call_start))
 # The row carries a comment quoting the labels it replaced, and a comment is not the code. Assert on
 # the code only, or the guard would fail on its own explanation.
 code = "\n".join(line for line in call.splitlines() if not line.strip().startswith("//"))
-assert "if locked { \"Locked\" } else { \"Unlocked\" }" in code, code
+assert "if locked { tr(\"Locked\") } else { tr(\"Unlocked\") }" in code, code
 # The quoted literals, not the substring: "Locked" contains "Lock" and "Unlocked" contains "lock", so
 # a bare-substring test would be confused by the state names themselves.
 assert "\"Unlock\"" not in code, "the action label must be gone"
@@ -4180,21 +4203,23 @@ assert "self.next_caret_toggle = Instant::now() + CARET_BLINK;" in tick, "the ev
 readout = body("find_status_readout")
 assert "self.find.event" in readout and "find_count_label(" in readout, "the message and the counter share the slot"
 PY54K'
-check "Iteration 54 the caret slot is always in the layout and only its colour changes" bash -c 'python3 -S - <<"PY54L"
+check "Iteration 94 the find caret is painted inside a zero-width slot and never moves the text" bash -c 'python3 -S - <<"PY54L"
 from pathlib import Path
 source = __import__("window_source").text()
 start = source.index("fn render_find_field(")
 seps = ("\nfn ", "\n    fn ", "\npub fn ", "\n    pub fn ", "\n}", "\n#[cfg(test)]")
 ends = [source.find(sep, start + 1) for sep in seps]
 field = source[start:min(end for end in ends if end != -1)]
-# The slot is *unconditional*. Rendering it per blink moved the text after it twice a second, and
-# keying it off `focused` still moved it once -- on the click that focuses the field, which is the
-# moment the writer is looking at the placeholder. A caret whose presence is conditional is a caret
-# that moves the text, whatever the condition is; the only condition that cannot is one on the paint.
-assert ".when(focused, |row| {" not in field, "the slot must not appear and disappear with focus"
-assert ".when(show_caret && selection.is_empty(), |caret| caret.bg(TEXT))" in field, "only the colour blinks"
-assert "w(rems(1.0 / 16.0))" in field, "the slot has a fixed width in every state"
-assert field.index("w(rems(1.0 / 16.0))") < field.index("if empty { placeholder } else { &tail }"), "the slot precedes the placeholder"
+# The guard that stood here from iteration 54 asserted the opposite of what iteration 94 needs: that
+# the caret slot had a *fixed width in flow*. That width was the defect -- the run after the caret
+# was always one pixel right of where it belonged, and every glyph stepped sideways as the caret
+# crossed it. The slot is now zero-width with the bar painted absolutely inside it, which is the
+# shape the app four other single-line fields already use. What must not come back is a caret that
+# occupies layout space in any form.
+assert ".w(px(0.0))" in field, "the caret slot takes no layout space"
+assert "rems(1.0 / 16.0)" not in field, "and no fixed-width slot may replace it"
+assert ".absolute()" in field, "the bar is painted, not laid out"
+assert field.index(".w(px(0.0))") < field.index("if empty { placeholder } else { &tail }"), "the slot precedes the placeholder"
 PY54L'
 check "Iteration 54 the find bar has its own outlined match colour role" bash -c 'gq -Fq "SearchMatchOutline," crates/app/src/theme/mod.rs && gq -Fq "pub search_match_outline: Rgba," crates/app/src/theme/model.rs && gq -Fq "pub const SEARCH_MATCH_OUTLINE" crates/app/src/ui/shell.rs && gq -Fq "pub find_matches: Arc<[Range<SourceOffset>]>," crates/app/src/ui/editor_block.rs && gq -Fq "pub find_match_ranges: Vec<Range<usize>>," crates/app/src/ui/editor_block.rs && gq -Fq "pub active_find_match: Option<Range<usize>>," crates/app/src/ui/editor_block.rs && gq -Fq "const FIND_MATCH_OUTLINE_WIDTH: f32 = 1.0;" crates/app/src/ui/window && gq -Fq "const FIND_MATCH_CORNER_RADIUS: f32 = 1.5;" crates/app/src/ui/window && python3 -S - <<"PY54G"
 from pathlib import Path
@@ -4223,8 +4248,14 @@ reopen = source[start:start + source[start:].index("\n}")]
 assert "if !cx.windows().is_empty() {" in reopen, "a reopen must not duplicate an open window"
 assert "return;" in reopen
 # The reopened window goes through the same path a cold start uses, so it re-acquires the vault
-# instance lock the closed window dropped rather than inventing a second way to open a vault.
-assert "open_main_window_with(load_settings(), diagnostics_enabled(), false, cx)" in reopen
+# instance lock the closed window dropped rather than inventing a second way to open a vault. The
+# settings are loaded once, named, and handed to the shared path -- iteration 94 also gives the
+# language layer a look at them first, which is why the call no longer inlines `load_settings()`.
+assert "let settings = load_settings();" in reopen, reopen
+assert "open_main_window_with(settings, diagnostics_enabled(), false, cx)" in reopen, reopen
+assert reopen.index("let settings = load_settings();") < reopen.index("open_main_window_with("), (
+    "the settings are read before the window is opened"
+)
 launch = source[source.index("pub fn launch("):]
 assert "open_main_window_with(" in launch, "the cold start shares the reopen path"
 assert "let _ = DIAGNOSTICS_ENABLED.set(options.diagnostics);" in launch
@@ -4311,7 +4342,7 @@ assert "crlf" not in builder, "no CRLF mode: the source has no carriage returns"
 assert "case_insensitive(!options.case_sensitive)" in builder, "the case toggle still owns its flag"
 PY54O'
 check "Iteration 54 architecture decision handbook amendment and report are bundled" bash -c 'test -f docs/adr/0050-iteration-54-find-bar-navigation-width-and-regex-replacement.md && gq -q "ADR-0050" docs/adr/README.md && gq -q "35.37. Iteration 54" docs/architecture/inkvault-implementation-foundation-handbook-v1.md && test -f docs/iteration_reports/inkvault-iteration-54-report.md'
-check "Iteration 54 correction decision record handbook amendment and report are bundled" bash -c 'test -f docs/adr/0051-iteration-54-correction-the-tab-lock-row-names-the-state-in-both-halves.md && gq -q "ADR-0051" docs/adr/README.md && gq -q "35.38. Iteration 54 correction" docs/architecture/inkvault-implementation-foundation-handbook-v1.md && gq -Fq "if locked { \"Locked\" } else { \"Unlocked\" }" crates/app/src/ui/window && test -f docs/iteration_reports/inkvault-iteration-54-report.md'
+check "Iteration 54 correction decision record handbook amendment and report are bundled" bash -c 'test -f docs/adr/0051-iteration-54-correction-the-tab-lock-row-names-the-state-in-both-halves.md && gq -q "ADR-0051" docs/adr/README.md && gq -q "35.38. Iteration 54 correction" docs/architecture/inkvault-implementation-foundation-handbook-v1.md && gq -Fq "if locked { tr(\"Locked\") } else { tr(\"Unlocked\") }" crates/app/src/ui/window && test -f docs/iteration_reports/inkvault-iteration-54-report.md'
 check "Iteration 54 second pass decision record handbook amendment and report are bundled" bash -c 'test -f docs/adr/0052-iteration-54-second-pass-the-find-bar-is-a-grid-and-a-match-is-an-outline.md && tree_grep_q -u "Supersedes: three rules from" docs/adr/0052-iteration-54-second-pass-the-find-bar-is-a-grid-and-a-match-is-an-outline.md && gq -q "ADR-0052" docs/adr/README.md && gq -q "35.39. Iteration 54 (second pass)" docs/architecture/inkvault-implementation-foundation-handbook-v1.md && test -f docs/iteration_reports/inkvault-iteration-54-report.md && test -f docs/working/inkvault-iteration-54-worklog.md'
 check "Iteration 54 third pass decision record handbook amendment and report are bundled" bash -c 'test -f docs/adr/0053-iteration-54-third-pass-the-strip-reads-from-the-left-and-a-match-outline-covers-every-row.md && tree_grep_q -u "Supersedes: five rules from" docs/adr/0053-iteration-54-third-pass-the-strip-reads-from-the-left-and-a-match-outline-covers-every-row.md && gq -q "ADR-0053" docs/adr/README.md && gq -q "35.40. Iteration 54 (third pass)" docs/architecture/inkvault-implementation-foundation-handbook-v1.md && test -f docs/iteration_reports/inkvault-iteration-54-report.md && test -f docs/working/inkvault-iteration-54-worklog.md'
 
@@ -8717,7 +8748,7 @@ assert theme.index("\"settings-theme-apply\"") < theme.index("\"settings-theme-r
 )
 # One block: the chips, the pending sentence and the two decisions share it.
 assert ".child(decision_block)" in theme, "the decision block is built and never composed"
-assert "Previewing {active_name} — not applied yet" in theme, (
+assert "Previewing {name} — not applied yet" in theme, (
     "the block does not say that a preview is not applied yet"
 )
 PY79J
@@ -10010,7 +10041,7 @@ assert "self.right_pane_mode = RightPaneMode::Outline;" in session
 # The pane description of the mode, and the fact that the content carries no rows.
 assert "Tabs," in pane and "RightPaneMode::Tabs => icons::TABS_VERTICAL," in pane
 assert "RightPaneMode::Tabs => \"right-pane-mode-tabs\"," in pane
-assert "RightPaneMode::Tabs => \"No open tabs\"," in pane
+assert "RightPaneMode::Tabs => tr(\"No open tabs\")," in pane
 assert "    /// The open tabs, as a vertical list (iteration 87, item 9)." in pane
 
 # The filter target: its own four ids, its own placeholder, its own slot.
@@ -10078,8 +10109,8 @@ assert "pub const TABS_VERTICAL: &str = \"icons/tabs-vertical.svg\";" in icons
 window_mod = Path("crates/app/src/ui/window/mod.rs").read_text(encoding="utf-8")
 assert "settings-vertical-tabs" in window
 assert "settings-window-vertical-tabs" in settings
-assert "\"Vertical tabs\"," in window_mod and "\"Vertical tabs\"," in settings
-assert "\"Horizontal tabs\"," in window_mod and "\"Horizontal tabs\"," in settings
+assert "tr(\"Vertical tabs\")," in window_mod and "tr(\"Vertical tabs\")," in settings
+assert "tr(\"Horizontal tabs\")," in window_mod and "tr(\"Horizontal tabs\")," in settings
 for text in (window_mod, settings):
     assert "It is a mode of the right pane, not a second strip" in text
     assert "the same open tabs can also be listed vertically in the right pane" in text
@@ -10862,14 +10893,14 @@ assert "if self.settings.git_auto_commit_interval_minutes == 0 {" in clause, (
 assert "Some(format!(\"Last commit: {}.\", git_history_date_label(at)))" in clause, (
     "the same date label the history popup paints"
 )
-assert "Some(\"No commits yet.\".to_owned())" in clause, (
+assert "Some(tr(\"No commits yet.\").to_owned())" in clause, (
     "never and unknown are different facts"
 )
 assert "self.last_commit.as_ref()?" in clause, (
     "an unanswered read leaves the row as it was rather than inventing a date"
 )
 assert "let auto_commit_note = match self.last_commit_clause() {" in settings
-assert "Self::setting_row( &self.settings, \"Automatic Git commits\", auto_commit_note, )" in flat(
+assert "Self::setting_row( &self.settings, tr(\"Automatic Git commits\"), auto_commit_note, )" in flat(
     settings
 )
 request = fn_body(settings, "request_last_commit")
@@ -11247,6 +11278,158 @@ assert "- Status:" in report or "**Status:" in report
 for number in range(170, 176):
     assert "ADR-0%d" % number in report, number
 PY93H'
+
+# --- Iteration 94: the interface is translatable ------------------------------------------------
+#
+# `tr("Editor width")`, not `tr("settings.editor_width")`: the message id *is* the English sentence.
+# The reasons are in `crates/app/src/i18n/mod.rs`; what matters here is that this design has
+# invariants the compiler cannot check, and that every one of them is invisible in English -- the
+# language every test and every screenshot of this build runs in. A dead translation, a duplicate
+# key, a placeholder that moves without its number and a `tr(computed)` call all render correctly in
+# the source language and wrongly in the only language they exist for. `scripts/i18n_catalog.py` is
+# the audit over them; running it from here is what makes it part of the gate instead of a script
+# somebody remembers to run.
+check "Iteration 94 every locale catalog parses, no key is dead and no message id is computed" bash -c '
+  test -d crates/app/assets/locales &&
+  test -f crates/app/assets/locales/ru.json &&
+  test -f scripts/i18n_catalog.py &&
+  python3 -S scripts/i18n_catalog.py --check
+'
+
+# The layer itself. Three of these assertions are the design and one is the failure mode that
+# motivated it: a label nobody translated comes back as its id, and its id is a finished English
+# sentence, so there is no path from a missing translation to a blank label or a `key.like.this`.
+check "Iteration 94 the layer reads one atomic and hands out static text" bash -c 'python3 -S - <<"PY94B"
+from pathlib import Path
+
+layer = Path("crates/app/src/i18n/mod.rs").read_text(encoding="utf-8")
+# `chr(39)` and not an apostrophe: a literal one anywhere in this body closes the `bash -c` string
+# and turns the rest of the guard into shell commands. That is the iteration-74 failure, and
+# `scripts/audit-quote-check.py` refuses it.
+q = chr(39)
+
+
+def body(signature):
+    start = layer.index(signature)
+    end = layer.index("\n}\n", start)
+    return layer[start:end]
+
+
+# The read path is one relaxed atomic load and nothing else. `tr` runs once per label per frame --
+# several hundred calls in a single paint -- so a lock here would be taken once per label per frame.
+# A frame that reads the previous value paints one frame in the previous language, which is not a
+# state worth a mutex.
+assert "static ACTIVE: AtomicUsize = AtomicUsize::new(0);" in layer, "the active language is one index"
+assert "ACTIVE.load(Ordering::Relaxed)" in body("pub fn language()"), "the read path takes no lock"
+assert "ACTIVE.store(index_of(resolved), Ordering::Relaxed)" in body("pub fn set_language("), "the write path is a store"
+assert "use std::sync::Mutex" not in layer and "RwLock" not in layer, "no lock is taken on the read path"
+
+# The return type is a reference to static text, which is what lets a call site hand the result to
+# `.child()`, to a `&` + `static str` field or to `.into()` without an allocation -- and it is the
+# reason the table is leaked: one bounded allocation the size of the catalog, in exchange for a
+# lock-free read.
+assert "pub fn tr(msgid: &" + q + "static str) -> &" + q + "static str {" in layer, "tr hands out static text"
+assert "pub fn tr_in(language: Language, msgid: &" + q + "static str) -> &" + q + "static str {" in layer, "the pure half, and the one tests use"
+assert "pub fn tr_args(msgid: &" + q + "static str, args: &[(&str, &str)]) -> String {" in layer, "an interpolated label is built, not static"
+assert "Box::leak(value.into_boxed_str())" in layer, "the one leak, and it is documented as bounded"
+assert "static TABLES: OnceLock<Vec<Table>> = OnceLock::new();" in layer, "the catalog is parsed once, not per call"
+assert "tables()" in body("pub fn tr_in("), "every lookup reads the loaded table"
+
+# The fallback, which is the whole point of the message id being a sentence: a message the active
+# catalog does not hold comes back as its id.
+assert ".unwrap_or(msgid)" in body("pub fn tr_in("), "a missing translation is the id, never a blank label"
+
+# A requested language with no catalog is demoted where the request is made, rather than accepted
+# and painted in English anyway: one place decides, so the file, the picker and the text cannot
+# disagree.
+set_language = body("pub fn set_language(")
+assert "let resolved = if is_available(language) {" in set_language, "availability is consulted, not assumed"
+assert "Language::En" in set_language, "an unavailable language resolves to English"
+assert "language == Language::En || !catalog_ids(language).is_empty()" in body("pub fn is_available("), "an empty catalog is not offered"
+
+# Every variant is given a table and an index by an exhaustive `match`, so a new language fails to
+# compile until both exist. A catch-all arm would let the next language read the wrong catalog,
+# silently, because both tables are non-empty.
+catalog = body("fn catalog_source(")
+assert "Language::En => " + chr(34) + "{}" + chr(34) in catalog, "English is the identity and needs no file"
+assert "Language::Ru => include_str!(" in catalog, "a shipped catalog is embedded, not read at runtime"
+assert "Language::Ru => 1," in body("const fn index_of("), "table order and ALL order are the same order"
+assert "_ =>" not in catalog, "no catch-all arm may hide a new language"
+assert "_ =>" not in body("const fn index_of("), "and none may hide a new index"
+PY94B'
+
+# The setting, and the one string in the interface that is never translated.
+check "Iteration 94 a language is offered only where it can change a word" bash -c 'python3 -S - <<"PY94C"
+from pathlib import Path
+
+settings = Path("crates/app/src/ui/window/settings.rs").read_text(encoding="utf-8")
+bootstrap = Path("crates/app/src/bootstrap.rs").read_text(encoding="utf-8")
+
+
+def body(signature):
+    start = settings.index(signature)
+    end = settings.index("\n    }\n", start)
+    return settings[start:end]
+
+
+# A picker with one option is not a choice, so the row is not built at all -- and it is not hidden
+# behind a `cfg` or a flag either: the question is asked of the layer, which answers from the
+# catalogs the binary actually embeds. The moment a catalog holds a message the row appears, with no
+# code change to find.
+assert "if crate::i18n::available().len() > 1 {" in settings, "the row is drawn only when there is a choice"
+assert ".child(self.render_language_row(cx))" in settings, "and that is where it is drawn"
+
+# A button is labelled in its own language, which is the one string in the interface that is never
+# translated: a reader who has landed in a language they cannot read has to recognise their own.
+assert "button.child(language.native_name())" in settings, "a language names itself"
+assert "tr(language.native_name())" not in settings, "and is not translated"
+
+# The file is told what the layer *resolved*, not what was clicked. `set_language` demotes a language
+# with no catalog, and recording the click instead would persist a language this build cannot draw --
+# a disagreement that shows up only after a restart.
+choose = body("fn choose_language(")
+assert choose.index("crate::i18n::set_language(language);") < choose.index("self.settings.language = crate::i18n::language();"), "the layer is told first, and the file records what it resolved to"
+assert "self.settings.language = language;" not in choose, "the raw request is not persisted"
+
+# Both entry points set the language before the first frame: the cold launch, and the window that is
+# reopened after the last one closed. A window that outlived a settings edit must come back in the
+# language the file now asks for.
+assert bootstrap.count("crate::i18n::set_language(settings.language);") == 2, "every window opens in the persisted language"
+PY94C'
+
+# The bundle: five decision records, the worklog, the report and the changelog entry. A decision
+# record that is not indexed, a report that does not name its ADRs, or a CHANGELOG that does not carry
+# the iteration are the three ways documentation drifts away from the code.
+check "Iteration 94 the decision records, worklog and report are bundled" bash -c 'python3 -S - <<"PY94D"
+from pathlib import Path
+
+
+def read(rel):
+    return Path(rel).read_text(encoding="utf-8")
+
+
+adrs = [
+    "0176-iteration-94-a-row-with-no-glyphs-is-still-a-row-the-selection-covers.md",
+    "0177-iteration-94-a-caret-annotates-a-position-and-may-not-occupy-layout-space.md",
+    "0178-iteration-94-the-default-appearance-is-a-schema-migration-not-a-first-run-flag.md",
+    "0179-iteration-94-the-top-bar-asks-one-function-what-the-systems-corner-owns.md",
+    "0180-iteration-94-the-message-id-is-the-english-text.md",
+]
+index = read("docs/adr/README.md")
+for name in adrs:
+    text = read("docs/adr/" + name)
+    assert "- Status: Accepted" in text, name
+    assert "- Date: 2026-10-23" in text, name
+    assert name in index, name + " is not indexed"
+    # A decision record that never states a decision is a note, not a record.
+    assert "## Decision" in text and "## Consequences" in text, name
+assert "## Iteration 94 " in read("CHANGELOG.md"), "the changelog does not carry the iteration"
+assert Path("docs/working/inkvault-iteration-94-worklog.md").is_file(), "the worklog is missing"
+report = read("docs/iteration_reports/inkvault-iteration-94-report.md")
+assert "- Status:" in report or "**Status:" in report, "the report does not state a verdict"
+for number in range(176, 181):
+    assert "ADR-0%d" % number in report, number
+PY94D'
 
 # --- Worker: report and stop -------------------------------------------------
 #

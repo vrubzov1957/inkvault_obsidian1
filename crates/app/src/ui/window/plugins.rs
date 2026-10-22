@@ -4,29 +4,30 @@
 //! `mod.rs` is still callable from here; only what the parent calls back carries `pub(super)`.
 
 use super::*;
+use crate::i18n::tr;
 
 impl WorkspaceWindow {
     fn plugin_transform_preflight(&mut self, plugin_id: &str) -> bool {
         if self.plugin_in_flight.is_some() || self.plugin_preview_build_in_flight.is_some() {
-            self.show_notice("A plugin transform or preview build is already running");
+            self.show_notice(tr("A plugin transform or preview build is already running"));
             return false;
         }
         if self.pending_transform_preview.is_some() {
-            self.show_notice("Apply or cancel the pending plugin preview first");
+            self.show_notice(tr("Apply or cancel the pending plugin preview first"));
             return false;
         }
         if self.plugin_session_blocked.contains(plugin_id) {
             self.show_notice(
-                "Plugin is blocked for this session after repeated failures; disable and enable it to retry",
+                tr("Plugin is blocked for this session after repeated failures; disable and enable it to retry"),
             );
             return false;
         }
         if self.editor_is_read_only() {
-            self.show_notice("Plugin transforms are unavailable in read-only mode");
+            self.show_notice(tr("Plugin transforms are unavailable in read-only mode"));
             return false;
         }
         if self.vault.active_document.is_none() {
-            self.show_notice("Open a note before running a document transform");
+            self.show_notice(tr("Open a note before running a document transform"));
             return false;
         }
         true
@@ -43,7 +44,7 @@ impl WorkspaceWindow {
             return;
         }
         let Some((plugin, _)) = self.plugin_catalog.enabled_command(&plugin_id, &command_id) else {
-            self.show_notice("Plugin command is disabled or unavailable");
+            self.show_notice(tr("Plugin command is disabled or unavailable"));
             cx.notify();
             return;
         };
@@ -119,7 +120,9 @@ impl WorkspaceWindow {
         {
             self.pending_transform_preview = None;
             self.transform_diff_list.reset(0);
-            self.show_notice("Plugin changed while a transform was pending; preview discarded");
+            self.show_notice(tr(
+                "Plugin changed while a transform was pending; preview discarded",
+            ));
         }
         self.plugin_catalog = catalog;
         if self.read_aloud_backend_from_settings().is_err()
@@ -133,9 +136,9 @@ impl WorkspaceWindow {
             }
             self.pending_tts_consent = None;
             self.select_read_aloud_provider("", "system");
-            self.show_notice(
+            self.show_notice(tr(
                 "Selected TTS provider is unavailable; Read Aloud returned to System voice",
-            );
+            ));
         }
         cx.notify();
     }
@@ -151,7 +154,7 @@ impl WorkspaceWindow {
         }
         let Some((plugin, command)) = self.plugin_catalog.enabled_command(&plugin_id, &command_id)
         else {
-            self.show_notice("Plugin command is disabled or unavailable");
+            self.show_notice(tr("Plugin command is disabled or unavailable"));
             return;
         };
         let component_path = plugin.component_path.clone();
@@ -160,13 +163,15 @@ impl WorkspaceWindow {
             return;
         };
         let Some(document) = self.vault.documents.get(&document_id) else {
-            self.show_notice("The active document is not loaded yet");
+            self.show_notice(tr("The active document is not loaded yet"));
             return;
         };
         let snapshot = document.snapshot();
         let preferred_line_ending = document.disk.line_ending;
         if snapshot.source.len() > inkvault_plugin_runtime::MAX_INPUT_BYTES {
-            self.show_notice("This note is larger than the 8 MiB plugin transform limit");
+            self.show_notice(tr(
+                "This note is larger than the 8 MiB plugin transform limit",
+            ));
             return;
         }
         self.plugin_request_generation = self.plugin_request_generation.wrapping_add(1).max(1);
@@ -185,7 +190,7 @@ impl WorkspaceWindow {
             self.plugin_in_flight = Some(request_id);
             self.show_notice(format!("Running {command_title}…"));
         } else {
-            self.show_notice("Plugin worker queue is busy; try again");
+            self.show_notice(tr("Plugin worker queue is busy; try again"));
         }
         cx.notify();
     }
@@ -201,7 +206,9 @@ impl WorkspaceWindow {
             .enabled_command(&invocation.plugin_id, &invocation.command_id)
             .is_none()
         {
-            self.show_notice("Plugin was disabled or removed before it finished; result discarded");
+            self.show_notice(tr(
+                "Plugin was disabled or removed before it finished; result discarded",
+            ));
             cx.notify();
             return;
         }
@@ -231,13 +238,15 @@ impl WorkspaceWindow {
                 .get(&plan.document_id)
                 .is_some_and(|document| document.editor.revision() == plan.expected_revision);
         if !is_current {
-            self.show_notice("Document changed while plugin was running; result is stale");
+            self.show_notice(tr(
+                "Document changed while plugin was running; result is stale",
+            ));
             cx.notify();
             return;
         }
         if plan.edits.is_empty() {
             let message = if plan.summary.is_empty() {
-                "Plugin transform found no changes".to_owned()
+                tr("Plugin transform found no changes").to_owned()
             } else {
                 plan.summary.clone()
             };
@@ -275,7 +284,7 @@ impl WorkspaceWindow {
                         .is_some_and(|document| document.editor.revision() == plan.expected_revision);
                 if !still_enabled || !is_current {
                     workspace.show_notice(
-                        "Document or plugin changed while the preview was being prepared; result discarded",
+                        tr("Document or plugin changed while the preview was being prepared; result discarded"),
                     );
                     cx.notify();
                     return;
@@ -292,7 +301,7 @@ impl WorkspaceWindow {
                     plan,
                     rows: diff.rows,
                 });
-                workspace.show_notice("Transform preview ready");
+                workspace.show_notice(tr("Transform preview ready"));
                 cx.notify();
             });
         })
@@ -313,7 +322,7 @@ impl WorkspaceWindow {
     pub(super) fn cancel_transform_preview(&mut self, cx: &mut Context<Self>) {
         if self.pending_transform_preview.take().is_some() {
             self.transform_diff_list.reset(0);
-            self.show_notice("Plugin transform cancelled; note was not changed");
+            self.show_notice(tr("Plugin transform cancelled; note was not changed"));
         }
         cx.notify();
     }
@@ -324,7 +333,7 @@ impl WorkspaceWindow {
         };
         self.transform_diff_list.reset(0);
         if self.vault.active_document != Some(preview.plan.document_id) {
-            self.show_notice("Active note changed; plugin preview is stale");
+            self.show_notice(tr("Active note changed; plugin preview is stale"));
             cx.notify();
             return;
         }
@@ -344,17 +353,17 @@ impl WorkspaceWindow {
                 self.platform_edit_applied(document_id, &outcome, cx);
                 self.reset_minimap_for_navigation();
                 let label = if summary.is_empty() {
-                    "Plugin transform applied".to_owned()
+                    tr("Plugin transform applied").to_owned()
                 } else {
                     summary
                 };
                 self.show_notice(format!("{label} · one Undo step"));
             }
-            Some(Ok(None)) => self.show_notice("Plugin transform produced no source change"),
+            Some(Ok(None)) => self.show_notice(tr("Plugin transform produced no source change")),
             Some(Err(error)) => {
                 self.show_notice(format!("Plugin preview could not be applied: {error}"));
             }
-            None => self.show_notice("Plugin target document is no longer loaded"),
+            None => self.show_notice(tr("Plugin target document is no longer loaded")),
         }
         cx.notify();
     }
@@ -539,7 +548,7 @@ impl WorkspaceWindow {
                                                             10.0,
                                                         ))
                                                         .text_color(TEXT_MUTED)
-                                                        .child("Target"),
+                                                        .child(tr("Target")),
                                                 )
                                                 .child(
                                                     div()
@@ -560,7 +569,7 @@ impl WorkspaceWindow {
                                             .text_size(ui_text_px(&self.app.settings, 10.0))
                                             .text_color(TEXT_MUTED)
                                             .child(
-                                                "Choose a transform mode. The note stays unchanged until you review the diff and press Apply.",
+                                                tr("Choose a transform mode. The note stays unchanged until you review the diff and press Apply."),
                                             ),
                                     ),
                             )
@@ -578,7 +587,7 @@ impl WorkspaceWindow {
                                         this.plugin_command_picker = None;
                                         cx.notify();
                                     }))
-                                    .child("Cancel"),
+                                    .child(tr("Cancel")),
                             ),
                     )
                     .child(commands),
@@ -593,7 +602,7 @@ impl WorkspaceWindow {
             return div().id("plugin-transform-preview-empty");
         };
         let summary = if preview.plan.summary.is_empty() {
-            "Plugin transform".to_owned()
+            tr("Plugin transform").to_owned()
         } else {
             preview.plan.summary.clone()
         };
@@ -794,7 +803,7 @@ impl WorkspaceWindow {
                                             .on_click(cx.listener(|this, _, _, cx| {
                                                 this.cancel_transform_preview(cx)
                                             }))
-                                            .child("Cancel"),
+                                            .child(tr("Cancel")),
                                     )
                                     .child(
                                         div()
@@ -808,7 +817,7 @@ impl WorkspaceWindow {
                                             .on_click(cx.listener(|this, _, _, cx| {
                                                 this.apply_transform_preview(cx)
                                             }))
-                                            .child("Apply"),
+                                            .child(tr("Apply")),
                                     ),
                             ),
                     )

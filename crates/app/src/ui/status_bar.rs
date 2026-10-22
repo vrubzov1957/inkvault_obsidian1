@@ -1,13 +1,14 @@
+use crate::i18n::tr;
 use inkvault_core::save::SaveState;
 
 #[must_use]
 pub fn save_label(state: &SaveState) -> &'static str {
     match state {
-        SaveState::Clean => "Saved",
-        SaveState::Dirty { .. } => "Unsaved",
+        SaveState::Clean => tr("Saved"),
+        SaveState::Dirty { .. } => tr("Unsaved"),
         SaveState::Saving { .. } => "Saving…",
-        SaveState::Conflict { .. } => "Conflict",
-        SaveState::Error { .. } => "Save failed",
-        SaveState::Missing { .. } => "Missing on disk",
+        SaveState::Conflict { .. } => tr("Conflict"),
+        SaveState::Error { .. } => tr("Save failed"),
+        SaveState::Missing { .. } => tr("Missing on disk"),
     }
 }

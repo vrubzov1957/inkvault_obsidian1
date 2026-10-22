@@ -274,6 +274,10 @@ pub struct WorkspaceInit {
 pub fn launch(cx: &mut App, options: LaunchOptions) {
     let settings = load_settings();
     theme::initialize(cx, &settings);
+    // The translation table is process-wide and answers from a static, exactly like the theme
+    // registry beside it: it is installed before the first frame, and the language it is given is the
+    // *persisted request*, which the layer resolves to a language this build can actually draw.
+    crate::i18n::set_language(settings.language);
     let _ = DIAGNOSTICS_ENABLED.set(options.diagnostics);
 
     if !options.paths.is_empty() {
@@ -354,7 +358,11 @@ pub fn reopen_main_window(cx: &mut App) {
     }
     // Settings are re-read rather than reused: the process may have sat windowless while the last
     // vault changed on disk, and `last_vault` is exactly what decides which window comes back.
-    open_main_window_with(load_settings(), diagnostics_enabled(), false, cx);
+    let settings = load_settings();
+    // The language travels with the settings for the same reason the vault does: a window that
+    // outlived a settings edit must come back in the language the file now asks for.
+    crate::i18n::set_language(settings.language);
+    open_main_window_with(settings, diagnostics_enabled(), false, cx);
 }
 
 pub fn open_landing(settings: AppSettings, diagnostics: bool, cx: &mut App) {

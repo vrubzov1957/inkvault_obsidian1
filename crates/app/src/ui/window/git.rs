@@ -8,6 +8,7 @@ use crate::git::AutoCommitScope;
 use crate::git::GitChange;
 use crate::git::GitHistoryEntry;
 use crate::git::TrashAction;
+use crate::i18n::tr;
 
 impl WorkspaceWindow {
     pub(super) fn dispatch_git_rename_operation(
@@ -16,11 +17,11 @@ impl WorkspaceWindow {
         to: VaultRelativePath,
     ) {
         if !matches!(self.git.repo_state, GitRepoState::Ready) {
-            self.show_notice("Git is no longer ready; rename was not started");
+            self.show_notice(tr("Git is no longer ready; rename was not started"));
             return;
         }
         if self.git.operation_in_flight || self.git_rename_in_flight.is_some() {
-            self.show_notice("Another Git operation is already running");
+            self.show_notice(tr("Another Git operation is already running"));
             return;
         }
 
@@ -31,7 +32,7 @@ impl WorkspaceWindow {
             to: to.0.to_string(),
         };
         if self.git_worker.requests.try_send(request).is_err() {
-            self.show_notice("Git worker is busy; rename was not started");
+            self.show_notice(tr("Git worker is busy; rename was not started"));
             return;
         }
 
@@ -224,7 +225,7 @@ impl WorkspaceWindow {
         let generation = self.git.next_generation();
         let request = GitRequest::CommitAll {
             generation,
-            message: "InkVault automatic commit".into(),
+            message: tr("InkVault automatic commit").into(),
             // Read here, at the moment the tick fires, so a setting changed while the timer was
             // waiting takes effect on this tick rather than the next one.
             scope: if self.app.settings.git_auto_commit_media {
@@ -280,7 +281,7 @@ impl WorkspaceWindow {
             .requests
             .try_send(GitRequest::CommitStaged {
                 generation,
-                message: "InkVault staged changes".into(),
+                message: tr("InkVault staged changes").into(),
             })
             .is_ok()
         {
@@ -452,10 +453,10 @@ impl WorkspaceWindow {
                                     .to_lowercase()
                             ));
                         } else {
-                            self.show_notice("Git repository ready");
+                            self.show_notice(tr("Git repository ready"));
                         }
                     } else {
-                        self.show_notice("Git repository ready");
+                        self.show_notice(tr("Git repository ready"));
                     }
                 } else if self.sidebar_panel_mode == SidebarPanelMode::GitChanges {
                     self.sidebar_panel_mode = SidebarPanelMode::Tree;
@@ -534,7 +535,7 @@ impl WorkspaceWindow {
                             self.schedule_git_status_refresh();
                         }
                         self.git.history_cache.remove(&path);
-                        self.show_notice("Committed active note to Git");
+                        self.show_notice(tr("Committed active note to Git"));
                         if self.git.history_open && self.vault.active_document == Some(document_id)
                         {
                             self.request_git_history(cx);
@@ -630,8 +631,8 @@ impl WorkspaceWindow {
                         // agree with the panel, without blocking the frame that reports the answer.
                         self.spawn_external_reconcile();
                         self.show_notice(match action {
-                            TrashAction::Restore => "Restored from the InkVault trash",
-                            TrashAction::Purge => "Deleted from the InkVault trash",
+                            TrashAction::Restore => tr("Restored from the InkVault trash"),
+                            TrashAction::Purge => tr("Deleted from the InkVault trash"),
                         });
                     }
                     Err(message) => {
@@ -742,7 +743,7 @@ impl WorkspaceWindow {
                             pending.checking = false;
                         }
                         self.git.error = None;
-                        self.show_notice("Git history found; choose how to rename the file");
+                        self.show_notice(tr("Git history found; choose how to rename the file"));
                     }
                     Ok(history) => {
                         // Git cannot carry this rename, and asking it would refuse *after* the
@@ -916,7 +917,7 @@ impl WorkspaceWindow {
         {
             self.git.operation_in_flight = false;
             self.git.repo_state = GitRepoState::NotRepository;
-            self.show_notice("Git worker is busy; try again");
+            self.show_notice(tr("Git worker is busy; try again"));
         }
         cx.notify();
     }
@@ -963,7 +964,7 @@ impl WorkspaceWindow {
             self.show_notice("Committing active note…");
         } else {
             self.git.pending_commit = None;
-            self.show_notice("Git worker is busy; try commit again");
+            self.show_notice(tr("Git worker is busy; try commit again"));
         }
         cx.notify();
     }
@@ -988,7 +989,7 @@ impl WorkspaceWindow {
                 && active.status.changed
         });
         if !status_changed && matches!(document.disk.save_state, SaveState::Clean) {
-            self.show_notice("No Git changes for the active note");
+            self.show_notice(tr("No Git changes for the active note"));
             cx.notify();
             return;
         }
@@ -996,7 +997,7 @@ impl WorkspaceWindow {
             document.disk.save_state,
             SaveState::Conflict { .. } | SaveState::Missing { .. } | SaveState::Error { .. }
         ) {
-            self.show_notice("Resolve the note save state before committing");
+            self.show_notice(tr("Resolve the note save state before committing"));
             cx.notify();
             return;
         }
@@ -1017,7 +1018,7 @@ impl WorkspaceWindow {
             && !self.queue_save(document_id, SaveIntent::Explicit, None)
         {
             self.git.pending_commit = None;
-            self.show_notice("Could not queue the note save before commit");
+            self.show_notice(tr("Could not queue the note save before commit"));
         }
         cx.notify();
     }
@@ -1046,7 +1047,7 @@ impl WorkspaceWindow {
             self.dispatch_git_commit(pending, cx);
         } else {
             self.git.pending_commit = None;
-            self.show_notice("New edits arrived; press Commit again when ready");
+            self.show_notice(tr("New edits arrived; press Commit again when ready"));
         }
     }
 
@@ -1088,7 +1089,7 @@ impl WorkspaceWindow {
             }
         } else {
             self.git.history_loading = false;
-            self.show_notice("Git worker is busy; history will not refresh yet");
+            self.show_notice(tr("Git worker is busy; history will not refresh yet"));
         }
         cx.notify();
     }
@@ -1151,7 +1152,7 @@ impl WorkspaceWindow {
             self.git.preview_loading_oid = Some(commit_oid.clone());
             self.git.restore_after_preview = restore_after_load.then_some(commit_oid);
         } else {
-            self.show_notice("Git worker is busy; preview could not be loaded");
+            self.show_notice(tr("Git worker is busy; preview could not be loaded"));
         }
         cx.notify();
     }
@@ -1412,9 +1413,11 @@ impl WorkspaceWindow {
                 GitChangeRow::Header(section) => {
                     let (title, paths, staged) = match section {
                         GitSection::Staged => {
-                            ("Staged Changes", staged_paths_for_list.clone(), false)
+                            (tr("Staged Changes"), staged_paths_for_list.clone(), false)
                         }
-                        GitSection::Changes => ("Changes", unstaged_paths_for_list.clone(), true),
+                        GitSection::Changes => {
+                            (tr("Changes"), unstaged_paths_for_list.clone(), true)
+                        }
                     };
                     let bulk_weak = weak.clone();
                     let hover_weak = weak.clone();
@@ -1635,7 +1638,7 @@ impl WorkspaceWindow {
             } else {
                 TEXT_MUTED
             })
-            .child("Commit")
+            .child(tr("Commit"))
             .when(commit_enabled, |button| {
                 button.cursor_pointer().hover(|style| style.opacity(0.88))
             });
@@ -1705,7 +1708,7 @@ impl WorkspaceWindow {
         }
         let (message, action) = match &self.git.repo_state {
             GitRepoState::NotRepository => (
-                "Version history is available with Git. Initialize this vault?".to_owned(),
+                tr("Version history is available with Git. Initialize this vault?").to_owned(),
                 true,
             ),
             GitRepoState::InheritedRepository { top_level } => (
@@ -1760,7 +1763,7 @@ impl WorkspaceWindow {
                     .child(if self.git.operation_in_flight {
                         "Initializing…"
                     } else {
-                        "Initialize Git"
+                        tr("Initialize Git")
                     }),
             );
         }
@@ -1810,7 +1813,7 @@ impl WorkspaceWindow {
                             .justify_center()
                             .cursor_pointer()
                             .hover(|style| style.bg(BG_HOVER))
-                            .child("Download Git")
+                            .child(tr("Download Git"))
                             .on_click(cx.listener(move |_, _, _, cx| cx.open_url(install_url))),
                     )
                     .child(
@@ -1824,7 +1827,7 @@ impl WorkspaceWindow {
                             .justify_center()
                             .cursor_pointer()
                             .hover(|style| style.bg(BG_HOVER))
-                            .child("Hide")
+                            .child(tr("Hide"))
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.git_missing_notice_dismissed = true;
                                 cx.notify();
@@ -2001,7 +2004,9 @@ impl WorkspaceWindow {
                 .items_center()
                 .text_size(ui_text_px(&self.app.settings, 11.5))
                 .text_color(TEXT_MUTED)
-                .child("History scope changed; reopen Git history for this note.")
+                .child(tr(
+                    "History scope changed; reopen Git history for this note.",
+                ))
                 .into_any_element()
         } else if self.git.history_entries.is_empty() {
             div()
@@ -2014,7 +2019,7 @@ impl WorkspaceWindow {
                 .child(if self.git.history_loading {
                     "Loading Git history…"
                 } else {
-                    "No commits for this note yet."
+                    tr("No commits for this note yet.")
                 })
                 .into_any_element()
         } else if visible_indices.is_empty() {
@@ -2028,7 +2033,7 @@ impl WorkspaceWindow {
                 .items_center()
                 .text_size(ui_text_px(&self.app.settings, 11.5))
                 .text_color(TEXT_MUTED)
-                .child("No revisions match the filter.")
+                .child(tr("No revisions match the filter."))
                 .into_any_element()
         } else {
             if self.git_history_list.item_count() != row_count {
@@ -2231,7 +2236,7 @@ impl WorkspaceWindow {
                             cx.notify();
                         }
                     }))
-                    .child("Cancel"),
+                    .child(tr("Cancel")),
             );
         } else if self.active_git_file_changed() {
             header_actions = header_actions.child(
@@ -2252,7 +2257,7 @@ impl WorkspaceWindow {
                     .child(if self.git.operation_in_flight {
                         "Committing…"
                     } else {
-                        "Commit now"
+                        tr("Commit now")
                     }),
             );
         }
@@ -2337,7 +2342,7 @@ impl WorkspaceWindow {
                                     .flex_none()
                                     .text_size(ui_text_px(&self.app.settings, 12.5))
                                     .text_color(TEXT)
-                                    .child("Git history"),
+                                    .child(tr("Git history")),
                             )
                             .when_some(history_range, |title, range| {
                                 title.child(
@@ -2443,7 +2448,7 @@ impl WorkspaceWindow {
                             .flex_none()
                             .text_size(ui_text_px(&self.app.settings, 16.0))
                             .text_color(TEXT)
-                            .child("This file has Git history"),
+                            .child(tr("This file has Git history")),
                     )
                     .child(
                         div()
@@ -2489,10 +2494,10 @@ impl WorkspaceWindow {
                                         this.pending_git_rename = None;
                                         // Cancelled before dispatch: drop the optimistic name too.
                                         this.pending_rename_preview = None;
-                                        this.show_notice("Rename cancelled");
+                                        this.show_notice(tr("Rename cancelled"));
                                         cx.notify();
                                     }))
-                                    .child("Cancel"),
+                                    .child(tr("Cancel")),
                             )
                             .child(
                                 button("git-rename-plain")
@@ -2514,7 +2519,7 @@ impl WorkspaceWindow {
                                         }
                                         cx.notify();
                                     }))
-                                    .child("Rename without Git history"),
+                                    .child(tr("Rename without Git history")),
                             )
                             .child(
                                 button("git-rename-preserve")
@@ -2534,7 +2539,7 @@ impl WorkspaceWindow {
                                         }
                                         cx.notify();
                                     }))
-                                    .child("Rename with Git"),
+                                    .child(tr("Rename with Git")),
                             ),
                     ),
             )

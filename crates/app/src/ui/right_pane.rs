@@ -10,6 +10,7 @@
 //! read. This module holds what can be reasoned about (and tested) without a window: the geometry
 //! constants, the mode→content description, and the drag arithmetic.
 
+use crate::i18n::tr;
 use std::sync::Arc;
 
 use inkvault_core::{
@@ -131,11 +132,11 @@ pub const OUTLINE_FOLLOWS_CARET: bool = true;
 #[must_use]
 pub fn empty_message(mode: RightPaneMode) -> &'static str {
     match mode {
-        RightPaneMode::Outline => "No headings in this note",
+        RightPaneMode::Outline => tr("No headings in this note"),
         // A statement about the *shell*, not about the filter: the list is empty only when nothing
         // is open, and a filter that excluded every row is answered by the list itself rather than by
         // a message claiming there are no tabs.
-        RightPaneMode::Tabs => "No open tabs",
+        RightPaneMode::Tabs => tr("No open tabs"),
     }
 }
 

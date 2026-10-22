@@ -5,15 +5,16 @@
 
 use super::chrome_helpers::AUTO_COMMIT_ONCE_A_DAY_MINUTES;
 use super::*;
+use crate::i18n::tr;
 
 pub(super) fn git_auto_commit_interval_label(minutes: u32) -> String {
     match minutes {
         0 => "Off".into(),
-        60 => "Every hour".into(),
+        60 => tr("Every hour").into(),
         // The ladder's last step, and the only one the reader names as a habit rather than an
         // interval: "every 24 hours" is arithmetic, "once a day" is the thing they asked for. The
         // constant is the ladder's own, so the label cannot outlive the step it names.
-        AUTO_COMMIT_ONCE_A_DAY_MINUTES => "Once a day".into(),
+        AUTO_COMMIT_ONCE_A_DAY_MINUTES => tr("Once a day").into(),
         minutes if minutes % 60 == 0 => format!("Every {} hours", minutes / 60),
         minutes => format!("Every {minutes} min"),
     }
@@ -101,10 +102,10 @@ pub(super) fn soft_wrap_filename(value: &str) -> String {
 
 pub(super) fn utc_timestamp_label(value: Option<SystemTime>) -> String {
     let Some(value) = value else {
-        return "Unknown".into();
+        return tr("Unknown").into();
     };
     let Ok(duration) = value.duration_since(UNIX_EPOCH) else {
-        return "Before Unix epoch".into();
+        return tr("Before Unix epoch").into();
     };
     let seconds = duration.as_secs().min(i64::MAX as u64) as i64;
     let days = seconds.div_euclid(86_400);

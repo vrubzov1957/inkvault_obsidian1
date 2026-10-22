@@ -45,7 +45,17 @@ pub(super) fn editor_block_has_dynamic_decorations(
             .any(|range| range.start.0 < block_end && range.end.0 > block_start)
     };
     caret.is_some_and(|caret| caret.0 >= block_start && caret.0 <= block_end)
-        || selection.is_some_and(|range| range.start.0 < block_end && range.end.0 > block_start)
+        // The *same* predicate the renderer asks before it paints a selection band, not a second
+        // spelling of it (iteration 94, item 1). The interval test that stood here
+        // (`start < block_end && end > block_start`) answers "does the selection overlap this row's
+        // bytes", which is the right question for a row that owns bytes and the wrong one for a row
+        // that owns none: an empty line's `source` is `n..n`, so a selection that *starts* at `n` is
+        // rejected by `start < block_end` even though it runs straight through the row. That row then
+        // took the static cache with `BlockDecorations::default()`, and
+        // `PreparedBlock::selection_covers_row` -- the flag the band is painted from -- was computed
+        // from no selection at all. Asking the renderer's own function makes the gate and the paint
+        // one answer, so a case the interval misses cannot become a row the paint never sees.
+        || editor_block::selection_covers_block(selection, &block.source)
         || overlaps(ranges.search_matches)
         // The find bar's matches are outlined rather than highlighted, so they do not appear in
         // `prepared.highlights` at all -- which is exactly why they have to be asked about
@@ -270,4 +280,132 @@ pub(super) fn code_block_copy_range(
         return None;
     }
     Some(body_start..body_end)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use inkvault_core::display_map::build_display_map;
+
+    /// A row the display map gives no bytes must reach the **dynamic** decoration path when a
+    /// selection covers it (iteration 94, item 1).
+    ///
+    /// This is the gate, not the paint: `prepare` computes `selection_covers_row` from the
+    /// decorations it is handed, and a row that takes the static cache is handed
+    /// `BlockDecorations::default()` — so a gate that says "no decorations" for a selected row is a
+    /// band that can never be painted, however correct the paint code is.
+    ///
+    /// The assertions below are chosen to fail on the interval test this replaced
+    /// (`start < block_end && end > block_start`). An empty row's `source` is `n..n`, so that test
+    /// asked `start < n` where the right question is `start <= n`: a selection that begins exactly at
+    /// `n` and runs past it — a drag from the start of the empty line into the next one — was
+    /// rejected, and the row it covers took the static cache with no decorations. The test was too
+    /// strict in exactly one place, so the guard below pins that place rather than the general shape.
+    #[test]
+    fn an_empty_row_inside_a_selection_takes_the_dynamic_path() {
+        // `a\n\nb\n`: the blank row is the byte range of its own line break, which is zero bytes long
+        // in the projection the renderer sees.
+        let map = build_display_map("a\n\nb\n", inkvault_core::Revision(1), usize::MAX);
+        let blank = map
+            .blocks
+            .iter()
+            .find(|block| block.source.start.0 == block.source.end.0)
+            .expect("the map projects an empty row");
+        let blank_offset = blank.source.start;
+
+        let gate = |selection: Option<Range<SourceOffset>>| {
+            editor_block_has_dynamic_decorations(
+                blank,
+                None,
+                selection.as_ref(),
+                DynamicDecorationRanges {
+                    search_matches: &[],
+                    find_matches: &[],
+                    misspellings: &[],
+                    corrections: &[],
+                },
+                None,
+            )
+        };
+
+        // A drag that starts on the empty line and runs into the next one. This is the assertion the
+        // old interval test failed: `blank_offset < blank.source.end.0` is `n < n`.
+        assert!(
+            gate(Some(blank_offset..SourceOffset(blank_offset.0 + 1))),
+            "a selection that begins on the empty row must prepare it with decorations"
+        );
+        // A selection crossing it from above, and one that spans the whole document.
+        assert!(gate(Some(
+            SourceOffset(0)..SourceOffset(blank_offset.0 + 1)
+        )));
+        assert!(gate(Some(SourceOffset(0)..SourceOffset(4))));
+
+        // A selection that stops at the empty row's edge covers none of it: the row is a line break,
+        // and the selection ends before that break. (The interval test this replaced agreed here; the
+        // assertion is kept because the predicate that replaced it is a different function and must
+        // answer this case the same way.)
+        assert!(!gate(Some(SourceOffset(0)..blank_offset)));
+        // A caret sitting on the row is not a selection, and a caret elsewhere is not either.
+        assert!(!gate(Some(blank_offset..blank_offset)));
+
+        // A caret *on* the row does take the dynamic path, and must keep doing so: that is how the
+        // caret bar on an empty line is painted. A caret elsewhere asks for nothing.
+        assert!(editor_block_has_dynamic_decorations(
+            blank,
+            Some(blank_offset),
+            None,
+            DynamicDecorationRanges {
+                search_matches: &[],
+                find_matches: &[],
+                misspellings: &[],
+                corrections: &[],
+            },
+            None,
+        ));
+        assert!(!editor_block_has_dynamic_decorations(
+            blank,
+            Some(SourceOffset(0)),
+            None,
+            DynamicDecorationRanges {
+                search_matches: &[],
+                find_matches: &[],
+                misspellings: &[],
+                corrections: &[],
+            },
+            None,
+        ));
+    }
+
+    /// The same gate answers for a row that owns bytes: a selection over a paragraph still takes the
+    /// dynamic path, and one that ends before it does not.
+    #[test]
+    fn a_text_row_keeps_its_overlap_rule() {
+        let map = build_display_map("alpha\n\nbeta\n", inkvault_core::Revision(1), usize::MAX);
+        let text = map.blocks.first().expect("the map projects the first row");
+        let inside = SourceOffset(1)..SourceOffset(3);
+        assert!(editor_block_has_dynamic_decorations(
+            text,
+            None,
+            Some(&inside),
+            DynamicDecorationRanges {
+                search_matches: &[],
+                find_matches: &[],
+                misspellings: &[],
+                corrections: &[],
+            },
+            None,
+        ));
+        assert!(!editor_block_has_dynamic_decorations(
+            text,
+            None,
+            None,
+            DynamicDecorationRanges {
+                search_matches: &[],
+                find_matches: &[],
+                misspellings: &[],
+                corrections: &[],
+            },
+            None,
+        ));
+    }
 }

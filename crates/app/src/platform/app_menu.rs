@@ -2,6 +2,7 @@ use crate::commands::{
     FindInFile, InsertSeparator, OpenLink, OpenSettings, OpenVaultManager, ToggleEditorFocus,
     ZoomIn, ZoomOut, ZoomReset,
 };
+use crate::i18n::tr;
 use gpui::{App, Menu, MenuItem, SystemMenuType};
 
 /// Install InkVault's native application menus through GPUI rather than relying on whichever
@@ -14,28 +15,28 @@ pub fn install(cx: &mut App) {
                 MenuItem::action("Settings…", OpenSettings),
                 MenuItem::action("Vault Manager…", OpenVaultManager),
                 MenuItem::separator(),
-                MenuItem::os_submenu("Services", SystemMenuType::Services),
+                MenuItem::os_submenu(tr("Services"), SystemMenuType::Services),
             ],
         },
         Menu {
-            name: "Edit".into(),
+            name: tr("Edit").into(),
             items: vec![
-                MenuItem::action("Find in Note", FindInFile),
-                MenuItem::action("Open Link", OpenLink),
+                MenuItem::action(tr("Find in Note"), FindInFile),
+                MenuItem::action(tr("Open Link"), OpenLink),
                 MenuItem::separator(),
                 // The chord alone would be undiscoverable: `Cmd+Alt+H` is not guessable and the
                 // command has no toolbar button, so the menu is where a writer finds it.
-                MenuItem::action("Insert Separator", InsertSeparator),
+                MenuItem::action(tr("Insert Separator"), InsertSeparator),
             ],
         },
         Menu {
-            name: "View".into(),
+            name: tr("View").into(),
             items: vec![
-                MenuItem::action("Focus Editor", ToggleEditorFocus),
+                MenuItem::action(tr("Focus Editor"), ToggleEditorFocus),
                 MenuItem::separator(),
-                MenuItem::action("Zoom In", ZoomIn),
-                MenuItem::action("Zoom Out", ZoomOut),
-                MenuItem::action("Actual Size", ZoomReset),
+                MenuItem::action(tr("Zoom In"), ZoomIn),
+                MenuItem::action(tr("Zoom Out"), ZoomOut),
+                MenuItem::action(tr("Actual Size"), ZoomReset),
             ],
         },
     ]);

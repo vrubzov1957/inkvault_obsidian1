@@ -1309,10 +1309,13 @@ pub fn history_file(root: &Path, path: &str, limit: usize) -> Result<Vec<GitHist
     // `--follow` follows copies as happily as renames, so a note created by pasting another note's
     // text inherits its donor's whole history as soon as it is renamed. A rename consumes its
     // source and a copy leaves it in place, so the copy is where this note's own history begins.
-    if let Some(boundary) = copy_boundary(root, path)? {
-        if let Some(index) = entries.iter().position(|entry| entry.oid == boundary) {
-            entries.truncate(index + 1);
-        }
+    // One `let` chain rather than two nested `if`s: the second is only meaningful inside the first,
+    // and `clippy::collapsible_if` reads the nesting as an unfinished thought (iteration 94 found it
+    // red at baseline).
+    if let Some(boundary) = copy_boundary(root, path)?
+        && let Some(index) = entries.iter().position(|entry| entry.oid == boundary)
+    {
+        entries.truncate(index + 1);
     }
     Ok(entries)
 }

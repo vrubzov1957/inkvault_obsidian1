@@ -345,6 +345,11 @@ pub(super) fn git_history_day_label(value: &str) -> String {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum WindowControlArrangement {
     /// The traffic lights are drawn over the app's own top-left corner while windowed.
+    ///
+    /// `cfg_attr` rather than a blanket `allow`, mirroring [`Self::NoReservedCorner`]: on Windows
+    /// this arm is only built by the tests below, and a release build there would otherwise report
+    /// it as dead code — which is what the reader saw when packaging for Windows.
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     MacosTrafficLights,
     /// The window manager's controls are outside the client area, or drawn by the app at the top
     /// right: nothing overlaps the landing window's own content.
@@ -398,6 +403,101 @@ pub(super) const fn landing_top_insets(
 pub(super) struct LandingTopInsets {
     pub(super) sidebar: f32,
     pub(super) main: f32,
+}
+
+/// What the **workspace** top bar leaves in front of its first control.
+///
+/// The landing window and the workspace reserve the same corner for the same reason, but they ask
+/// different questions about it: the landing window asks *where its first row starts* (a vertical
+/// inset), and the workspace asks *what the system's own window controls own* — horizontally, and
+/// whether the bar needs a native drag handle there at all. Iteration 93 answered the first and left
+/// the second reserving 76 px in fullscreen, which is the defect the reader reported: native
+/// fullscreen has no traffic lights and no title bar, so the strip was 76 px of nothing in front of
+/// the vault selector.
+///
+/// Three numbers, because three different things live in that corner and they do not coincide:
+///
+/// * [`Self::pad`] is a **native drag region** — a leaf the window manager answers `HTCAPTION` for.
+///   macOS windowed needs one because the traffic lights sit in it; Linux needs one because gpui
+///   creates undecorated windows there and the strip is the only way to move the window; Windows
+///   needs a narrow one for the same reason as Linux. macOS fullscreen needs none: a fullscreen
+///   window cannot be moved.
+/// * [`Self::clearance`] is **space the system's controls own**, which the controls row must leave
+///   when the left chrome is hidden (editor focus mode). It is 76 px on macOS windowed and zero
+///   everywhere else — Windows' 12 px pad is a drag handle, not clearance, and Linux draws no
+///   controls of its own over the app's pixels.
+/// * [`Self::padding`] is the bar's own inset, used where there is no pad so the first control is not
+///   flush against the window edge.
+///
+/// One function answers all three for every platform, and the renderer has no `#[cfg]` left: the
+/// three arms used to be two `cfg` blocks in `render_topbar` plus a constant, which is how the
+/// fullscreen case went missing in the first place. The numbers are measured from where
+/// `bootstrap.rs` puts the lights (`(16, 16)` plus three 12 pt buttons and their gaps).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct TopbarLead {
+    /// Width of the leading native drag region, `0.0` when the bar has none.
+    pub(super) pad: f32,
+    /// The element id of that region. Unused when `pad` is zero, but always named so a call site
+    /// cannot invent a second id for the same strip.
+    pub(super) pad_id: &'static str,
+    /// The bar's own left padding.
+    pub(super) padding: f32,
+    /// Space the controls row must leave for the system's own window controls.
+    pub(super) clearance: f32,
+}
+
+/// The element id of the macOS traffic-light strip. Kept as a constant because the pad is also the
+/// native drag region there and a second spelling would be a second hitbox.
+pub(super) const TRAFFIC_LIGHT_DRAG_ID: &str = "traffic-light-drag";
+
+pub(super) const fn topbar_lead(fullscreen: bool) -> TopbarLead {
+    #[cfg(target_os = "macos")]
+    {
+        if fullscreen {
+            // No lights, no title bar, and a fullscreen window cannot be dragged: the bar starts at
+            // its own padding.
+            TopbarLead {
+                pad: 0.0,
+                pad_id: TRAFFIC_LIGHT_DRAG_ID,
+                padding: 8.0,
+                clearance: 0.0,
+            }
+        } else {
+            TopbarLead {
+                pad: 76.0,
+                pad_id: TRAFFIC_LIGHT_DRAG_ID,
+                padding: 0.0,
+                clearance: 76.0,
+            }
+        }
+    }
+    // Windows draws its own caption cluster at the top **right** and creates the window without
+    // `WS_CAPTION`, so the left column clears nothing — but the window still has to be movable, and
+    // the bar's own padding is the inset Windows expects.
+    #[cfg(target_os = "windows")]
+    {
+        let _ = fullscreen;
+        TopbarLead {
+            pad: 12.0,
+            pad_id: "topbar-drag-left",
+            padding: 8.0,
+            clearance: 0.0,
+        }
+    }
+    // Linux takes gpui's undecorated path too, and the strip is its drag handle; it draws no window
+    // controls of its own over the app's pixels, so there is nothing to clear. A fullscreen Linux
+    // window is left as it is: this host cannot measure it, and changing an untested path to match a
+    // tested one is how a platform-specific defect is born.
+    #[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
+    {
+        let _ = fullscreen;
+        TopbarLead {
+            pad: 76.0,
+            pad_id: TRAFFIC_LIGHT_DRAG_ID,
+            padding: 0.0,
+            clearance: 76.0,
+        }
+    }
 }
 
 #[cfg(test)]
@@ -503,6 +603,86 @@ mod tests {
             landing_top_insets(WindowControlArrangement::NoReservedCorner, true),
             elsewhere
         );
+    }
+
+    /// The workspace top bar reserves the traffic-light strip only where the lights are drawn over
+    /// its own pixels, and in fullscreen they are not (iteration 94, item 4).
+    ///
+    /// The reader's report was precise: the strip stayed in macOS fullscreen, where there is no
+    /// traffic light and no title bar to drag. Iteration 93 fixed the vault *chooser* and left the
+    /// workspace reserving 76 px unconditionally, which is exactly the frame the reader saw.
+    ///
+    /// The test is written per platform rather than as one set of numbers, because the three
+    /// platforms want three different things from that corner and a shared expectation would have to
+    /// be loosened until it pinned nothing.
+    #[test]
+    fn the_top_bar_leaves_a_strip_only_where_the_lights_are() {
+        // Every platform keeps the first control off the window edge, one way or the other.
+        for fullscreen in [false, true] {
+            let lead = topbar_lead(fullscreen);
+            assert!(
+                lead.pad > 0.0 || lead.padding > 0.0,
+                "the bar always leads with a strip or with padding, never with nothing"
+            );
+        }
+
+        #[cfg(target_os = "macos")]
+        {
+            let windowed = topbar_lead(false);
+            assert_eq!(windowed.pad, 76.0, "windowed macOS clears the lights");
+            assert_eq!(windowed.pad_id, TRAFFIC_LIGHT_DRAG_ID);
+            assert_eq!(windowed.padding, 0.0);
+            assert_eq!(
+                windowed.clearance, windowed.pad,
+                "the strip is both the drag region and the clearance"
+            );
+
+            let fullscreen = topbar_lead(true);
+            assert_eq!(
+                fullscreen.pad, 0.0,
+                "native fullscreen draws no lights, so there is nothing to clear"
+            );
+            assert_eq!(
+                fullscreen.clearance, 0.0,
+                "and focus mode must not reserve a strip either"
+            );
+            assert!(
+                fullscreen.padding > 0.0,
+                "the selector keeps the bar's own inset instead of sitting on the display edge"
+            );
+            assert_ne!(
+                fullscreen, windowed,
+                "the whole point of the item: the two modes must not lay out the same"
+            );
+        }
+
+        #[cfg(target_os = "windows")]
+        {
+            // Windows draws its caption at the top right and needs the pad only to be movable.
+            let lead = topbar_lead(false);
+            assert_eq!(lead.pad_id, "topbar-drag-left");
+            assert!(lead.pad > 0.0, "the window has to stay movable");
+            assert!(lead.padding > 0.0, "the bar keeps its own inset");
+            assert_eq!(
+                lead.clearance, 0.0,
+                "nothing of the system's is drawn over the left corner"
+            );
+            assert_eq!(
+                topbar_lead(true),
+                lead,
+                "a Windows window's lead does not depend on the fullscreen flag"
+            );
+        }
+
+        #[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
+        {
+            // Linux: the strip is the drag handle of an undecorated window, and nothing of the
+            // system's is drawn over it.
+            let lead = topbar_lead(false);
+            assert_eq!(lead.pad, 76.0);
+            assert_eq!(lead.pad_id, TRAFFIC_LIGHT_DRAG_ID);
+            assert_eq!(lead.clearance, 76.0);
+        }
     }
 
     /// One date formatter for both surfaces that state a commit's date (iteration 91, item 3).

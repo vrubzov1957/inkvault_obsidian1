@@ -13,6 +13,7 @@
 
 use super::*;
 use crate::git::{GitRequest, TRASH_MAX_BYTES, TrashEntry, format_bytes};
+use crate::i18n::tr;
 
 const TRASH_ROW_HEIGHT: f32 = 40.0;
 
@@ -24,7 +25,7 @@ impl WorkspaceWindow {
     /// than the one they came from would be a mode change they did not ask for.
     pub(super) fn toggle_trash_mode(&mut self, cx: &mut Context<Self>) {
         if !matches!(self.git.repo_state, GitRepoState::Ready) {
-            self.show_notice("The InkVault trash needs a Git repository");
+            self.show_notice(tr("The InkVault trash needs a Git repository"));
             cx.notify();
             return;
         }
@@ -56,7 +57,7 @@ impl WorkspaceWindow {
             .is_err()
         {
             self.git.trash_loading = false;
-            self.show_notice("Git worker is busy; the trash could not be read");
+            self.show_notice(tr("Git worker is busy; the trash could not be read"));
         }
         cx.notify();
     }
@@ -93,7 +94,7 @@ impl WorkspaceWindow {
         };
         if self.git_worker.requests.try_send(request).is_err() {
             self.git.trash_loading = false;
-            self.show_notice("Git worker is busy; the trash was not changed");
+            self.show_notice(tr("Git worker is busy; the trash was not changed"));
         }
         cx.notify();
     }
@@ -183,7 +184,7 @@ impl WorkspaceWindow {
                                 this.restore_trash_entry(&restore_entry, cx);
                             });
                         })
-                        .child("Restore"),
+                        .child(tr("Restore")),
                 )
                 .child(
                     div()
@@ -244,7 +245,7 @@ impl WorkspaceWindow {
                         this.sidebar_panel_mode = SidebarPanelMode::Tree;
                         cx.notify();
                     }))
-                    .child("Done"),
+                    .child(tr("Done")),
             );
 
         let empty = entries.is_empty().then(|| {
@@ -252,7 +253,7 @@ impl WorkspaceWindow {
                 .p_3()
                 .text_size(text_size)
                 .text_color(TEXT_MUTED)
-                .child("Nothing has been deleted from this vault.")
+                .child(tr("Nothing has been deleted from this vault."))
         });
 
         div()

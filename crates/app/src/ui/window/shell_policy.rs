@@ -10,6 +10,7 @@
 //! rule that cannot be table-tested and that the next profile will contradict.
 
 use super::*;
+use crate::i18n::tr;
 use inkvault_core::shell::{
     AllowedSidebarSurfaces, EffectiveShell, PersistedShellProfile, PrefValue, ShellError,
     ShellInput, ShellKey, ShellProfile, ShellSoftOverrides, SidebarSurface, key_is_locked, resolve,
@@ -525,10 +526,10 @@ impl WorkspaceWindow {
 /// The label a blocked-surface notice names.
 fn surface_label(surface: SidebarSurface) -> &'static str {
     match surface {
-        SidebarSurface::FilesTree => "The file tree",
-        SidebarSurface::FlatFiles => "The file list",
-        SidebarSurface::GitChanges => "Git changes",
-        SidebarSurface::GlobalSearch => "Vault search",
-        SidebarSurface::ReadAloud => "Read Aloud",
+        SidebarSurface::FilesTree => tr("The file tree"),
+        SidebarSurface::FlatFiles => tr("The file list"),
+        SidebarSurface::GitChanges => tr("Git changes"),
+        SidebarSurface::GlobalSearch => tr("Vault search"),
+        SidebarSurface::ReadAloud => tr("Read Aloud"),
     }
 }

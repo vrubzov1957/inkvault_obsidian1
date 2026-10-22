@@ -4,6 +4,7 @@
 //! unchanged.
 
 use super::*;
+use crate::i18n::tr;
 
 /// The byte ranges of `text` that a regex reads as syntax rather than as text to search for.
 ///
@@ -92,7 +93,7 @@ pub(super) fn find_field_text_run(text: &str, shade_pattern_syntax: bool) -> Sty
 /// reading that named a hit the set does not have would be worse than a stale one.
 pub(super) fn find_count_label(active_index: usize, total: usize) -> String {
     if total == 0 {
-        return "No matches".to_owned();
+        return tr("No matches").to_owned();
     }
     format!(
         "{} of {total} {}",

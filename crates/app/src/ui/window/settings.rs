@@ -6,6 +6,8 @@
 //! uses and which therefore stay in `mod.rs`.
 
 use super::*;
+use crate::i18n::tr;
+use inkvault_core::session::Language;
 
 /// Standalone settings root. Settings keep their own presentation state, while every mutation is
 /// mirrored back to the originating workspace on that window's GPUI context. This keeps Settings
@@ -365,7 +367,7 @@ impl SettingsWindow {
         let profile = self.target_shell.profile;
         Self::setting_row(
             &self.settings,
-            "Profile",
+            tr("Profile"),
             "Applies to this vault and is saved in vault.json. Code and Notes pin some shell rows; \
              locked rows are restored by selecting Standard.",
         )
@@ -640,13 +642,16 @@ impl SettingsWindow {
         self.begin_theme_preview();
         self.settings.theme.mode = mode;
         theme::preview_selection(cx, self.settings.theme.clone());
-        self.theme_status = Some(format!(
-            "Previewing {} mode — Apply keeps this selection.",
-            match mode {
-                ThemeModePreference::System => "System",
-                ThemeModePreference::Light => "Light",
-                ThemeModePreference::Dark => "Dark",
-            }
+        self.theme_status = Some(crate::i18n::tr_args(
+            "Previewing {mode} mode — Apply keeps this selection.",
+            &[(
+                "mode",
+                match mode {
+                    ThemeModePreference::System => tr("System"),
+                    ThemeModePreference::Light => tr("Light"),
+                    ThemeModePreference::Dark => tr("Dark"),
+                },
+            )],
         ));
         cx.notify();
     }
@@ -663,8 +668,9 @@ impl SettingsWindow {
             theme::ThemeAppearance::Dark => self.settings.theme.dark = name.clone(),
         }
         theme::preview_selection(cx, self.settings.theme.clone());
-        self.theme_status = Some(format!(
-            "Preview selection changed to {name}. The currently active appearance updates immediately."
+        self.theme_status = Some(crate::i18n::tr_args(
+            "Preview selection changed to {name}. The currently active appearance updates immediately.",
+            &[("name", name.as_str())],
         ));
         cx.notify();
     }
@@ -673,7 +679,7 @@ impl SettingsWindow {
         self.begin_theme_preview();
         self.settings.theme = ThemeSelection::default();
         theme::preview_selection(cx, self.settings.theme.clone());
-        self.theme_status = Some("Previewing InkVault default theme selection.".into());
+        self.theme_status = Some(tr("Previewing InkVault default theme selection.").into());
         cx.notify();
     }
 
@@ -685,7 +691,7 @@ impl SettingsWindow {
         let selection = self.settings.theme.clone();
         self.theme_preview_original = None;
         theme::commit_selection(cx, selection.clone());
-        self.theme_status = Some("Theme selection saved.".into());
+        self.theme_status = Some(tr("Theme selection saved.").into());
         if let Some(target) = self.target_workspace.downcast::<WorkspaceWindow>() {
             cx.spawn(async move |_, cx| {
                 let _ = target.update(cx, move |workspace, _, cx| {
@@ -709,7 +715,7 @@ impl SettingsWindow {
         };
         self.settings.theme = original;
         theme::cancel_preview(cx);
-        self.theme_status = Some("Theme preview cancelled.".into());
+        self.theme_status = Some(tr("Theme preview cancelled.").into());
         cx.notify();
     }
 
@@ -728,7 +734,7 @@ impl SettingsWindow {
                 theme::replace_registry(cx, bundle);
                 settings.theme_operation_in_flight = false;
                 settings.theme_status = Some(if diagnostic_count == 0 {
-                    "Themes reloaded.".into()
+                    tr("Themes reloaded.").into()
                 } else {
                     format!("Themes reloaded with {diagnostic_count} diagnostic(s).")
                 });
@@ -834,12 +840,12 @@ impl SettingsWindow {
         };
         if !plugin.enabled {
             self.plugin_status =
-                Some("Enable the TTS plugin before configuring Read Aloud.".into());
+                Some(tr("Enable the TTS plugin before configuring Read Aloud.").into());
             cx.notify();
             return;
         }
         let Some(provider) = plugin.manifest.tts_providers.first() else {
-            self.plugin_status = Some("This plugin does not declare a TTS provider.".into());
+            self.plugin_status = Some(tr("This plugin does not declare a TTS provider.").into());
             cx.notify();
             return;
         };
@@ -849,7 +855,7 @@ impl SettingsWindow {
         self.settings.read_aloud.model = provider.default_model.clone();
         let Some(target) = self.target_workspace.downcast::<WorkspaceWindow>() else {
             self.plugin_status =
-                Some("Workspace is unavailable; Read Aloud was not configured.".into());
+                Some(tr("Workspace is unavailable; Read Aloud was not configured.").into());
             cx.notify();
             return;
         };
@@ -870,11 +876,12 @@ impl SettingsWindow {
             .approved_origins
             .retain(|key| !key.starts_with(&prefix));
         let Some(target) = self.target_workspace.downcast::<WorkspaceWindow>() else {
-            self.plugin_status = Some("Workspace is unavailable; consent was not changed.".into());
+            self.plugin_status =
+                Some(tr("Workspace is unavailable; consent was not changed.").into());
             cx.notify();
             return;
         };
-        self.plugin_status = Some("Read Aloud network consent cleared for this plugin.".into());
+        self.plugin_status = Some(tr("Read Aloud network consent cleared for this plugin.").into());
         cx.spawn(async move |_, cx| {
             let _ = target.update(cx, move |workspace, _, cx| {
                 workspace
@@ -2101,7 +2108,7 @@ impl SettingsWindow {
     fn git_repository_row(&self, cx: &mut Context<Self>) -> Option<gpui::Div> {
         let state = self.read_target_git_state(cx)?;
         let note = match &state {
-            GitRepoState::Ready => "Version history is on for this vault.".to_owned(),
+            GitRepoState::Ready => tr("Version history is on for this vault.").to_owned(),
             GitRepoState::NotRepository => {
                 "This vault has no repository yet. A repository keeps every saved version of \
                  every note, and one can be created here at any time."
@@ -2118,7 +2125,7 @@ impl SettingsWindow {
                 format!("Git is unavailable: {message}")
             }
         };
-        let mut row = Self::setting_row(&self.settings, "Version history (Git)", note);
+        let mut row = Self::setting_row(&self.settings, tr("Version history (Git)"), note);
         if self.git_init_pending {
             return Some(
                 row.child(
@@ -2133,13 +2140,13 @@ impl SettingsWindow {
             GitRepoState::NotRepository => row.child(Self::control_button(
                 &self.settings,
                 "settings-window-git-init",
-                "Initialize",
+                tr("Initialize"),
                 cx.listener(|this, _, _, cx| this.request_git_init(cx)),
             )),
             GitRepoState::Missing => row.child(Self::control_button(
                 &self.settings,
                 "settings-window-git-install",
-                "Download Git",
+                tr("Download Git"),
                 cx.listener(|_, _, _, cx| cx.open_url(crate::git::git_download_url())),
             )),
             _ => row,
@@ -2158,7 +2165,7 @@ impl SettingsWindow {
         }
         match self.last_commit.as_ref()? {
             LastCommit::At(at) => Some(format!("Last commit: {}.", git_history_date_label(at))),
-            LastCommit::NoneYet => Some("No commits yet.".to_owned()),
+            LastCommit::NoneYet => Some(tr("No commits yet.").to_owned()),
         }
     }
 
@@ -2183,7 +2190,7 @@ impl SettingsWindow {
                     div()
                         .text_size(ui_text_px(&self.settings, 12.5))
                         .text_color(if warning { WARNING } else { TEXT })
-                        .child("Repository size"),
+                        .child(tr("Repository size")),
                 )
                 .child(
                     div()
@@ -2322,6 +2329,77 @@ impl SettingsWindow {
             ))
     }
 
+    /// The interface language, as a row of mutually exclusive buttons.
+    ///
+    /// One button per language the build can draw, each named **in its own language**: a reader who
+    /// has landed in a language they cannot read has to be able to recognise their own in the list, so
+    /// these names are the one thing in the interface that is never translated
+    /// ([`Language::native_name`]).
+    ///
+    /// Called only when [`crate::i18n::available`] holds more than one entry — see the call site.
+    fn render_language_row(&self, cx: &mut Context<Self>) -> gpui::Div {
+        Self::setting_row(
+            &self.settings,
+            tr("Language"),
+            tr("The interface language. English is the source language, and the fallback for every message a translation does not hold yet."),
+        )
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap_1()
+                .children(
+                    crate::i18n::available()
+                        .into_iter()
+                        .map(|language| self.language_button(language, cx)),
+                ),
+        )
+    }
+
+    fn language_button(
+        &self,
+        language: Language,
+        cx: &mut Context<Self>,
+    ) -> gpui::Stateful<gpui::Div> {
+        let active = self.settings.language == language;
+        let mut button = div()
+            .id(SharedString::from(format!(
+                "settings-language-{}",
+                language.code()
+            )))
+            .h(rems(32.0 / 16.0))
+            .px_3()
+            .rounded_md()
+            .border_1()
+            .border_color(if active { ACCENT } else { BORDER })
+            .cursor_pointer()
+            .hover(|style| style.bg(BG_HOVER))
+            .flex()
+            .items_center()
+            .text_size(ui_text_px(&self.settings, 10.5))
+            .text_color(if active { ACCENT } else { TEXT_CHROME })
+            .on_click(cx.listener(move |this, _, _, cx| this.choose_language(language, cx)));
+        if active {
+            button = button.bg(BG_SELECTED);
+        }
+        button.child(language.native_name())
+    }
+
+    /// Switch the interface language.
+    ///
+    /// The layer is told first, because it is process-wide and the next frame of *every* window reads
+    /// it. The settings file is told second, and it is told what the layer actually resolved to rather
+    /// than what was clicked: `set_language` demotes a language with no catalog, and this one line is
+    /// what keeps the file, the selected button and the text on screen from disagreeing afterwards.
+    /// Recording the click instead would persist a language this build cannot draw, and the next
+    /// launch would have to demote it again — a disagreement that only shows up after a restart.
+    fn choose_language(&mut self, language: Language, cx: &mut Context<Self>) {
+        crate::i18n::set_language(language);
+        self.settings.language = crate::i18n::language();
+        self.apply_to_workspace(cx);
+        cx.notify();
+    }
+
     fn theme_mode_button(
         &self,
         mode: ThemeModePreference,
@@ -2365,7 +2443,7 @@ impl SettingsWindow {
                 .file_name()
                 .and_then(|name| name.to_str())
                 .map_or_else(|| "Local".to_owned(), |name| format!("Local · {name}")),
-            theme::ThemeSource::BuiltIn | theme::ThemeSource::Fallback => "Built-in".to_owned(),
+            theme::ThemeSource::BuiltIn | theme::ThemeSource::Fallback => tr("Built-in").to_owned(),
         };
         let detail = match meta.author.as_deref() {
             Some(author) => format!("{} · {author} · {source_label}", meta.family),
@@ -2472,13 +2550,13 @@ impl SettingsWindow {
                 .child(Self::primary_control_button(
                     &self.settings,
                     "settings-theme-apply",
-                    "Apply",
+                    tr("Apply"),
                     cx.listener(|this, _, _, cx| this.commit_theme_preview(cx)),
                 ))
                 .child(Self::control_button(
                     &self.settings,
                     "settings-theme-cancel",
-                    "Cancel",
+                    tr("Cancel"),
                     cx.listener(|this, _, _, cx| this.cancel_theme_preview(cx)),
                 ));
         }
@@ -2497,13 +2575,13 @@ impl SettingsWindow {
             .child(Self::control_button(
                 &self.settings,
                 "settings-theme-reload",
-                "Reload themes",
+                tr("Reload themes"),
                 cx.listener(|this, _, _, cx| this.reload_themes(cx)),
             ))
             .child(Self::control_button(
                 &self.settings,
                 "settings-theme-reset",
-                "Reset defaults",
+                tr("Reset defaults"),
                 cx.listener(|this, _, _, cx| this.preview_default_theme(cx)),
             ));
 
@@ -2535,16 +2613,22 @@ impl SettingsWindow {
                                 div()
                                     .text_size(ui_text_px(&self.settings, 12.5))
                                     .text_color(TEXT)
-                                    .child("Color scheme"),
+                                    .child(tr("Color scheme")),
                             )
                             .child(
                                 div()
                                     .text_size(ui_text_px(&self.settings, 10.5))
                                     .text_color(if pending { ACCENT } else { TEXT_MUTED })
                                     .child(if pending {
-                                        format!("Previewing {active_name} — not applied yet")
+                                        crate::i18n::tr_args(
+                                            "Previewing {name} — not applied yet",
+                                            &[("name", active_name.as_str())],
+                                        )
                                     } else {
-                                        format!("Active now: {active_name}")
+                                        crate::i18n::tr_args(
+                                            "Active now: {name}",
+                                            &[("name", active_name.as_str())],
+                                        )
                                     }),
                             ),
                     )
@@ -2558,8 +2642,16 @@ impl SettingsWindow {
                                 "System",
                                 cx,
                             ))
-                            .child(self.theme_mode_button(ThemeModePreference::Light, "Light", cx))
-                            .child(self.theme_mode_button(ThemeModePreference::Dark, "Dark", cx)),
+                            .child(self.theme_mode_button(
+                                ThemeModePreference::Light,
+                                tr("Light"),
+                                cx,
+                            ))
+                            .child(self.theme_mode_button(
+                                ThemeModePreference::Dark,
+                                tr("Dark"),
+                                cx,
+                            )),
                     ),
             )
             .child(decision_row);
@@ -2575,7 +2667,7 @@ impl SettingsWindow {
                 div()
                     .text_size(ui_text_px(&self.settings, 10.0))
                     .text_color(TEXT_MUTED)
-                    .child("Light theme"),
+                    .child(tr("Light theme")),
             )
             .child(light_list)
             .child(
@@ -2583,7 +2675,7 @@ impl SettingsWindow {
                     .pt_1()
                     .text_size(ui_text_px(&self.settings, 10.0))
                     .text_color(TEXT_MUTED)
-                    .child("Dark theme"),
+                    .child(tr("Dark theme")),
             )
             .child(dark_list)
             .child(
@@ -2651,7 +2743,7 @@ impl SettingsWindow {
                     .child(
                         self.shell_setting_row(
                             ShellKey::StatusReadouts,
-                            "Status readouts",
+                            tr("Status readouts"),
                             "Show the save/indexing state and the document statistics inside the bottom status bar. The bar itself — including the sidebar toggles that live in it — has its own row under Interface.",
                             label,
                             "settings-window-status-bar",
@@ -2666,8 +2758,8 @@ impl SettingsWindow {
                     .child(
                         Self::setting_row(
                             &self.settings,
-                            "Smart Match",
-                            "Allow typo correction and RU/EN keyboard-layout recovery. Turn off for strictly literal search.",
+                            tr("Smart Match"),
+                            tr("Allow typo correction and RU/EN keyboard-layout recovery. Turn off for strictly literal search."),
                         )
                         .child(Self::control_button(
                             &self.settings,
@@ -2689,8 +2781,8 @@ impl SettingsWindow {
                     .child(
                         Self::setting_row(
                             &self.settings,
-                            "Interface zoom",
-                            "Scale shell and editor metrics together while preserving the current scroll anchor.",
+                            tr("Interface zoom"),
+                            tr("Scale shell and editor metrics together while preserving the current scroll anchor."),
                         )
                         .child(
                             div()
@@ -2740,9 +2832,9 @@ impl SettingsWindow {
                     self.target_shell.sidebar_visible,
                     self.settings.sidebar_visible,
                 ) {
-                    "Shown"
+                    tr("Shown")
                 } else {
-                    "Hidden"
+                    tr("Hidden")
                 };
                 let sidebar_width = format!("{:.0}px", self.settings.sidebar_width);
                 let tabs = if self.shell_row_bool(
@@ -2750,9 +2842,9 @@ impl SettingsWindow {
                     self.target_shell.tabs_visible,
                     self.settings.show_tabs,
                 ) {
-                    "Shown"
+                    tr("Shown")
                 } else {
-                    "Hidden"
+                    tr("Hidden")
                 };
                 let two_line = if self.shell_row_bool(
                     ShellKey::FlatTwoLine,
@@ -2783,36 +2875,45 @@ impl SettingsWindow {
                     self.target_shell.sidebar_filter_visible,
                     self.settings.name_filters_visible,
                 ) {
-                    "Shown"
+                    tr("Shown")
                 } else {
-                    "Hidden"
+                    tr("Hidden")
                 };
                 let panel_actions = if self.shell_row_bool(
                     ShellKey::SidebarActions,
                     self.target_shell.sidebar_actions_visible,
                     self.settings.sidebar_actions_visible,
                 ) {
-                    "Shown"
+                    tr("Shown")
                 } else {
-                    "Hidden"
+                    tr("Hidden")
                 };
                 let status_bar = if self.shell_row_bool(
                     ShellKey::StatusBar,
                     self.target_shell.status_bar_visible,
                     self.settings.status_bar_visible,
                 ) {
-                    "Shown"
+                    tr("Shown")
                 } else {
-                    "Hidden"
+                    tr("Hidden")
                 };
+                // The language row is the one row in this section that may not be drawn at all: a
+                // picker with a single option is not a choice. Today every catalog but English's is
+                // empty, so `available()` is one long and the row is not built; the moment a catalog
+                // holds a message it appears here, with no code change and no flag to find.
+                if crate::i18n::available().len() > 1 {
+                    card = card
+                        .child(self.render_language_row(cx))
+                        .child(div().h(px(1.0)).bg(BORDER));
+                }
                 card = card
                     .child(self.render_shell_profile_row(cx))
                     .child(div().h(px(1.0)).bg(BORDER))
                     .child(
                         Self::setting_row(
                             &self.settings,
-                            "Interface font",
-                            "Use the arrows for quick changes, or click the font name to choose from the catalog.",
+                            tr("Interface font"),
+                            tr("Use the arrows for quick changes, or click the font name to choose from the catalog."),
                         )
                         .child(self.font_control(FontSettingTarget::Interface, cx)),
                     )
@@ -2820,8 +2921,8 @@ impl SettingsWindow {
                     .child(
                         Self::setting_row(
                             &self.settings,
-                            "Interface font size",
-                            "Toolbar, tab, status and settings chrome size.",
+                            tr("Interface font size"),
+                            tr("Toolbar, tab, status and settings chrome size."),
                         )
                         .child(self.font_size_control(
                             FontSettingTarget::Interface,
@@ -2833,8 +2934,8 @@ impl SettingsWindow {
                     .child(
                         Self::setting_row(
                             &self.settings,
-                            "File tree font",
-                            "Use the arrows for quick changes, or click the font name to choose from the catalog.",
+                            tr("File tree font"),
+                            tr("Use the arrows for quick changes, or click the font name to choose from the catalog."),
                         )
                         .child(self.font_control(FontSettingTarget::Tree, cx)),
                     )
@@ -2842,8 +2943,8 @@ impl SettingsWindow {
                     .child(
                         Self::setting_row(
                             &self.settings,
-                            "File tree font size",
-                            "Adjust file/folder row text without changing editor text.",
+                            tr("File tree font size"),
+                            tr("Adjust file/folder row text without changing editor text."),
                         )
                         .child(self.font_size_control(
                             FontSettingTarget::Tree,
@@ -2855,8 +2956,8 @@ impl SettingsWindow {
                     .child(
                         self.shell_setting_row(
                             ShellKey::SidebarVisible,
-                            "Sidebar",
-                            "Show or hide the vault navigation pane.",
+                            tr("Sidebar"),
+                            tr("Show or hide the vault navigation pane."),
                             sidebar,
                             "settings-window-sidebar-visible",
                             cx.listener(|this, _, _, cx| {
@@ -2870,7 +2971,7 @@ impl SettingsWindow {
                     .child(
                         Self::setting_row(
                             &self.settings,
-                            "Floating sidebars",
+                            tr("Floating sidebars"),
                             "When a side panel is hidden, reaching that window edge slides it in as an inset, rounded overlay — the editor keeps the whole width. A panel that is shown stays docked where it is, and each overlay shows the mode its panel was last in. Off is the ordinary shell, with hidden panels staying hidden.",
                         )
                         .child(Self::control_button(
@@ -2888,8 +2989,8 @@ impl SettingsWindow {
                     .child(
                         self.shell_setting_row(
                             ShellKey::Tabs,
-                            "Horizontal tabs",
-                            "Show the tab strip below the top command bar. It is the horizontal one: the same open tabs can also be listed vertically in the right pane.",
+                            tr("Horizontal tabs"),
+                            tr("Show the tab strip below the top command bar. It is the horizontal one: the same open tabs can also be listed vertically in the right pane."),
                             tabs,
                             "settings-window-tabs-visible",
                             cx.listener(|this, _, _, cx| {
@@ -2903,7 +3004,7 @@ impl SettingsWindow {
                     .child(
                         Self::setting_row(
                             &self.settings,
-                            "Vertical tabs",
+                            tr("Vertical tabs"),
                             "List the open tabs down the right pane, where their names have room to be read in full. It is a mode of the right pane, not a second strip — pick it with the icon at the bottom of the pane, and it shows the same tabs, in the same order, with the same close, lock, colour and reorder. Off removes the mode and returns the pane to the outline.",
                         )
                         .child(Self::control_button(
@@ -2921,8 +3022,8 @@ impl SettingsWindow {
                     .child(
                         self.shell_setting_row(
                             ShellKey::FlatTwoLine,
-                            "Two-line file list",
-                            "Draw the flat file list as two lines per file: the name, then a one-line preview of the note's text. Off keeps the ordinary single-line list.",
+                            tr("Two-line file list"),
+                            tr("Draw the flat file list as two lines per file: the name, then a one-line preview of the note's text. Off keeps the ordinary single-line list."),
                             two_line,
                             "settings-window-flat-two-line",
                             cx.listener(|this, _, _, cx| {
@@ -2936,7 +3037,7 @@ impl SettingsWindow {
                     .child(
                         self.shell_setting_row(
                             ShellKey::SidebarFilter,
-                            "Name filter inputs",
+                            tr("Name filter inputs"),
                             "Show the filter-by-name field above the file tree, above the flat file list and above the outline headings. One row for all three, because they are one feature. The font picker's filter is not covered — it is always visible, so a catalog of a few hundred faces can still be narrowed.",
                             name_filters,
                             "settings-window-name-filters",
@@ -2952,7 +3053,7 @@ impl SettingsWindow {
                     .child(
                         self.shell_setting_row(
                             ShellKey::SidebarActions,
-                            "Panel action rows",
+                            tr("Panel action rows"),
                             "Show the small button strips at the panels' edges: create-file and sort under the sidebar's file list, and the mode switcher at the bottom of the right pane. Both functions stay reachable — the tree's context menu creates a file, Settings names the pane's mode.",
                             panel_actions,
                             "settings-window-panel-actions",
@@ -2968,7 +3069,7 @@ impl SettingsWindow {
                     .child(
                         self.shell_setting_row(
                             ShellKey::StatusBar,
-                            "Bottom status bar",
+                            tr("Bottom status bar"),
                             "Show the bar at the bottom of the workspace: the save and indexing state, the document statistics and the sidebar toggles. Hiding it hides those toggles with it — the keyboard shortcuts keep working, and the readouts' own row is separate.",
                             status_bar,
                             "settings-window-status-bar-visible",
@@ -2984,7 +3085,7 @@ impl SettingsWindow {
                     .child(
                         self.shell_setting_row(
                             ShellKey::FileTooltips,
-                            "File hover tooltips",
+                            tr("File hover tooltips"),
                             "Show the card that appears over a file row — in the tree, the flat list, \
                              the Git changes list, the note header and the tab strip — after a short \
                              hover. Turning it off removes the card everywhere at once; the right-click \
@@ -3003,8 +3104,8 @@ impl SettingsWindow {
                     .child(
                         Self::setting_row(
                             &self.settings,
-                            "Sidebar width",
-                            "Set the persisted width used when the sidebar is visible.",
+                            tr("Sidebar width"),
+                            tr("Set the persisted width used when the sidebar is visible."),
                         )
                         .child(
                             div()
@@ -3093,14 +3194,14 @@ impl SettingsWindow {
                 let width_mode = if self.settings.limit_editor_width {
                     "83 columns"
                 } else {
-                    "Full width"
+                    tr("Full width")
                 };
                 card = card
                     .child(
                         Self::setting_row(
                             &self.settings,
-                            "Font presets",
-                            "Default uses PT Sans for notes and PT Mono for code. Code-like uses PT Mono for both.",
+                            tr("Font presets"),
+                            tr("Default uses PT Sans for notes and PT Mono for code. Code-like uses PT Mono for both."),
                         )
                         .child(
                             div()
@@ -3110,7 +3211,7 @@ impl SettingsWindow {
                                 .child(Self::control_button(
                                     &self.settings,
                                     "settings-window-font-preset-default",
-                                    "Default",
+                                    tr("Default"),
                                     cx.listener(|this, _, _, cx| {
                                         this.apply_editor_font_preset(false, cx);
                                     }),
@@ -3118,7 +3219,7 @@ impl SettingsWindow {
                                 .child(Self::control_button(
                                     &self.settings,
                                     "settings-window-font-preset-code-like",
-                                    "Code-like",
+                                    tr("Code-like"),
                                     cx.listener(|this, _, _, cx| {
                                         this.apply_editor_font_preset(true, cx);
                                     }),
@@ -3127,17 +3228,17 @@ impl SettingsWindow {
                     )
                     .child(div().h(px(1.0)).bg(BORDER))
                     .child(
-                        Self::setting_row(&self.settings, "Editor font", "Use the arrows for quick changes, or click the font name to choose from the catalog.")
+                        Self::setting_row(&self.settings, tr("Editor font"), tr("Use the arrows for quick changes, or click the font name to choose from the catalog."))
                             .child(self.font_control(FontSettingTarget::Editor, cx)),
                     )
                     .child(div().h(px(1.0)).bg(BORDER))
                     .child(
-                        Self::setting_row(&self.settings, "Code font", "Use the arrows or click the name; this family is used by fenced blocks and whole-document code languages.")
+                        Self::setting_row(&self.settings, tr("Code font"), tr("Use the arrows or click the name; this family is used by fenced blocks and whole-document code languages."))
                             .child(self.font_control(FontSettingTarget::Code, cx)),
                     )
                     .child(div().h(px(1.0)).bg(BORDER))
                     .child(
-                        Self::setting_row(&self.settings, "Editor font size", "Adjust document text while retaining the selected UI scale.")
+                        Self::setting_row(&self.settings, tr("Editor font size"), tr("Adjust document text while retaining the selected UI scale."))
                             .child(self.font_size_control(
                                 FontSettingTarget::Editor,
                                 editor_size,
@@ -3146,7 +3247,7 @@ impl SettingsWindow {
                     )
                     .child(div().h(px(1.0)).bg(BORDER))
                     .child(
-                        Self::setting_row(&self.settings, "Reading mode", "Read-only rendered mode shared with the book control in the workspace toolbar.")
+                        Self::setting_row(&self.settings, tr("Reading mode"), tr("Read-only rendered mode shared with the book control in the workspace toolbar."))
                             .child(Self::control_button(&self.settings, "settings-window-reading", reading, cx.listener(|this, _, _, cx| {
                                 this.settings.reading_mode = !this.settings.reading_mode;
                                 this.apply_to_workspace(cx);
@@ -3157,7 +3258,7 @@ impl SettingsWindow {
                     .child(
                         self.shell_setting_row(
                             ShellKey::Spellcheck,
-                            "System spell checking",
+                            tr("System spell checking"),
                             "Editor typo highlighting using macOS AppKit or the Windows Spell Checking API. Misspelled words are marked with a red wavy underline. The active profile supplies a default; this choice is stored in the vault and wins over it.",
                             spellcheck,
                             "settings-window-spellcheck",
@@ -3171,7 +3272,7 @@ impl SettingsWindow {
                     .child(
                         self.shell_setting_row(
                             ShellKey::CorrectionPopup,
-                            "Correct as I type",
+                            tr("Correct as I type"),
                             "Fix a word as soon as you type the space after it, underlined in the accent \
                              until you type the next one. Escape or the popup's close button puts the \
                              original back and remembers the word; ⌥↩ keeps the correction; ⌘Z undoes \
@@ -3193,7 +3294,7 @@ impl SettingsWindow {
                     .child(
                         Self::setting_row(
                             &self.settings,
-                            "Ignored words",
+                            tr("Ignored words"),
                             "Words listed here are never corrected. They live in \
                              spelling-user-dictionary.json in the app's configuration folder, outside \
                              any vault, so they are not synced with the notes.",
@@ -3212,13 +3313,13 @@ impl SettingsWindow {
                                 .child(Self::control_button(
                                     &self.settings,
                                     "settings-window-spelling-ignored-clear",
-                                    "Clear",
+                                    tr("Clear"),
                                     cx.listener(|this, _, _, cx| {
                                         this.spelling_status = Some(
                                             match crate::spelling::save_user_dictionary(
                                                 &inkvault_core::spelling::UserDictionary::new(),
                                             ) {
-                                                Ok(()) => "Ignored words cleared.".to_owned(),
+                                                Ok(()) => tr("Ignored words cleared.").to_owned(),
                                                 Err(error) => {
                                                     tracing::warn!(
                                                         %error,
@@ -3238,7 +3339,7 @@ impl SettingsWindow {
                     )
                     .child(div().h(px(1.0)).bg(BORDER))
                     .child(
-                        Self::setting_row(&self.settings, "Editor width", "Keep the readable 83-column cap or use all editor viewport width after gutters and minimap.")
+                        Self::setting_row(&self.settings, tr("Editor width"), tr("Keep the readable 83-column cap or use all editor viewport width after gutters and minimap."))
                             .child(Self::control_button(&self.settings, "settings-window-editor-width", width_mode, cx.listener(|this, _, _, cx| {
                                 this.settings.limit_editor_width = !this.settings.limit_editor_width;
                                 this.apply_to_workspace(cx);
@@ -3247,7 +3348,7 @@ impl SettingsWindow {
                     )
                     .child(div().h(px(1.0)).bg(BORDER))
                     .child(
-                        Self::setting_row(&self.settings, "Show source", "Always show Markdown syntax markers instead of revealing them only near the caret.")
+                        Self::setting_row(&self.settings, tr("Show source"), tr("Always show Markdown syntax markers instead of revealing them only near the caret."))
                             .child(Self::control_button(&self.settings, "settings-window-show-source", source, cx.listener(|this, _, _, cx| {
                                 this.settings.show_markdown_source = !this.settings.show_markdown_source;
                                 this.apply_to_workspace(cx);
@@ -3256,7 +3357,7 @@ impl SettingsWindow {
                     )
                     .child(div().h(px(1.0)).bg(BORDER))
                     .child(
-                        self.shell_setting_row(ShellKey::LineNumbers, "Line numbers", "Keep physical file numbers continuous in the outer gutter; fenced code gets its own local numbers inside the code surface.", line_numbers, "settings-window-line-numbers", cx.listener(|this, _, _, cx| {
+                        self.shell_setting_row(ShellKey::LineNumbers, tr("Line numbers"), tr("Keep physical file numbers continuous in the outer gutter; fenced code gets its own local numbers inside the code surface."), line_numbers, "settings-window-line-numbers", cx.listener(|this, _, _, cx| {
                                 this.settings.show_line_numbers = !this.settings.show_line_numbers;
                                 this.apply_to_workspace(cx);
                                 cx.notify();
@@ -3264,7 +3365,7 @@ impl SettingsWindow {
                         )
                     .child(div().h(px(1.0)).bg(BORDER))
                     .child(
-                        self.shell_setting_row(ShellKey::Minimap, "Minimap", "Cycle Off, Auto and Always modes for the asynchronous document overview.", minimap, "settings-window-minimap", cx.listener(|this, _, _, cx| {
+                        self.shell_setting_row(ShellKey::Minimap, tr("Minimap"), tr("Cycle Off, Auto and Always modes for the asynchronous document overview."), minimap, "settings-window-minimap", cx.listener(|this, _, _, cx| {
                                 // Through the workspace's setter, not through `apply_to_workspace`:
                                 // a cyclic row that advanced a preference the profile owns would
                                 // change the value the reader sees again the moment they exit the
@@ -3280,7 +3381,7 @@ impl SettingsWindow {
                         )
                     .child(div().h(px(1.0)).bg(BORDER))
                     .child(
-                        Self::setting_row(&self.settings, "Minimap width", "Adjust the right-hand overview strip width.")
+                        Self::setting_row(&self.settings, tr("Minimap width"), tr("Adjust the right-hand overview strip width."))
                             .child(
                                 div().flex().items_center().gap_2()
                                     .child(Self::control_button(&self.settings, "settings-window-minimap-narrower", "−", cx.listener(|this, _, _, cx| {
@@ -3317,8 +3418,8 @@ impl SettingsWindow {
                     .child(
                         Self::setting_row(
                             &self.settings,
-                            "File tree sort",
-                            "The sidebar sort button exposes the full sort menu; this setting cycles the default tree order.",
+                            tr("File tree sort"),
+                            tr("The sidebar sort button exposes the full sort menu; this setting cycles the default tree order."),
                         )
                         .child(Self::control_button(
                             &self.settings,
@@ -3342,7 +3443,7 @@ impl SettingsWindow {
                     .child(
                         Self::setting_row(
                             &self.settings,
-                            "Automatic Git commits",
+                            tr("Automatic Git commits"),
                             auto_commit_note,
                         )
                         .child(Self::control_button(
@@ -3367,7 +3468,7 @@ impl SettingsWindow {
                     .child(
                         Self::setting_row(
                             &self.settings,
-                            "Media in automatic commits",
+                            tr("Media in automatic commits"),
                             "Off by default. Notes and the vault file are always committed; with this \
                              on, pictures, PDFs and other attachments join them. Git LFS is \
                              configured for media when it is installed.",
@@ -3428,7 +3529,7 @@ impl SettingsWindow {
                             .justify_center()
                             .text_size(ui_text_px(&self.settings, 12.0))
                             .text_color(TEXT_MUTED)
-                            .child("Nothing here yet."),
+                            .child(tr("Nothing here yet.")),
                     );
                 } else {
                     for word in words.iter() {
@@ -3445,7 +3546,7 @@ impl SettingsWindow {
                         .text_size(ui_text_px(&self.settings, 11.5))
                         .line_height(rems(18.0 / 16.0))
                         .text_color(TEXT_MUTED)
-                        .child("Hotkey customization remains outside this iteration."),
+                        .child(tr("Hotkey customization remains outside this iteration.")),
                 );
             }
             SettingsSection::CorePlugins => {
@@ -3453,7 +3554,7 @@ impl SettingsWindow {
                     .child(
                         Self::setting_row(
                             &self.settings,
-                            "Document Transform host",
+                            tr("Document Transform host"),
                             "InkVault owns document identity, revision checks, preview, Undo and persistence. Plugins receive only an immutable UTF-8 snapshot and return bounded source edits.",
                         )
                         .child(
@@ -3464,14 +3565,14 @@ impl SettingsWindow {
                                 .bg(BG_SELECTED)
                                 .text_size(ui_text_px(&self.settings, 10.5))
                                 .text_color(TEXT_MUTED)
-                                .child("Experimental v0.1"),
+                                .child(tr("Experimental v0.1")),
                         ),
                     )
                     .child(div().h(px(1.0)).bg(BORDER))
                     .child(
                         Self::setting_row(
                             &self.settings,
-                            "WASM runtime",
+                            tr("WASM runtime"),
                             "Components execute off the GPUI foreground thread through a narrow Wasmtime Component Model boundary. No vault filesystem, network, process, GPUI or core object handles are granted by this profile.",
                         )
                         .child(
@@ -3482,7 +3583,7 @@ impl SettingsWindow {
                                 .bg(BG_SELECTED)
                                 .text_size(ui_text_px(&self.settings, 10.5))
                                 .text_color(TEXT_MUTED)
-                                .child("Pulley first"),
+                                .child(tr("Pulley first")),
                         ),
                     );
             }
@@ -3490,7 +3591,7 @@ impl SettingsWindow {
                 let install_label = if self.plugin_operation_in_flight {
                     "Working…"
                 } else {
-                    "Install local plugin"
+                    tr("Install local plugin")
                 };
                 card = card.child(
                     div()
@@ -3510,14 +3611,14 @@ impl SettingsWindow {
                                     div()
                                         .text_size(ui_text_px(&self.settings, 12.5))
                                         .text_color(TEXT)
-                                        .child("Local plugins"),
+                                        .child(tr("Local plugins")),
                                 )
                                 .child(
                                     div()
                                         .text_size(ui_text_px(&self.settings, 10.5))
                                         .line_height(rems(1.0))
                                         .text_color(TEXT_MUTED)
-                                        .child("Select a compiled .wasm component or its package directory. InkVault validates and copies known package files into its own plugin store before execution."),
+                                        .child(tr("Select a compiled .wasm component or its package directory. InkVault validates and copies known package files into its own plugin store before execution.")),
                                 ),
                         )
                         .child(Self::control_button(
@@ -3551,7 +3652,7 @@ impl SettingsWindow {
                             .py_5()
                             .text_size(ui_text_px(&self.settings, 11.0))
                             .text_color(TEXT_MUTED)
-                            .child("No local plugins installed. Build the sample in plugins/markdown-cleanup, then use Install local plugin."),
+                            .child(tr("No local plugins installed. Build the sample in plugins/markdown-cleanup, then use Install local plugin.")),
                     );
                 } else {
                     for plugin in self.plugin_catalog.plugins.clone() {
@@ -3579,7 +3680,7 @@ impl SettingsWindow {
                         } else {
                             plugin.manifest.api.clone()
                         };
-                        let toggle = if enabled { "Disable" } else { "Enable" };
+                        let toggle = if enabled { tr("Disable") } else { tr("Enable") };
                         let visual_color = plugin_manifest_color(plugin.manifest.color.as_deref());
                         let visual_icon = if plugin.manifest.icon.is_some() {
                             icons::plugin_icon(&plugin.manifest.id, 22.0, visual_color)
@@ -3684,7 +3785,7 @@ impl SettingsWindow {
                                                     "settings-plugin-configure-tts-{}",
                                                     plugin.manifest.id
                                                 )),
-                                                "Configure Read Aloud",
+                                                tr("Configure Read Aloud"),
                                                 cx.listener(move |this, _, _, cx| {
                                                     this.configure_read_aloud_from_settings(
                                                         plugin_id_configure.clone(),
@@ -3699,7 +3800,7 @@ impl SettingsWindow {
                                                     "settings-plugin-clear-tts-consent-{}",
                                                     plugin.manifest.id
                                                 )),
-                                                "Forget TTS consent",
+                                                tr("Forget TTS consent"),
                                                 cx.listener(move |this, _, _, cx| {
                                                     this.clear_read_aloud_consent_for_plugin(
                                                         plugin_id_consent.clone(),
@@ -3731,7 +3832,7 @@ impl SettingsWindow {
                                                 "settings-plugin-remove-{}",
                                                 plugin.manifest.id
                                             )),
-                                            "Remove",
+                                            tr("Remove"),
                                             cx.listener(move |this, _, _, cx| {
                                                 this.uninstall_plugin(plugin_id_remove.clone(), cx)
                                             }),
@@ -3759,15 +3860,15 @@ impl SettingsWindow {
                                     .text_size(ui_text_px(&self.settings, 10.0))
                                     .text_color(TEXT_MUTED)
                                     .child(if origins.is_empty() {
-                                        "Offline TTS provider — note text is not sent to a network origin."
+                                        tr("Offline TTS provider — note text is not sent to a network origin.")
                                             .to_owned()
                                     } else {
                                         format!("Declared TTS network origin(s): {origins}")
                                     })
                                     .child(if enabled {
-                                        "Credentials are stored by the host in the OS credential store; plugin guests do not receive a credential-store handle."
+                                        tr("Credentials are stored by the host in the OS credential store; plugin guests do not receive a credential-store handle.")
                                     } else {
-                                        "Enable the plugin before configuring Read Aloud or credentials."
+                                        tr("Enable the plugin before configuring Read Aloud or credentials.")
                                     }),
                             );
                             if enabled {
@@ -3810,7 +3911,7 @@ impl SettingsWindow {
                                                             "settings-plugin-secret-set-{}-{}",
                                                             plugin.manifest.id, secret.id
                                                         )),
-                                                        "Set from clipboard",
+                                                        tr("Set from clipboard"),
                                                         cx.listener(move |this, _, _, cx| {
                                                             this.set_plugin_secret_from_clipboard(
                                                                 plugin_id_store.clone(),
@@ -3826,7 +3927,7 @@ impl SettingsWindow {
                                                             "settings-plugin-secret-clear-{}-{}",
                                                             plugin.manifest.id, secret.id
                                                         )),
-                                                        "Clear",
+                                                        tr("Clear"),
                                                         cx.listener(move |this, _, _, cx| {
                                                             this.clear_plugin_secret(
                                                                 plugin_id_clear.clone(),
@@ -3854,7 +3955,7 @@ impl Render for SettingsWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         theme::sync_selection_color_tokens(cx, &self.settings.theme);
         window.set_rem_size(px(BASE_REM_SIZE * self.settings.ui_zoom));
-        window.set_window_title("InkVault Settings");
+        window.set_window_title(tr("InkVault Settings"));
         let nav = div()
             .w(rems(270.0 / 16.0))
             .h_full()
