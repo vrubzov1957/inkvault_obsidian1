@@ -37,6 +37,28 @@ PE_MACHINES = {
     0x01C4: "arm",
 }
 
+#: Host spellings -> the artifact spelling. `platform.machine()` answers `AMD64` on Windows Python,
+#: `x86_64` under MSYS2 and WSL and `ARM64` on Windows on Arm; none of those is a name an artifact
+#: may carry, because the zip is named by `normalize_arch` in scripts/package_portable.py. The
+#: mapping is deliberately the same one, so the folder and the archive cannot disagree.
+HOST_ARCH_ALIASES = {
+    "amd64": "x86_64",
+    "x86_64": "x86_64",
+    "x64": "x86_64",
+    "arm64": "aarch64",
+    "aarch64": "aarch64",
+    "x86": "x86",
+    "i386": "x86",
+    "i686": "x86",
+    "arm": "arm",
+}
+
+
+def canonical_arch(value: str) -> str:
+    """The artifact spelling of an architecture name."""
+    normalized = value.lower()
+    return HOST_ARCH_ALIASES.get(normalized, normalized)
+
 
 def fail(message: str) -> None:
     print(f"windows-artifacts: {message}", file=sys.stderr)
@@ -77,8 +99,11 @@ def command_arch(args: argparse.Namespace) -> None:
     path = Path(args.exe)
     if not path.is_file():
         # Nothing has been built yet: fall back to the host, which is what the build is about to
-        # target anyway. The `pe` check runs afterwards and turns a wrong guess into a failure.
-        print(platform.machine())
+        # target anyway. The answer is canonicalised, because this fallback is what used to print
+        # `AMD64` and name the output folder `dist/windows-AMD64/` while the archive inside it was
+        # `InkVault-windows-x86_64.zip` -- a tree that could never pass its own verification.
+        # The `pe` check runs afterwards and turns a wrong guess into a failure.
+        print(canonical_arch(platform.machine()))
         return
     print(read_pe(path)[1])
 

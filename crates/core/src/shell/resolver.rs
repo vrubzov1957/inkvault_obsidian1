@@ -275,6 +275,15 @@ pub fn resolve(input: ShellInput<'_>) -> EffectiveShell {
         },
     };
 
+    // The managed Temporary-files workspace paints a one-line file list (iteration 93, item 4).
+    // Its rows are mirrors of external files whose names are the reader's only handle on them, and a
+    // two-line row buys a preview of content that is not the vault's own. This is a composition rule
+    // rather than a default because the workspace has no profile to hold a default — the same reason
+    // `profile` above ignores the stored id there.
+    if input.temporary_workspace {
+        shell.flat_two_line = false;
+    }
+
     // The focus overlay is a composition layer *above* the profile, exactly as it is above the
     // ordinary preferences. It hides chrome for as long as it is active and gives the profile back
     // on exit, which is why it writes nothing: a profile that forced the sidebar visible and a

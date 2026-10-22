@@ -5,6 +5,53 @@
 
 use super::*;
 
+/// How one frame of the deferred caret reveal ended.
+///
+/// The reveal is a request that survives until the caret is **settled**, not a number of frames: the
+/// frame an edit lands has no layout for the block the edit created, and how many frames pass before
+/// one exists is a property of the machine, not of the request. The three answers are what the
+/// request's lifetime is decided on (iteration 90, item 4):
+///
+/// * [`Self::Settled`] -- the caret is inside the viewport; nothing more is owed.
+/// * [`Self::Moved`] -- a scroll was issued for this frame; the next frame confirms it was enough.
+/// * [`Self::Unresolved`] -- neither pass could answer (no current shaped layout, no current painted
+///   row, or a row whose edges say nothing about the caret). Keep asking.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum CaretReveal {
+    Settled,
+    Moved,
+    Unresolved,
+}
+
+impl CaretReveal {
+    /// The answer a delta means: zero is a settled caret, anything else is a move.
+    #[must_use]
+    pub(super) fn from_delta(delta: f32) -> Self {
+        if delta.abs() > 0.5 {
+            Self::Moved
+        } else {
+            Self::Settled
+        }
+    }
+}
+
+/// Whether the deferred caret reveal has to keep rendering frames.
+///
+/// The rule the report of iteration 90, item 4 asks for: a reveal that could not answer keeps its
+/// request alive until the **deadline**, and only a settled caret ends it early. Counting frames
+/// instead (the machine this replaces) made the request expire while the frame that would have
+/// answered was still on its way — 133 ms of frames at 60 Hz, which a slow prepaint can spend
+/// without ever reaching the new block — and the viewport was then corrected only by the next
+/// keystroke. `waited` is how long the request has been alive, so a `Moved` answer at 150 ms still
+/// runs and the same answer past the deadline does not.
+#[must_use]
+pub(super) fn caret_reveal_keeps_running(answer: CaretReveal, waited: Duration) -> bool {
+    match answer {
+        CaretReveal::Settled => false,
+        CaretReveal::Moved | CaretReveal::Unresolved => waited < CARET_REVEAL_BUDGET,
+    }
+}
+
 pub(super) fn caret_visibility_scroll_delta(
     caret_top: f32,
     caret_height: f32,
@@ -116,6 +163,39 @@ pub(super) fn editor_scrollbar_frame_units(
     }
 }
 
+/// Withdraw a scrollbar whose track the list itself says has nowhere to go.
+///
+/// The reader's report (iteration 89, item 7): a document shorter than the viewport flashes a
+/// scrollbar for one frame on every Enter or paste. The cause is not the thumb's arithmetic but the
+/// age of the evidence — `visible_units` is summed over the rows the previous prepaint **painted**,
+/// while `total_units` is the projection's line count from *this* frame. An edit that creates a row
+/// therefore reports `visible = total - 1` for exactly one frame, which is a scrollable document by
+/// the unit arithmetic and a document that fits by every pixel on screen.
+///
+/// The list is the authority that can settle it, because its summary is the same previous prepaint
+/// seen from the other side: when every row it has measured fits in the viewport, the maximum
+/// scroll offset is zero, and a scrollbar with no track is not "one line hidden" — it is a
+/// measurement saying there is nothing below. So the fitting frame answers `visible = total`, which
+/// is the honest statement (all of the document is visible), and the thumb is not drawn.
+///
+/// A stale *visible* count on a document that really does scroll is untouched: there the measured
+/// maximum offset is positive and the units pass through. That is why this is a reconciliation and
+/// not a clamp on the estimate — a short document and a long one are told apart by a measurement,
+/// never by a guess about which authority to trust.
+#[must_use]
+pub(super) fn editor_scrollbar_frame_content_fits(
+    frame: EditorScrollbarFrameUnits,
+    measured_max_offset: f32,
+) -> EditorScrollbarFrameUnits {
+    if !measured_max_offset.is_finite() || measured_max_offset > 0.5 {
+        return frame;
+    }
+    EditorScrollbarFrameUnits {
+        visible_units: frame.total_units,
+        ..frame
+    }
+}
+
 /// How far the **coarse** caret reveal may move the viewport to show one painted row, if at all.
 ///
 /// This is the pass that runs when the shaped layout for the caret's line is not available — the
@@ -139,6 +219,13 @@ pub(super) fn editor_scrollbar_frame_units(
 /// fold or recalled from above it. There the edges are unambiguous and the minimal edge-aligned
 /// move is the reveal.
 ///
+/// `margin` is the room left between the revealed edge and the viewport edge, in pixels — the same
+/// contract the landing below keeps in blocks. Landing a row *exactly* on the bottom edge leaves
+/// the next keystroke (and the caret's own height) one pixel outside, which is the "revealed, then
+/// gone again" half of the reader's report. It is capped at the room available, so a row almost as
+/// tall as the viewport is still fully visible, and it never applies to a row the viewport already
+/// cuts.
+///
 /// `None` means *leave the viewport alone*.
 #[must_use]
 pub(super) fn coarse_reveal_scroll_delta(
@@ -146,6 +233,7 @@ pub(super) fn coarse_reveal_scroll_delta(
     row_bottom: f32,
     viewport_top: f32,
     viewport_bottom: f32,
+    margin: f32,
 ) -> Option<f32> {
     let viewport_height = viewport_bottom - viewport_top;
     let row_height = row_bottom - row_top;
@@ -158,61 +246,126 @@ pub(super) fn coarse_reveal_scroll_delta(
     if overlaps {
         return None;
     }
+    let margin = margin.max(0.0).min((viewport_height - row_height).max(0.0));
     if row_bottom <= viewport_top {
-        // Entirely above: the row's top edge lands on the viewport's top edge.
-        Some(row_top - viewport_top)
+        // Entirely above: the row's top edge lands `margin` below the viewport's top edge.
+        Some(row_top - viewport_top - margin)
     } else {
-        // Entirely below: the row's bottom edge lands on the viewport's bottom edge.
-        Some(row_bottom - viewport_bottom)
+        // Entirely below: the row's bottom edge lands `margin` above the viewport's bottom edge.
+        Some(row_bottom - viewport_bottom + margin)
     }
 }
 
-/// How far the viewport must move to reveal a row the capture has **not painted yet**.
+/// The window of editor blocks the last completed prepaint painted, and how many of them sat
+/// **fully** inside the viewport.
+///
+/// This is the one row model the reveal can state without lying. A block is a heading one moment
+/// and a five-row wrapped paragraph the next, so "how many rows fit in a viewport" has no single
+/// answer — but "how many blocks did the last frame show, whole" does, and it is measured rather
+/// than estimated: every block in it was laid out at the width the glyphs actually have. A reveal
+/// that keeps that many blocks above the caret's own is guaranteed to fit them again, whatever the
+/// document wraps into.
+pub(super) struct EditorPaintedWindow {
+    /// The first block index the capture painted.
+    pub(super) first_ix: usize,
+    /// The last block index the capture painted. The list paints a contiguous run, so every index
+    /// between the two was painted too — an index inside this range is a row the reader can see,
+    /// even when the capture no longer carries its bounds (a row the current frame invalidated).
+    pub(super) last_ix: usize,
+    /// How many of the painted blocks sat entirely inside the viewport.
+    pub(super) fully_visible: usize,
+}
+
+/// Where a reveal must **land** to bring a row the capture has not painted into view.
 ///
 /// The third reveal pass, and the one that runs on the frame an edit lands: a multi-line paste puts
 /// the caret on a line the projection has only just created, so there are no painted edges to ask
-/// (the coarse pass) and no shaped layout (the precise pass) — only the row's **index** and the
-/// list's own estimate of how tall an unpainted row is.
+/// (the coarse pass) and no shaped layout (the precise pass) — only the caret's block **index**.
 ///
-/// The defect this replaces (iteration 87, item 8): the caller nudged the viewport by **one**
-/// estimated row per frame while the row stayed unpainted, so a ten-line paste was revealed in ten
-/// steps, each one a repaint the reader saw. Worse, the nudge was not idempotent — nothing about the
-/// state said "that was enough", so every frame moved again until the row happened to be painted.
+/// `None` answers "the caret is on screen already". The test is the painted window itself, not an
+/// estimate of how many rows fit: the earlier form compared `target - top` against a row count
+/// derived by dividing the viewport by one estimated row height, which is a statement about a
+/// document where every block is one visual row. On a note that soft-wraps the viewport holds
+/// *fewer* blocks than that estimate, so the test answered "visible" for a caret that sat below the
+/// fold — the reveal declared the work done, the request was cancelled as settled, and the caret
+/// stayed outside for as long as the reader kept typing. That is the second half of the report:
+/// eight Enters, a jump without the app's own animation, and a caret that never comes back.
 ///
-/// The arithmetic is whole rows, which is what makes it one step *and* idempotent:
-///
-/// * `target_ix > top_ix` — the row is below. Move by `rows * row_height` **plus** the shortfall
-///   `row_height - viewport_height`, so the row's bottom edge lands on the viewport's bottom edge,
-///   which is where a caret revealed from below belongs. The result is negative (no scroll) when the
-///   row already fits in the viewport, which is the honest answer for a row that is merely unpainted
-///   because the projection changed.
-/// * `target_ix < top_ix` — the row is above. Put its top edge on the viewport's top edge.
-/// * `target_ix == top_ix` — the row is the first visible one, so the caret is on screen already.
-///
-/// Idempotence is a property of the numbers rather than of the caller: after the delta is applied the
-/// top index is `target_ix - rows_visible + 1`, so the next call computes
-/// `(rows_visible - 1) * row_height + row_height - viewport_height`, which is `rows_visible *
-/// row_height - viewport_height` — zero whenever the viewport is a whole number of rows, and a
-/// fraction of a row otherwise, below the caller's half-pixel threshold.
+/// The landing keeps `window.fully_visible - 1 - margin_rows` blocks above the caret's own. Those
+/// blocks demonstrably fit in the viewport — the last frame showed them whole — so the same run
+/// fits again with the caret's block as the last one, whatever the blocks between here and there
+/// turn out to weigh. The landing is an index for the same reason
+/// [`reveal_landing_offset`] is: a distance resolves through the list's measured-height summary,
+/// which is a lower bound on the document, and lands short.
 #[must_use]
-pub(super) fn unpainted_row_reveal_delta(
+pub(super) fn unpainted_row_landing(
     target_ix: usize,
-    top_ix: usize,
-    row_height: f32,
-    viewport_height: f32,
-) -> f32 {
-    let row_height = row_height.max(1.0);
-    if viewport_height <= 0.5 {
-        return 0.0;
+    window: &EditorPaintedWindow,
+    margin_rows: usize,
+) -> Option<ListOffset> {
+    if target_ix >= window.first_ix && target_ix <= window.last_ix {
+        return None;
     }
-    match target_ix.cmp(&top_ix) {
-        std::cmp::Ordering::Greater => {
-            let rows = (target_ix - top_ix) as f32;
-            (rows * row_height + row_height - viewport_height).max(0.0)
-        }
-        std::cmp::Ordering::Less => -((top_ix - target_ix) as f32 * row_height),
-        std::cmp::Ordering::Equal => 0.0,
+    if target_ix > window.last_ix {
+        let keep = window
+            .fully_visible
+            .saturating_sub(1 + margin_rows)
+            .min(target_ix);
+        Some(ListOffset {
+            item_ix: target_ix - keep,
+            offset_in_item: px(0.0),
+        })
+    } else {
+        let margin = margin_rows.min(target_ix);
+        Some(ListOffset {
+            item_ix: target_ix - margin,
+            offset_in_item: px(0.0),
+        })
     }
+}
+
+/// Where the viewport must **land** to reveal row `target_ix`, as a list offset rather than a
+/// distance (iteration 91, item 4; the row count it keeps is measured since the second correction).
+///
+/// The two passes above answer *whether* the viewport moves and in which direction, in pixels. This
+/// converts that answer into the offset the move travels to, and the conversion is not cosmetic:
+/// `ListState::scroll_by` resolves a distance through the list's measured-height summary, and the
+/// editor list measures only what it paints, so the summary is a **lower bound** on the document.
+/// A distance that crosses rows no frame has painted therefore lands *short* — above the row it was
+/// asked to reveal. An index names the row itself, so the landing is exact however little of the
+/// document has been measured — and it can be travelled by the app's own scroll animation instead
+/// of being applied as a raw jump.
+///
+/// `fully_visible_blocks` is the painted window's own answer to "how many blocks fit" — the same
+/// fact [`unpainted_row_landing`] keeps above the caret. The earlier form derived it from
+/// `viewport_height / row_height`, where `row_height` was the caret's own block: on a note that
+/// wraps, the viewport holds fewer blocks than that quotient, so the landing kept too many blocks
+/// above the caret and the caret's row arrived below the bottom edge — the same "revealed, and
+/// still outside" the index was introduced to end.
+///
+/// `None` when the pixel answer was "no move": the caller then has nothing to travel to, and must
+/// not treat this as a settled caret.
+#[must_use]
+pub(super) fn reveal_landing_offset(
+    target_ix: usize,
+    delta: f32,
+    fully_visible_blocks: usize,
+    margin_rows: usize,
+) -> Option<ListOffset> {
+    if delta.abs() <= 0.5 {
+        return None;
+    }
+    let item_ix = if delta > 0.0 {
+        // Downward: the row arrives at the bottom of the window, with the margin below it.
+        target_ix.saturating_sub(fully_visible_blocks.saturating_sub(1 + margin_rows))
+    } else {
+        // Upward: the row arrives at the top, with the margin above it.
+        target_ix.saturating_sub(margin_rows)
+    };
+    Some(ListOffset {
+        item_ix,
+        offset_in_item: px(0.0),
+    })
 }
 
 /// What one captured editor row contributes to the scrollbar's **measured** geometry.

@@ -123,6 +123,14 @@ impl SpellcheckWorker {
 }
 
 fn worker_loop(rx: Receiver<SpellcheckRequest>, tx: Sender<SpellcheckResult>) {
+    run_worker(&rx, &tx);
+    // The platform backend may own a long-lived helper process — Windows' Spell Checking API is
+    // reached through one host, not one process per pass. The worker thread is what owns it, so it
+    // is what releases it; on macOS and Linux this is a no-op.
+    platform_spellcheck_shutdown();
+}
+
+fn run_worker(rx: &Receiver<SpellcheckRequest>, tx: &Sender<SpellcheckResult>) {
     let mut memory = SpellcheckMemory::default();
     // The first request is awaited before the loop starts, so the loop body is one pass plus the
     // wait for the next request — a single loop rather than a `while let` wrapping a `loop`, which
@@ -501,6 +509,19 @@ fn platform_spellcheck(source: &str) -> Result<SpellcheckScan, String> {
 fn platform_spellcheck(_source: &str) -> Result<SpellcheckScan, String> {
     Err("system spell checking is available on macOS and Windows".into())
 }
+
+/// Release whatever the platform backend keeps alive between passes.
+///
+/// Only Windows has a resource here: its backend is one hosted PowerShell process, and the worker
+/// thread is its owner. macOS checks in-process (`NSSpellChecker`) and the other platforms have no
+/// backend at all, so both answer nothing.
+#[cfg(target_os = "windows")]
+fn platform_spellcheck_shutdown() {
+    crate::platform::windows::shutdown_spellcheck_host();
+}
+
+#[cfg(not(target_os = "windows"))]
+fn platform_spellcheck_shutdown() {}
 
 /// Whether the word inside `range` is one the reader has claimed.
 ///

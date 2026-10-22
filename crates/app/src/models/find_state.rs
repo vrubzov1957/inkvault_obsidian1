@@ -164,19 +164,10 @@ pub struct FindState {
     /// Where the next result should put the active match, when the request was made before the
     /// result existed. Consumed once, by `apply_find_result`.
     pub pending_reveal: Option<FindRevealAnchor>,
-    /// The message the bar's event strip is currently showing instead of the counter.
+    /// The message the status bar is currently showing instead of the counter.
     ///
     /// Cleared by the frame pump once it expires; see [`FindEvent`].
     pub event: Option<FindEvent>,
-    /// How far the strip has cross-faded from the counter to [`Self::event`].
-    ///
-    /// `0.0` is the counter alone and `1.0` the message alone; the two are painted as stacked layers
-    /// with alphas that sum to one. Driven by the frame pump rather than derived in the render, so
-    /// the fade is a function of elapsed time and not of how often the view happens to repaint.
-    ///
-    /// The event is kept until this has reached `0.0`, so an expiring message fades out instead of
-    /// being cut.
-    pub event_fade: f32,
 }
 
 impl Default for FindState {
@@ -208,7 +199,6 @@ impl Default for FindState {
             revealed: false,
             pending_reveal: None,
             event: None,
-            event_fade: 0.0,
         }
     }
 }

@@ -1,5 +1,225 @@
 # Changelog
 
+## Iteration 93 — Git history that belongs to one note, a rename field that warns, and a find readout in the status bar — 2026-10-22
+
+- **A note copied from another note no longer inherits its history.** The history popup's `--follow`
+  chain is now bounded at the newest *copy* commit: Git follows copies as eagerly as renames and has
+  no switch for "renames only" (measured), so the chain keeps the commit that created the note and
+  drops the donor's commits. A rename still carries the trail — the in-app rename, the trash move,
+  the rescue of an externally deleted note and the restore are all recorded as renames — and the
+  donor keeps its own history. (ADR-0171)
+- **The rename field turns red while you type a name that is already taken.** The conflict is read
+  from the vault tree (`by_path`), not from a per-keystroke filesystem probe, so the three rename
+  lanes — tree, flat list and header title — answer the same question once per frame. The word is
+  painted in the theme's error colour, selection included.
+- **Initializing Git turns the hourly auto-commit on.** The probe now records *why* it ran; when the
+  repository becomes `Ready` through our own `InitRepo`, the interval is set to 60 minutes and
+  persisted if it was off. The temporary system workspace is never touched. (ADR-0174)
+- **The Temporary-files workspace asks for nothing and shows one-line rows.** Its list is one-line
+  whatever the stored preference says (a rule in the resolver, next to "the temporary workspace has
+  no profile"), it never asks to initialize a repository, and Settings → Files and links carries the
+  Git row that does — with the install guidance when Git is absent from the system. (ADR-0174)
+- **The vault switcher is painted from the theme.** Its active row is `ElementSelected` under `Text`
+  and the inactive rows are `TextChrome`, so a picker's current entry is a selected row rather than
+  an accent-pink label; a source guard keeps the accent out of that popup.
+- **The landing window's top inset follows the platform.** The macOS traffic-light strip is not
+  reserved on Windows (the caption cluster is drawn at the top right) nor on macOS in fullscreen,
+  where the lights are hidden in the system bar; Linux takes the same rule as Windows and is stated
+  as untested. (ADR-0175)
+- **The locked-tab padlock is grey.** It takes the muted icon role like the other secondary glyphs;
+  the accent means activation only. (ADR-0170)
+- **Selected empty lines and rules show their selection.** A selected empty row paints a band one
+  space wide and a selected rule paints the band across the row; nothing is painted when nothing is
+  selected, and no glyph is invented.
+- **The readable column no longer lags behind a widening.** The column is `w_full()` capped by the
+  typographic limit, so layout resolves the width inside the frame that first sees the wider
+  container instead of clamping to the previous frame's measurement; the pixel number survives only
+  where pixels are needed (table cells, the image scale). (ADR-0172)
+- **`Find` goes to the next match below the screen**, and wraps to the first match with a message
+  when there is nothing below; the steppers keep their one-match-no-wrap meaning. The counter and
+  the search's own messages moved out of the panel and into the status bar, present only while the
+  find bar is open. (ADR-0173)
+
+## Iteration 92 — Git becomes optional, one undo reverts an autocorrection, and the resize frame stops blinking — 2026-10-22
+
+- **Git is no longer a hidden requirement.** One cached resolver checks `INKVAULT_GIT`, the bare
+  `git` name, then the platform install locations (`%ProgramFiles%\Git`, Scoop, Chocolatey,
+  `/opt/homebrew/bin`, `/usr/local/bin`, …), and adopts the first candidate that answers
+  `git --version` with Git's own line. When nothing answers, the app still starts, edits and saves;
+  `probe_repo` returns `GitRepoState::Missing` instead of a launch error, and every Git surface can
+  explain itself. (ADR-0166)
+- **The missing-Git notice is a sidebar callout.** It sits in the file surface in the callout style
+  the other repository notices use, says Git is unavailable and that history, diffs and commits need
+  it, offers `Download Git`, and can be hidden for the session. The editor-column alert is gone: it
+  clipped its actions at narrow widths and took width from the note. Installing Git needs a restart
+  because the executable answer is cached, so the guidance says restart rather than offering a Retry
+  that would usually be a no-op. (ADR-0166)
+- **One `Cmd+Z` reverts an autocorrection.** Opening a request for the next word used to leave the
+  applied correction in place; the next boundary keystroke moved it to the departed memory, but the
+  undo had already passed the point where the veto could see it, so the correction landed again.
+  `begin_request` now retires the applied record through the same `remember_departed` helper the
+  caret-leaving path uses, and the one-press regression is pinned. (ADR-0168)
+- **A width change reflows on the next frame, not up to half a second later.** The editor's rows
+  were shaped at the previous list width and nothing asked for another frame unless the container
+  overflowed. A paint-time reconciliation canvas compares the painted width with the shaped width,
+  requests exactly one follow-up frame, and also covers the list's measured-row width, so the
+  scrollbar extent catches up in the same breath. (ADR-0167)
+- **The minimap band stays painted through a resize.** A column change used to clear the snapshot
+  and rebuild it, which left the band absent for a frame on every sidebar toggle and window drag.
+  The snapshot is now cleared only on a document change; a column change keeps the old band on
+  screen while dispatching the rebuild immediately. The scrollbar suppresses its "content fits"
+  answer on the remeasure frame, so the thumb no longer disappears before the new extent arrives.
+  (ADR-0167, supersedes the clearing clause of ADR-0081)
+- **A small development-only harness can drive and read the window.** `--debug-bridge PORT` installs
+  a closed JSON-line socket (`state`, `type`, `key`, `click`, `resize`, `quit`); text and keys go
+  through the real input path, and `state` exposes the painted width, wrap columns, scrollbar,
+  minimap rows, Git and spelling records. `tools/ux-probe/ux_probe.py` is the standard-library
+  client, including a Win32 screenshot path. `install` refuses to run in a release build, and
+  unknown protocol fields are errors. (ADR-0169)
+- **Every Just recipe resolves `cargo` and `rustc` the same way.** The toolchain resolver that only
+  `dev` and `build-release` used now serves `fmt`, `clippy`, `test`, `clean`, `spelling-*`,
+  plugin, packaging and verification recipes, so a WSL shell and Git Bash run the same toolchain.
+  `cargo deny` remains unrun on this host because `cargo-deny` is not installed.
+
+## Iteration 91 — a tab's colour becomes a stripe, the history popup gets a filter, and the caret lands where it says — 2026-10-21
+
+- **The tab strip is one colour, and a tab's own colour is a two-pixel stripe.** Every tab is the
+  strip's own ground, the active one is the theme's lighter active surface, and the custom label moved
+  out of the ground into a `TAB_LABEL_STRIPE_WIDTH`-tall band painted **inside** the tab's top edge —
+  so a labelled tab is exactly as tall as an unlabelled one, and an inactive tab's colour and
+  saturation no longer change. Vertical tabs keep the sidebar grounds and carry the same stripe along
+  their inner right edge, right of the close cross. `TAB_LABEL_TINT_ALPHA*` and `tint_tab_ground` are
+  gone; no theme file changed. (ADR-0153, supersedes ADR-0131's colour-label bullet and ADR-0081's
+  tint)
+- **The Git history popup has a filter.** It is the same `FilterField` the sidebar, the outline, the
+  vertical tabs and the changed-files panel already use — same caret, same UTF-16 selection, same IME,
+  same drag, same cross — and it narrows the list by the **date the row paints** (`2026-10-21 18:42`)
+  and by the commit subject, which the row now paints too, so a match is never invisible. ↑/↓ step the
+  list without leaving the field, and a query that matches nothing says so instead of reading as a note
+  with no history. (ADR-0154)
+- **Settings says when the vault was last committed.** Where the timed global commit is enabled, the
+  "Automatic Git commits" row now states `Last commit: <date> <time>`, or "No commits yet". The date is
+  Git's own answer (`git log -1 --format=%cI`), labelled by the same function the history list uses, and
+  it is re-read when the interval changes. (ADR-0155)
+- **A caret reveal that moves more than a few pixels lands exactly.** The coarse and unpainted paths of
+  `reveal_active_caret` used `scroll_by`, which resolves a distance through the measured-height lower
+  bound and lands *short* — that is the "typed eight lines and the caret is still off screen" report.
+  They now convert the answer into a named `ListOffset` and travel it with the app's own nine-frame
+  tween, guarded so the per-frame re-ask cannot restart the animation. The one remaining `scroll_by` is
+  the shaped, sub-row correction, and its comment says why. (ADR-0156)
+- **`Cmd+Z` no longer needs two presses.** The veto consumed the record that names the words it had to
+  suppress, so the next boundary keystroke re-landed the same correction; the suppression now happens
+  inside `revert`, and a refusal gives the record back instead of dropping it. (ADR-0157, supersedes
+  iteration 90's "a locked editor refuses the revert and drops the record")
+- **A platform correction of a sentence-opening word lands capitalised.** The capitalisation pass never
+  ran for it — `after_spelling_edit`'s `||` chain stops at a landed correction — and the correction
+  itself only capitalised when the source word already was. The capital is now part of the correction:
+  one shared predicate (`word_opens_sentence`), one shared case function, one edit, one undo entry.
+  (ADR-0158)
+- **A large preview hunk is aligned by a real diff.** Above the quadratic budget the markdown-cleanup
+  preview paired the hunk index-for-index, so one deleted line made every later row compare two
+  unrelated lines. Myers now names the equal lines and the runs between them are paired positionally —
+  the block model VS Code and `git diff` both use — with a bounded trace so a document-wide rewrite
+  cannot allocate gigabytes. It lives on the **host** side of the boundary, in
+  `crates/app/src/plugins/transform.rs`, because that is where the preview is built. (ADR-0159)
+- **`*` with a space beside it is arithmetic, and a backslash escapes.** Emphasis and strong emphasis now
+  require the opening delimiter to hug the text and the closing one to be preceded by it (a code span
+  keeps its old rule, because `` ` code ` `` is a code span everywhere); `\*` is a literal star, an odd
+  run of backslashes escapes, and the backslash stays hidden until the caret touches the character it
+  protects. (ADR-0160)
+- **Second round: `Cmd+Z` answers the record the undo actually restored.** A second, newer silent
+  correction used to evict the older one from the single-slot memory, so the undo reached it with
+  nothing to recognise and the correction re-landed — editable only from the second press. The
+  memory is now a bounded stack (32 entries, newest first), and the veto matches the record whose
+  original the undo put back. (ADR-0162)
+- **Second round: the caret reveal is measured by the painted window.** The unpainted path declared a
+  caret "already visible" by dividing the viewport height by one estimated row; on soft-wrapped notes
+  the viewport holds fewer blocks, so a caret just below the fold stayed outside while the request was
+  cancelled. The landing now reads the block range the last frame actually painted and how many of
+  those blocks fit whole. (ADR-0163)
+- **Second round: the tab stripe is a faded hint, and the grounds are 6 L\* apart.** The stripe is
+  1.5 px, composited into the tab's own ground (0.28 alpha inactive, 0.62 active), and every bundled
+  theme's inactive tab ground was re-floored at six points of CIE L\* on linear channels — the active
+  tab no longer drowns on dark themes, and the stripe hints instead of shouting. (ADR-0164)
+- **Two defects are reported, not patched.** Closing quotes still wrap onto their own line: the break
+  candidate is chosen by `gpui 0.2.2`'s `LineWrapper` (`line_wrapper.rs:98-101`). A vendored
+  one-condition patch (ADR-0161) was built during the iteration and then removed on the reader's
+  decision — the carrying cost of a forked dependency outweighs a detached quote on overflow
+  (ADR-0165). Whether the spelling user dictionary belongs in a vault file is answered as research in
+  the iteration report, not as code.
+
+## Iteration 90 — the console stops flashing, Git stops guessing the repository, and the caret follows the reader — 2026-10-21
+
+- **No terminal window flashes at startup on Windows.** Git was started from three places and one of
+  them — the `git --version` probe that is the first process the app ever spawns — omitted
+  `CREATE_NO_WINDOW`, so Windows allocated and painted a console for it. One `git_program()`
+  constructor now owns the console flag, the environment and the UTF-8-safe path spelling, and a test
+  fails if a second `Command::new("git")` ever appears. (ADR-0145)
+- **A vault is no longer reported as "inside a Git repository" at `C:\Users\<user>`.** Two causes: the
+  canonicalized root is a verbatim `\\?\C:\…` path that Git for Windows cannot `chdir` into (so
+  discovery fell back to the launcher's working directory), and any ancestor counted as an inherited
+  repository. Every call is now anchored with `current_dir` plus the plain spelling of the path, and
+  a repository whose worktree *is* the home folder is classified as a container, so the vault may
+  initialize its own. (ADR-0146)
+- **A rejected autocorrection can no longer land after `Enter`.** The correction radius was a
+  four-byte budget past the word, and a newline is one byte, so `word\n\n` was still inside it. A
+  line break now ends the word's radius, and a word dismissed after a space can be suppressed by the
+  next boundary at all. (ADR-0147)
+- **An undo also forgets the correction plan it just reverted.** The plan's guard is textual, so
+  after the undo restored the original text the guard passed again and the next boundary keystroke
+  re-applied the correction — the "`Cmd+Z` needs two presses" report. (ADR-0148)
+- **The caret is revealed on the keystroke that crosses the viewport edge.** The deferred reveal was
+  a countdown of eight frames that was *cancelled* when it ran out, and each frame it could not
+  answer still spent one; the request is now a target with a 750 ms deadline that ends the moment the
+  caret is settled, and a cut row hands over to the shaped pass instead of ending the reveal.
+  (ADR-0149)
+- **The closing markers of a line that ends with them can be edited.** A caret at the *end* of a
+  hidden run did not reveal it, so `**Proxy**` was reachable past its glyphs and still uneditable;
+  the reveal rule and the inline reveal spans now both accept the run's end. (ADR-0150)
+- **The Windows header shows the note's name, and its text moves the window.** The name was the first
+  shrinkable item in an over-subscribed row and squeezed to zero while the modified label kept its
+  width; identity now never shrinks and the visible fragment is a drag region. (ADR-0151)
+- **Creating a note in a locked tab no longer jumps the locked note to its first line.** Navigation
+  now answers `NavigationOutcome`, and the "put the caret in the new note" follow-up runs only when
+  the note is actually on screen — a locked tab opens it in a new tab instead. (ADR-0152)
+- **The ADR index was missing iterations 89's four records**; 0141–0152 are now listed.
+
+## Iteration 89 — the Windows pipeline builds, the spelling host stays resident, and the viewport tells the truth — 2026-10-21
+
+- **`just package-windows` now works from PowerShell, Git Bash and WSL.** It used to die two
+  different ways depending on the shell it was typed in: a WSL-launched `bash` converted `/mnt/c/...`
+  by hand and dropped the separator after the drive letter (`C:Program Files\...`), which GPUI
+  rejects with `Failed to find fxc.exe`; and on a cold tree the architecture was read from
+  `platform.machine()` *before* the binary existed, so Git Bash named the folder `dist/windows-AMD64/`
+  while the archive inside it was `InkVault-windows-x86_64.zip` — a tree that could never pass its
+  own verification. Path conversion is now the shell's own tool (`cygpath`/`wslpath`), the SDK search
+  no longer assumes `C:`, the architecture is read from the PE header **after** the build and
+  canonicalised either way, and the Justfile exports `GPUI_FXC_PATH` once for every recipe.
+- **The Windows spell check keeps one host process instead of launching PowerShell per pass.**
+  645 ms → 215 ms for a pass on this host, with a request timeout that kills and restarts a hung
+  host and a shutdown call on the worker's own exit path so no `powershell.exe` outlives it.
+  (ADR-0141)
+- **The window can be moved by its header on Windows.** Every drag region is now a leaf built by
+  `caption.rs` — the top bar's pad, the breadcrumb's two pads, the empty-breadcrumb placeholder and
+  the landing/settings floating caption — and a source guard fails the build if a drag region ever
+  wraps a child again or appears outside that file. Measured on the running window: blank header
+  answers `HTCAPTION`, the three caption buttons answer their own codes, and every control between
+  them still answers `HTCLIENT`. (ADR-0142)
+- **The caret reaches the very end of a line whose trailing markers are hidden.** With the stars
+  collapsed, a click past the last glyph of `**Proxy**` — and one on the glyph's right half — lands
+  at `block.source.end`; the interior hit test, not the band classifier, is the authority on "past
+  the glyphs". Table dividers keep their column. (ADR-0144)
+- **A caret that lands outside the viewport is revealed in one idempotent step, with room to spare.**
+  The reveal uses the caret's own painted block height, leaves two rows beyond it and is stated
+  against the visible row window so the room cannot accumulate; the precise pass's budget went four
+  frames → eight, so a multi-line paste is no longer abandoned before its rows exist.
+- **A document shorter than the viewport no longer flashes a scrollbar when it grows.** The bar is
+  withheld while the list's own measured maximum scroll offset is zero — the one-frame-old capture
+  used to report the freshly created row as scrollable distance. (ADR-0143)
+- **Two tests that assumed macOS now ask the platform**: an absolute image path (`Path::is_absolute`
+  is false for `/tmp/a.gif` on Windows) and the correction popup's keep hint (`keep_hint()` is
+  `⌥↩` or `Alt+Enter`). The suite is 648 green on this Windows host.
+
 ## Iteration 88 — the tab strip joins the note, the vertical list joins the sidebar, and the last caret position answers — 2026-10-20
 
 - **The horizontal tab strip stands on the editor's ground.** Its outer block and its row of tabs

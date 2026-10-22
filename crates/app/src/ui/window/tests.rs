@@ -1342,85 +1342,206 @@ fn the_wrap_model_reads_the_width_the_glyphs_have() {
 fn the_coarse_reveal_declines_a_row_the_viewport_cuts() {
     // A paragraph two screens tall: both edges are outside, and neither may move the view.
     assert_eq!(
-        coarse_reveal_scroll_delta(-500.0, 1_500.0, 0.0, 800.0),
+        coarse_reveal_scroll_delta(-500.0, 1_500.0, 0.0, 800.0, 0.0),
         None,
         "a row taller than the viewport is a cut row, and cut rows are not revealable by edges"
     );
     // A row fully inside says nothing, which is what keeps a caller from accumulating a drift.
-    assert_eq!(coarse_reveal_scroll_delta(100.0, 140.0, 0.0, 800.0), None);
+    assert_eq!(
+        coarse_reveal_scroll_delta(100.0, 140.0, 0.0, 800.0, 0.0),
+        None
+    );
     // The report's case: a row that fits and starts above the viewport. The caret typing into it
     // is visible; aligning the row's top edge with the viewport's top is the per-keystroke jump.
     assert_eq!(
-        coarse_reveal_scroll_delta(-40.0, 20.0, 0.0, 800.0),
+        coarse_reveal_scroll_delta(-40.0, 20.0, 0.0, 800.0, 0.0),
         None,
         "a row cut by the viewport top is not revealable by its edges"
     );
     // The mirror case: a row cut by the viewport bottom.
-    assert_eq!(coarse_reveal_scroll_delta(790.0, 850.0, 0.0, 800.0), None);
+    assert_eq!(
+        coarse_reveal_scroll_delta(790.0, 850.0, 0.0, 800.0, 0.0),
+        None
+    );
     // A row entirely above is unambiguous: bring its top edge to the viewport's top edge.
     assert_eq!(
-        coarse_reveal_scroll_delta(-100.0, -50.0, 0.0, 800.0),
+        coarse_reveal_scroll_delta(-100.0, -50.0, 0.0, 800.0, 0.0),
         Some(-100.0)
     );
     // A row entirely below: its bottom edge lands on the viewport's bottom edge.
     assert_eq!(
-        coarse_reveal_scroll_delta(850.0, 900.0, 0.0, 800.0),
+        coarse_reveal_scroll_delta(850.0, 900.0, 0.0, 800.0, 0.0),
         Some(100.0)
     );
     // A viewport that has not been laid out yet is not a measurement.
-    assert_eq!(coarse_reveal_scroll_delta(10.0, 30.0, 0.0, 0.0), None);
+    assert_eq!(coarse_reveal_scroll_delta(10.0, 30.0, 0.0, 0.0, 0.0), None);
 }
 
-/// Iteration 87, item 8: the row an edit created is revealed in **one** step, and the step is
-/// idempotent.
+/// Iteration 90, item 4: the deferred reveal is a **target** with a deadline, not a frame countdown.
 ///
-/// The defect: the fallback nudged the viewport by a single estimated row per frame while the row
-/// stayed unpainted, so a multi-line paste below the fold was revealed in as many corrections as the
-/// paste had lines, each one a repaint the reader watched. Nothing in the state said "that was
-/// enough", so the nudge was not idempotent either.
-///
-/// The numbers here are the proof of both properties, not a description of them: the viewport is
-/// exactly twenty rows tall, so applying the delta makes the target row the last visible one, and the
-/// *next* call — with the top index the scroll produced — computes exactly zero.
+/// The old machine allowed eight frames and cancelled the request when they ran out. A frame that
+/// could not answer (the shaped layout still describing the previous revision, the painted rows
+/// still at the previous scroll offset) spent one of them, so 133 ms of frames could be consumed
+/// without the caret ever being answered for — and then the request was dropped, which is why the
+/// viewport was corrected only several keystrokes later. The rule is asked with the answer, not with
+/// a counter: a settled caret ends it immediately, and a move or an unanswered frame keeps going
+/// until the deadline.
 #[test]
-fn an_unpainted_row_is_revealed_in_one_idempotent_step() {
-    let row = 29.0_f32;
-    let visible_rows = 20.0_f32;
-    let viewport = row * visible_rows;
-    // A ten-line paste lands ten rows below the fold: one delta covering all of them, sized so the
-    // caret's row ends at the viewport's bottom edge.
-    let top = 100_usize;
+fn the_deferred_caret_reveal_runs_until_the_caret_is_settled_or_the_deadline_passes() {
+    // Settled: nothing is owed, however early it is.
+    assert!(!caret_reveal_keeps_running(
+        CaretReveal::Settled,
+        Duration::from_millis(0)
+    ));
+    // The old budget (eight frames, ~133 ms) is well inside the deadline: an unanswered frame at
+    // 150 ms must still be followed by another attempt rather than cancelled.
+    for answer in [CaretReveal::Moved, CaretReveal::Unresolved] {
+        assert!(
+            caret_reveal_keeps_running(answer, Duration::from_millis(150)),
+            "{answer:?} past the old eight-frame budget still deserves the frame that answers"
+        );
+        assert!(
+            !caret_reveal_keeps_running(answer, CARET_REVEAL_BUDGET),
+            "{answer:?} must not outlive the deadline"
+        );
+    }
+    // A delta of zero is a caret already in view; anything larger is a move this frame issued.
+    assert_eq!(CaretReveal::from_delta(0.0), CaretReveal::Settled);
+    assert_eq!(CaretReveal::from_delta(0.4), CaretReveal::Settled);
+    assert_eq!(CaretReveal::from_delta(-12.0), CaretReveal::Moved);
+}
+
+/// Iteration 90, item 4: a row revealed by its edges leaves room, and the room never pushes the row
+/// out of the viewport.
+#[test]
+fn the_coarse_reveal_leaves_room_and_is_idempotent() {
+    // A 20 px row below an 800 px viewport, revealed with two rows of room: it lands 40 px above
+    // the bottom edge.
+    assert_eq!(
+        coarse_reveal_scroll_delta(850.0, 870.0, 0.0, 800.0, 40.0),
+        Some(110.0)
+    );
+    // After that scroll the row is inside the viewport, so the next call declines — the margin
+    // never accumulates into a drift.
+    assert_eq!(
+        coarse_reveal_scroll_delta(740.0, 760.0, 0.0, 800.0, 40.0),
+        None
+    );
+    // A row nearly as tall as the viewport is still brought fully in; the margin fits in the 100 px
+    // of room that is left over.
+    assert_eq!(
+        coarse_reveal_scroll_delta(800.0, 1_500.0, 0.0, 800.0, 40.0),
+        Some(740.0)
+    );
+}
+
+/// Iteration 91, second correction: a row the capture has not painted is revealed by the **painted
+/// window**, and the answer is settled exactly when the caret's index is inside it.
+///
+/// The defect this replaces: the earlier pass compared the caret's index against a row count divided
+/// out of one estimated row height, which is a statement about a document whose every block is one
+/// visual row. On a note that soft-wraps, the viewport holds fewer blocks than that quotient, so a
+/// caret just below the fold was answered "already visible" — the reveal declared itself settled,
+/// the request was cancelled, and the caret stayed outside no matter how long the reader kept
+/// typing. That is the report's shape: eight Enters, a jump, and a caret that never comes back.
+///
+/// The window is a measurement, so the test states it as one: a viewport that showed eight whole
+/// blocks keeps seven of them (plus the margin's two) above the caret's block, whatever those blocks
+/// individually weigh.
+#[test]
+fn an_unpainted_row_lands_by_the_painted_window_and_is_settled_inside_it() {
+    let landing = |offset: Option<ListOffset>| {
+        offset.map(|offset| (offset.item_ix, f32::from(offset.offset_in_item)))
+    };
+    // Eight whole blocks were on screen; the caret sits on a row below the last painted one.
+    let window = EditorPaintedWindow {
+        first_ix: 100,
+        last_ix: 107,
+        fully_visible: 8,
+    };
+    // The landing keeps `8 - 1 - 2 = 5` blocks above the caret's, so the caret's block is the last
+    // visible one with two blocks of room under it — a run of eight blocks that fit once and
+    // therefore fit again.
+    assert_eq!(
+        landing(unpainted_row_landing(120, &window, 2)),
+        Some((115, 0.0))
+    );
+    // A row above the painted run arrives `margin` blocks below the top edge.
+    assert_eq!(
+        landing(unpainted_row_landing(90, &window, 2)),
+        Some((88, 0.0))
+    );
+    // A margin larger than the distance saturates rather than wrapping above the note's start.
+    assert_eq!(
+        landing(unpainted_row_landing(1, &window, 2)),
+        Some((0, 0.0))
+    );
+    // Inside the painted run — including the two ends — the caret is on screen already, however the
+    // row came to be unpainted: the current frame invalidated it, and the next one paints it.
+    // (`ListOffset` has no `PartialEq`, so "none" is asked rather than compared.)
+    assert!(unpainted_row_landing(100, &window, 2).is_none());
+    assert!(unpainted_row_landing(104, &window, 2).is_none());
+    assert!(unpainted_row_landing(107, &window, 2).is_none());
+    // A viewport that showed no whole block (one block taller than the window) still reveals: the
+    // caret's own block becomes the first visible one rather than the viewport refusing to move.
+    let window = EditorPaintedWindow {
+        first_ix: 40,
+        last_ix: 44,
+        fully_visible: 0,
+    };
+    assert_eq!(
+        landing(unpainted_row_landing(50, &window, 2)),
+        Some((50, 0.0))
+    );
+}
+
+/// Iteration 91, item 4: the reveal lands on an **index**, and that is what makes it exact.
+///
+/// The defect the delta alone could not fix: `ListState::scroll_by` resolves its distance through the
+/// list's measured-height summary, and a virtual list measures only what it paints, so the summary is
+/// a lower bound on the document. A distance that crosses unpainted rows therefore lands *short* —
+/// above the row it was asked to reveal — which is the report exactly: eight Enters, the editor
+/// jumps, and the caret is still outside the viewport.
+///
+/// The run a landing keeps above the caret is the painted window's own count, not a quotient of the
+/// viewport by one row height: the coarse pass knows the caret's own painted height, and dividing by
+/// *it* on a note that wraps keeps more blocks above the caret than the viewport can show, which put
+/// the caret's row back below the bottom edge — "revealed, and still outside".
+#[test]
+fn a_reveal_lands_on_the_row_index_rather_than_on_a_measured_distance() {
+    // Eight whole blocks were on screen.
+    let fully_visible = 8_usize;
     let target = 130_usize;
-    let delta = unpainted_row_reveal_delta(target, top, row, viewport);
+    // `ListOffset` is not `PartialEq`, so each landing is compared as the pair it is.
+    let landing = |offset: Option<ListOffset>| {
+        offset.map(|offset| (offset.item_ix, f32::from(offset.offset_in_item)))
+    };
+    // Downward, no margin: the caret's row is the last visible one, i.e. seven blocks above it.
     assert_eq!(
-        delta,
-        (target - top) as f32 * row + row - viewport,
-        "the delta is whole rows plus the shortfall that puts the row's bottom edge on the viewport's"
+        landing(reveal_landing_offset(target, 290.0, fully_visible, 0)),
+        Some((target - 7, 0.0))
     );
-    assert!(
-        delta > 9.0 * row,
-        "one step for ten rows, not one row per frame: {delta}"
-    );
-    // Idempotence: the scroll the delta performs leaves the top index at `target - visible_rows + 1`,
-    // and asking again from there moves nothing.
-    let next_top = target - (visible_rows as usize) + 1;
+    // With the two-row margin the reveal keeps, the row arrives two blocks above the bottom edge.
     assert_eq!(
-        unpainted_row_reveal_delta(target, next_top, row, viewport),
-        0.0,
-        "the second tick with the state the first produced moves nothing"
+        landing(reveal_landing_offset(target, 290.0, fully_visible, 2)),
+        Some((target - 5, 0.0))
     );
-    // A row that is merely unpainted but already inside the viewport needs no scroll at all — the
-    // old nudge moved the view for these too, which is the drift it was reported as.
-    assert_eq!(unpainted_row_reveal_delta(105, 100, row, viewport), 0.0);
-    // The row is the first visible one: the caret is on screen.
-    assert_eq!(unpainted_row_reveal_delta(100, 100, row, viewport), 0.0);
-    // A row above the viewport goes to the top edge, in one step.
+    // Upward: the row arrives at the top, with the margin above it.
     assert_eq!(
-        unpainted_row_reveal_delta(90, 100, row, viewport),
-        -10.0 * row
+        landing(reveal_landing_offset(90, -290.0, fully_visible, 2)),
+        Some((88, 0.0))
     );
-    // A viewport that has not been laid out yet is not a measurement.
-    assert_eq!(unpainted_row_reveal_delta(130, 100, row, 0.0), 0.0);
+    // A window larger than the distance saturates rather than wrapping above the note's start.
+    assert_eq!(
+        landing(reveal_landing_offset(1, 290.0, fully_visible, 0)),
+        Some((0, 0.0))
+    );
+    // No move is "nothing to travel to" — and may not be read as a settled caret, which is why the
+    // answer is an `Option` rather than a zero offset.
+    assert_eq!(
+        landing(reveal_landing_offset(target, 0.0, fully_visible, 0)),
+        None
+    );
 }
 
 /// Iteration 63 correction: the thumb's progress and a drag's target are the two directions of
@@ -2179,5 +2300,174 @@ fn a_click_on_the_last_glyph_s_right_half_reaches_the_block_end() {
         pointer_edge_in_band(500.0, 100.0, 112.0, 0, 2),
         PointerEdge::Within,
         "a continuation row's margin is a row edge, not a block edge"
+    );
+}
+
+/// Iteration 89, item 7: a document shorter than the viewport must not flash a scrollbar while an
+/// edit's new row is still unpainted.
+///
+/// The defect is the age of the evidence, not the arithmetic. `visible_units` is summed over the
+/// rows the previous prepaint painted, `total_units` is this frame's line count, so pressing Enter
+/// on a short note reports "ten of eleven lines visible" for exactly one frame — a scrollable
+/// document by the unit arithmetic and a document that fits by every pixel on screen.
+///
+/// The list's measured maximum offset settles it: zero means every measured row fits, which is a
+/// statement about the same prepaint seen from the other side. The fitting frame therefore answers
+/// `visible == total`, and the thumb is not drawn — not a shorter thumb, none at all.
+#[test]
+fn a_document_that_fits_its_viewport_never_flashes_a_scrollbar() {
+    let stale = editor_scrollbar_frame_units(
+        11.0,
+        10.0,
+        0.0,
+        Some((0.0, 10.0, false)),
+        EditorPositionAuthority::Measured,
+    );
+    assert!(
+        stale.visible_units < stale.total_units,
+        "the capture is one row short of the projection — the one-frame flash"
+    );
+    let fits = editor_scrollbar_frame_content_fits(stale, 0.0);
+    assert_eq!(fits.visible_units, fits.total_units);
+    assert!(
+        vertical_scrollbar_geometry(800.0, fits.visible_units / fits.total_units, 0.0, 20.0)
+            .is_none(),
+        "nothing to drag: the bar is absent, not short"
+    );
+    // A document that really does scroll keeps the measurement it was given: the reconciliation is
+    // not a clamp on the estimate, and a stale visible count on a long note still describes a track.
+    let scrollable = editor_scrollbar_frame_content_fits(stale, 120.0);
+    assert_eq!(scrollable.visible_units, 10.0);
+    assert!(
+        vertical_scrollbar_geometry(
+            800.0,
+            scrollable.visible_units / scrollable.total_units,
+            0.0,
+            20.0
+        )
+        .is_some(),
+        "a note with scrollable distance left keeps its bar"
+    );
+    // A list that has not been laid out answers with no number at all, and no number is not a
+    // measurement that the document fits.
+    assert_eq!(
+        editor_scrollbar_frame_content_fits(stale, f32::NAN).visible_units,
+        10.0
+    );
+}
+
+/// Iteration 89, item 4; refined in iteration 90, item 6: no drag region may wrap an **interactive**
+/// child, and exactly one builder may wrap text.
+///
+/// Windows answers `WM_NCHITTEST` from control-area hitboxes in paint order, and a region that
+/// carries `HTCAPTION` **and** contains a button answers for the button too — the button stops
+/// minimizing, maximizing and closing. The rule is structural, so the guard is a scan of the one
+/// file that builds control areas.
+///
+/// A label is the one honest exception: text has no hitbox of its own, so a caption's modified time
+/// can both show itself and move the window, which is what a title bar's text does everywhere. That
+/// exception is named ([`drag_text`]) and is pinned to exactly one child — the text argument — so a
+/// second drag builder cannot quietly appear under cover of "it is only text".
+#[test]
+fn no_drag_region_wraps_a_child() {
+    let caption = include_str!("caption.rs");
+    let lines: Vec<&str> = caption.lines().collect();
+    let mut drag_regions = 0;
+    let mut text_regions = 0;
+    for (index, line) in lines.iter().enumerate() {
+        // The prose above each pad names the area it creates; only the builder is the claim.
+        if line.trim_start().starts_with("//") || !line.contains("WindowControlArea::Drag") {
+            continue;
+        }
+        drag_regions += 1;
+        let start = (0..=index)
+            .rev()
+            .find(|&candidate| {
+                let trimmed = lines[candidate].trim_start();
+                trimmed.starts_with("fn ")
+                    || trimmed.starts_with("pub(super) fn ")
+                    || trimmed.starts_with("pub(crate) fn ")
+            })
+            .expect("every control area is built inside a function");
+        let end = ((start + 1)..lines.len())
+            .find(|&candidate| lines[candidate] == "}")
+            .expect("a top-level function closes at column zero");
+        let body = lines[start..=end].join("\n");
+        if lines[start].contains("fn drag_text") {
+            text_regions += 1;
+            assert_eq!(
+                body.matches(".child(").count(),
+                1,
+                "the text drag region may build exactly its label, not a control: {body}"
+            );
+            assert!(
+                body.contains(".child(text.into())"),
+                "the text drag region's only child is the text it was given: {body}"
+            );
+            continue;
+        }
+        assert!(
+            !body.contains(".child("),
+            "{} builds a drag region around a child, which makes the child stop answering: {body}",
+            lines[start]
+        );
+    }
+    assert_eq!(
+        text_regions, 1,
+        "`drag_text` is the single text-bearing drag region"
+    );
+    assert!(
+        drag_regions >= 3,
+        "the fixed pad, the filler and the text region are the drag regions this guards"
+    );
+    // Buttons name their area through a parameter, so the scan above is exactly the drag regions.
+    assert!(
+        caption.contains(".window_control_area(area)"),
+        "the caption buttons are still control areas, not handlers"
+    );
+    let window = include_str!("mod.rs");
+    assert!(
+        !window.contains(".window_control_area("),
+        "control areas are built in caption.rs only, where the no-child rule is checked"
+    );
+    assert!(
+        window.contains("drag_text("),
+        "the header's own text uses the text drag region, so the visible fragment moves the window"
+    );
+}
+
+/// Iteration 90, item 7: the create gesture's follow-up waits for the note to actually be on
+/// screen.
+///
+/// A pinned tab answers `RefusedLocked` and keeps showing the old file. Running the follow-up
+/// anyway ("put the caret at the start of the new note") is what moved the *pinned* note's caret to
+/// its first line. An answer alone is not enough either: the model has to agree that the active tab
+/// shows the created file.
+#[test]
+fn a_created_notes_follow_up_waits_for_it_to_be_on_screen() {
+    let created = FileId(7);
+    assert!(!created_note_is_on_screen(
+        NavigationOutcome::RefusedLocked,
+        Some(FileId(3)),
+        created
+    ));
+    assert!(!created_note_is_on_screen(
+        NavigationOutcome::Unsupported,
+        Some(created),
+        created
+    ));
+    assert!(created_note_is_on_screen(
+        NavigationOutcome::Opened,
+        Some(created),
+        created
+    ));
+    assert!(created_note_is_on_screen(
+        NavigationOutcome::AlreadyShown,
+        Some(created),
+        created
+    ));
+    assert!(
+        !created_note_is_on_screen(NavigationOutcome::Opened, Some(FileId(3)), created),
+        "the model is the authority on what the tab shows"
     );
 }

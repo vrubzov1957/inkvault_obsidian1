@@ -182,13 +182,25 @@ pub struct TransformPreviewDiff {
     pub rows: Arc<[TransformPreviewRow]>,
 }
 
-/// Largest line-count product for which the hunk-local LCS is run.
+/// Largest line-count product for which the quadratic LCS is run.
 ///
-/// The alignment is bounded, not best-effort-unbounded: a cleanup that touches every line of a long
-/// note produces one hunk whose middle is the whole document, and an O(n·m) table there would cost
-/// more than the transform itself. Above this budget the middle is paired positionally, which is
-/// exactly the pairing a same-length hunk wants anyway.
+/// Retired as the *only* alignment (iteration 91, item 9). It used to be the switch between a real
+/// diff and "pair the whole hunk by position", which is what produced the unrelated pairs the reader
+/// reported on a large cleanup: above 250 000 cells a deletion at the top of the hunk shifted every
+/// later row by one, and a removed line was drawn opposite a line it had nothing to do with. The
+/// alignment is Myers now (see [`myers_matches`]); this budget survives only as the point at which
+/// the *quadratic* variant would still be cheaper than Myers' bookkeeping on a tiny hunk.
 const PREVIEW_ALIGNMENT_CELL_LIMIT: usize = 250_000;
+
+/// How many edit steps Myers may take inside one hunk before the alignment gives up.
+///
+/// Myers' cost is `O((N+M)·D)` in time and `O(D²)` in the trace it keeps, where `D` is the number of
+/// differing lines. A hunk that rewrites every line has `D = N + M`, and pairing such a hunk by
+/// position is not a guess — when both sides changed completely there is no better answer, and the
+/// one-for-one pairing is exactly what a same-length rewrite wants. The cap is what keeps the trace
+/// bounded on a document-wide hunk: 1 024 steps of trace is ~8 MB, where an uncapped 12 000-line
+/// rewrite would be gigabytes.
+const PREVIEW_ALIGNMENT_MAX_EDITS: usize = 1_024;
 
 /// Build a complete side-by-side diff once after output validation. The trusted edit plan is
 /// already sorted/non-overlapping, so both transformed text construction and line/range marking
@@ -410,10 +422,13 @@ fn align_line_indices(
 
 /// Pair the changed middle of a hunk.
 ///
-/// Equal lines are matched by a longest-common-subsequence walk, and the leftovers on each side are
-/// then paired in order. Pairing the leftovers is what keeps a one-for-one modification such as
-/// `-  item` -> `- item` on a single row instead of splitting it into a deletion above an insertion,
-/// which is what a pure line diff would do and what would make the columns drift again.
+/// Equal lines are matched by a line diff — the quadratic LCS below [`PREVIEW_ALIGNMENT_CELL_LIMIT`],
+/// [`myers_matches`] above it — and the leftovers on each side are then paired in order. Pairing the
+/// leftovers is what keeps a one-for-one modification such as `-  item` -> `- item` on a single row
+/// instead of splitting it into a deletion above an insertion, which is what a pure line diff would
+/// do and what would make the columns drift again. Which of the two diffs runs is a cost question
+/// only (iteration 91, item 9): both name the same equal lines, and neither may fall back to pairing
+/// the whole hunk by position — that fallback is what the reader saw as unrelated pairs.
 fn align_middle(
     before: &[TransformPreviewLine],
     after: &[TransformPreviewLine],
@@ -427,7 +442,14 @@ fn align_middle(
     let matches = if before.len().saturating_mul(after.len()) <= PREVIEW_ALIGNMENT_CELL_LIMIT {
         lcs_matches(before, after)
     } else {
-        Vec::new()
+        // The line-level diff, not a positional guess (iteration 91, item 9). This is the branch
+        // that used to produce the reader's "совсем не уместные" pairs: a hunk above the cell limit
+        // was paired index-for-index, so one deleted line made every later pair a comparison of two
+        // unrelated lines. Myers names the equal lines, and the runs between them are paired
+        // positionally by [`emit_positional_rows`] — which is the block model VS Code and `git diff`
+        // both use. `None` means the hunk differs on more lines than the trace budget allows; a
+        // rewrite that complete has no better pairing than one-for-one.
+        myers_matches(before, after, PREVIEW_ALIGNMENT_MAX_EDITS).unwrap_or_default()
     };
     let mut rows = Vec::new();
     let mut i = 0usize;
@@ -492,6 +514,116 @@ fn lcs_matches(
         }
     }
     matches
+}
+
+/// The same answer as [`lcs_matches`], by Myers' greedy algorithm — the one `git diff` and
+/// Monaco's line diff are built on (iteration 91, item 9).
+///
+/// The quadratic table is exact but needs `O(N·M)` memory, which is why a large hunk used to fall
+/// back to positional pairing. Myers walks the edit graph instead: at step `d` it keeps the furthest
+/// `x` reached on each diagonal `k = x - y`, and `d` is the number of lines that differ. The trace it
+/// keeps is `O(d²)` rather than `O(N·M)`, so a 600-line hunk that changes 200 lines aligns exactly
+/// for a few megabytes.
+///
+/// `None` when the hunk needs more than `max_edits` steps. That is not a failure: a hunk that
+/// rewrites every line has no equal lines to find, and the caller's positional pairing is the right
+/// answer for it.
+fn myers_matches(
+    before: &[TransformPreviewLine],
+    after: &[TransformPreviewLine],
+    max_edits: usize,
+) -> Option<Vec<(usize, usize)>> {
+    let n = before.len() as isize;
+    let m = after.len() as isize;
+    let limit = ((n + m).max(0) as usize).min(max_edits) as isize;
+    let span = (n + m).max(0) as usize;
+    // `v` is indexed by `k + span`, and only `-d..=d` is meaningful at step `d`. Cells outside that
+    // window keep their initial zero, which is what the first and last diagonal of a step read.
+    let mut v = vec![0_isize; span * 2 + 1];
+    let offset = span as isize;
+    // One window per step, trimmed to the diagonals that step can reach: `trace[d]` holds
+    // `v[-d..=d]` as it stood *before* step `d`, which is exactly what the walk back needs.
+    let mut trace: Vec<Vec<isize>> = Vec::new();
+    for d in 0..=limit {
+        trace.push(
+            (-d..=d)
+                .map(|k| v[(k + offset) as usize])
+                .collect::<Vec<_>>(),
+        );
+        let mut k = -d;
+        while k <= d {
+            let index = (k + offset) as usize;
+            let mut x = if k == -d || (k != d && v[index - 1] < v[index + 1]) {
+                v[index + 1]
+            } else {
+                v[index - 1] + 1
+            };
+            let mut y = x - k;
+            while x < n && y < m && before[x as usize].text == after[y as usize].text {
+                x += 1;
+                y += 1;
+            }
+            v[index] = x;
+            if x >= n && y >= m {
+                return Some(myers_walk_back(&trace, n, m, d));
+            }
+            k += 2;
+        }
+    }
+    None
+}
+
+/// Read the matched pairs out of a finished Myers trace.
+///
+/// Each step's window is the `v` state of the step before it, so the predecessor of the diagonal the
+/// path is on is read with the same rule the forward pass used to choose it. Walking a diagonal back
+/// while both coordinates move is a run of matched lines; the rest of the step was an insertion or a
+/// deletion, which is where the gaps in the preview come from.
+fn myers_walk_back(
+    trace: &[Vec<isize>],
+    n: isize,
+    m: isize,
+    last_step: isize,
+) -> Vec<(usize, usize)> {
+    let mut matches = Vec::new();
+    let mut x = n;
+    let mut y = m;
+    for d in (0..=last_step).rev() {
+        let window = &trace[d as usize];
+        let k = x - y;
+        let previous_k =
+            if k == -d || (k != d && trace_cell(window, d, k - 1) < trace_cell(window, d, k + 1)) {
+                k + 1
+            } else {
+                k - 1
+            };
+        let previous_x = trace_cell(window, d, previous_k);
+        let previous_y = previous_x - previous_k;
+        while x > previous_x && y > previous_y {
+            x -= 1;
+            y -= 1;
+            matches.push((x as usize, y as usize));
+        }
+        if d > 0 {
+            x = previous_x;
+            y = previous_y;
+        }
+    }
+    matches.reverse();
+    matches
+}
+
+/// One cell of a trace window, where the window holds diagonals `-d..=d`.
+///
+/// A diagonal outside the window has never been written, and its value is the initial zero — the
+/// same thing the forward pass reads from `v`.
+fn trace_cell(window: &[isize], d: isize, k: isize) -> isize {
+    let index = k + d;
+    if index < 0 || index as usize >= window.len() {
+        0
+    } else {
+        window[index as usize]
+    }
 }
 
 fn preview_lines_with_ranges(source: &str, ranges: &[Range<usize>]) -> Vec<TransformPreviewLine> {
@@ -770,5 +902,54 @@ mod tests {
         for row in diff.rows.iter() {
             assert!(row.before.is_some() && row.after.is_some());
         }
+    }
+
+    /// Iteration 91, item 9: a hunk above the quadratic budget is aligned by a real diff.
+    ///
+    /// The reported defect was a pair of unrelated lines on one row. It came from the old fallback,
+    /// which paired a large hunk index-for-index: one deleted line made every later row compare two
+    /// different lines. Here the whole note is one hunk (one edit covering it) with a single line
+    /// removed from the middle, so the line count differs and the positional pairing would shift
+    /// everything after the deletion.
+    #[test]
+    fn a_large_hunk_is_aligned_by_myers_and_a_deletion_does_not_shift_the_pairs() {
+        let lines: Vec<String> = (0..600).map(|index| format!("line {index}\n")).collect();
+        let source = lines.concat();
+        let without_300: String = lines
+            .iter()
+            .enumerate()
+            .filter(|(index, _)| *index != 300)
+            .map(|(_, line)| line.as_str())
+            .collect();
+        // One edit over the whole document, so the preview sees one hunk of 600 lines against 599 —
+        // above `PREVIEW_ALIGNMENT_CELL_LIMIT`, and therefore on the diff path.
+        let edits = [SourceTextEdit {
+            range: SourceOffset(0)..SourceOffset(source.len()),
+            replacement: without_300,
+        }];
+        let diff = build_preview_diff(&source, &edits);
+
+        let row_for = |needle: &str| {
+            diff.rows
+                .iter()
+                .find(|row| row.before.as_ref().is_some_and(|line| line.text == needle))
+                .expect("the line is in the preview")
+        };
+        // The deleted line owns a row with an empty right half ...
+        let deleted = row_for("line 300");
+        assert!(deleted.after.is_none(), "the removed line has no partner");
+        // ... and the line after it still pairs with itself, not with its successor.
+        let after_deletion = row_for("line 301");
+        assert_eq!(
+            after_deletion.after.as_ref().map(|line| line.text.as_str()),
+            Some("line 301"),
+            "the rows after a deletion must not slide by one"
+        );
+        // The same at the far end, where a shift would be most visible.
+        let last = row_for("line 599");
+        assert_eq!(
+            last.after.as_ref().map(|line| line.text.as_str()),
+            Some("line 599")
+        );
     }
 }

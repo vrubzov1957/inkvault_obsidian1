@@ -463,6 +463,9 @@ impl Render for LandingWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         theme::sync_selection_color_tokens(cx, &self.settings.theme);
         window.set_rem_size(px(BASE_REM_SIZE * self.settings.ui_zoom));
+        // The blank header each column leaves for the system's own window controls, which exist on
+        // the app's pixels only in windowed macOS (iteration 93, item 6). See `landing_top_insets`.
+        let top_insets = landing_top_insets(window_control_arrangement(), window.is_fullscreen());
         let recent = self.render_recent_vaults(cx);
         let vault_context_menu = self.render_vault_manager_context_menu(window, cx);
         let open = Self::landing_action_row(
@@ -518,7 +521,7 @@ impl Render for LandingWindow {
                     .bg(BG_SIDEBAR)
                     .border_r_1()
                     .border_color(BORDER)
-                    .pt(rems(66.0 / 16.0))
+                    .pt(rems(top_insets.sidebar / 16.0))
                     .pb_4()
                     .flex()
                     .flex_col()
@@ -554,7 +557,7 @@ impl Render for LandingWindow {
                     .flex_1()
                     .min_w(rems(0.0 / 16.0))
                     .h_full()
-                    .pt(rems(70.0 / 16.0))
+                    .pt(rems(top_insets.main / 16.0))
                     .pb(rems(40.0 / 16.0))
                     .px(rems(54.0 / 16.0))
                     .flex()

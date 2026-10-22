@@ -98,15 +98,22 @@ pub struct EditorViewState {
     pub pending_caret_reveal_document: Option<DocumentId>,
     pub pending_caret_reveal_revision: Option<Revision>,
     pub pending_caret_reveal_cursor: Option<SourceOffset>,
-    /// Frames left for the pixel-accurate caret reveal that finishes an edit-driven scroll.
+    /// When the deferred caret reveal stops asking for frames.
     ///
-    /// `ListState::scroll_to_reveal_item` measures with the row heights the virtual list already
-    /// knows, and the block created by the current edit is still unmeasured at that point. The
-    /// reveal therefore only bottom-aligns the *previous* row and leaves the caret one or two rows
-    /// below the viewport. This budget keeps the request alive until the new block has been laid out
-    /// and the shaped-cache pass can place the caret exactly, then expires so a document that never
-    /// produces the layout cannot keep requesting frames.
-    pub pending_caret_reveal_precise: u8,
+    /// A **deadline**, not a frame count (iteration 90, item 4). The block created by the edit is
+    /// unmeasured on the frame the edit lands, so the reveal needs a second frame to place the caret
+    /// exactly; a budget counted in frames therefore expires in wall-clock time that has nothing to
+    /// do with the event it is waiting for. Eight frames at 60 Hz is 133 ms, which a slow frame, an
+    /// occlusion, or a stalled prepaint can consume without the caret ever being answered for --
+    /// and the old machine then *cancelled* the request, so the viewport was corrected only when a
+    /// later keystroke re-armed it. That is the reader's report: the caret leaves the screen and the
+    /// view follows several line breaks later, not on the keystroke that crossed the edge.
+    ///
+    /// A deadline is a statement about the reader's patience ("the view must be right within a
+    /// moment of the keystroke"), and it leaves enough frames for the layout to arrive however long
+    /// the frames themselves are. `caret_reveal_keeps_running` is the rule, so the reason a request
+    /// survives is the answer it got, not a counter.
+    pub pending_caret_reveal_until: Option<Instant>,
     pub top_visible_line: usize,
     pub scrolled_from_top: bool,
     source_snapshot: Option<SourceSnapshotCache>,

@@ -162,11 +162,21 @@ const AUTOSAVE_DELAY: Duration = Duration::from_millis(500);
 const SEARCH_DELAY: Duration = Duration::from_millis(75);
 const SPOTLIGHT_CONTENT_DELAY: Duration = Duration::from_millis(75);
 const CARET_BLINK: Duration = Duration::from_millis(530);
-// Follow-up frames allowed for the pixel-accurate caret reveal that finishes an edit-driven scroll.
-// The new block is normally laid out on the very next frame; the small budget covers a frame that
-// was spent on an unrelated re-projection without ever letting a broken state request frames
-// forever.
-const CARET_REVEAL_PRECISE_FRAMES: u8 = 4;
+// How long the deferred caret reveal may keep asking for frames (iteration 90, item 4).
+//
+// This was a frame count, and the count was raised once already (four frames, then eight) in
+// response to exactly the report below — which is the tell that the shape was wrong: frames are not
+// the unit the reader waits in. The new block is normally laid out on the next frame, but a frame
+// spent on an unrelated re-projection, a stalled prepaint or a window the compositor did not paint
+// can consume any fixed number of them, and the old machine then *cancelled* the reveal, so the
+// viewport was only corrected when the next keystroke re-armed it. The reader saw the correction
+// arrive several Enter presses after the caret left the screen.
+//
+// A deadline is a promise about the gesture ("the caret is back in view within most of a second of
+// the keystroke that moved it") and it is independent of how many frames that takes. The request
+// still ends early — `caret_reveal_keeps_running` stops it the moment the caret is settled — so the
+// budget only bounds a state that cannot answer at all.
+const CARET_REVEAL_BUDGET: Duration = Duration::from_millis(750);
 const CARET_ENTER_SCROLL_FRAMES: u8 = 8;
 const CARET_ENTER_SCROLL_FRAME: Duration = Duration::from_millis(14);
 const SESSION_WRITE_DELAY: Duration = Duration::from_secs(1);
@@ -413,6 +423,15 @@ const TOP_CHROME_COLLAPSED_WIDTH: f32 = 200.0;
 const SEARCH_MIN_INDEXED_QUERY_CHARS: usize = 3;
 const GIT_HISTORY_POPUP_GAP: f32 = 4.0;
 const EDITOR_SCROLL_FALLBACK_ROW_HEIGHT: f32 = 29.0;
+
+/// How much room a reveal leaves beyond the caret's own row, in rows.
+///
+/// Two rows, not the minimum: a paste or an arrow key that lands the caret exactly on the viewport's
+/// bottom edge needs another scroll on the very next keystroke, and the frame in which the row is
+/// still unpainted is exactly when an underestimate lands the caret just off screen. The value is
+/// capped by [`unpainted_row_reveal_delta`] at half a viewport and is stated against the visible
+/// row *window*, so it cannot accumulate from frame to frame.
+const CARET_REVEAL_MARGIN_ROWS: f32 = 2.0;
 // Drag-selection edge autoscroll. The band is measured inward from the editor viewport edge: a
 // selection drag that reaches it scrolls continuously, so pulling the pointer past the bottom of the
 // window extends the selection instead of stopping at the last painted row. Speed ramps from zero at
@@ -556,15 +575,8 @@ const FIND_BAR_ALL_WIDTH: f32 = FIND_BAR_COLUMNS[5] + FIND_BAR_GAP + FIND_BAR_CO
 /// because nothing else reads this entry. Checked at compile time so the two cannot drift.
 const _: () = assert!(FIND_BAR_COLUMNS[FIND_BAR_FIELD_COLUMN] == 0.0);
 
-/// How long a find-local event message replaces the counter before the counter comes back.
+/// How long a find-local event message holds the status readout before the counter comes back.
 const FIND_EVENT_TTL: Duration = Duration::from_secs(3);
-
-/// How long the cross-fade between the counter and an event message takes.
-///
-/// The two texts are stacked and their alphas sum to one, so the line never blinks: at a hard swap
-/// the strip goes from one message to another between two frames, and a readout that changes under
-/// the eye with no transition is the thing that reads as a glitch.
-const FIND_EVENT_FADE: Duration = Duration::from_millis(160);
 
 /// The counter block's text alphas.
 ///
@@ -591,6 +603,10 @@ const FIND_REGEX_METACHARACTERS: &[char] = &[
 /// that no longer wraps.
 const FIND_END_OF_MATCHES_NOTICE: &str = "No more matches below";
 const FIND_START_OF_MATCHES_NOTICE: &str = "No more matches above";
+/// Shown when the `Find` control ran off the end of the match set and continued from the top
+/// (iteration 93, item 10). It names what happened rather than reporting a failure: the control
+/// wrapped, which is what a reader pressing "next" at the end of the note is asking for.
+const FIND_WRAPPED_NOTICE: &str = "Reached the end — continued from the top";
 /// The counter's reading while the match set does not belong to the note's current revision.
 ///
 /// Not "No matches": that is a claim about the note, and at this moment nobody knows it. The worker
@@ -646,21 +662,13 @@ const TREE_LABEL_OPTIONS: [TreeLabelColor; 7] = [
     TreeLabelColor::Gray,
 ];
 
-/// How strongly a tab's colour label tints its ground.
+/// How strongly a tab's colour label used to tint its ground.
 ///
-/// Deliberately gentle, and deliberately unequal: the reader asked for the tab's colour to read as a
-/// *tint* rather than a painted block ("чуть нежнее, не такие яркие — за счёт прозрачности"), so the
-/// label colour is composited over the theme's own tab surface at a low alpha, and an active tab
-/// takes a little more of it than an inactive one — the same relationship the two surfaces already
-/// have between themselves.
-///
-/// Iteration 73 lowered the inactive alpha from `0.20` to `0.14`: on an inactive tab a label was
-/// still reading as a saturated block, and the reader asked for the inactive ground to be less
-/// saturated. The active alpha is unchanged, so the *relative* order (active label stronger than an
-/// inactive one) is preserved.
-const TAB_LABEL_TINT_ALPHA: f32 = 0.14;
-const TAB_LABEL_TINT_ALPHA_ACTIVE: f32 = 0.30;
-
+/// Retired in iteration 91, item 2: the label is a stripe now (`TAB_LABEL_STRIPE_WIDTH` in
+/// `chrome_helpers.rs`), so no alpha is composited over a tab's surface and the reader's "отключаем
+/// изменение цвета-насыщенности при неактивности" holds by construction. Kept as a comment rather
+/// than a constant because a constant with no reader is the kind of leftover a later iteration
+/// re-uses by accident.
 mod fmt;
 use fmt::*;
 
@@ -796,6 +804,44 @@ use overlays::*;
 enum NavigationDisposition {
     CurrentTab,
     NewTab,
+}
+
+/// Whether a navigation answer means the file is now the one on screen.
+///
+/// The create gesture's follow-up (put the caret in the new note's body) may only run when this is
+/// true. A locked tab answers [`NavigationOutcome::RefusedLocked`] and the tab still shows the old
+/// file, so the follow-up would move the *old* note's caret — the reader's "create a note in a
+/// pinned tab and it jumps to the start" (iteration 90, item 7). The extra `active_file` check is
+/// the second half of the same question: an answer describes what navigation asked for, and the
+/// model is the authority on what the tab shows now.
+#[must_use]
+fn created_note_is_on_screen(
+    outcome: NavigationOutcome,
+    active_file: Option<FileId>,
+    file_id: FileId,
+) -> bool {
+    matches!(
+        outcome,
+        NavigationOutcome::Opened | NavigationOutcome::AlreadyShown
+    ) && active_file == Some(file_id)
+}
+
+/// What one [`WorkspaceWindow::navigate_to_file`] call actually did.
+///
+/// The distinction that matters is [`Self::RefusedLocked`]: the tab did not change, so any follow-up
+/// action the caller performs *for the tab* would be performed on the wrong document. Call sites that
+/// only want navigation ignore the answer; a call site with a follow-up (a created note's caret, a
+/// reveal) asks.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum NavigationOutcome {
+    /// The tab now shows the file, and the ordinary arrival work ran.
+    Opened,
+    /// The tab already showed the file; nothing moved, which is the correct answer for a re-selection.
+    AlreadyShown,
+    /// A locked tab was asked to change its file. Nothing was navigated and nothing moved.
+    RefusedLocked,
+    /// The file has no surface to navigate to (an unsupported kind), or it is gone from the tree.
+    Unsupported,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2244,6 +2290,14 @@ pub struct WorkspaceWindow {
     save_worker: SaveWorker,
     git_worker: GitWorker,
     git: GitUiState,
+    /// The reader hid the sidebar's "Git is not installed" notice for this session (iteration 92,
+    /// item 1). Session-scoped on purpose: a persistent preference would hide the one notice that
+    /// explains why version history is absent, and it can only appear while the state is `Missing`.
+    git_missing_notice_dismissed: bool,
+    /// What the last completed frame shaped at, for the debug bridge's snapshot (iteration 92, item
+    /// 4). A `Cell` because `render_editor` samples it while holding a shared borrow of the
+    /// workspace for the row builder, and four numbers per frame is not worth a mutable borrow.
+    debug_frame: std::cell::Cell<DebugFrame>,
     minimap_worker: MinimapWorker,
     inline_image_worker: InlineImageWorker,
     inline_image_cache: Rc<RefCell<InlineImageCache>>,
@@ -2480,6 +2534,14 @@ pub struct WorkspaceWindow {
     /// The list caches what it measured; a width change makes all of it wrong, and this is how the
     /// change is noticed — see `sync_editor_list`.
     editor_list_wrap_columns: usize,
+    /// Whether this frame's `sync_editor_list` threw the list's measured rows away because the wrap
+    /// width changed.
+    ///
+    /// A reset list has no measurement for one prepaint, and `max_offset_for_scrollbar` answers zero
+    /// in that gap. Zero normally means "the document fits" and withdraws the scrollbar; on a width
+    /// change it means "there is no measurement yet", and treating it as the former made the bar
+    /// vanish for exactly the frame the text reflowed (iteration 92, item 3).
+    editor_list_remeasured_for_width: bool,
     /// Intrinsic height of the Spotlight result rows, in CSS pixels, captured from the previous
     /// prepaint. Zero until the surface has been laid out once.
     spotlight_results_content_height: Rc<Cell<f32>>,
@@ -2506,6 +2568,12 @@ pub struct WorkspaceWindow {
     /// The git source-control panel's changed-files filter (iteration 73, item 9). The same field as
     /// the two above, in the panel's own header row.
     git_changes_filter: SidebarFilterState,
+    /// The Git history popup's revision filter (iteration 91, item 1).
+    ///
+    /// Its own field, not the changed-files filter's: the two sit in different surfaces and narrow
+    /// different lists, and one query narrowing both would mean closing the popup silently changed
+    /// what the sidebar was showing. It is the same *control* — see [`FilterTarget::GitHistory`].
+    git_history_filter: SidebarFilterState,
     /// The Read Aloud settings panel's proxy address (iteration 76). The same field again, for a row
     /// that is not a filter; see [`FilterTarget::ReadAloudProxy`].
     ///
@@ -2520,10 +2588,10 @@ pub struct WorkspaceWindow {
     /// the paint callback, and the value has to be readable from the next pointer event. One cell
     /// per target, because only the field that was painted can answer for a point — a shared cell
     /// would describe whichever one painted last.
-    filter_bounds: Rc<RefCell<[Option<Bounds<Pixels>>; 5]>>,
+    filter_bounds: Rc<RefCell<[Option<Bounds<Pixels>>; FilterTarget::COUNT]>>,
     /// The UTF-16 offset a filter's drag-selection is anchored at, while the button is held,
     /// indexed by [`FilterTarget`].
-    filter_mouse_selection_anchor_utf16: [Option<usize>; 5],
+    filter_mouse_selection_anchor_utf16: [Option<usize>; FilterTarget::COUNT],
     /// Set when the outline should centre itself on the heading the caret is in, consumed by
     /// `render_outline_pane` on the next frame that has the rows.
     ///
@@ -2742,6 +2810,11 @@ mod find;
 // needs importing; the row formatting helpers stay private to it.
 mod trash_panel;
 
+// The window's half of the development control channel (iteration 92, item 4): one state snapshot
+// and the commands that need a `&mut Window`. Only reachable while `--debug-bridge` is listening.
+mod debug;
+use debug::DebugFrame;
+
 // Network images (iteration 82, item H): the per-note prompt, the three answers, and the rewrite
 // that lands when the reader asks for local copies. Inherent methods resolve by type, so nothing
 // needs importing; the pending-job record is named here because the field holds it.
@@ -2817,6 +2890,10 @@ impl WorkspaceWindow {
         let theme_appearance_subscription = window.observe_window_appearance(|window, cx| {
             theme::on_system_appearance(window.appearance(), cx);
         });
+        // Width changes are not handled here. `Window::bounds_changed` already refreshes the window,
+        // and a sidebar toggle never reaches this observer at all; the editor reconciles its painted
+        // width with the width it shaped at in the paint pass instead (see the canvas in
+        // `EditorSurface::render`).
         let window_activation_subscription =
             cx.observe_window_activation(window, |this, window, cx| {
                 if window.is_window_active() {
@@ -2830,9 +2907,43 @@ impl WorkspaceWindow {
                     }
                 }
             });
+        // The window's own handle, resolved once for the development control channel (iteration 92,
+        // item 4). A command has to reach the window the reader is looking at, and the handle is the
+        // only thing that can hand it a `&mut Window` for keystrokes and resizes.
+        let debug_window = window.window_handle();
         cx.spawn(async move |this, cx| {
             loop {
                 Timer::after(EVENT_PUMP).await;
+                // Development commands are drained before the tick, so a script's `type` and the
+                // tick that reacts to it are one pump apart instead of one pump plus a frame.
+                while crate::debug_bridge::installed() {
+                    let Some(request) = crate::debug_bridge::take_command() else {
+                        break;
+                    };
+                    let answer = match &request.command {
+                        crate::debug_bridge::Command::State => {
+                            match this.update(cx, |workspace, _| workspace.debug_snapshot()) {
+                                Ok(state) => serde_json::json!({ "ok": true, "state": state }),
+                                Err(error) => {
+                                    serde_json::json!({ "ok": false, "error": error.to_string() })
+                                }
+                            }
+                        }
+                        crate::debug_bridge::Command::Quit => {
+                            let _ = this.update(cx, |_, cx| cx.quit());
+                            serde_json::json!({ "ok": true })
+                        }
+                        command => match cx.update_window(debug_window, |_root, window, cx| {
+                            super::window::debug::apply_window_command(command, window, cx)
+                        }) {
+                            Ok(answer) => answer,
+                            Err(error) => {
+                                serde_json::json!({ "ok": false, "error": error.to_string() })
+                            }
+                        },
+                    };
+                    crate::debug_bridge::reply(request, answer);
+                }
                 if this
                     .update(cx, |workspace, cx| {
                         if workspace.tick(cx) {
@@ -2953,6 +3064,8 @@ impl WorkspaceWindow {
             save_worker: SaveWorker::spawn(64),
             git_worker,
             git,
+            git_missing_notice_dismissed: false,
+            debug_frame: std::cell::Cell::new(DebugFrame::default()),
             minimap_worker,
             inline_image_worker,
             inline_image_cache: Rc::new(RefCell::new(InlineImageCache::default())),
@@ -3060,6 +3173,7 @@ impl WorkspaceWindow {
             editor_pointer_rows_offset: Rc::new(RefCell::new(None)),
             editor_wrap_columns: Rc::new(Cell::new(0)),
             editor_list_wrap_columns: 0,
+            editor_list_remeasured_for_width: false,
             spotlight_results_content_height: Rc::new(Cell::new(0.0)),
             ime_document: None,
             ime_marked_range: None,
@@ -3069,6 +3183,7 @@ impl WorkspaceWindow {
             outline_filter: SidebarFilterState::default(),
             vertical_tabs_filter: SidebarFilterState::default(),
             git_changes_filter: SidebarFilterState::default(),
+            git_history_filter: SidebarFilterState::default(),
             // Seeded once, here, because this field is the only writer of the setting: a reader who
             // edits it edits the settings value itself (see `sync_read_aloud_proxy`), so there is no
             // second writer that could leave the field showing a stale address.
@@ -3076,8 +3191,8 @@ impl WorkspaceWindow {
                 query: network_proxy,
                 ..SidebarFilterState::default()
             },
-            filter_bounds: Rc::new(RefCell::new([None, None, None, None, None])),
-            filter_mouse_selection_anchor_utf16: [None, None, None, None, None],
+            filter_bounds: Rc::new(RefCell::new([None; FilterTarget::COUNT])),
+            filter_mouse_selection_anchor_utf16: [None; FilterTarget::COUNT],
             pending_outline_center: false,
             outline_last_active_row: None,
             code_copied: None,
@@ -3530,28 +3645,16 @@ impl WorkspaceWindow {
             self.app.notice = None;
             changed = true;
         }
-        // The bar's event line cross-fades rather than swapping. Both directions are driven from
-        // here and not from the render, so the fade is a function of elapsed time: a render-driven
-        // one would run at whatever rate the view happened to repaint at, which is exactly when the
-        // strip is *not* moving.
-        let event_live = self
+        // The bar's message is a readout with a lifetime, not an animation: it holds the status bar
+        // until it expires and is then dropped (iteration 93, item 11). The cross-fade it used to
+        // have belonged to the panel block that stacked the counter and the message in one place;
+        // that block is gone, so a fade state would be an animation nobody paints.
+        if self
             .find
             .event
             .as_ref()
-            .is_some_and(|event| event.expires_at > Instant::now());
-        let fade_target = if event_live { 1.0 } else { 0.0 };
-        if (self.find.event_fade - fade_target).abs() > f32::EPSILON {
-            let step = (EVENT_PUMP.as_secs_f32() / FIND_EVENT_FADE.as_secs_f32()).clamp(0.05, 1.0);
-            self.find.event_fade = if fade_target > self.find.event_fade {
-                (self.find.event_fade + step).min(fade_target)
-            } else {
-                (self.find.event_fade - step).max(fade_target)
-            };
-            changed = true;
-        }
-        // The message outlives its own expiry by one fade, so the strip fades back to the counter
-        // instead of cutting to it.
-        if self.find.event.is_some() && !event_live && self.find.event_fade <= 0.0 {
+            .is_some_and(|event| event.expires_at <= Instant::now())
+        {
             self.find.event = None;
             changed = true;
         }
@@ -3920,13 +4023,26 @@ impl WorkspaceWindow {
                 self.vault.selected_node = created_id;
                 if open_note && let Some(file_id) = created_id {
                     self.search.pending_jump = None;
-                    self.navigate_to_file(file_id, NavigationDisposition::CurrentTab);
+                    // Creation and its follow-up are two acts (iteration 90, item 7). A locked tab
+                    // refuses the first — it must not change which file it shows — and the gesture
+                    // still has a place to show the note: a new tab. The lock is a statement about
+                    // *that* tab, and opening a tab is untouched by it (`vault_model` says so where
+                    // it refuses the navigation). Without this, the refused navigation was followed
+                    // by `focus_editor_body_start` anyway, which moved the pinned note's caret to
+                    // its first line and looked like a jump the reader never asked for.
+                    let mut outcome =
+                        self.navigate_to_file(file_id, NavigationDisposition::CurrentTab);
+                    if outcome == NavigationOutcome::RefusedLocked {
+                        outcome = self.navigate_to_file(file_id, NavigationDisposition::NewTab);
+                    }
+                    let arrived =
+                        created_note_is_on_screen(outcome, self.vault.active_file(), file_id);
                     let is_unsourced_mirror = self
                         .external_workspace
                         .as_ref()
                         .and_then(|session| session.entry_for_cache(&relative_path))
                         .is_some_and(|entry| entry.original_path.is_none());
-                    if !is_unsourced_mirror {
+                    if arrived && !is_unsourced_mirror {
                         // A new note opens with the caret in the body. The inline title is a virtual
                         // row the editor draws above the source, so the rename editor that used to
                         // open here owned the first keystrokes of a note the writer had just asked
@@ -5117,16 +5233,27 @@ impl WorkspaceWindow {
         });
     }
 
-    fn navigate_to_file(&mut self, file_id: FileId, disposition: NavigationDisposition) {
+    /// Navigate a tab to `file_id`, and say what actually happened.
+    ///
+    /// The answer exists because navigation has two halves that used to be indistinguishable at the
+    /// call site: *changing the tab* and *the follow-up the gesture wants* (focus the body, reveal a
+    /// row, start a rename). A locked tab deliberately refuses the first half; a caller that assumed
+    /// the second half anyway moved the locked note's caret to its first line — the reader's "create
+    /// a note in a pinned tab and it jumps to the top of the old note" (iteration 90, item 7).
+    fn navigate_to_file(
+        &mut self,
+        file_id: FileId,
+        disposition: NavigationDisposition,
+    ) -> NavigationOutcome {
         let Some(node) = self.vault.tree.node(file_id) else {
-            return;
+            return NavigationOutcome::Unsupported;
         };
         // A note navigates to its editor; an image navigates to the primitive preview tab whose
         // document is absent by design (iteration 82, correction §11). Anything else the scan may
         // one day name has no surface yet and is refused here, as before.
         let is_image = matches!(&node.kind, VaultNodeKind::Image(_));
         if !is_image && !matches!(&node.kind, VaultNodeKind::Markdown) {
-            return;
+            return NavigationOutcome::Unsupported;
         }
         // A locked tab is pinned to the file it shows. Refusing here rather than only inside the
         // model is what lets the user be told why the click did nothing. Navigating to the file the
@@ -5137,7 +5264,7 @@ impl WorkspaceWindow {
             && self.vault.active_file() != Some(file_id)
         {
             self.show_notice("Tab is locked — unlock it first");
-            return;
+            return NavigationOutcome::RefusedLocked;
         }
         // Re-selecting the file the current tab already shows is not navigation (iteration 81,
         // follow-up). It used to run the whole capture → re-create → restore cycle and land the note
@@ -5152,7 +5279,7 @@ impl WorkspaceWindow {
             self.vault.selected_node = Some(file_id);
             self.request_sidebar_reveal_for_active_file();
             self.context_menu = None;
-            return;
+            return NavigationOutcome::AlreadyShown;
         }
         let relative_path = node.relative_path.clone();
         self.capture_active_view_state();
@@ -5190,6 +5317,7 @@ impl WorkspaceWindow {
         if self.editor_focus_mode_active() {
             self.persist_vault_presentation();
         }
+        NavigationOutcome::Opened
     }
 
     fn spawn_open_note(&mut self, file_id: FileId) {
@@ -5835,7 +5963,7 @@ impl WorkspaceWindow {
             // `false` is the key handler saying "this key is platform input" -- printable text and
             // IME reach the field through `EntityInputHandler` instead, exactly like the other
             // fields. The `return` is what keeps the editor from also seeing the keystroke.
-            if self.handle_filter_key(target, event) {
+            if self.handle_filter_key(target, event, cx) {
                 cx.stop_propagation();
                 cx.notify();
             }
@@ -6118,6 +6246,7 @@ impl WorkspaceWindow {
             && !self.sidebar_filter.focused
             && !self.outline_filter.focused
             && !self.git_changes_filter.focused
+            && !self.git_history_filter_holds_keyboard()
             && self.search.mode != SearchMode::Spotlight
             && !(self.search.mode == SearchMode::Global && self.search.input_focused)
     }
@@ -6216,8 +6345,10 @@ impl WorkspaceWindow {
         self.editor.pending_caret_reveal_revision = Some(document.editor.revision());
         self.editor.pending_caret_reveal_cursor = Some(document.editor.cursor_offset());
         // The coarse reveal below runs in the same frame that created the row, so the block is still
-        // unmeasured. Budget a few follow-up frames for the shaped-cache pass that finishes the job.
-        self.editor.pending_caret_reveal_precise = CARET_REVEAL_PRECISE_FRAMES;
+        // unmeasured. The request stays alive until the caret is settled or the deadline passes --
+        // not for a count of frames, because the frame that answers is the one that has laid the new
+        // block out and no counter can predict when that is (iteration 90, item 4).
+        self.editor.pending_caret_reveal_until = Some(Instant::now() + CARET_REVEAL_BUDGET);
     }
 
     fn cancel_pending_caret_reveal(&mut self) {
@@ -6226,7 +6357,7 @@ impl WorkspaceWindow {
         self.editor.pending_caret_reveal_document = None;
         self.editor.pending_caret_reveal_revision = None;
         self.editor.pending_caret_reveal_cursor = None;
-        self.editor.pending_caret_reveal_precise = 0;
+        self.editor.pending_caret_reveal_until = None;
     }
 
     fn active_caret_is_far_offscreen(&self) -> bool {
@@ -6322,9 +6453,9 @@ impl WorkspaceWindow {
     /// virtual-list item; ordinary keyboard navigation only nudges by one fallback row so a stale
     /// measurement cannot snap the viewport backwards.
     ///
-    /// Returns `true` when the pixel-accurate shaped path was used, so callers can tell a finished
-    /// reveal apart from the coarse fallback that still needs a follow-up frame.
-    fn ensure_active_caret_visible(&mut self) -> bool {
+    /// Returns what this frame's attempt managed ([`CaretReveal`]): a settled caret, a scroll that
+    /// still needs its next frame to confirm it, or a pass that could not answer yet.
+    fn ensure_active_caret_visible(&mut self) -> CaretReveal {
         self.reveal_active_caret(false)
     }
 
@@ -6334,7 +6465,7 @@ impl WorkspaceWindow {
     /// that is still current. `Enter` shifts every following row index, so a stale layout can match
     /// the caret's line while describing different text; rejecting it leaves the coarse reveal in
     /// place until the next frame, when the new block has genuinely been laid out.
-    fn ensure_active_caret_visible_after_edit(&mut self) -> bool {
+    fn ensure_active_caret_visible_after_edit(&mut self) -> CaretReveal {
         self.reveal_active_caret(true)
     }
 
@@ -6413,12 +6544,45 @@ impl WorkspaceWindow {
         ))
     }
 
-    fn reveal_active_caret(&mut self, require_current_projection: bool) -> bool {
+    /// The blocks the last completed prepaint painted, and how many of them sat fully inside the
+    /// viewport.
+    ///
+    /// The one row model the reveal can state without lying: every block in the window was laid out
+    /// at the width the glyphs actually have, so its count is a **measurement** of "how many blocks
+    /// fit", where `viewport_height / estimated_row_height` is a statement about a document whose
+    /// every block is one visual row. `None` when there is no current capture to read it from — the
+    /// currency gate has already been checked by the time this is called, so `None` here means the
+    /// last frame painted nothing.
+    fn editor_painted_window(&self) -> Option<editor_scroll::EditorPaintedWindow> {
+        let rows = self.editor_pointer_rows.borrow();
+        let first_ix = rows.iter().map(|row| row.block_index).min()?;
+        let last_ix = rows.iter().map(|row| row.block_index).max()?;
+        let viewport = self.editor_list.viewport_bounds();
+        let viewport_top = f32::from(viewport.top());
+        let viewport_bottom = f32::from(viewport.bottom());
+        // Overdraw paints rows past the fold, so "painted" is not "visible": only a block whose
+        // whole box is inside the viewport counts towards the run a landing may keep above the
+        // caret. The half-pixel slack is 8-bit rounding on the edges, not a second margin.
+        let fully_visible = rows
+            .iter()
+            .filter(|row| {
+                f32::from(row.bounds.top()) >= viewport_top - 0.5
+                    && f32::from(row.bounds.bottom()) <= viewport_bottom + 0.5
+            })
+            .count();
+        Some(editor_scroll::EditorPaintedWindow {
+            first_ix,
+            last_ix,
+            fully_visible,
+        })
+    }
+
+    fn reveal_active_caret(&mut self, require_current_projection: bool) -> CaretReveal {
         let Some(document_id) = self.vault.active_document else {
-            return false;
+            return CaretReveal::Unresolved;
         };
         let Some(document) = self.vault.documents.get(&document_id) else {
-            return false;
+            return CaretReveal::Unresolved;
         };
         let source = document.editor.source();
         let cursor = document.editor.cursor_offset();
@@ -6460,10 +6624,26 @@ impl WorkspaceWindow {
             None
         };
 
-        let precise = scroll_delta.is_some();
+        // What this frame owes the request (iteration 90, item 4). `Unresolved` is the honest
+        // default: it is what "no pass could speak" means, and it keeps the deferred request alive
+        // instead of ending it as though it had succeeded. The old code answered with a boolean
+        // that really meant "the shaped pass ran", so a frame where the shaped pass was stale and
+        // the coarse pass was gated looked exactly like a finished reveal.
+        let mut answer = CaretReveal::Unresolved;
         match scroll_delta {
-            Some(delta) if delta.abs() > 0.5 => self.editor_list.scroll_by(px(delta)),
-            Some(_) => {}
+            Some(delta) => {
+                answer = CaretReveal::from_delta(delta);
+                if answer == CaretReveal::Moved {
+                    // The one path that keeps a raw `scroll_by`, and deliberately: it only runs when
+                    // the caret's own block has a **current** shaped layout, which means the block is
+                    // painted and therefore measured, so a distance that stays inside it (or reaches
+                    // its painted neighbour) resolves through the summary correctly. It is also a
+                    // sub-row correction — animating a few pixels would be a flicker, not a scroll.
+                    // Everything larger goes through `reveal_landing_offset`, whose landing is an
+                    // index (iteration 91, item 4).
+                    self.editor_list.scroll_by(px(delta));
+                }
+            }
             None => {
                 // The caret's row, or nothing. A source line is not a row: substituting the line for
                 // an unresolvable block index would scroll to whatever row happens to wear that
@@ -6490,6 +6670,11 @@ impl WorkspaceWindow {
                     .editor
                     .current_projection()
                     .and_then(|map| map.block_index_for_source_line(line));
+                // The freshness gate belongs to the **captured** geometry below: a delta built
+                // from rows measured at another scroll offset is applied on top of a scroll that
+                // already happened. When it fails, the answer stays `Unresolved` — the request is
+                // not finished, it is waiting for the capture to describe this screen, which is a
+                // frame away rather than a keystroke away.
                 if let Some(item_ix) = target
                     && item_ix < self.editor_list.item_count()
                     && self.editor_pointer_rows_are_current()
@@ -6503,37 +6688,66 @@ impl WorkspaceWindow {
                     if let Some(bounds) = row_bounds {
                         let row_top = f32::from(bounds.top());
                         let row_bottom = f32::from(bounds.bottom());
+                        // The same margin the unpainted path uses: a row that lands exactly on the
+                        // bottom edge is a caret whose next keystroke scrolls again, and the reader
+                        // reads that as "the reveal is late".
+                        let coarse_row_height = (row_bottom - row_top).max(1.0);
                         if let Some(delta) = coarse_reveal_scroll_delta(
                             row_top,
                             row_bottom,
                             viewport_top,
                             viewport_bottom,
-                        ) && delta.abs() > 0.5
-                        {
-                            self.editor_list.scroll_by(px(delta));
+                            CARET_REVEAL_MARGIN_ROWS * coarse_row_height,
+                        ) {
+                            answer = CaretReveal::from_delta(delta);
+                            if answer == CaretReveal::Moved
+                                && let Some(window) = self.editor_painted_window()
+                                && let Some(target) = reveal_landing_offset(
+                                    item_ix,
+                                    delta,
+                                    window.fully_visible,
+                                    CARET_REVEAL_MARGIN_ROWS as usize,
+                                )
+                            {
+                                self.request_animated_editor_reveal(target);
+                            }
                         }
+                        // `None` here is a row the viewport cuts (or one taller than it), whose
+                        // edges say nothing about the caret. It is *not* a settled caret: the
+                        // shaped pass is the one that knows where inside the row the caret sits,
+                        // and leaving the request alive is what lets that pass finish the job on
+                        // the frame its layout arrives.
                     } else {
                         // The target row may not have participated in the previous prepaint yet
                         // (most commonly a newly-created line just below the viewport). Never ask
                         // ListState to reveal the whole item here: after a projection revision that
                         // coarse operation can reclaim the viewport and expose the inline title.
                         //
-                        // Move by **whole estimated rows**, in one step (iteration 87, item 8). The
-                        // old code nudged by a single row per frame, so a ten-line paste below the
-                        // fold was revealed in ten corrections the reader watched happen — and the
-                        // nudge was not idempotent, because nothing in the state said "that was
-                        // enough": the row stayed unpainted for several frames and every frame moved
-                        // again. The delta is the caret's final row against the list's own top index,
-                        // which is a fact this frame already has.
-                        let top = self.editor_list.logical_scroll_top();
-                        let delta = unpainted_row_reveal_delta(
-                            item_ix,
-                            top.item_ix,
-                            EDITOR_SCROLL_FALLBACK_ROW_HEIGHT * self.app.settings.ui_zoom,
-                            viewport_bottom - viewport_top,
-                        );
-                        if delta.abs() > 0.5 {
-                            self.editor_list.scroll_by(px(delta));
+                        // The landing is decided by the **painted window**, not by an estimate of
+                        // how many rows fit (iteration 91, second correction). The earlier form
+                        // compared the caret's index against a row count divided out of one
+                        // estimated row height, and on a note that soft-wraps the viewport holds
+                        // fewer blocks than that quotient — so a caret sitting just below the fold
+                        // was answered "already visible", the reveal declared itself settled, the
+                        // request was cancelled, and the caret stayed outside no matter how long
+                        // the reader kept typing. The window is a measurement: its blocks fit in
+                        // the viewport because the last frame showed them whole.
+                        //
+                        // `None` — the caret's index inside the painted run — is a row the reader
+                        // can see even though this frame invalidated it; the answer is then
+                        // genuinely settled, and the request ends.
+                        if let Some(window) = self.editor_painted_window() {
+                            answer = match unpainted_row_landing(
+                                item_ix,
+                                &window,
+                                CARET_REVEAL_MARGIN_ROWS as usize,
+                            ) {
+                                Some(target) => {
+                                    self.request_animated_editor_reveal(target);
+                                    CaretReveal::Moved
+                                }
+                                None => CaretReveal::Settled,
+                            };
                         }
                     }
                 }
@@ -6544,7 +6758,7 @@ impl WorkspaceWindow {
         self.editor.top_visible_line = top.item_ix;
         self.editor.scrolled_from_top =
             top.item_ix > 0 || f32::from(top.offset_in_item).abs() > 0.5;
-        precise
+        answer
     }
 
     /// Move the caret by one *shaped visual row*, rather than one source line. The cache is
@@ -6620,6 +6834,24 @@ impl WorkspaceWindow {
             .set_cursor(source, extend)
             .ok()?;
         Some(preferred_x)
+    }
+
+    /// Whether the name currently in the rename lane already names another entry beside it
+    /// (iteration 93, item 2).
+    ///
+    /// One answer per frame for the one lane that can be open, so the three surfaces that paint a
+    /// rename (tree, flat list, header title) ask the same question and a keystroke costs one tree
+    /// lookup rather than one per row.
+    fn rename_target_conflicts(&self) -> bool {
+        let Some(edit) = self.rename_edit.as_ref() else {
+            return false;
+        };
+        let is_file = self
+            .vault
+            .tree
+            .node(edit.file_id)
+            .is_some_and(|node| !matches!(node.kind, VaultNodeKind::Folder));
+        rename_target_conflicts(&self.vault.tree, &edit.relative_path, &edit.value, is_file)
     }
 
     fn begin_rename_selected(&mut self) {
@@ -7870,6 +8102,7 @@ impl WorkspaceWindow {
             FilterTarget::Outline => &self.outline_filter,
             FilterTarget::VerticalTabs => &self.vertical_tabs_filter,
             FilterTarget::GitChanges => &self.git_changes_filter,
+            FilterTarget::GitHistory => &self.git_history_filter,
             FilterTarget::ReadAloudProxy => &self.read_aloud_proxy,
         }
     }
@@ -7880,8 +8113,21 @@ impl WorkspaceWindow {
             FilterTarget::Outline => &mut self.outline_filter,
             FilterTarget::VerticalTabs => &mut self.vertical_tabs_filter,
             FilterTarget::GitChanges => &mut self.git_changes_filter,
+            FilterTarget::GitHistory => &mut self.git_history_filter,
             FilterTarget::ReadAloudProxy => &mut self.read_aloud_proxy,
         }
+    }
+
+    /// Whether the Git history popup's filter is holding the keyboard *and is on screen*.
+    ///
+    /// The popup is the only surface in the shell that can close **under** a focused field — it is
+    /// dismissed by a click in the editor, by a restore, by leaving the note and by focus mode, and
+    /// every one of those paths would have to remember to release the field. So the question every
+    /// keyboard gate asks is this one rather than the flag: a field that is not painted cannot be
+    /// the target of a keystroke, whatever its `focused` flag still says. It is the same rule the
+    /// sidebar's painted surface follows — ask what is on screen, never what the field remembers.
+    fn git_history_filter_holds_keyboard(&self) -> bool {
+        self.git.history_open && self.git_history_filter.focused
     }
 
     /// Copy the proxy field's text into the setting it edits.
@@ -7932,6 +8178,13 @@ impl WorkspaceWindow {
     }
 
     fn filter_accepts_platform_input(&self, target: FilterTarget) -> bool {
+        // A field whose surface is gone cannot own the platform input. The Git history popup is
+        // dismissed by a click in the editor, by a restore, by leaving the note and by focus mode —
+        // none of which is a click on another field — so its focus is resolved against whether the
+        // popup is still on screen rather than against the flag alone.
+        if target == FilterTarget::GitHistory {
+            return self.git_history_filter_holds_keyboard();
+        }
         self.filter_field(target).accepts_platform_input()
     }
 
@@ -8141,7 +8394,12 @@ impl WorkspaceWindow {
         cx.notify();
     }
 
-    fn handle_filter_key(&mut self, target: FilterTarget, event: &KeyDownEvent) -> bool {
+    fn handle_filter_key(
+        &mut self,
+        target: FilterTarget,
+        event: &KeyDownEvent,
+        cx: &mut Context<Self>,
+    ) -> bool {
         match event.keystroke.key.as_str() {
             // Escape hands the keyboard back to the list without discarding the query. The filter is
             // a *view* of the list, and the one key a user reaches for to stop typing must not also
@@ -8177,6 +8435,14 @@ impl WorkspaceWindow {
             }
             "end" => {
                 self.move_filter_caret_to_edge(target, true, event.keystroke.modifiers.shift);
+                true
+            }
+            // The popup's list is stepped with the arrows, and the filter sits in front of it: a
+            // reader who typed to narrow the list reaches for ↓ to step into it without first
+            // leaving the field. Without this arm the arrows would be swallowed here and the
+            // footer's "↑/↓ previews revisions" would be false whenever the field had the keyboard.
+            "up" | "down" if target == FilterTarget::GitHistory => {
+                self.step_git_history_preview(event.keystroke.key == "down", cx);
                 true
             }
             "a" | "c" | "v" | "x"
@@ -9872,6 +10138,7 @@ impl WorkspaceWindow {
             && !self.sidebar_filter.focused
             && !self.outline_filter.focused
             && !self.git_changes_filter.focused
+            && !self.git_history_filter_holds_keyboard()
             && !self.search_captures_keyboard()
     }
 
@@ -10090,20 +10357,24 @@ impl WorkspaceWindow {
             let document_changed = self
                 .minimap_observed_signature
                 .is_none_or(|(observed_document, _, _)| observed_document != document_id);
-            // A **width** change is as structural as a document change (iteration 81, item 1). The
+            // A **width** change is as structural as a document change (iteration 81, item 1): the
             // snapshot's row model is built by wrapping at `max_columns`, so a snapshot taken at the
-            // old width describes a differently wrapped document: keeping it on screen while the
-            // text has already reflowed is exactly the reported half-second desync between the text
-            // and the minimap band / scrollbar thumb. So a columns change drops the stale snapshot
-            // and dispatches now, the same way opening another note does. The 400 ms debounce stays
-            // what it was for: typing, where the next keystroke is about to make this snapshot
-            // obsolete.
+            // old width describes a differently wrapped document. The replacing snapshot has to be
+            // rebuilt and is dispatched immediately below. The **stale one is kept on screen until
+            // it arrives**, which is the difference between a band that is briefly a row or two off
+            // and a band that disappears for a frame: dropping it here made the position indicator
+            // blink on every sidebar toggle, fullscreen and window drag (iteration 92, item 3). The
+            // painter clamps the band into the snapshot it is given, so an old row model can still
+            // place the marker honestly while the worker catches up. The 400 ms debounce stays what
+            // it was for: typing, where the next keystroke is about to make a snapshot obsolete.
             let columns_changed = self
                 .minimap_observed_signature
                 .is_some_and(|(_, _, observed_columns)| observed_columns != signature.2);
             self.minimap_observed_signature = Some(signature);
-            if document_changed || columns_changed {
+            if document_changed {
                 self.minimap_snapshot = None;
+            }
+            if document_changed || columns_changed {
                 self.minimap_dispatch_due = Some(Instant::now());
             } else if self.minimap_dispatch_due.is_none() {
                 self.minimap_dispatch_due = Some(Instant::now() + MINIMAP_UPDATE_DELAY);
@@ -10588,6 +10859,29 @@ impl WorkspaceWindow {
             request.landing = Some(target);
             request.path = path;
         }
+    }
+
+    /// Travel a caret reveal's landing with the app's own scroll animation (iteration 91, item 4).
+    ///
+    /// The reveal is re-asked every frame until the caret is settled, so an unguarded request would
+    /// cancel and restart the same animation on every one of those frames — the reader would see the
+    /// tween's first frame repeated rather than a scroll. The guard is "the same landing is already
+    /// queued": a *different* landing is a different scroll and replaces it, which is what a caret
+    /// that moved again mid-animation deserves.
+    fn request_animated_editor_reveal(&mut self, target: ListOffset) {
+        // `ListOffset` is not `PartialEq` (it is gpui's own type), so the comparison is spelled out
+        // on its two fields.
+        let already_queued = self
+            .editor_scroll_tween_request
+            .as_ref()
+            .and_then(|request| request.landing)
+            .is_some_and(|landing| {
+                landing.item_ix == target.item_ix && landing.offset_in_item == target.offset_in_item
+            });
+        if already_queued {
+            return;
+        }
+        self.request_animated_editor_scroll_to_offset(target, None);
     }
 
     /// Queue an animated move that lands `target_source_line` in the middle of the viewport, with
@@ -12971,13 +13265,38 @@ impl WorkspaceWindow {
     ) -> EditorScrollbarFrameUnits {
         let (total_units, stable_visible_units, stable_top_units) =
             self.editor_scrollbar_units(viewport_height, item_count);
-        editor_scrollbar_frame_units(
+        let frame = editor_scrollbar_frame_units(
             total_units,
             stable_visible_units,
             stable_top_units,
             self.editor_scrollbar_observed_units(item_count),
             self.editor_position_authority(),
-        )
+        );
+        // The capture is one prepaint old, so a row an edit has just created is not in it yet and
+        // the units briefly describe a document one line longer than the one that was painted.
+        // The list's own measured extent answers the question the units cannot -- does anything
+        // scroll at all -- and `max_offset_for_scrollbar` is that answer from the same prepaint
+        // (iteration 89, item 7).
+        if self.editor_list_remeasured_for_width {
+            // `reset` discarded every measured row, so the list's zero maximum offset this frame is
+            // the absence of a measurement, not a document that fits. Keep the bar the units
+            // describe; the next prepaint measures the new width and answers honestly.
+            return frame;
+        }
+        editor_scrollbar_frame_content_fits(frame, self.editor_list_measured_scroll_px())
+    }
+
+    /// The list's own measured scrollable distance, in pixels — zero when every measured row fits.
+    ///
+    /// **This is not an extent and not a position**, and it is deliberately the only place the value
+    /// is read (the source guard counts the occurrences): the scrollbar's extent and position are
+    /// whole-document source units, because GPUI measures only the rows it has laid out and a pixel
+    /// maximum describes the rendered band rather than the note (ADR-0074). What the number *does*
+    /// answer, from the same prepaint as the capture, is the one question units cannot: is there
+    /// scrollable distance at all? Zero means every measured row fits, so a bar built from a
+    /// one-frame-old capture — an edit's new row not yet painted — has nothing to describe.
+    fn editor_list_measured_scroll_px(&self) -> f32 {
+        f32::from(self.editor_list.max_offset_for_scrollbar().height)
     }
 
     fn editor_scrollbar_target_offset(
@@ -13814,6 +14133,7 @@ impl WorkspaceWindow {
             && !self.sidebar_filter.focused
             && !self.outline_filter.focused
             && !self.git_changes_filter.focused
+            && !self.git_history_filter_holds_keyboard()
             && self.search.mode != SearchMode::Spotlight
             && !(self.search.mode == SearchMode::Global && self.search.input_focused)
             && !self.editor_is_read_only()
@@ -15870,6 +16190,10 @@ impl WorkspaceWindow {
         let rename_edit = self.rename_edit.clone();
         let pending_rename = self.pending_rename_preview.clone();
         let rename_lane_bounds = self.rename_lane_bounds.clone();
+        // A name that is already taken beside this note is painted in the theme's error colour while
+        // the reader is still typing it (iteration 93, item 2). One answer for the frame: there is
+        // at most one lane open, and every row of a frame must agree about it.
+        let rename_conflict = self.rename_target_conflicts();
         let caret_visible = self.caret_visible;
         let tree_font_family = self.app.settings.tree_font_family.clone();
         let tree_font_size = self.app.settings.tree_font_size;
@@ -15985,12 +16309,16 @@ impl WorkspaceWindow {
             if let Some(edit) = rename_edit.as_ref().filter(|edit| edit.file_id == id) {
                 if edit.surface == RenameSurface::Tree {
                     let cursor = clamp_char_boundary(&edit.value, edit.cursor);
+                    // The whole word goes red while it names something already beside this note; the
+                    // selection inside it keeps the same colour so "the whole word" means the whole
+                    // word (iteration 93, item 2).
+                    let rename_color = if rename_conflict { ERROR } else { TEXT };
                     let highlights = rename_selection_range(edit)
                         .map(|range| {
                             vec![(
                                 range,
                                 HighlightStyle {
-                                    color: Some(Hsla::from(TEXT)),
+                                    color: Some(Hsla::from(rename_color)),
                                     background_color: Some(Hsla::from(ACCENT.with_alpha(0.30))),
                                     ..Default::default()
                                 },
@@ -16017,7 +16345,7 @@ impl WorkspaceWindow {
                     let shape_runs = [TextRun {
                         len: edit.value.len(),
                         font: shape_font,
-                        color: Hsla::from(TEXT),
+                        color: Hsla::from(rename_color),
                         background_color: None,
                         underline: None,
                         strikethrough: None,
@@ -16075,7 +16403,7 @@ impl WorkspaceWindow {
                         .relative()
                         .flex()
                         .items_center()
-                        .text_color(TEXT)
+                        .text_color(rename_color)
                         .cursor(CursorStyle::IBeam)
                         .on_mouse_down(
                             MouseButton::Left,
@@ -16381,6 +16709,10 @@ impl WorkspaceWindow {
         let rename_edit = self.rename_edit.clone();
         let pending_rename = self.pending_rename_preview.clone();
         let rename_lane_bounds = self.rename_lane_bounds.clone();
+        // A name that is already taken beside this note is painted in the theme's error colour while
+        // the reader is still typing it (iteration 93, item 2). One answer for the frame: there is
+        // at most one lane open, and every row of a frame must agree about it.
+        let rename_conflict = self.rename_target_conflicts();
         let caret_visible = self.caret_visible;
         let tree_font_family = self.app.settings.tree_font_family.clone();
         let tree_font_size = self.app.settings.tree_font_size;
@@ -16480,12 +16812,15 @@ impl WorkspaceWindow {
                 .filter(|edit| edit.file_id == id && edit.surface == RenameSurface::Flat)
             {
                 let cursor = clamp_char_boundary(&edit.value, edit.cursor);
+                // As in the tree: a name that is already taken beside this note is red as it is
+                // typed, selection included (iteration 93, item 2).
+                let rename_color = if rename_conflict { ERROR } else { TEXT };
                 let highlights = rename_selection_range(edit)
                     .map(|range| {
                         vec![(
                             range,
                             HighlightStyle {
-                                color: Some(Hsla::from(TEXT)),
+                                color: Some(Hsla::from(rename_color)),
                                 background_color: Some(Hsla::from(ACCENT.with_alpha(0.30))),
                                 ..Default::default()
                             },
@@ -16507,7 +16842,7 @@ impl WorkspaceWindow {
                 let shape_runs = [TextRun {
                     len: edit.value.len(),
                     font: font(tree_font_family.clone()),
-                    color: Hsla::from(TEXT),
+                    color: Hsla::from(rename_color),
                     background_color: None,
                     underline: None,
                     strikethrough: None,
@@ -16562,7 +16897,7 @@ impl WorkspaceWindow {
                     .relative()
                     .flex()
                     .items_center()
-                    .text_color(TEXT)
+                    .text_color(rename_color)
                     .cursor(CursorStyle::IBeam)
                     .on_mouse_down(
                         MouseButton::Left,
@@ -17579,7 +17914,17 @@ impl WorkspaceWindow {
                     .flex()
                     .flex_col()
                     .when_some(filter, |sidebar, filter| sidebar.child(filter))
-                    .child(file_surface)
+                    // The list owns the leftover height; the callout and toolbar below it are
+                    // ordinary rows. Without this wrapper the list's own `h_full` was resolved
+                    // against the whole sidebar and pushed those rows past its bottom edge, which
+                    // is how a missing-Git callout could exist and never be seen.
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_h(rems(0.0 / 16.0))
+                            .overflow_hidden()
+                            .child(file_surface),
+                    )
                     .when_some(git_callout, |sidebar, callout| sidebar.child(callout))
                     .when(shell.sidebar_actions_visible, |sidebar| {
                         sidebar.child(toolbar)
@@ -17942,10 +18287,25 @@ impl WorkspaceWindow {
                 .text_size(ui_text_px(&self.app.settings, 12.0))
                 .text_color(if active { TEXT } else { TEXT_MUTED })
                 // The active row is the selected-row ground every other sidebar list uses, and an
-                // inactive row is the sidebar's own ground with the tab's colour label as a pale
-                // tint (iteration 88, item 2). The reader asked for exactly this: the pane's own
-                // darker surface, and the active tab lifted off it like a selected outline row.
-                .bg(vertical_tab_ground(active, tab_color))
+                // inactive row is the sidebar's own ground (iteration 88, item 2; iteration 91
+                // removed the label tint from both). The reader asked for exactly this: the pane's
+                // own darker surface, and the active tab lifted off it like a selected outline row.
+                .bg(vertical_tab_ground(active))
+                // The tab's own colour, as a stripe on the **inner right edge** — right of the
+                // close cross, inside the row, two pixels wide (iteration 91, item 2). The vertical
+                // list and the strip carry the same statement in the same way, which is what stops
+                // a coloured tab from meaning two different things in the two orientations.
+                .when_some(tab_color, |row, color| {
+                    row.child(
+                        div()
+                            .absolute()
+                            .top(px(0.0))
+                            .bottom(px(0.0))
+                            .right(px(0.0))
+                            .w(px(TAB_LABEL_STRIPE_WIDTH))
+                            .bg(vertical_tab_label_stripe(color, active)),
+                    )
+                })
                 .when(!active, |row| row.hover(|style| style.bg(BG_HOVER)))
                 .when(insertion, |row| {
                     row.child(
@@ -19700,20 +20060,10 @@ impl WorkspaceWindow {
     fn render_document_breadcrumbs(&mut self, cx: &mut Context<Self>) -> gpui::Stateful<gpui::Div> {
         let weak = cx.entity().downgrade();
         let Some(file_id) = self.vault.active_file() else {
-            return div()
-                .flex_1()
-                .min_w(rems(24.0 / 16.0))
-                .h_full()
-                .id("breadcrumb-empty")
-                .window_control_area(WindowControlArea::Drag);
+            return drag_fill("breadcrumb-empty", 24.0);
         };
         let Some(node) = self.vault.tree.node(file_id) else {
-            return div()
-                .flex_1()
-                .min_w(rems(24.0 / 16.0))
-                .h_full()
-                .id("breadcrumb-empty")
-                .window_control_area(WindowControlArea::Drag);
+            return drag_fill("breadcrumb-empty", 24.0);
         };
         let parts = breadcrumb_parts(node.relative_path.0.as_str(), 72);
         let modified = relative_modified_label(node.modified);
@@ -19765,11 +20115,19 @@ impl WorkspaceWindow {
             let full_name = SharedString::from(soft_wrap_filename(&node.name));
             let full_modified =
                 SharedString::from(format!("Modified: {}", utc_timestamp_label(node.modified)));
+            // The **name** never shrinks. It used to be one more `min_w(0)` flex item, and on
+            // Windows — where the bar also carries the caption cluster and the two drag pads — the
+            // over-subscribed line compressed it to zero while the modified label, being
+            // `flex_none`, kept its width. The reader then saw a header with no note name and a
+            // clipped "(modified)" fragment (iteration 90, item 6). The priority is now explicit:
+            // the name is identity, the path is context and gives way first, the modified label is
+            // the last thing to be clipped.
             let item = div()
                 .min_w(rems(0.0 / 16.0))
                 .max_w(if is_file { rems(18.0) } else { rems(10.0) })
                 .overflow_hidden()
                 .whitespace_nowrap()
+                .when(is_file, |name| name.flex_none())
                 .text_color(if is_file {
                     Hsla::from(TEXT_CHROME)
                 } else {
@@ -19811,14 +20169,31 @@ impl WorkspaceWindow {
             trail = trail.child(item);
         }
         if !modified.is_empty() {
-            trail = trail.child(
-                div()
-                    .flex_none()
-                    .ml_1()
-                    .text_size(ui_text_px(&self.app.settings, 10.0))
-                    .text_color(TEXT_MUTED.with_alpha(0.68))
-                    .child(format!("({modified})")),
-            );
+            let label = format!("({modified})");
+            let text_size = ui_text_px(&self.app.settings, 10.0);
+            #[cfg(target_os = "windows")]
+            {
+                // The reader could not move the window by the only fragment of the header that was
+                // left on screen. Text is not a control, so it can be a drag region without taking
+                // anything away from a button (see `drag_text`).
+                trail = trail.child(drag_text(
+                    "breadcrumb-modified-drag",
+                    label,
+                    text_size,
+                    TEXT_MUTED.with_alpha(0.68),
+                ));
+            }
+            #[cfg(not(target_os = "windows"))]
+            {
+                trail = trail.child(
+                    div()
+                        .flex_none()
+                        .ml_1()
+                        .text_size(text_size)
+                        .text_color(TEXT_MUTED.with_alpha(0.68))
+                        .child(label),
+                );
+            }
         }
         // The lock is the breadcrumb's trailing element, so the name and modified time it qualifies
         // read to its left. It is the same glyph at the same size as the one on a locked tab, which is
@@ -19851,7 +20226,34 @@ impl WorkspaceWindow {
                     .child(icons::icon(icons::TTS_SPEAKER, 12.0, ICON_MUTED)),
             );
         }
-        trail
+        // The middle of the bar is blank on both sides of the centred breadcrumb, and that blank is
+        // what a reader reaches for when they want to move the window. The pads are flexible
+        // siblings of the trail, not a region around it: gpui's non-client hit test walks control
+        // areas in paint order and a parent drag region wins over every child button, so only a leaf
+        // in genuinely empty space may carry it. The trail keeps its own double click (read-only).
+        #[cfg(target_os = "windows")]
+        {
+            div()
+                .id("breadcrumb-row")
+                .flex_1()
+                .min_w(rems(0.0 / 16.0))
+                .h_full()
+                .flex()
+                .items_center()
+                .overflow_hidden()
+                .child(drag_pad("breadcrumb-drag-left", 0.0))
+                // `flex_initial` (grow 0, shrink 1, basis auto) rather than `flex_none`: the trail
+                // is what has to give way when the bar is narrower than its content, and it is the
+                // only child that can — the pads have a zero basis, so a shrinkable trail is the
+                // one that keeps the line inside the row instead of clipping both ends. Inside it,
+                // the name is `flex_none` and the path parts are not, which is the priority above.
+                .child(trail.flex_initial())
+                .child(drag_pad("breadcrumb-drag-right", 0.0))
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            trail
+        }
     }
 
     fn render_topbar(&mut self, window: &Window, cx: &mut Context<Self>) -> gpui::Div {
@@ -19885,17 +20287,16 @@ impl WorkspaceWindow {
             // vault selector, and the bar's own padding is the inset Windows expects.
             #[cfg(not(target_os = "windows"))]
             {
-                chrome = chrome.child(
-                    div()
-                        .w(rems(76.0 / 16.0))
-                        .h_full()
-                        .flex_none()
-                        .window_control_area(WindowControlArea::Drag),
-                );
+                chrome = chrome.child(drag_pad("traffic-light-drag", 76.0));
             }
             #[cfg(target_os = "windows")]
             {
-                chrome = chrome.pl_2();
+                // Windows has no traffic lights, but it does need a native drag handle: without one
+                // the bar is a canvas of hitboxes and the window cannot be moved at all. The pad is
+                // a leaf with no children, which is the only shape that works -- a drag region that
+                // *contains* a button wins the non-client hit test over it and the button stops
+                // answering. The breadcrumb row has the matching pads on both sides of its content.
+                chrome = chrome.pl_2().child(drag_pad("topbar-drag-left", 12.0));
             }
             // The vault selector is one of the rows a profile may own, so it is added rather than
             // always present. The pad above stays either way: it is the native drag region the
@@ -20059,12 +20460,14 @@ impl WorkspaceWindow {
             .flex_1()
             .min_w(rems(0.0 / 16.0))
             .overflow_hidden()
-            // The block of tabs stands on the editor's own ground (iteration 88, item 2): the
-            // active tab is the editor colour too, so the note continues into its tab and the
-            // reader reads the strip as the top of the note rather than as a chrome shelf. The
-            // inactive tabs are the darker ground the theme states for them, which is what makes
-            // them visible against it.
-            .bg(BG_EDITOR)
+            // The strip stands on the inactive tab's ground (iteration 91, item 2). Iteration 88 put
+            // the *editor's* ground here so the active tab continued into the note, which made every
+            // inactive tab a darker chip on a lighter shelf. The reader asked for the Zed arrangement
+            // instead: one ground for the whole strip and for every inactive tab on it, and the
+            // active tab lifted off that ground. `tab.inactive_background` is the theme's role for
+            // exactly this surface, and the bundled themes already keep it darker than the active
+            // one, so the lift is the theme's own statement rather than a new literal.
+            .bg(BG_TAB_INACTIVE)
             .flex()
             .items_center();
 
@@ -20185,13 +20588,26 @@ impl WorkspaceWindow {
                         }))
                         .text_size(ui_text_px(&self.app.settings, 12.5))
                         .text_color(if active { TEXT } else { TEXT_MUTED })
-                        // The tab's ground is the theme's own active/inactive surface, plus the
-                        // tab's colour label as a gentle tint when it has one. It used to take the
-                        // top bar's wash *and* be gated on two flags at once, which made the purple
-                        // mean two different things and left a locked tab looking ordinary whenever
-                        // the vault was writable. The lock is entirely the padlock's to say, and a
-                        // colour label is entirely this tint's to say; neither borrows the other.
-                        .bg(tab_ground(active, tab_color))
+                        // The ground says *where the tab is* and the stripe says *which tab it is*
+                        // (iteration 91, item 2). Every tab paints the same pair of theme grounds —
+                        // the strip's for an inactive one, the lifted active surface for the tab
+                        // being read — and the reader's custom colour is a 2 px line inside the
+                        // tab's top edge. It is an absolutely positioned child rather than a border
+                        // so a labelled tab is exactly as tall as an unlabelled one, and it is
+                        // painted before the label so a narrow tab clips the name rather than the
+                        // colour.
+                        .bg(tab_ground(active))
+                        .when_some(tab_color, |row, color| {
+                            row.child(
+                                div()
+                                    .absolute()
+                                    .top(px(0.0))
+                                    .left(px(0.0))
+                                    .right(px(0.0))
+                                    .h(px(TAB_LABEL_STRIPE_WIDTH))
+                                    .bg(tab_label_stripe(color, active)),
+                            )
+                        })
                         .child(select)
                         // The speaker leads the run of state glyphs and the padlock follows it, so
                         // the tab reads `[name] [speaker] [padlock] [×]` — the order the vertical
@@ -20565,6 +20981,7 @@ impl WorkspaceWindow {
             && self.editor_list_wrap_columns != 0
             && self.editor_list_wrap_columns != columns;
         self.editor_list_wrap_columns = columns;
+        self.editor_list_remeasured_for_width = width_changed;
 
         if document_changed || width_changed {
             self.editor_list.reset(block_count);
@@ -20965,22 +21382,33 @@ impl WorkspaceWindow {
             }
         }
 
-        // Edit-driven caret reveal is intentionally precise-only. The old coarse
+        // Edit-driven caret reveal is intentionally precise-first. The old coarse
         // `scroll_to_reveal_item` pass ran against previous-frame row measurements and could pull
         // the inline filename/title back into view on the first typed character after navigation.
-        // `reveal_active_caret` below either uses current shaped geometry or nudges one estimated
-        // row to materialize a newly-created tail row, then finishes on the following frame.
-        if self.editor.pending_caret_reveal_precise > 0 {
-            if self.ensure_active_caret_visible_after_edit() {
-                self.cancel_pending_caret_reveal();
+        // `reveal_active_caret` below uses current shaped geometry when it exists, and otherwise
+        // lands by the painted window — an index into a run of blocks the last frame measured
+        // whole — and finishes on the following frame, when the new block has been laid out.
+        //
+        // The request lives to a **deadline** and ends the moment the caret is settled (iteration
+        // 90, item 4). It used to be a countdown of eight frames, and every frame that could not
+        // answer -- the shaped layout still describing the previous revision, the painted rows
+        // still at the previous scroll offset -- spent one of them. A frame is not a unit of the
+        // reader's waiting: the countdown could expire before the layout that answers existed, and
+        // the viewport was then corrected only when the next keystroke re-armed the request. That is
+        // the reported shape exactly: the caret leaves the screen and the view follows several line
+        // breaks later. `caret_reveal_keeps_running` is the rule, and it is asked with the answer
+        // this frame actually got.
+        if let Some(until) = self.editor.pending_caret_reveal_until {
+            let answer = self.ensure_active_caret_visible_after_edit();
+            // How long the request has been alive, derived from the deadline it was given.
+            let elapsed =
+                CARET_REVEAL_BUDGET.saturating_sub(until.saturating_duration_since(Instant::now()));
+            if caret_reveal_keeps_running(answer, elapsed) {
+                // Guarantee the follow-up frame in which the scroll lands and the new block has
+                // been laid out.
+                cx.notify();
             } else {
-                self.editor.pending_caret_reveal_precise -= 1;
-                if self.editor.pending_caret_reveal_precise > 0 {
-                    // Guarantee the follow-up frame in which the new block has been laid out.
-                    cx.notify();
-                } else {
-                    self.cancel_pending_caret_reveal();
-                }
+                self.cancel_pending_caret_reveal();
             }
         }
     }
@@ -21288,6 +21716,9 @@ impl WorkspaceWindow {
             .read_aloud_session_active()
             .then(|| self.status_read_aloud_button(cx));
         let readouts = self.shell().status_readouts_visible;
+        // Built before the chain, like the speaker: one value, read once, so the bar cannot paint a
+        // counter from one frame and a message from another.
+        let find_readout = self.find_status_readout();
         let save = self
             .vault
             .active_document
@@ -21359,6 +21790,21 @@ impl WorkspaceWindow {
                     // and it is outside the `readouts` gate: it is the way back to the voice, not a
                     // statistic about the file.
                     .when_some(read_aloud_button, |bar, button| bar.child(button))
+                    // The find bar's readout lives here now (iteration 93, item 11): the counter and
+                    // the search's own messages are readouts about the open note, and the panel
+                    // that used to carry them paid a column of its width for one. It is outside the
+                    // `readouts` gate because it is not a document statistic — it is the answer to
+                    // the question the reader is actively asking.
+                    .when_some(find_readout, |bar, (label, color)| {
+                        bar.child(
+                            div()
+                                .id("status-find-count")
+                                .flex_none()
+                                .whitespace_nowrap()
+                                .text_color(color)
+                                .child(label),
+                        )
+                    })
                     .when(readouts, |bar| {
                         bar.child(save.to_owned())
                             // The bar carries **state**, never news (iteration 86, item 4). It used
@@ -22298,6 +22744,12 @@ impl WorkspaceWindow {
             }
             visible_count += 1;
             let active = path == current;
+            // The active vault is a **selected row**, not an accented label (iteration 93, item 5).
+            // The accent is this shell's mark for "this control is live", and a picker's current
+            // entry is a position in a list — the same statement the spotlight and the file lists
+            // already make with `ElementSelected` under `Text`. It also keeps the popup legible in
+            // palettes whose accent is a strong hue (the InkVault themes' pink): a whole row lettered
+            // in it read as an error or a link rather than as "you are here".
             let mut row = div()
                 .id(if is_system_temporary {
                     SharedString::from("vault-switcher-system-temporary")
@@ -22315,7 +22767,8 @@ impl WorkspaceWindow {
                 .overflow_hidden()
                 .whitespace_nowrap()
                 .text_size(ui_text_px(&self.app.settings, 10.75))
-                .text_color(if active { ACCENT } else { TEXT_CHROME })
+                .text_color(if active { TEXT } else { TEXT_CHROME })
+                .when(active, |row| row.bg(BG_SELECTED))
                 .child(name);
             if active {
                 row = row.on_click(cx.listener(|this, _, _, cx| {
@@ -24563,14 +25016,38 @@ impl Render for EditorSurface {
         } else {
             available_content_width
         };
-        // Publish the wrap width this frame's rows are about to be shaped at, in columns, for every
-        // readout that has to model wrapping (the minimap's row model, and through it nothing else —
-        // the scrollbar now measures instead of modelling). This is the *same* `readable_width` and
-        // the *same* `ch_advance` the row builder below uses, so a readout reading it describes the
-        // wrap the glyphs actually have. See `editor_wrap_columns`.
-        workspace
-            .editor_wrap_columns
-            .set(editor_wrap_columns(readable_width, ch_advance));
+        // The row's column width: a number for the pixel layouts, and — separately — the typographic
+        // cap the block is clamped by in layout, so a widening is obeyed by the frame that first sees
+        // the wider container instead of the one after it (iteration 93, item 9). `readable_width`
+        // above cannot serve both: it is `min(available, cap)` from the *previous* frame's viewport.
+        let column_widths = EditorColumnWidths {
+            resolved: readable_width,
+            cap: workspace
+                .app
+                .settings
+                .limit_editor_width
+                .then_some(readable_width_cap),
+        };
+        // The wrap width this frame's rows are about to be shaped at, in columns. Computed once and
+        // used for the publication below, the debug frame, and the paint-time reconciliation, so the
+        // three cannot disagree about the width the glyphs were given.
+        let shaped_wrap_columns = editor_wrap_columns(readable_width, ch_advance);
+        // Publish it for every readout that has to model wrapping (the minimap's row model, and
+        // through it nothing else — the scrollbar now measures instead of modelling). This is the
+        // *same* `readable_width` and the *same* `ch_advance` the row builder below uses, so a
+        // readout reading it describes the wrap the glyphs actually have. See `editor_wrap_columns`.
+        workspace.editor_wrap_columns.set(shaped_wrap_columns);
+        // The frame's own width, kept for the debug bridge (iteration 92, item 4). This is the width
+        // the rows below are about to be shaped at, so a latency measurement reads the shape the
+        // reader saw rather than the inputs of a frame that has not been built yet.
+        let previous_frame = workspace.debug_frame.get();
+        workspace.debug_frame.set(DebugFrame {
+            frames: previous_frame.frames.wrapping_add(1),
+            readable_width,
+            viewport_width,
+            painted_viewport_width: previous_frame.painted_viewport_width,
+            wrap_columns: shaped_wrap_columns,
+        });
         let fast_path_width = if viewport_width > 1.0 {
             readable_width
         } else {
@@ -24807,7 +25284,7 @@ impl Render for EditorSurface {
                 fast_path_width,
                 ui_zoom,
                 indent_space_advance,
-                readable_width,
+                column_widths,
                 &table_metrics,
                 &table_scroll_x,
                 typography_generation,
@@ -24984,6 +25461,13 @@ impl Render for EditorSurface {
         let context_rows = workspace.editor_pointer_rows.clone();
         let context_map = map.clone();
         let scroll_follow_weak = workspace_weak.clone();
+        // Values for the paint-time width reconciliation below. The list's measured rows belong to
+        // `list_wrap_columns`; this frame shaped at `shaped_wrap_columns`. A mismatch means the next
+        // `sync_editor_list` has a remeasure to do, and the frame that does it must be scheduled even
+        // though this frame's painted width already matches.
+        let list_wrap_columns = workspace.editor_list_wrap_columns;
+        let shaped_viewport_width = viewport_width;
+        let reflow_weak = workspace_weak.clone();
         let mut editor_scroll_surface = div()
             .id("editor-scroll-surface")
             .relative()
@@ -25128,6 +25612,46 @@ impl Render for EditorSurface {
                 },
             )
             .child(editor_list.w_full().h_full())
+            // The one place the editor learns its **real** width. Everything above this runs before
+            // layout, so the rows were shaped at the width the previous prepaint measured; on a
+            // widening — a window drag, a sidebar toggle, leaving fullscreen — that old width is
+            // still valid inside the new container, so nothing overflows and nothing else asks for
+            // another frame. The text then kept the old wrap until an unrelated repaint, which is
+            // the measured 180–555 ms of stale wrapping (iteration 92, item 3). Comparing the
+            // painted bounds with the width this frame shaped at, and requesting exactly one
+            // follow-up frame on a mismatch, makes the reflow land on the very next frame. A
+            // mismatch against the list's own measured-rows width schedules the frame that lets
+            // `sync_editor_list` remeasure, so the scrollbar extent catches up in the same breath.
+            .child(
+                canvas(
+                    |_, _, _| (),
+                    move |bounds, _, window, app| {
+                        let painted_viewport_width = f32::from(bounds.size.width);
+                        if let Some(workspace) = reflow_weak.upgrade() {
+                            // Recorded for the snapshot, so a probe can tell "the width changed in
+                            // this frame" from "the frame that reshapes exists".
+                            workspace.update(app, |workspace, _| {
+                                let mut frame = workspace.debug_frame.get();
+                                frame.painted_viewport_width = painted_viewport_width;
+                                workspace.debug_frame.set(frame);
+                            });
+                        }
+                        let width_is_stale = painted_viewport_width > 1.0
+                            && (shaped_viewport_width <= 1.0
+                                || (painted_viewport_width - shaped_viewport_width).abs() > 0.5);
+                        let list_is_stale =
+                            list_wrap_columns != 0 && list_wrap_columns != shaped_wrap_columns;
+                        if width_is_stale || list_is_stale {
+                            window.request_animation_frame();
+                        }
+                    },
+                )
+                .absolute()
+                .top(rems(0.0 / 16.0))
+                .right(rems(0.0 / 16.0))
+                .bottom(rems(0.0 / 16.0))
+                .left(rems(0.0 / 16.0)),
+            )
             .child(crate::ui::editor_viewport_paint::overlay(viewport_scene));
         if editor_accepts_platform_input {
             let input_entity = workspace_entity.clone();

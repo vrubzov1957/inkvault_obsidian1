@@ -69,7 +69,39 @@ pub struct SettingsWindow {
     repo_size: Option<crate::git::RepoDiskReport>,
     /// Whether that read is in flight, so a repaint of the section cannot start a second walk.
     repo_size_in_flight: bool,
+    /// When the vault was last committed, once this window's own read has answered
+    /// (iteration 91, item 3).
+    ///
+    /// The row that turns the timer on has to say when the last commit was, and that is a fact Git
+    /// already knows — remembering "the moment this app last committed" would be wrong the first
+    /// time the reader committed from a terminal and would be lost on restart. Measured here for
+    /// the same reason as [`Self::repo_size`]: the workspace has no way to tell this window that a
+    /// number arrived.
+    last_commit: Option<LastCommit>,
+    /// Whether that read is in flight, so a repaint cannot start a second `git log`.
+    last_commit_in_flight: bool,
+    /// This window asked the target workspace to initialize a repository (iteration 93, item 4).
+    ///
+    /// The init runs in the workspace — it owns the state, the notice and the auto-commit default —
+    /// and its answer arrives through that window's own worker. This flag is what makes the row say
+    /// "Initializing…" while that is true and re-read the answer a moment later, instead of showing
+    /// the pre-init state until the reader happens to move the pointer.
+    git_init_pending: bool,
     _theme_appearance_subscription: gpui::Subscription,
+}
+
+/// What Git said about the vault's last commit (iteration 91, item 3).
+///
+/// Two different facts share one row, and only one of them is worth stating: "the branch has no
+/// commits yet" is an answer, while "this window has not asked yet" is not. They are therefore
+/// different values rather than the same `None` — a row that guessed "no commits yet" before the
+/// worker answered would be wrong on every repository that has them.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum LastCommit {
+    /// Git answered: the branch has no commits.
+    NoneYet,
+    /// Git answered with the commit's date, in the `%cI` form the history list also uses.
+    At(String),
 }
 
 /// The font picker's empty-state text (iteration 80, item 1).
@@ -86,6 +118,12 @@ const FONT_FILTER_PLACEHOLDER: &str = "Filter fonts…";
 /// One number, read by the painter *and* by the point-to-offset arithmetic. A second literal in
 /// either place is a caret that lands in the wrong gap between two glyphs.
 const FONT_FILTER_TEXT_SIZE: f32 = 11.5;
+
+/// How long the Git row waits between looks at the target workspace after it asked for a `git init`
+/// (iteration 93, item 4), and how many looks it takes. Five tries of 100 ms answer a loaded disk
+/// without leaving a poll running.
+const SETTINGS_GIT_INIT_POLL_MS: u64 = 100;
+const SETTINGS_GIT_INIT_POLLS: usize = 5;
 
 impl SettingsWindow {
     /// Read the target workspace's composed shell.
@@ -517,6 +555,9 @@ impl SettingsWindow {
             target_shell,
             repo_size: None,
             repo_size_in_flight: false,
+            last_commit: None,
+            last_commit_in_flight: false,
+            git_init_pending: false,
             _theme_appearance_subscription: theme_appearance_subscription,
         }
     }
@@ -1956,6 +1997,171 @@ impl SettingsWindow {
             .then(|| workspace.vault.root.native.clone())
     }
 
+    /// Ask Git when the vault was last committed, off the UI thread (iteration 91, item 3).
+    ///
+    /// Same route and same reasoning as [`Self::request_repo_size`]: a read-only `git log -1` with
+    /// `--no-optional-locks`, spawned on the background executor because a process spawn on the UI
+    /// thread is felt even when the process is fast.
+    ///
+    /// Asked once per section visit rather than once per window: the reader can turn the timer on,
+    /// commit, and look again, and a number frozen at the first answer would then be wrong. The
+    /// interval's own control clears [`Self::last_commit`] when it is clicked, which is the one
+    /// moment the reader is looking straight at this row.
+    fn request_last_commit(&mut self, cx: &mut Context<Self>) {
+        if self.last_commit.is_some() || self.last_commit_in_flight {
+            return;
+        }
+        let Some(root) = self.target_repo_root(cx) else {
+            return;
+        };
+        self.last_commit_in_flight = true;
+        cx.spawn(async move |this, cx| {
+            let task =
+                gpui::background_executor().spawn(async move { crate::git::head_commit(&root) });
+            let answer = task.await;
+            let _ = this.update(cx, move |settings, cx| {
+                settings.last_commit_in_flight = false;
+                // A read that failed leaves the clause out: the row then says what it always said,
+                // which is better than stating a date the app could not read.
+                settings.last_commit = answer.ok().map(|at| match at {
+                    Some(at) => LastCommit::At(at),
+                    None => LastCommit::NoneYet,
+                });
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// The target vault's Git state, read on demand.
+    ///
+    /// Read rather than cached, unlike [`Self::target_shell`]: the repository state is a fact about
+    /// the folder that changes only when this window (or the workspace) initializes one, so a cached
+    /// copy would be a copy that can go stale for exactly the one gesture this row exists for.
+    fn read_target_git_state(&self, cx: &App) -> Option<GitRepoState> {
+        let target = self.target_workspace.downcast::<WorkspaceWindow>()?;
+        target
+            .read(cx)
+            .ok()
+            .map(|workspace| workspace.git.repo_state.clone())
+    }
+
+    /// Ask the target workspace to initialize this vault's repository (iteration 93, item 4).
+    ///
+    /// The **workspace** does the work, not this window: it owns the repository state, the notice and
+    /// the "a new repository starts committing hourly" rule, and a second implementation here would
+    /// be a second answer to all three. The row then re-reads the workspace a few times — a
+    /// Settings window is a separate entity and would otherwise keep painting the state it saw
+    /// before the click until the reader happened to move the pointer.
+    fn request_git_init(&mut self, cx: &mut Context<Self>) {
+        let Some(target) = self.target_workspace.downcast::<WorkspaceWindow>() else {
+            return;
+        };
+        if target
+            .update(cx, |workspace, _window, cx| {
+                workspace.initialize_git_repo(cx)
+            })
+            .is_err()
+        {
+            return;
+        }
+        self.git_init_pending = true;
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            // `git init` answers in tens of milliseconds; five tries cover a loaded disk without
+            // turning the row into a permanent poll.
+            for _ in 0..SETTINGS_GIT_INIT_POLLS {
+                gpui::background_executor()
+                    .timer(Duration::from_millis(SETTINGS_GIT_INIT_POLL_MS))
+                    .await;
+                let answered = this.update(cx, |settings, cx| {
+                    settings.git_init_pending = false;
+                    cx.notify();
+                    !matches!(
+                        settings.read_target_git_state(cx),
+                        Some(GitRepoState::Probing)
+                    )
+                });
+                if answered.unwrap_or(true) {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    /// The Git row of the Files-and-links card: the one place a vault can be given a repository
+    /// when the workspace itself does not ask (iteration 93, item 4).
+    ///
+    /// It exists because the managed Temporary-files workspace must not prompt — its paths are
+    /// managed mirrors of files that live elsewhere — and because a reader who dismissed the
+    /// workspace's own callout needs somewhere to come back to. When Git is not installed at all the
+    /// row states what to install and offers the download, which is the same guidance the workspace
+    /// callout gives.
+    fn git_repository_row(&self, cx: &mut Context<Self>) -> Option<gpui::Div> {
+        let state = self.read_target_git_state(cx)?;
+        let note = match &state {
+            GitRepoState::Ready => "Version history is on for this vault.".to_owned(),
+            GitRepoState::NotRepository => {
+                "This vault has no repository yet. A repository keeps every saved version of \
+                 every note, and one can be created here at any time."
+                    .to_owned()
+            }
+            GitRepoState::Missing => crate::git::git_missing_guidance().to_owned(),
+            GitRepoState::Probing => "Checking the repository…".to_owned(),
+            GitRepoState::InheritedRepository { top_level } => format!(
+                "This vault is inside another Git repository ({}). Creating one here is disabled \
+                 for safety.",
+                top_level.display()
+            ),
+            GitRepoState::Unavailable(message) | GitRepoState::Error(message) => {
+                format!("Git is unavailable: {message}")
+            }
+        };
+        let mut row = Self::setting_row(&self.settings, "Version history (Git)", note);
+        if self.git_init_pending {
+            return Some(
+                row.child(
+                    div()
+                        .text_size(ui_text_px(&self.settings, 11.0))
+                        .text_color(TEXT_MUTED)
+                        .child("Initializing…"),
+                ),
+            );
+        }
+        row = match state {
+            GitRepoState::NotRepository => row.child(Self::control_button(
+                &self.settings,
+                "settings-window-git-init",
+                "Initialize",
+                cx.listener(|this, _, _, cx| this.request_git_init(cx)),
+            )),
+            GitRepoState::Missing => row.child(Self::control_button(
+                &self.settings,
+                "settings-window-git-install",
+                "Download Git",
+                cx.listener(|_, _, _, cx| cx.open_url(crate::git::git_download_url())),
+            )),
+            _ => row,
+        };
+        Some(row)
+    }
+
+    /// The clause the automatic-commit row adds when the timer is on (iteration 91, item 3).
+    ///
+    /// `None` when the timer is off — the reader asked for this fact *where the timed commit is
+    /// enabled*, and a sentence about a timer that is off is noise — and when Git has not answered
+    /// yet, because "unknown" and "never" are different facts.
+    fn last_commit_clause(&self) -> Option<String> {
+        if self.settings.git_auto_commit_interval_minutes == 0 {
+            return None;
+        }
+        match self.last_commit.as_ref()? {
+            LastCommit::At(at) => Some(format!("Last commit: {}.", git_history_date_label(at))),
+            LastCommit::NoneYet => Some("No commits yet.".to_owned()),
+        }
+    }
+
     /// The measured size of the repository, with the re-init advice when it is worth giving.
     ///
     /// Never a button. Re-initialising throws away the history the vault was paying to keep, and a
@@ -3094,6 +3300,19 @@ impl SettingsWindow {
             SettingsSection::FilesAndLinks => {
                 let auto_commit =
                     git_auto_commit_interval_label(self.settings.git_auto_commit_interval_minutes);
+                // The row that turns the timer on also states when the vault was last committed
+                // (iteration 91, item 3): a reader deciding whether a five-minute timer is doing
+                // anything needs the date of the last commit, and it belongs next to the control
+                // rather than in a second place they have to find.
+                let auto_commit_note = match self.last_commit_clause() {
+                    Some(clause) => format!(
+                        "Off by default. When enabled, commit only paths reported by Git as \
+                         changed. {clause}"
+                    ),
+                    None => "Off by default. When enabled, commit only paths reported by Git as \
+                             changed."
+                        .to_owned(),
+                };
                 card = card
                     .child(
                         Self::setting_row(
@@ -3112,12 +3331,19 @@ impl SettingsWindow {
                             }),
                         )),
                     )
-                    .child(div().h(px(1.0)).bg(BORDER))
+                    .child(div().h(px(1.0)).bg(BORDER));
+                // The repository row leads the timer rows: it states the state they act on, and it is
+                // the one place a vault the workspace does not prompt for (the managed
+                // Temporary-files workspace) can still be given a repository (iteration 93, item 4).
+                if let Some(row) = self.git_repository_row(cx) {
+                    card = card.child(row).child(div().h(px(1.0)).bg(BORDER));
+                }
+                card = card
                     .child(
                         Self::setting_row(
                             &self.settings,
                             "Automatic Git commits",
-                            "Off by default. When enabled, commit only paths reported by Git as changed.",
+                            auto_commit_note,
                         )
                         .child(Self::control_button(
                             &self.settings,
@@ -3128,6 +3354,10 @@ impl SettingsWindow {
                                     next_git_auto_commit_interval(
                                         this.settings.git_auto_commit_interval_minutes,
                                     );
+                                // The date is re-read the next time this section paints: the reader
+                                // has just changed the timer, so the clause is the one thing on
+                                // this row they are looking at.
+                                this.last_commit = None;
                                 this.apply_to_workspace(cx);
                                 cx.notify();
                             }),
@@ -3669,6 +3899,7 @@ impl Render for SettingsWindow {
         // per frame for every section would be a cost paid by readers who never open this one.
         if self.section == SettingsSection::FilesAndLinks {
             self.request_repo_size(cx);
+            self.request_last_commit(cx);
         }
         let content = self.section_content(cx);
         let font_picker = self.render_standalone_font_picker(window, cx);

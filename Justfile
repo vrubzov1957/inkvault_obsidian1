@@ -1,45 +1,50 @@
 set shell := ["bash", "-eu", "-o", "pipefail", "-c"]
 
+# GPUI 0.2.2 compiles its shaders with `fxc.exe` from the Windows SDK while building for Windows,
+# and only looks for it in `$GPUI_FXC_PATH`, on `PATH` and at one hard-coded SDK version. Exporting
+# the resolved path once, here, is what makes *every* recipe that compiles GPUI work on a host the
+# dependency does not know: `just test` and `just clippy` compile it too, and a per-recipe prefix on
+# the four recipes that happened to be edited is how that gap stayed invisible. The script prints
+# nothing off Windows, so the export is harmless on macOS and Linux.
+export GPUI_FXC_PATH := `bash ./scripts/windows_fxc.sh`
+
+# One resolver for every recipe (iteration 92, item 5). `just test` compiles GPUI exactly as
+# `just package-windows` does, so it needs the same two answers the packaging script needs: the
+# exact cargo of the pinned toolchain (not whichever `cargo` PATH resolves first), and its rustc,
+# which build scripts probe. Both come from one place, so a host with a second rust installed can
+# no longer build the gates with one compiler and the package with another.
+cargo := "bash ./scripts/cargo_toolchain.sh --run"
+export INKVAULT_RUSTC_BIN := `bash ./scripts/cargo_toolchain.sh --rustc`
+
 default:
     @just --list
 
 bootstrap:
     rustup show
-    cargo generate-lockfile
-    cargo fetch --locked
-    cargo install --locked cargo-deny --version 0.20.2
-    cargo install --locked cargo-about --version 0.9.2
-    cargo install --locked cargo-packager --version 0.11.8
+    {{cargo}} generate-lockfile
+    {{cargo}} fetch --locked
+    {{cargo}} install --locked cargo-deny --version 0.20.2
+    {{cargo}} install --locked cargo-about --version 0.9.2
+    {{cargo}} install --locked cargo-packager --version 0.11.8
 
-# GPUI 0.2.2 compiles its shaders with `fxc.exe` from the Windows SDK while building for Windows,
-# and only looks for it in `$GPUI_FXC_PATH`, on `PATH` and at one hard-coded SDK version.
-# scripts/windows_fxc.sh finds the installed one; it prints nothing off Windows, so these recipes stay
-# correct on macOS and Linux without a branch.
-#
-# scripts/cargo_toolchain.sh answers the same question about cargo itself: on a WSL shell, which has
-# no Rust of its own, it points at the Windows rustup shims that interop can run.
+# `cargo` and INKVAULT_RUSTC_BIN are resolved once at the top of this file, for every recipe: the
+# dev recipes used to be the only four that did it, which is the gap iteration 92 closed.
 dev *args:
-    export GPUI_FXC_PATH="$(bash ./scripts/windows_fxc.sh)"; \
-    export INKVAULT_RUSTC_BIN="$(bash ./scripts/cargo_toolchain.sh --rustc)"; \
-    $(bash ./scripts/cargo_toolchain.sh) run -p inkvault-app --locked -- {{args}}
+    {{cargo}} run -p inkvault-app --locked -- {{args}}
 
 # Target-only render profiling path. Telemetry is dormant in normal `just dev` and becomes active
 # only when INKVAULT_RENDER_TELEMETRY is truthy. The reporter prints one aggregate to stderr every
 # 3-5 seconds (4 seconds by default), including process CPU/RSS, render-stage timings, cache misses,
 # materialized rows and InkVault-owned paint submissions.
 debug-dev *args:
-    export GPUI_FXC_PATH="$(bash ./scripts/windows_fxc.sh)"; \
-    export INKVAULT_RUSTC_BIN="$(bash ./scripts/cargo_toolchain.sh --rustc)"; \
     INKVAULT_RENDER_TELEMETRY=1 INKVAULT_RENDER_TELEMETRY_INTERVAL_MS="${INKVAULT_RENDER_TELEMETRY_INTERVAL_MS:-4000}" \
-    $(bash ./scripts/cargo_toolchain.sh) run -p inkvault-app --locked -- --diagnostics {{args}}
+    {{cargo}} run -p inkvault-app --locked -- --diagnostics {{args}}
 
 # Release-shaped diagnostics for meaningful CPU/FPS comparisons with packaged editors.
 # `debug-dev` keeps debug assertions while using modest workspace/dependency optimization.
 perf-dev *args:
-    export GPUI_FXC_PATH="$(bash ./scripts/windows_fxc.sh)"; \
-    export INKVAULT_RUSTC_BIN="$(bash ./scripts/cargo_toolchain.sh --rustc)"; \
     INKVAULT_RENDER_TELEMETRY=1 INKVAULT_RENDER_TELEMETRY_INTERVAL_MS="${INKVAULT_RENDER_TELEMETRY_INTERVAL_MS:-4000}" \
-    $(bash ./scripts/cargo_toolchain.sh) run -p inkvault-app --profile profiling --locked -- --diagnostics {{args}}
+    {{cargo}} run -p inkvault-app --profile profiling --locked -- --diagnostics {{args}}
 
 # The profiling profile keeps symbols, so a panic names our functions; `--package` runs the packaged
 # artifact instead and only proves it still crashes (release strips symbols). On Windows a non-debug
@@ -54,32 +59,32 @@ run-package-backtrace *args:
     bash ./scripts/run_backtrace.sh --package {{args}}
 
 fmt:
-    cargo fmt --all
+    {{cargo}} fmt --all
 
 fmt-check:
-    cargo fmt --all --check
+    {{cargo}} fmt --all --check
 
 # The ~900 guards run in parallel; INKVAULT_AUDIT_SERIAL=1 runs them one at a time.
 audit-source:
     bash ./scripts/source-audit.sh
 
 clippy:
-    cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
+    {{cargo}} clippy --workspace --all-targets --all-features --locked -- -D warnings
 
 test:
-    cargo test --workspace --locked
+    {{cargo}} test --workspace --locked
 
 test-core:
-    cargo test -p inkvault-core --locked
+    {{cargo}} test -p inkvault-core --locked
 
 test-search:
-    cargo test -p inkvault-search-index --locked
+    {{cargo}} test -p inkvault-search-index --locked
 
 deny:
-    cargo deny check
+    {{cargo}} deny check
 
 licenses:
-    cargo about generate about.hbs > THIRD_PARTY_NOTICES.html
+    {{cargo}} about generate about.hbs > THIRD_PARTY_NOTICES.html
 
 # The spelling subsystem's four recipes (handbook §14.1). All of them are dev-only: none of them is
 # part of `just check`, because `check` runs the *gates*, and the gates live in
@@ -87,24 +92,24 @@ licenses:
 
 # Print the eval metrics, and with `sweep` the threshold sweep of handbook §16.5.
 spelling-eval sweep="":
-    cargo run -p inkvault-core --locked --example spelling_eval -- {{ if sweep == "sweep" { "--sweep" } else { "" } }}
+    {{cargo}} run -p inkvault-core --locked --example spelling_eval -- {{ if sweep == "sweep" { "--sweep" } else { "" } }}
 
 # The calibration run: the sweep on both splits, which is what `docs/working/spelling-calibration-*.md`
 # is written from. It prints; it does not write the report, because the choice of threshold is a
 # decision and not an output.
 spelling-calibrate:
-    cargo run -p inkvault-core --release --locked --example spelling_eval -- --sweep
+    {{cargo}} run -p inkvault-core --release --locked --example spelling_eval -- --sweep
 
 # Prove the committed eval fixture is the one the generator produces, and that the dictionary hashes
 # still match `SOURCES.toml`.
 spelling-data-check:
     python3 scripts/spelling/build_eval_fixture.py --check
-    cargo test -p inkvault-core --locked --test spelling_data
+    {{cargo}} test -p inkvault-core --locked --test spelling_data
 
 # The three budgets of handbook §17. Run it in release: a debug build measures the absence of
 # optimisation. Dictionary RSS is measured externally — see the recipe's own output.
 spelling-bench:
-    cargo run -p inkvault-core --release --locked --example bench_spelling
+    {{cargo}} run -p inkvault-core --release --locked --example bench_spelling
 
 check:
     just audit-source
@@ -114,9 +119,7 @@ check:
     just deny
 
 build-release:
-    export GPUI_FXC_PATH="$(bash ./scripts/windows_fxc.sh)"; \
-    export INKVAULT_RUSTC_BIN="$(bash ./scripts/cargo_toolchain.sh --rustc)"; \
-    $(bash ./scripts/cargo_toolchain.sh) build --workspace --release --locked
+    {{cargo}} build --workspace --release --locked
 
 # Remove the build artifacts of this workspace's own crates while keeping the dependency artifacts
 # (gpui, wasmtime, objc2, tree-sitter, …). Rebuilding the dependencies costs far more than rebuilding
@@ -126,7 +129,7 @@ build-release:
 clean:
     #!/usr/bin/env bash
     set -euo pipefail
-    cargo clean --workspace --locked || {
+    {{cargo}} clean --workspace --locked || {
         printf 'cargo clean failed. If the host refused to unlink a stale\n' >&2
         printf 'target/**/build-script-build (Operation not permitted), delete those first:\n' >&2
         printf '  find target -name build-script-build -type f -delete\n' >&2
@@ -143,7 +146,7 @@ clean-full:
     #!/usr/bin/env bash
     set -euo pipefail
     test -f Cargo.toml || { printf 'clean-full must run from the repository root\n' >&2; exit 1; }
-    cargo clean --locked
+    {{cargo}} clean --locked
     for tree in target plugins/markdown-cleanup/target plugins/read-aloud/target sdk/rust/inkvault-plugin-sdk/target dist; do
         if [ -e "$tree" ]; then
             rm -rf "$tree"
@@ -152,13 +155,13 @@ clean-full:
     done
 
 bench-core:
-    cargo run -p inkvault-core --release --locked --example bench_editor -- fixtures/benchmark-vault
+    {{cargo}} run -p inkvault-core --release --locked --example bench_editor -- fixtures/benchmark-vault
 
 bench-search:
-    cargo run -p inkvault-search-index --release --locked --example bench_search -- fixtures/benchmark-vault
+    {{cargo}} run -p inkvault-search-index --release --locked --example bench_search -- fixtures/benchmark-vault
 
 fixture:
-    cargo run -p inkvault-core --release --locked --example generate_benchmark -- fixtures/benchmark-vault
+    {{cargo}} run -p inkvault-core --release --locked --example generate_benchmark -- fixtures/benchmark-vault
 
 # Build the macOS application bundle and the distribution disk image. Everything lands in
 # dist/ at the repository root: {InkVault.app, InkVault-<version>-macos-<arch>.dmg,
@@ -190,7 +193,7 @@ verify-macos *args:
 
 package-linux:
     test "$(uname -s)" = "Linux" || { echo "package-linux must run on Linux" >&2; exit 1; }
-    cargo build -p inkvault-app --release --locked
+    {{cargo}} build -p inkvault-app --release --locked
     bash ./scripts/run-python.sh ./scripts/package_portable.py --platform linux --binary target/release/inkvault
 
 # Build the Windows portable package. Everything lands in one platform folder inside dist/:
@@ -220,7 +223,7 @@ release-check:
 
 # Author-facing checks/build for the standalone experimental Rust plugin SDK and example.
 plugin-sdk-test:
-    cargo test --manifest-path sdk/rust/inkvault-plugin-sdk/Cargo.toml
+    {{cargo}} test --manifest-path sdk/rust/inkvault-plugin-sdk/Cargo.toml
 
 plugin-sample-test:
     just --justfile plugins/markdown-cleanup/Justfile test

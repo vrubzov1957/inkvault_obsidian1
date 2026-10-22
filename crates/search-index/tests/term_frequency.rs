@@ -99,6 +99,11 @@ fn term_frequency_reader_reopens_after_index_rebuild() {
     build(&path, &[("a.md", "через"), ("b.md", "через")]);
     let reader = TermFrequencyReader::open(&path).expect("open");
     assert_eq!(reader.document_frequency("через"), 2);
+    // Windows will not unlink a database that still has an open handle. The app drops the old
+    // reader when it receives `IndexChanged` and opens the replacement afterwards; the test has to
+    // release it for the same reason, or the deletion below silently leaves the old file in place
+    // and the "reopened" answer describes both indexes at once (3 instead of 1).
+    drop(reader);
 
     // A rebuild replaces the database files; the worker reopens on `AppEvent::IndexChanged` so its
     // answers cannot keep describing the index that used to be there.

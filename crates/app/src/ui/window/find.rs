@@ -7,15 +7,14 @@
 use super::*;
 
 impl WorkspaceWindow {
-    /// Put a message on the find bar's own event line for [`FIND_EVENT_TTL`].
+    /// Put a message on the find readout for [`FIND_EVENT_TTL`].
     ///
     /// Find-local messages deliberately do not go through [`Self::show_notice`]: that one is
     /// window-wide and pops a toast over the note, which for a search message covers the text the
-    /// match is in. The bar has a line for exactly this, and it reverts to the counter on its own.
+    /// match is in. The status bar has a slot for exactly this (iteration 93, item 11), and it
+    /// reverts to the counter on its own.
     fn show_find_event(&mut self, message: impl Into<String>, is_error: bool) {
-        // `event_fade` is deliberately left alone. A second message arriving while the line is
-        // already showing one replaces the text in place; resetting the fade would flash the counter
-        // back between the two messages, which is the flicker the cross-fade exists to remove.
+        // A second message arriving while the slot already shows one replaces the text in place.
         self.find.event = Some(crate::models::FindEvent {
             message: message.into(),
             is_error,
@@ -742,19 +741,46 @@ impl WorkspaceWindow {
         self.scroll_to_active_find_match();
     }
 
-    /// The `Find` control: show the match the counter already names.
+    /// The `Find` control: go to the next match **below where the reader is looking**
+    /// (iteration 93, item 10).
     ///
-    /// It does not step and it does not wrap, and it never touches `active_index`. Stepping is the
-    /// arrow controls' job, and a text button that also moved the selection would make "show me the
-    /// match you are naming" and "go to the next match" the same gesture.
+    /// It used to be "show me the match the counter names" — which, after scrolling, was often a
+    /// match above the screen, so the control appeared to do nothing or jumped backwards. The screen
+    /// is the reader's position, so it is the anchor: see [`find_next_below`] for the three cases.
     ///
-    /// The one case that *reads* as stepping is the one the writer creates themselves: a query edit
-    /// re-anchors the active match on the document caret, so the counter names a different match the
-    /// moment the old one stops matching, and pressing `Find` lands on that next one. The advance is
-    /// the re-anchor's, not this control's — which is why nothing here has to detect a stale match.
+    /// The steppers keep their own meaning (one match each, no wrapping). This control is the coarse
+    /// gesture and it *does* wrap, with a message on the bar's event line, because a reader who has
+    /// read to the end of the note and presses it again is asking for the first match rather than for
+    /// silence.
     fn reveal_find_match(&mut self, cx: &mut Context<Self>) {
-        if self.live_find_matches().is_empty() {
+        let top_line = self.editor.top_visible_line;
+        let active_index = self.find.active_index;
+        // Every read of the match set and the document happens inside this block: the answer is one
+        // index, so no borrow of either outlives it.
+        let target = {
+            let matches = self.live_find_matches();
+            if matches.is_empty() {
+                return;
+            }
+            let Some(document_id) = self.vault.active_document else {
+                return;
+            };
+            let Some(document) = self.vault.documents.get(&document_id) else {
+                return;
+            };
+            let source = document.editor.source();
+            let lines = match_start_lines(&source, matches.iter().map(|range| range.start.0));
+            let active_on_screen = lines
+                .get(active_index)
+                .is_some_and(|line| self.editor_source_line_is_on_screen(*line));
+            find_next_below(&lines, top_line, active_index, active_on_screen)
+        };
+        let Some(target) = target else {
             return;
+        };
+        self.find.active_index = target.index;
+        if target.wrapped {
+            self.show_find_event(FIND_WRAPPED_NOTICE, false);
         }
         self.find.revealed = true;
         self.scroll_to_active_find_match();
@@ -1108,49 +1134,15 @@ impl WorkspaceWindow {
     /// `find_bar_columns_leave_a_usable_field_width_on_both_rows` is the test that keeps the template
     /// honest.
     ///
-    /// The counter and the find-local messages sit to the right of the rows, as a sibling column:
-    /// as part of a row it read as a third field, and a floating attachment made sense only while
-    /// the panel was a narrow overlay. The block is the width of the longer of its two readings, so
-    /// a message replacing the counter does not shift the rows.
+    /// The panel carries the fields and their controls and nothing else: the counter and the
+    /// find-local messages moved to the status bar (iteration 93, item 11), so the panel's width is
+    /// the fields' again.
     pub(super) fn render_find_panel(
         &mut self,
         cx: &mut Context<Self>,
     ) -> gpui::Stateful<gpui::Div> {
         let zoom = self.app.settings.ui_zoom;
-        // The counter reads the *live* set, so it can never name matches the note does not have.
-        // `self.find.ranges` is a snapshot of one revision; the moment the note is edited the
-        // snapshot describes a text that no longer exists, and a bar that kept announcing its count
-        // while painting nothing is the report this rule answers.
-        let matches_live = self.find_match_set_is_live();
-        let total = if matches_live {
-            self.find.ranges.len()
-        } else {
-            0
-        };
         let replace_visible = self.find.replace_visible;
-        // The counter reads as a sentence -- "3 of 20 matches" -- rather than as `3/20`.
-        //
-        // The slash form reads as a fraction or as an ordinal in a list, and neither is what the
-        // number is: it is the position of one hit inside the set the query found. The word "of" and
-        // the noun make that unambiguous without a legend, and they cost a block that is attached to
-        // the bar rather than a row inside it, where the width was the whole bar's.
-        //
-        // With no matches it says so and goes fainter still: a block that kept showing `0/0` at the
-        // same weight as `3/20` made "no matches" and "the third of twenty" read as the same kind of
-        // statement.
-        //
-        // A set that is not live is a *third* state, and it must not borrow the empty one's words.
-        // "No matches" is a claim about the note; while the worker is catching up with an edit the
-        // honest statement is that the question is still being asked. So the bar says so, and only
-        // says "No matches" once the live set has actually answered with nothing.
-        let count_label = if matches_live {
-            find_count_label(self.find.active_index, total)
-        } else if self.find.query.is_empty() {
-            find_count_label(0, 0)
-        } else {
-            FIND_COUNT_PENDING_LABEL.to_owned()
-        };
-
         let query_field = self.render_find_field(FindField::Query, "Find", cx);
         let replace_field =
             replace_visible.then(|| self.render_find_field(FindField::Replace, "Replace with", cx));
@@ -1384,95 +1376,6 @@ impl WorkspaceWindow {
                 )
         });
 
-        // The counter block is where the two things that are *about this search* live: the counter,
-        // and a transient message -- a regex that does not compile, or a stepper that ran into the
-        // end of the match set. Both belong here rather than in the window-wide notice, which drops
-        // a toast over the note being searched.
-        //
-        // It is a sibling column of the rows rather than a row among them: a readout is not a
-        // control, and inside a row it read as a third field. On the right, separated by the panel's
-        // own gap and carrying no button styling of its own beyond a border, it reads as the readout
-        // it is.
-        //
-        // It carries two things on one line, and it *cross-fades* between them rather than swapping.
-        // Both layers are painted, with alphas that sum to one, because a readout that changes
-        // between two frames reads as a glitch. The message borrows the block for its lifetime and
-        // then the counter fades back on its own, with no dismissal step.
-        let fade = self.find.event_fade.clamp(0.0, 1.0);
-        let count_color = Hsla::from(TEXT_MUTED.with_alpha(
-            (if total == 0 {
-                FIND_COUNT_EMPTY_ALPHA
-            } else {
-                FIND_COUNT_ALPHA
-            }) * (1.0 - fade),
-        ));
-        let (event_label, event_color) = match self.find.event.as_ref() {
-            Some(event) => (
-                event.message.clone(),
-                Hsla::from(if event.is_error {
-                    ERROR.with_alpha(FIND_EVENT_ALPHA * fade)
-                } else {
-                    TEXT_MUTED.with_alpha(FIND_EVENT_ALPHA * fade)
-                }),
-            ),
-            None => (String::new(), Hsla::from(TEXT_MUTED.with_alpha(0.0))),
-        };
-        // One layer, positioned from the block's left edge and centred on its line box, with the
-        // block's own horizontal padding so a layer and the invisible sizer under it agree about
-        // where the text starts.
-        let count_layer = |label: String, color: Hsla| {
-            div()
-                .absolute()
-                .top(px(0.0))
-                .bottom(px(0.0))
-                .left(px(0.0))
-                .px_2()
-                .flex()
-                .items_center()
-                .text_color(color)
-                .child(label)
-        };
-        // The counter is the rows' sibling, not one of them.
-        //
-        // Inside a row it read as a third field; across the bottom it read as part of the field
-        // block. Beside the rows, vertically centred, it says "about this search" without borrowing
-        // the shape of a control.
-        //
-        // Its width is the wider of the two readings, so the block does not resize the moment a
-        // message replaces the counter. The two cross-fading layers are painted over an invisible
-        // copy of both, and that copy is what gives the block its size.
-        let counter = div()
-            .id("find-count")
-            .relative()
-            .rounded_md()
-            .bg(BG_TAB)
-            .border_1()
-            .border_color(BORDER)
-            .occlude()
-            .text_size(ui_text_px(&self.app.settings, 9.0))
-            .child(
-                // The sizer: both readings, the second with no height, so the block comes out as
-                // wide as the longer of them and exactly one line tall. It paints nothing.
-                div()
-                    .invisible()
-                    .flex()
-                    .flex_col()
-                    .px_2()
-                    .pt(px(1.0))
-                    .pb(px(1.0))
-                    .child(count_label.clone())
-                    .child(
-                        div()
-                            .h(px(0.0))
-                            .overflow_hidden()
-                            .child(event_label.clone()),
-                    ),
-            )
-            .child(count_layer(count_label, count_color))
-            .when(self.find.event.is_some(), |counter| {
-                counter.child(count_layer(event_label, event_color))
-            });
-
         let mut rows = div()
             .flex()
             .flex_col()
@@ -1506,6 +1409,54 @@ impl WorkspaceWindow {
             .occlude()
             .on_mouse_down(MouseButton::Left, |_, _, app| app.stop_propagation())
             .child(rows)
-            .child(counter)
+    }
+
+    /// The find bar's readout, for the status bar (iteration 93, item 11).
+    ///
+    /// One line that says what the bar used to say beside its fields: the counter ("3 of 20
+    /// matches"), the word that the question is still being answered, or the bar's own transient
+    /// message — a pattern that does not compile, or the wrap that `Find` just made. The status bar
+    /// is where readouts belong in this shell, and the panel had been paying a column of its width
+    /// for one.
+    ///
+    /// Present only while the find bar is open. A status readout about a search that is closed is a
+    /// number about nothing, which is exactly what the reader asked to stop showing.
+    ///
+    /// The message wins over the counter while it is alive, without a cross-fade: the status bar is a
+    /// strip of readouts side by side, not a block with room for two stacked layers, and the message
+    /// has its own lifetime (`FIND_EVENT_TTL`) after which the counter is simply back.
+    pub(super) fn find_status_readout(&self) -> Option<(String, Hsla)> {
+        if !self.find.open {
+            return None;
+        }
+        if let Some(event) = self.find.event.as_ref() {
+            let color = if event.is_error { ERROR } else { TEXT_MUTED };
+            return Some((
+                event.message.clone(),
+                Hsla::from(color.with_alpha(FIND_EVENT_ALPHA)),
+            ));
+        }
+        // The counter reads the *live* set, so it can never name matches the note does not have.
+        // `self.find.ranges` is a snapshot of one revision; the moment the note is edited the
+        // snapshot describes a text that no longer exists.
+        let matches_live = self.find_match_set_is_live();
+        let total = if matches_live {
+            self.find.ranges.len()
+        } else {
+            0
+        };
+        let label = if matches_live {
+            find_count_label(self.find.active_index, total)
+        } else if self.find.query.is_empty() {
+            find_count_label(0, 0)
+        } else {
+            FIND_COUNT_PENDING_LABEL.to_owned()
+        };
+        let alpha = if total == 0 {
+            FIND_COUNT_EMPTY_ALPHA
+        } else {
+            FIND_COUNT_ALPHA
+        };
+        Some((label, Hsla::from(TEXT_MUTED.with_alpha(alpha))))
     }
 }

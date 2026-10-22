@@ -13,6 +13,9 @@ mod app_events;
 mod assets;
 mod bootstrap;
 mod commands;
+// The development-only control channel (iteration 92, item 4). Compiled into every build because the
+// `--debug-bridge` flag is parsed here, but `install` refuses to run in a release build.
+mod debug_bridge;
 mod diagnostics;
 mod find_in_file;
 mod font_catalog;
@@ -46,11 +49,25 @@ use std::path::PathBuf;
 fn main() {
     let mut diagnostics_enabled = false;
     let mut clear_derived_cache = false;
+    let mut debug_bridge_port: Option<u16> = None;
     let mut paths: Vec<PathBuf> = Vec::new();
-    for arg in std::env::args().skip(1) {
+    let mut args = std::env::args().skip(1);
+    while let Some(arg) = args.next() {
         match arg.as_str() {
             "--diagnostics" => diagnostics_enabled = true,
             "--clear-derived-cache" => clear_derived_cache = true,
+            // `--debug-bridge 7420` and `--debug-bridge=7420` are the same request; `0` asks the OS
+            // for a free port, which is what a script uses when several runs may overlap.
+            "--debug-bridge" => {
+                let Some(value) = args.next() else {
+                    eprintln!("--debug-bridge needs a port (0 asks the OS for a free one)");
+                    std::process::exit(2);
+                };
+                debug_bridge_port = Some(parse_bridge_port(&value));
+            }
+            value if value.starts_with("--debug-bridge=") => {
+                debug_bridge_port = Some(parse_bridge_port(&value["--debug-bridge=".len()..]));
+            }
             value if value.starts_with('-') => {
                 eprintln!("Unknown option: {value}");
                 std::process::exit(2);
@@ -59,6 +76,15 @@ fn main() {
         }
     }
     let _diagnostics_guard = diagnostics::init(diagnostics_enabled);
+    if let Some(port) = debug_bridge_port {
+        match debug_bridge::install(port) {
+            Ok(bound) => eprintln!("debug bridge listening on 127.0.0.1:{bound}"),
+            Err(error) => {
+                eprintln!("debug bridge unavailable: {error}");
+                std::process::exit(2);
+            }
+        }
+    }
     render_telemetry::init_from_env();
     let application = Application::new().with_assets(assets::Assets);
     // A registered `.md` association delivers the open through the platform, not through `argv`:
@@ -91,4 +117,16 @@ fn main() {
             },
         );
     });
+}
+
+/// Parse the `--debug-bridge` value. A bad value exits 2 rather than starting a window nobody can
+/// drive: a tool that silently listens on the wrong port is worse than one that refuses to start.
+fn parse_bridge_port(value: &str) -> u16 {
+    match value.parse::<u16>() {
+        Ok(port) => port,
+        Err(_) => {
+            eprintln!("--debug-bridge needs a port number, got {value}");
+            std::process::exit(2);
+        }
+    }
 }

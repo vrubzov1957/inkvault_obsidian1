@@ -6,6 +6,7 @@
 use super::*;
 use crate::git::AutoCommitScope;
 use crate::git::GitChange;
+use crate::git::GitHistoryEntry;
 use crate::git::TrashAction;
 
 impl WorkspaceWindow {
@@ -51,7 +52,14 @@ impl WorkspaceWindow {
     }
 
     pub(super) fn step_git_history_preview(&mut self, down: bool, cx: &mut Context<Self>) -> bool {
-        if !self.git.history_open || self.git.history_entries.is_empty() {
+        if !self.git.history_open {
+            return false;
+        }
+        // The rows **on screen**, not the whole history (iteration 91, item 1). A reader who
+        // narrowed the popup steps through what they narrowed it to; stepping onto a row the filter
+        // hid would move the highlight to nothing and load a revision they had just excluded.
+        let rows = self.git_history_visible_rows();
+        if rows.is_empty() {
             return false;
         }
         let current_oid = self.git.preview_loading_oid.as_deref().or_else(|| {
@@ -61,13 +69,15 @@ impl WorkspaceWindow {
                 .map(|preview| preview.commit_oid.as_str())
         });
         let current = current_oid.and_then(|oid| {
-            self.git
-                .history_entries
-                .iter()
-                .position(|entry| entry.oid == oid)
+            rows.iter().position(|index| {
+                self.git
+                    .history_entries
+                    .get(*index)
+                    .is_some_and(|entry| entry.oid == oid)
+            })
         });
         let next = match current {
-            Some(index) if down => (index + 1).min(self.git.history_entries.len() - 1),
+            Some(index) if down => (index + 1).min(rows.len() - 1),
             Some(index) => index.saturating_sub(1),
             None => 0,
         };
@@ -75,9 +85,35 @@ impl WorkspaceWindow {
             item_ix: next,
             offset_in_item: px(0.0),
         });
-        let oid = self.git.history_entries[next].oid.clone();
-        self.request_git_preview(oid, false, cx);
+        let Some(entry) = self
+            .git
+            .history_entries
+            .get(rows[next])
+            .map(|entry| entry.oid.clone())
+        else {
+            return false;
+        };
+        self.request_git_preview(entry, false, cx);
         true
+    }
+
+    /// The history entries the popup is showing, as indices into `git.history_entries`.
+    ///
+    /// One projection for the list, its count, its scrollbar and the arrow keys: the popup's row
+    /// count, the row at index *n* and "the row after the selected one" must all be answered by the
+    /// same function, or the keys step through one list while the reader looks at another.
+    fn git_history_visible_rows(&self) -> Vec<usize> {
+        git_history_rows(&self.git.history_entries, &self.git_history_filter.folded())
+    }
+
+    /// Take the keyboard away from the popup's filter.
+    ///
+    /// Called where the reader *closes* the popup. The other dismissals — a click in the editor, a
+    /// restore, focus mode — are covered by `filter_accepts_platform_input`, which asks whether the
+    /// popup is on screen before it lets the field own the platform input. This is the half that
+    /// keeps the flag honest for the surfaces that ask it directly.
+    pub(super) fn blur_git_history_filter(&mut self) {
+        self.git_history_filter.focused = false;
     }
 
     pub(super) fn close_git_preview(&mut self) -> bool {
@@ -119,6 +155,9 @@ impl WorkspaceWindow {
         self.git.preview_loading_oid = None;
         self.git.restore_after_preview = None;
         self.git.preview_source_line_anchor = None;
+        // The popup is gone, so its filter cannot keep the keyboard: this path runs on navigation,
+        // which is the one dismissal the reader cannot see coming.
+        self.blur_git_history_filter();
     }
 
     pub(super) fn schedule_git_status_refresh(&mut self) {
@@ -378,6 +417,10 @@ impl WorkspaceWindow {
                 if generation != self.git.repo_generation {
                     return;
                 }
+                // Read before `clear_file_state` forgets it: the answer below is the *first* one a
+                // repository this window just initialized gives, and that is the only case in which
+                // the timed auto-commit changes on the reader's behalf (iteration 93, item 3).
+                let initiated_here = std::mem::take(&mut self.git.init_in_flight);
                 self.git.operation_in_flight = false;
                 self.git.repo_state = state.clone();
                 self.git.error = match &state {
@@ -391,7 +434,29 @@ impl WorkspaceWindow {
                     self.git.status_refresh_due = Some(Instant::now());
                     self.git.changes_refresh_due = Some(Instant::now());
                     self.git.next_auto_commit_due = None;
-                    self.show_notice("Git repository ready");
+                    // A vault that has just been given a repository starts committing on its own, so
+                    // the history the reader asked for actually accumulates. Only `InitRepo`
+                    // answers this (`initiated_here`), only when the timer is off, and never in the
+                    // Temporary-files workspace: that workspace is a staging area for external
+                    // files, and its paths are managed rather than the reader's own notes.
+                    if initiated_here && !self.is_temporary_workspace() {
+                        if self.app.settings.git_auto_commit_interval_minutes == 0 {
+                            self.app.settings.git_auto_commit_interval_minutes =
+                                AUTO_COMMIT_AFTER_INIT_MINUTES;
+                            self.persist_app_settings();
+                            // The sentence names the interval it just chose, from the same label the
+                            // Settings row paints, so the toast and the row cannot disagree.
+                            self.show_notice(format!(
+                                "Git repository ready. Automatic commits: {}.",
+                                git_auto_commit_interval_label(AUTO_COMMIT_AFTER_INIT_MINUTES)
+                                    .to_lowercase()
+                            ));
+                        } else {
+                            self.show_notice("Git repository ready");
+                        }
+                    } else {
+                        self.show_notice("Git repository ready");
+                    }
                 } else if self.sidebar_panel_mode == SidebarPanelMode::GitChanges {
                     self.sidebar_panel_mode = SidebarPanelMode::Tree;
                 }
@@ -829,7 +894,10 @@ impl WorkspaceWindow {
         }
     }
 
-    fn initialize_git_repo(&mut self, cx: &mut Context<Self>) {
+    /// Initialize this vault's repository. The **only** init path: the sidebar callout and the
+    /// Settings row both land here, so the state, the notice and the "a new repository starts
+    /// committing hourly" rule have one owner (iteration 93, items 3 and 4).
+    pub(super) fn initialize_git_repo(&mut self, cx: &mut Context<Self>) {
         if !matches!(self.git.repo_state, GitRepoState::NotRepository)
             || self.git.operation_in_flight
         {
@@ -838,6 +906,7 @@ impl WorkspaceWindow {
         let generation = self.git.next_generation();
         self.git.repo_generation = generation;
         self.git.operation_in_flight = true;
+        self.git.init_in_flight = true;
         self.git.repo_state = GitRepoState::Probing;
         if self
             .git_worker
@@ -1027,6 +1096,7 @@ impl WorkspaceWindow {
     fn toggle_git_history(&mut self, cx: &mut Context<Self>) {
         if self.git.history_open {
             self.git.history_open = false;
+            self.blur_git_history_filter();
             self.close_git_preview();
         } else {
             self.git.history_open = true;
@@ -1618,6 +1688,21 @@ impl WorkspaceWindow {
     }
 
     pub(super) fn render_git_sidebar_callout(&self, cx: &mut Context<Self>) -> Option<gpui::Div> {
+        // The managed Temporary-files workspace is never asked to initialize a repository
+        // (iteration 93, item 4). Its paths are mirrors of files that live elsewhere, so a repository
+        // over them would version a staging area rather than the reader's own notes — and the mode is
+        // a place files pass through, not a place history is kept. The escape hatch is Settings →
+        // Files and links, which can still initialize one when the reader wants it.
+        if self.is_temporary_workspace() {
+            return None;
+        }
+        // A session without Git speaks once, in the same slot as the other repository states. The
+        // notice explains a missing *tool*, so it belongs beside the file list rather than above the
+        // note, where it competed with the document and clipped its own actions on a narrow window.
+        if matches!(self.git.repo_state, GitRepoState::Missing) {
+            return (!self.git_missing_notice_dismissed)
+                .then(|| self.render_git_missing_callout(cx));
+        }
         let (message, action) = match &self.git.repo_state {
             GitRepoState::NotRepository => (
                 "Version history is available with Git. Initialize this vault?".to_owned(),
@@ -1633,7 +1718,8 @@ impl WorkspaceWindow {
             GitRepoState::Unavailable(message) | GitRepoState::Error(message) => {
                 (format!("Git unavailable: {message}"), false)
             }
-            GitRepoState::Probing | GitRepoState::Ready => return None,
+            // `Missing` was answered above; the remaining states have nothing to say in the sidebar.
+            GitRepoState::Missing | GitRepoState::Probing | GitRepoState::Ready => return None,
         };
         let mut row = div()
             .mx_2()
@@ -1679,6 +1765,72 @@ impl WorkspaceWindow {
             );
         }
         Some(row)
+    }
+
+    /// The missing-Git notice in the file sidebar (iteration 92, item 1).
+    ///
+    /// It shares the sidebar callout's colours and width, so it reads as information about this
+    /// vault rather than as an application-level failure banner. The note is left alone: the missing
+    /// program does not change the document, and `Hide` removes the notice for the rest of the
+    /// session. A restart is the reliable remedy because the executable lookup is cached for the
+    /// process; the download link is the other half of the instruction.
+    fn render_git_missing_callout(&self, cx: &mut Context<Self>) -> gpui::Div {
+        let install_url = crate::git::git_download_url();
+        div()
+            .flex_none()
+            .mx_2()
+            .mb_2()
+            .p_2()
+            .rounded_md()
+            .bg(BG_TAB)
+            .border_1()
+            .border_color(BORDER)
+            .flex()
+            .flex_col()
+            .gap_2()
+            .text_size(ui_text_px(&self.app.settings, 10.5))
+            .text_color(TEXT_MUTED)
+            .child(crate::git::git_missing_guidance().to_owned())
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        div()
+                            .id("git-missing-download")
+                            .h(rems(26.0 / 16.0))
+                            .px_2()
+                            .rounded_md()
+                            .border_1()
+                            .border_color(ACCENT)
+                            .text_color(ACCENT)
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .cursor_pointer()
+                            .hover(|style| style.bg(BG_HOVER))
+                            .child("Download Git")
+                            .on_click(cx.listener(move |_, _, _, cx| cx.open_url(install_url))),
+                    )
+                    .child(
+                        div()
+                            .id("git-missing-hide")
+                            .h(rems(26.0 / 16.0))
+                            .px_2()
+                            .rounded_md()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .cursor_pointer()
+                            .hover(|style| style.bg(BG_HOVER))
+                            .child("Hide")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.git_missing_notice_dismissed = true;
+                                cx.notify();
+                            })),
+                    ),
+            )
     }
 
     pub(super) fn rail_git_changes_button(
@@ -1812,8 +1964,34 @@ impl WorkspaceWindow {
         });
         let max_visible_rows = 5usize;
         let row_height = 38.0;
-        let visible_rows = self.git.history_entries.len().clamp(1, max_visible_rows);
+        // The popup lists the revisions its own filter kept (iteration 91, item 1). Every number
+        // below — the row count, the list's height, the scrollbar's presence, the header's date
+        // range and the arrow keys — is derived from this one projection, so a narrowed popup cannot
+        // show a height for one list and rows from another.
+        let visible_indices = self.git_history_visible_rows();
+        let row_count = visible_indices.len();
+        let visible_rows = row_count.clamp(1, max_visible_rows);
         let list_height = row_height * visible_rows as f32;
+
+        let history_range = if history_scope_matches && !visible_indices.is_empty() {
+            let newest = visible_indices
+                .first()
+                .and_then(|index| self.git.history_entries.get(*index))
+                .map(|entry| git_history_day_label(&entry.committed_at));
+            let oldest = visible_indices
+                .last()
+                .and_then(|index| self.git.history_entries.get(*index))
+                .map(|entry| git_history_day_label(&entry.committed_at));
+            oldest.zip(newest).map(|(oldest, newest)| {
+                if oldest == newest {
+                    oldest
+                } else {
+                    format!("{oldest} — {newest}")
+                }
+            })
+        } else {
+            None
+        };
 
         let rows = if !history_scope_matches {
             div()
@@ -1839,11 +2017,32 @@ impl WorkspaceWindow {
                     "No commits for this note yet."
                 })
                 .into_any_element()
+        } else if visible_indices.is_empty() {
+            // The note has history; the filter excluded all of it. Saying so is the difference
+            // between "this note has no commits" and "your query matched none of them", and the
+            // cross on the field is the way back.
+            div()
+                .h(px(list_height))
+                .px_3()
+                .flex()
+                .items_center()
+                .text_size(ui_text_px(&self.app.settings, 11.5))
+                .text_color(TEXT_MUTED)
+                .child("No revisions match the filter.")
+                .into_any_element()
         } else {
-            if self.git_history_list.item_count() != self.git.history_entries.len() {
-                self.git_history_list.reset(self.git.history_entries.len());
+            if self.git_history_list.item_count() != row_count {
+                // The same rule as the change list: a filter keystroke changes the count, and
+                // `reset` is required for that, but the position it drops is restorable.
+                let top = self.git_history_list.logical_scroll_top();
+                self.git_history_list.reset(row_count);
+                self.git_history_list.scroll_to(ListOffset {
+                    item_ix: top.item_ix.min(row_count - 1),
+                    offset_in_item: top.offset_in_item,
+                });
             }
             let entries = self.git.history_entries.clone();
+            let indices: Arc<[usize]> = visible_indices.into();
             let selected_oid = self
                 .git
                 .preview
@@ -1858,7 +2057,11 @@ impl WorkspaceWindow {
                     // Same rule as the change list: the count is spliced from `history_entries` and
                     // this closure reads a clone of it, and a commit result replaces that snapshot
                     // from the worker. Degrade instead of indexing.
-                    let Some(entry) = entries.get(index).cloned() else {
+                    let Some(entry) = indices
+                        .get(index)
+                        .and_then(|entry_ix| entries.get(*entry_ix))
+                        .cloned()
+                    else {
                         return div().h(px(row_height)).w_full().into_any_element();
                     };
                     let oid_for_preview = entry.oid.clone();
@@ -1894,14 +2097,33 @@ impl WorkspaceWindow {
                             div()
                                 .flex_1()
                                 .min_w(rems(0.0 / 16.0))
+                                .flex()
+                                .items_center()
+                                .gap_2()
                                 .overflow_hidden()
-                                .whitespace_nowrap()
                                 .text_size(ui_text_px(&settings, 10.5))
                                 .text_color(if active { TEXT } else { TEXT_CHROME })
-                                .child(if loading {
+                                .child(div().flex_none().whitespace_nowrap().child(if loading {
                                     "Loading…".to_owned()
                                 } else {
                                     git_history_date_label(&entry.committed_at)
+                                }))
+                                // The subject is the half of the row the filter's second half
+                                // compares against, so it is on the row: a filter satisfied only by
+                                // text the row does not show would narrow the list for a reason the
+                                // reader cannot see. It truncates rather than wraps — the row's
+                                // height is the list's row height, and a wrapped subject would shear
+                                // the rows apart.
+                                .when(!loading, |row| {
+                                    row.child(
+                                        div()
+                                            .flex_1()
+                                            .min_w(rems(0.0 / 16.0))
+                                            .overflow_hidden()
+                                            .whitespace_nowrap()
+                                            .text_color(TEXT_MUTED)
+                                            .child(entry.subject.clone()),
+                                    )
                                 }),
                         )
                         .child(
@@ -1950,8 +2172,7 @@ impl WorkspaceWindow {
             .into_any_element()
         };
 
-        let show_history_scrollbar =
-            history_scope_matches && self.git.history_entries.len() > max_visible_rows;
+        let show_history_scrollbar = history_scope_matches && row_count > max_visible_rows;
         let history_scrollbar =
             show_history_scrollbar.then(|| self.render_scrollbar(ScrollbarKind::GitHistory, cx));
         let rows = div()
@@ -1966,27 +2187,6 @@ impl WorkspaceWindow {
             })
             .into_any_element();
 
-        let history_range = if history_scope_matches && !self.git.history_entries.is_empty() {
-            let newest = self
-                .git
-                .history_entries
-                .first()
-                .map(|entry| git_history_day_label(&entry.committed_at));
-            let oldest = self
-                .git
-                .history_entries
-                .last()
-                .map(|entry| git_history_day_label(&entry.committed_at));
-            oldest.zip(newest).map(|(oldest, newest)| {
-                if oldest == newest {
-                    oldest
-                } else {
-                    format!("{oldest} — {newest}")
-                }
-            })
-        } else {
-            None
-        };
         let read_only = self.editor_is_read_only();
         // Git sits in the right-hand document control cluster, and the popup hangs from the same edge so
         // opening or closing the sidebar cannot move it back over the legacy left toolbar area. Iteration
@@ -2068,6 +2268,7 @@ impl WorkspaceWindow {
                 .justify_center()
                 .on_click(cx.listener(|this, _, _, cx| {
                     this.git.history_open = false;
+                    this.blur_git_history_filter();
                     this.close_git_preview();
                     cx.notify();
                 }))
@@ -2091,6 +2292,12 @@ impl WorkspaceWindow {
                 file_size_label(preview.source.len() as u64)
             )
         });
+
+        // The popup's own filter (iteration 91, item 1). It is the same control as the sidebar's —
+        // the caret, the UTF-16 selection, the drag, the IME and the clear cross are the same code —
+        // and it sits between the header and the rows, where a reader looks for it. The row's height
+        // belongs to the control, so the popup grows by exactly one `FILTER_ROW_HEIGHT`.
+        let history_filter_field = self.render_filter_field(FilterTarget::GitHistory, cx);
 
         div()
             .id("git-history-popup")
@@ -2145,6 +2352,13 @@ impl WorkspaceWindow {
                             }),
                     )
                     .child(header_actions),
+            )
+            .child(
+                div()
+                    .flex_none()
+                    .border_b_1()
+                    .border_color(BORDER)
+                    .child(history_filter_field),
             )
             .child(rows)
             .child(
@@ -2399,6 +2613,37 @@ fn git_change_rows(changes: &[GitChange], filter: &str) -> Vec<GitChangeRow> {
     rows
 }
 
+/// The history rows the popup shows for `entries` under `filter` (iteration 91, item 1).
+///
+/// Pure, so the projection can be tested without a window, and written the same way as
+/// [`git_change_rows`]: a folded needle compared against the text the row paints.
+///
+/// The row paints a commit's date and its subject, so those are exactly what the filter compares.
+/// A filter satisfied by anything else would narrow the list for a reason the reader cannot see.
+/// The date is the **painted** form — `2026-10-21 18:42`, see [`git_history_date_label`] — and not
+/// Git's raw `%ci` (`2026-10-21 18:42:11 +0300`), because what the reader can see is what they can
+/// type.
+///
+/// An empty filter keeps every entry, in order. The result is indices into `entries` rather than
+/// clones: the caller already holds the entries, and a second copy of the history is a second thing
+/// that can disagree with the first.
+#[must_use]
+fn git_history_rows(entries: &[GitHistoryEntry], filter: &str) -> Vec<usize> {
+    let needle = filter.trim().to_lowercase();
+    entries
+        .iter()
+        .enumerate()
+        .filter(|(_, entry)| {
+            needle.is_empty()
+                || git_history_date_label(&entry.committed_at)
+                    .to_lowercase()
+                    .contains(&needle)
+                || entry.subject.to_lowercase().contains(&needle)
+        })
+        .map(|(index, _)| index)
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2482,5 +2727,97 @@ mod tests {
             paths_of(&changes, &rows),
             vec!["== Staged", "== Changes", "Notes/Idea.md"]
         );
+    }
+
+    fn commit(oid: &str, committed_at: &str, subject: &str) -> GitHistoryEntry {
+        GitHistoryEntry {
+            oid: oid.to_owned(),
+            committed_at: committed_at.to_owned(),
+            subject: subject.to_owned(),
+            added: 1,
+            deleted: 0,
+            binary: false,
+            historical_path: "note.md".to_owned(),
+        }
+    }
+
+    /// The popup's filter narrows by the two things a row paints — the date and the subject — and by
+    /// nothing else (iteration 91, item 1).
+    ///
+    /// The date it compares is the **painted** one (`2026-10-21 18:42`), not Git's raw `%ci`, which
+    /// carries seconds and a timezone the row does not show. That is the whole point of the item: the
+    /// reader was told the row shows a date and asked for a filter organised around it, so a query
+    /// the reader can read off the row has to be a query that works.
+    #[test]
+    fn the_history_filter_matches_the_painted_date_and_the_subject() {
+        let entries = vec![
+            commit("aaa", "2026-10-21 18:42:11 +0300", "Retune the tab strip"),
+            commit("bbb", "2026-10-19 09:05:44 +0300", "Fix the caret reveal"),
+            commit(
+                "ccc",
+                "2026-09-30 23:11:02 +0300",
+                "Rename the outline pane",
+            ),
+        ];
+        let all = vec![0, 1, 2];
+        assert_eq!(
+            git_history_rows(&entries, ""),
+            all,
+            "an empty filter keeps all"
+        );
+        assert_eq!(
+            git_history_rows(&entries, "  "),
+            all,
+            "whitespace is not a query"
+        );
+        assert_eq!(
+            git_history_rows(&entries, "2026-10-21 18:42"),
+            vec![0],
+            "the exact painted date matches"
+        );
+        assert_eq!(
+            git_history_rows(&entries, "2026-10"),
+            vec![0, 1],
+            "a date prefix narrows to the month"
+        );
+        assert_eq!(
+            git_history_rows(&entries, "caret"),
+            vec![1],
+            "the subject matches case-insensitively"
+        );
+        assert_eq!(
+            git_history_rows(&entries, "RENAME"),
+            vec![2],
+            "and case folding is on both sides"
+        );
+        assert!(
+            git_history_rows(&entries, "18:42:11").is_empty(),
+            "the raw %ci seconds are not on the row, so they are not searchable"
+        );
+        assert!(
+            git_history_rows(&entries, "note.md").is_empty(),
+            "the path is not on the row either — the popup is already about one note"
+        );
+    }
+
+    /// The projection is indices into the unfiltered history, in order, so the row at list index *n*
+    /// is the *n*-th surviving commit — which is what the arrow keys and the preview selection index
+    /// with (iteration 91, item 1).
+    ///
+    /// A projection that renumbered or reordered the entries would make `step_git_history_preview`
+    /// load a revision the reader did not point at, and the defect would be invisible in the list
+    /// itself: the rows would look right and the preview would be one commit off.
+    #[test]
+    fn the_history_projection_is_ordered_indices_into_the_unfiltered_list() {
+        let entries = vec![
+            commit("aaa", "2026-10-21 18:42:11 +0300", "third"),
+            commit("bbb", "2026-10-20 18:42:11 +0300", "second"),
+            commit("ccc", "2026-10-19 18:42:11 +0300", "first"),
+        ];
+        let rows = git_history_rows(&entries, "2026-10-2");
+        assert_eq!(rows, vec![0, 1], "newest first, as the list shows them");
+        assert_eq!(entries[rows[1]].oid, "bbb");
+        // A miss yields no rows at all rather than a row that indexes nothing.
+        assert!(git_history_rows(&entries, "zzz").is_empty());
     }
 }

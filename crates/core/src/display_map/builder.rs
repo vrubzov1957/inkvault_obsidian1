@@ -1178,12 +1178,21 @@ impl RevealMode {
         }
     }
 
+    /// Whether the caret **touches** the hidden run `start..end` and the run must be shown.
+    ///
+    /// Touching includes both edges, not only the inside: the closing `**` of a line that ends with
+    /// it has no character after it, so the only caret positions that can reach the stars are the
+    /// one inside the run and the one at its end. The end used to be excluded, and that is the
+    /// reader's report (iteration 90, item 5): `**Proxy**` could be clicked past the glyphs
+    /// (iteration 89 made that position reachable) but the stars stayed hidden there, so the end of
+    /// the line was reachable and uneditable. A caret exactly at a run's end is behind its last
+    /// character, which is as "touching" as being inside it.
     fn reveals(self, start: usize, end: usize) -> bool {
         if !self.line_active {
             return false;
         }
         self.cursor
-            .is_none_or(|cursor| cursor.0 >= start && cursor.0 < end)
+            .is_none_or(|cursor| cursor.0 >= start && cursor.0 <= end)
     }
 }
 
@@ -1278,6 +1287,13 @@ fn project_inline(
     let mut out = Vec::new();
     let mut cursor = 0usize;
     while cursor < text.len() {
+        // A backslash escape comes first (iteration 91, item 10): it decides that the byte after it
+        // is *text*, so every construct below must see the escape consumed rather than the byte.
+        if let Some(consumed) = project_escape(text, base, cursor, default_style, reveal, &mut out)
+        {
+            cursor = consumed;
+            continue;
+        }
         if let Some(consumed) = project_wikilink(text, base, cursor, reveal, &mut out) {
             cursor = consumed;
             continue;
@@ -1566,6 +1582,13 @@ fn project_delimited(
     if !text[cursor..].starts_with(marker) {
         return None;
     }
+    // A backslash escapes the delimiter (iteration 91, item 10): `\*not italic\*` is literal text,
+    // and the escaped byte is not a delimiter at either edge. `project_escape` normally consumes the
+    // pair before this runs, so this is the guard for a delimiter that is itself the second byte of
+    // an escape the scan entered from a construct.
+    if is_escaped(text, cursor) {
+        return None;
+    }
     // A single-asterisk emphasis delimiter must never consume one byte from a strong `**`
     // delimiter. Besides rendering bold text as italic for a frame, doing so changed source/
     // visible mapping under the mouse and could make a subsequent click reveal only one `*`.
@@ -1573,14 +1596,15 @@ fn project_delimited(
         return None;
     }
     let content_start = cursor + marker.len();
-    let close = if marker == "*" {
-        text[content_start..]
-            .match_indices('*')
-            .map(|(relative, _)| content_start + relative)
-            .find(|candidate| is_isolated_asterisk(text, *candidate))?
-    } else {
-        content_start + text[content_start..].find(marker)?
-    };
+    // A delimiter only opens when it **hugs** its text (iteration 91, item 10). `a * b * c` is
+    // arithmetic, not emphasis, and every editor the reader compared against draws it as
+    // arithmetic: the opening marker may not be followed by whitespace and the closing one may not
+    // be preceded by it. A code span is the exception — `` ` code ` `` is a code span in CommonMark
+    // and in every renderer, so the backtick keeps its old rule.
+    if marker != "`" && !delimiter_hugs_its_text(text, content_start, false) {
+        return None;
+    }
+    let close = find_closing_delimiter(text, content_start, marker)?;
     if close == content_start {
         return None;
     }
@@ -1592,8 +1616,67 @@ fn project_delimited(
     Some(end)
 }
 
+/// Whether the byte at `offset` is escaped by an odd run of backslashes.
+///
+/// Two backslashes are one literal backslash followed by a delimiter, so only an **odd** run
+/// escapes. This is CommonMark's rule and the one a reader types by hand: `\\*` is a backslash and
+/// then emphasis, `\*` is a star.
+fn is_escaped(text: &str, offset: usize) -> bool {
+    let bytes = text.as_bytes();
+    let mut index = offset;
+    let mut backslashes = 0usize;
+    while index > 0 && bytes.get(index - 1) == Some(&b'\\') {
+        backslashes += 1;
+        index -= 1;
+    }
+    backslashes % 2 == 1
+}
+
+/// The character a backslash at `cursor` protects, when it protects one at all.
+///
+/// Only ASCII punctuation is escapable (CommonMark's rule). `\n` as two characters is a backslash
+/// and an `n`, not a newline, and must stay visible text.
+fn escaped_character(text: &str, cursor: usize) -> Option<char> {
+    let rest = text.get(cursor..)?;
+    if !rest.starts_with('\\') {
+        return None;
+    }
+    let next = rest.get(1..)?.chars().next()?;
+    next.is_ascii_punctuation().then_some(next)
+}
+
+/// Whether a delimiter hugs the text it delimits, asked from one of its two edges.
+///
+/// `at_close` asks about the byte *before* the delimiter (the closing edge); otherwise about the
+/// byte *after* it (the opening edge). A delimiter at the very start or end of the line hugs
+/// nothing, so it is not a delimiter.
+fn delimiter_hugs_its_text(text: &str, offset: usize, at_close: bool) -> bool {
+    let neighbour = if at_close {
+        text.get(..offset)
+            .and_then(|before| before.chars().next_back())
+    } else {
+        text.get(offset..).and_then(|after| after.chars().next())
+    };
+    neighbour.is_some_and(|character| !character.is_whitespace())
+}
+
+/// The first closing delimiter at or after `content_start`, honouring escapes and the closing
+/// flanking rule.
+fn find_closing_delimiter(text: &str, content_start: usize, marker: &str) -> Option<usize> {
+    let rest = text.get(content_start..)?;
+    rest.match_indices(marker)
+        .map(|(relative, _)| content_start + relative)
+        .find(|candidate| {
+            if is_escaped(text, *candidate) || !delimiter_hugs_its_text(text, *candidate, true) {
+                return false;
+            }
+            marker != "*" || is_isolated_asterisk(text, *candidate)
+        })
+}
+
 fn is_isolated_asterisk(text: &str, offset: usize) -> bool {
     text.as_bytes().get(offset) == Some(&b'*')
+        && !is_escaped(text, offset)
         && offset
             .checked_sub(1)
             .and_then(|previous| text.as_bytes().get(previous))
@@ -1601,8 +1684,35 @@ fn is_isolated_asterisk(text: &str, offset: usize) -> bool {
         && text.as_bytes().get(offset + 1) != Some(&b'*')
 }
 
+/// Consume a backslash-escaped punctuation character as the literal it names (iteration 91, item
+/// 10).
+///
+/// The backslash is **hidden**, not deleted: the visible text is the escaped character, and the
+/// reader who puts the caret on it sees the backslash come back — the same reveal contract the
+/// emphasis markers have. That is why the pair is pushed through
+/// [`push_marker_or_hidden`] rather than as plain text: a hidden run keeps the source/visible
+/// mapping, so a click on the escaped character lands on the right byte and the cache key
+/// (`construct_end_at`) can name the pair.
+fn project_escape(
+    text: &str,
+    base: usize,
+    cursor: usize,
+    default_style: TextStyleId,
+    reveal: RevealMode,
+    out: &mut Vec<VisualRun>,
+) -> Option<usize> {
+    let escaped = escaped_character(text, cursor)?;
+    let end = cursor + 1 + escaped.len_utf8();
+    let reveal_backslash = reveal.reveals(base + cursor, base + end);
+    push_marker_or_hidden(out, text, cursor, cursor + 1, base, reveal_backslash);
+    push_text(out, text, cursor + 1, end, base, default_style);
+    Some(end)
+}
+
 fn next_special(text: &str, cursor: usize) -> Option<usize> {
-    ["![[", "[[", "![", "[", "==", "**", "~~", "`", "*"]
+    // The backslash is special (iteration 91, item 10): a plain-text run that swallowed one would
+    // never reach `project_escape`, so `\*` would render as a backslash and then start emphasis.
+    ["![[", "[[", "![", "[", "==", "**", "~~", "`", "*", "\\"]
         .into_iter()
         .filter_map(|needle| {
             text[cursor..]
@@ -1639,7 +1749,11 @@ pub fn inline_reveal_spans_at(
         if let Some(end) = construct_end_at(line, offset) {
             let start_abs = line_start + offset;
             let end_abs = line_start + end;
-            if cursor_byte >= start_abs && cursor_byte < end_abs {
+            // The same edges [`RevealMode::reveals`] accepts: the end of a construct is a position
+            // that touches it (iteration 90, item 5). If this key used `<` while the builder used
+            // `<=`, a caret exactly at a closing marker would keep the previous projection and the
+            // markers would stay hidden until some other edit invalidated it.
+            if cursor_byte >= start_abs && cursor_byte <= end_abs {
                 spans.push(SourceOffset(start_abs)..SourceOffset(end_abs));
             }
         }
@@ -1651,6 +1765,12 @@ pub fn inline_reveal_spans_at(
 }
 
 fn construct_end_at(text: &str, cursor: usize) -> Option<usize> {
+    // An escape is a construct for the cache key's purposes (iteration 91, item 10): the backslash
+    // is hidden while the caret is away and shown while it touches the pair, so crossing it has to
+    // invalidate the projection exactly as crossing an emphasis marker does.
+    if let Some(escaped) = escaped_character(text, cursor) {
+        return Some(cursor + 1 + escaped.len_utf8());
+    }
     if text[cursor..].starts_with("![[") || text[cursor..].starts_with("[[") {
         let open = if text[cursor..].starts_with("![[") {
             3
@@ -1676,17 +1796,18 @@ fn construct_end_at(text: &str, cursor: usize) -> Option<usize> {
         if !text[cursor..].starts_with(marker) {
             continue;
         }
+        if is_escaped(text, cursor) {
+            continue;
+        }
         if marker == "*" && !is_isolated_asterisk(text, cursor) {
             continue;
         }
         let content_start = cursor + marker.len();
-        let close = if marker == "*" {
-            text[content_start..]
-                .match_indices('*')
-                .map(|(relative, _)| content_start + relative)
-                .find(|candidate| is_isolated_asterisk(text, *candidate))?
-        } else {
-            content_start + text[content_start..].find(marker)?
+        if marker != "`" && !delimiter_hugs_its_text(text, content_start, false) {
+            continue;
+        }
+        let Some(close) = find_closing_delimiter(text, content_start, marker) else {
+            continue;
         };
         if close > content_start {
             return Some(close + marker.len());

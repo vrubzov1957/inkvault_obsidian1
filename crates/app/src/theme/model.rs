@@ -252,10 +252,11 @@ impl ThemeColors {
             tab_bar_background: rgba(0x282c34ff),
             tab_active_background: rgba(0x1c2127ff),
             // Iteration 88: the inactive ground is *darker* than the editor and the active tab,
-            // so a tab recedes into a shelf under the strip instead of lifting off it. It is the
-            // sidebar's own colour, which is the surface the reader already reads as "beside the
-            // note"; the active tab stays the editor colour so the note continues into its tab.
-            tab_inactive_background: rgba(0x181c20ff),
+            // so a tab recedes into a shelf under the strip instead of lifting off it. Iteration
+            // 91's second correction states the step as a perceptual one — six points of CIE L*
+            // (see the tab-ground contract in the loader) — which is what `#111518` is for this
+            // palette; the JSON value it must keep matching byte for byte moved with it.
+            tab_inactive_background: rgba(0x111518ff),
             element_hover: rgba(0x252a31ff),
             element_selected: rgba(0x272b2fff),
             editor_code_block_background: rgba(0x282c34ff),
@@ -310,8 +311,12 @@ impl ThemeColors {
             tab_active_background: rgba(0xfcfcfdff),
             // Iteration 88: the light-appearance counterpart of the dark change above. The
             // inactive tab is a shade *darker* than the white editor, so it recedes below the
-            // strip; the active tab stays the editor colour.
-            tab_inactive_background: rgba(0xf1f3f4ff),
+            // strip; the active tab stays the editor colour. Iteration 91's second correction
+            // states the step as the same six points of CIE L* the loader's tab-ground contract
+            // demands, which is what `#E9EBEC` is — the same value the bundled InkVault Light
+            // carries, so the emergency palette does not ship a contrast the real theme left
+            // behind.
+            tab_inactive_background: rgba(0xe9ebecff),
             element_hover: rgba(0xe9edf2ff),
             element_selected: rgba(0xe1e6ecff),
             editor_code_block_background: rgba(0xf1f3f5ff),

@@ -164,6 +164,48 @@ pub struct PreparedBlock {
     /// active match's stroke is the active-match colour so the current match is identifiable even
     /// where its yellow fill is washed out by a light theme or by syntax colour underneath.
     pub active_find_match: Option<Range<usize>>,
+    /// Whether the writer's selection covers this row as a whole, including the rows that paint no
+    /// glyph of it (iteration 93, item 8).
+    ///
+    /// A selection is painted from byte ranges over the row's *visible* text, so a row with no
+    /// visible bytes contributes no range and nothing is painted — an empty line inside a dragged
+    /// selection looked exactly like an empty line outside it, and a `---` rule (drawn as a border,
+    /// which is not text either) had no selection at all. The marker is a fact about the row rather
+    /// than about its text, which is why it lives here and not in [`Self::paint`]: `paint` is a list
+    /// of byte ranges, and a row with no bytes has no range to put in it.
+    ///
+    /// True for a row whose glyphs the selection covers completely as well; the renderer reads it
+    /// only for the branches that paint no text, which is where there is nothing else to paint.
+    pub selection_covers_row: bool,
+}
+
+/// Whether `selection` covers the whole row whose source range is `source`.
+///
+/// A row's `source` is the bytes it projects, **including** the newline that ends it, so the
+/// ordinary interval test does the work: a selection that reaches into that range from either side
+/// covers the row. An empty row is the one case the interval alone gets wrong when the projection
+/// gives it a zero-length range — it then owns no bytes at all, and it is covered when the
+/// selection reaches its start and goes at least one byte past it (over the line break the row is).
+///
+/// A zero-length selection (a caret) covers nothing: `end > start` is required in both branches.
+#[must_use]
+pub fn selection_covers_block(
+    selection: Option<&Range<SourceOffset>>,
+    source: &Range<SourceOffset>,
+) -> bool {
+    let Some(selection) = selection else {
+        return false;
+    };
+    if selection.end.0 <= selection.start.0 {
+        return false;
+    }
+    let start = source.start.0;
+    let end = source.end.0;
+    if end > start {
+        selection.start.0 < end && selection.end.0 > start
+    } else {
+        selection.start.0 <= start && selection.end.0 > start
+    }
 }
 
 #[must_use]
@@ -619,6 +661,7 @@ pub fn prepare_with_document_language(
     let trimmed = text.trim();
     PreparedBlock {
         is_rule: !block.raw_reveal && matches!(trimmed, "---" | "***" | "___"),
+        selection_covers_row: selection_covers_block(decorations.selection.as_ref(), &block.source),
         is_blank: text.is_empty() && (!has_source_content || !has_visible_run),
         is_hidden_only: has_source_content && text.is_empty() && !has_visible_run,
         is_code: block.code_block.is_some(),
@@ -861,6 +904,67 @@ fn push_syntax_highlights(
 mod tests {
     use super::*;
     use inkvault_core::display_map::{CodeBlockPart, VisualBlock};
+
+    /// A row with no visible bytes still answers whether the selection covers it (iteration 93,
+    /// item 8): that is what lets the editor paint a band on an empty line and on a rule.
+    #[test]
+    fn a_glyphless_row_knows_when_the_selection_covers_it() {
+        let empty = SourceOffset(4)..SourceOffset(5);
+        // A selection that crosses the empty line, from either side.
+        assert!(selection_covers_block(
+            Some(&(SourceOffset(0)..SourceOffset(5))),
+            &empty
+        ));
+        assert!(selection_covers_block(
+            Some(&(SourceOffset(4)..SourceOffset(9))),
+            &empty
+        ));
+        assert!(selection_covers_block(
+            Some(&(SourceOffset(0)..SourceOffset(9))),
+            &empty
+        ));
+        // A selection that stops before the line, and a caret sitting on it, do not.
+        assert!(!selection_covers_block(
+            Some(&(SourceOffset(0)..SourceOffset(4))),
+            &empty
+        ));
+        assert!(!selection_covers_block(
+            Some(&(SourceOffset(0)..SourceOffset(2))),
+            &empty
+        ));
+        assert!(!selection_covers_block(
+            Some(&(SourceOffset(4)..SourceOffset(4))),
+            &empty
+        ));
+        assert!(!selection_covers_block(None, &empty));
+        // A zero-length projection (a row the map gives no bytes at all) is covered by a selection
+        // that reaches its start and goes past it.
+        let zero = SourceOffset(4)..SourceOffset(4);
+        assert!(selection_covers_block(
+            Some(&(SourceOffset(2)..SourceOffset(5))),
+            &zero
+        ));
+        assert!(!selection_covers_block(
+            Some(&(SourceOffset(0)..SourceOffset(4))),
+            &zero
+        ));
+        // A text row answers the same question, which is why the renderer can read one field: any
+        // overlap counts. It is a question about coverage, not about containment — a selection
+        // inside a row covers part of it, and the renderer only asks about rows with no glyphs.
+        let text = SourceOffset(4)..SourceOffset(9);
+        assert!(selection_covers_block(
+            Some(&(SourceOffset(4)..SourceOffset(9))),
+            &text
+        ));
+        assert!(selection_covers_block(
+            Some(&(SourceOffset(5)..SourceOffset(6))),
+            &text
+        ));
+        assert!(!selection_covers_block(
+            Some(&(SourceOffset(0)..SourceOffset(4))),
+            &text
+        ));
+    }
 
     /// The hanging prefix of a list row is the marker **and** the task box, whatever the marker is
     /// drawn as.

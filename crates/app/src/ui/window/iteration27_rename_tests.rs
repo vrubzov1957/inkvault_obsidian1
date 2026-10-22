@@ -247,39 +247,36 @@ fn a_selection_highlight_falls_in_one_half_of_the_caret_split() {
     );
 }
 
-/// An unlabelled tab is the theme's own surface, byte for byte; a labelled one is a *gentle*
-/// tint of it, which is what the report asked for and what keeps the strip cheap.
+/// A tab's ground is the theme's own surface, and the tab's colour is a **faded stripe**
+/// (iteration 91, item 2, and its second correction).
+///
+/// The reader asked for one colour across the strip with only the active tab lifted, and for the
+/// custom colour to survive as a hairline instead of a wash — faded, and fainter on the tabs they
+/// are not in. So the ground answers the active flag alone, and a labelled inactive tab is
+/// byte-identical in its ground to an unlabelled one, which is what "no saturation change while
+/// inactive" means.
 #[test]
-fn a_tab_ground_is_the_theme_surface_until_a_label_tints_it() {
+fn a_tab_ground_is_the_theme_surface_and_the_label_is_a_faded_stripe() {
     let inactive = BG_TAB_INACTIVE.rgba();
     let active = BG_TAB_ACTIVE.rgba();
-    // No label: unchanged, so an unlabelled strip is what it was before labels existed.
-    assert_eq!(tab_ground(false, None), inactive);
-    assert_eq!(tab_ground(true, None), active);
-    // A label tints the ground but never replaces it: still opaque, and no longer the surface.
-    let labelled = tab_ground(false, Some(TreeLabelColor::Purple));
+    assert_eq!(tab_ground(false), inactive);
+    assert_eq!(tab_ground(true), active);
+    assert_ne!(inactive, active);
+    let swatch = tree_label_color(TreeLabelColor::Purple);
+    let stripe = tab_label_stripe(TreeLabelColor::Purple, false);
+    assert_ne!(stripe, swatch, "the stripe is a faded swatch");
     assert_eq!(
-        labelled.a, 1.0,
-        "a tint is a blend, not a translucent paint"
+        stripe.a, 1.0,
+        "the fade is composited into the ground, not left to the compositor"
     );
-    assert_ne!(labelled, inactive);
-    // The tint is *gentle*: the result is nearer the theme's own surface than the raw swatch, in
-    // every channel, which is what "не такие яркие" asked for.
-    let raw = tree_label_color(TreeLabelColor::Purple);
-    let distance = |a: f32, b: f32| (a - b).abs();
-    let to_base = distance(labelled.r, inactive.r) + distance(labelled.g, inactive.g);
-    let to_raw = distance(labelled.r, raw.r) + distance(labelled.g, raw.g);
-    assert!(
-        to_base < to_raw,
-        "the tint must stay nearer the theme's surface than the swatch"
-    );
-    // An active tab takes more of the label than an inactive one, the same way the two surfaces
-    // already differ.
-    let labelled_active = tab_ground(true, Some(TreeLabelColor::Purple));
-    assert!(
-        (labelled_active.r - active.r).abs() > (labelled.r - inactive.r).abs(),
-        "the active tab must take more of the label"
-    );
+    // Faded means closer to the ground it is drawn on, and never the other way round.
+    let distance = |left: gpui::Rgba, right: gpui::Rgba| {
+        (left.r - right.r)
+            .abs()
+            .max((left.g - right.g).abs())
+            .max((left.b - right.b).abs())
+    };
+    assert!(distance(stripe, inactive) < distance(swatch, inactive));
 }
 
 /// Editor fullscreen must hide the Read Aloud palette and bring it back only when it was on

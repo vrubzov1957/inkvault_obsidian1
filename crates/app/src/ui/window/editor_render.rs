@@ -94,6 +94,23 @@ pub(super) fn decoration_paint_overlay(
 /// Returned together rather than asked for twice so that a caller cannot add one and forget the
 /// other: a row that paints its selection but not its wave is a row whose wave vanished in an edit
 /// that looked local, and the pair is the only thing that makes the two halves of one feature.
+/// The selection band a row paints when it has no glyphs to paint it over (iteration 93, item 8).
+///
+/// One space wide, at the row's own left edge: a selection that crosses an empty line should look
+/// like the space that would be there if the line had one, and not like a full-width highlight — the
+/// reader asked for the first, and the second would make an empty line weigh more than a line of
+/// text. The height is the row's, so the band is exactly the height of the selection above and below
+/// it. `EDITOR_SELECTION_BG` is the same role the text selection uses, so the two are one band.
+pub(super) fn selection_band(width: Pixels, height: Pixels) -> gpui::Div {
+    div()
+        .absolute()
+        .left(rems(0.0 / 16.0))
+        .top(rems(0.0 / 16.0))
+        .w(width.max(px(1.0)))
+        .h(height)
+        .bg(EDITOR_SELECTION_BG)
+}
+
 pub(super) fn decoration_layers(
     layout: &EditorTextLayout,
     visible_offset: usize,
@@ -229,9 +246,17 @@ pub(super) fn render_editor_surface_scrollbar(
         .child(thumb)
 }
 
+/// The virtual filename as a styled line.
+///
+/// `color` is the colour every unselected run carries (the selected run uses the same colour over
+/// the selection ground). It is a parameter rather than the element's text colour alone because a
+/// selection highlight with its own colour would otherwise paint the selected part of a *conflicting*
+/// name in the ordinary text colour, and the reader asked for the whole word to be red (iteration 93,
+/// item 2).
 pub(super) fn inline_title_styled_text(
     value: String,
     selection: Option<Range<usize>>,
+    color: Hsla,
 ) -> StyledText {
     let len = value.len();
     let mut highlights = Vec::new();
@@ -246,7 +271,7 @@ pub(super) fn inline_title_styled_text(
         highlights.push((
             selection.clone(),
             HighlightStyle {
-                color: Some(Hsla::from(TEXT)),
+                color: Some(color),
                 background_color: Some(Hsla::from(ACCENT.with_alpha(0.30))),
                 font_weight: Some(FontWeight::BOLD),
                 ..Default::default()
@@ -328,7 +353,7 @@ pub(super) fn render_inline_title_block(
 
     if workspace.editor_is_historical_preview() || external_entry.is_some() {
         return title
-            .child(inline_title_styled_text(filename, None))
+            .child(inline_title_styled_text(filename, None, Hsla::from(TEXT)))
             .child(bounds_capture);
     }
 
@@ -338,7 +363,18 @@ pub(super) fn render_inline_title_block(
         .filter(|edit| edit.file_id == file_id && edit.surface == RenameSurface::Header)
     {
         let cursor = clamp_char_boundary(&edit.value, edit.cursor);
-        let text = inline_title_styled_text(edit.value.clone(), rename_selection_range(edit));
+        // A name that already exists beside this note is red while it is typed (iteration 93, item 2),
+        // exactly as the tree and the flat list paint it.
+        let rename_color = if workspace.rename_target_conflicts() {
+            Hsla::from(ERROR)
+        } else {
+            Hsla::from(TEXT)
+        };
+        let text = inline_title_styled_text(
+            edit.value.clone(),
+            rename_selection_range(edit),
+            rename_color,
+        );
         let layout = text.layout().clone();
         // The virtual filename is a clipped single-line field, so without a horizontal offset a long
         // name hides both its tail and the caret that is editing it. Reuse the file-tree rename
@@ -353,7 +389,7 @@ pub(super) fn render_inline_title_block(
         let shape_runs = [TextRun {
             len: edit.value.len(),
             font: shape_font,
-            color: Hsla::from(TEXT),
+            color: rename_color,
             background_color: None,
             underline: None,
             strikethrough: None,
@@ -408,6 +444,7 @@ pub(super) fn render_inline_title_block(
             .left(rems(0.0 / 16.0))
         });
         title = title
+            .text_color(rename_color)
             .cursor(CursorStyle::IBeam)
             .on_mouse_down(
                 MouseButton::Left,
@@ -479,7 +516,7 @@ pub(super) fn render_inline_title_block(
                     .when_some(caret, |content, caret| content.child(caret)),
             );
     } else {
-        let click_text = inline_title_styled_text(filename.clone(), None);
+        let click_text = inline_title_styled_text(filename.clone(), None, Hsla::from(TEXT));
         let click_layout = click_text.layout().clone();
         let drag_layout = click_layout.clone();
         let click_weak = weak.clone();
@@ -547,6 +584,26 @@ pub(super) fn render_inline_title_block(
     title.child(bounds_capture)
 }
 
+/// The two widths a row needs, which are deliberately **not** one number.
+///
+/// `resolved` is `min(available, cap)` as measured from the previous frame's viewport, and it is
+/// what the numeric layouts are computed from: table cell widths, the inline image's scale, the code
+/// strip's minimum. Those are pixel arithmetic and need a value.
+///
+/// `cap` is the readable column's typographic limit (83 `ch`), and it is a **layout constraint**, not
+/// a measurement: the block is `w_full()` capped by it, so taffy resolves `min(available, cap)`
+/// inside the pass that is running. Using `resolved` for that cap is what made a widening lag —
+/// after the sidebar hid, the row was clamped to the width of the frame *before* it, so the first
+/// frame after the toggle wrapped at the old column and the correction arrived one frame later
+/// (iteration 93, item 9; iteration 92 had already cut the wait from ~500 ms to ~40 ms).
+#[derive(Clone, Copy, Debug)]
+pub(super) struct EditorColumnWidths {
+    pub(super) resolved: f32,
+    /// `None` when the reader has not limited the editor's width: the column is then simply the
+    /// container's width, which needs no constraint at all.
+    pub(super) cap: Option<f32>,
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn render_editor_block(
     block: &VisualBlock,
@@ -572,7 +629,7 @@ pub(super) fn render_editor_block(
     fast_path_width: f32,
     ui_zoom: f32,
     indent_space_advance: f32,
-    readable_width: f32,
+    column_widths: EditorColumnWidths,
     table_metrics: &Rc<RefCell<EditorTableMetricsCache>>,
     // The horizontal offset of every rendered table this frame, keyed by document and table group.
     // Passed by reference from the frame's snapshot so the row closure never has to borrow the
@@ -590,6 +647,7 @@ pub(super) fn render_editor_block(
     window: &mut Window,
 ) -> (gpui::Stateful<gpui::Div>, Option<PendingEditorBlockLayout>) {
     let prepared = prepared.as_ref();
+    let readable_width = column_widths.resolved;
     let style = prepared.primary_style;
     let is_code = prepared.is_code;
     let text_font_family = if prepared.use_code_font {
@@ -1189,15 +1247,25 @@ pub(super) fn render_editor_block(
                 .child("IMAGE · preview unavailable"),
         }
     } else if is_hidden_only {
-        div().w_full().h(px(if reading_mode {
+        let row_height = px(if reading_mode {
             EDITOR_HIDDEN_LINE_HEIGHT * ui_zoom
         } else {
             editor_block::line_height_px_for_mode(
                 inkvault_core::display_map::TextStyleId::Body,
                 false,
             ) * font_scale
-        }))
+        });
+        // A row with source content but nothing visible (a lone delimiter, an empty line inside a
+        // fence) is an empty line to the reader, so a selection crossing it marks it the same way.
+        let mut row = div().relative().w_full().h(row_height);
+        if prepared.selection_covers_row {
+            row = row.child(selection_band(px(indent_space_advance), row_height));
+        }
+        row
     } else if is_rule {
+        // A rule is a border, not text: there are no glyphs for the selection layer to cover, so a
+        // selected rule is marked by its whole row's ground — the readable column's selection band,
+        // which is exactly the width the paragraph above and below it use (iteration 93, item 8).
         div()
             .w_full()
             .h(px(if reading_mode {
@@ -1210,6 +1278,9 @@ pub(super) fn render_editor_block(
             }))
             .flex()
             .items_center()
+            .when(prepared.selection_covers_row, |row| {
+                row.bg(EDITOR_SELECTION_BG)
+            })
             .child(div().w_full().border_t_1().border_color(BORDER))
     } else if is_blank {
         // The row's own height, named once and used twice (iteration 87, item 3). The caret used to
@@ -1231,6 +1302,13 @@ pub(super) fn render_editor_block(
             .w_full()
             .h(row_height)
             .cursor(CursorStyle::IBeam);
+        // The fake space: an empty line inside a selection is painted as if it held one space, which
+        // is what every other editor does and what makes a dragged selection read as one band rather
+        // than as a hole (iteration 93, item 8). Nothing is painted while nothing is selected, so an
+        // empty line stays as invisible as it was.
+        if prepared.selection_covers_row {
+            blank = blank.child(selection_band(px(indent_space_advance), row_height));
+        }
         if caret_byte == Some(0) {
             blank = blank.child(
                 div()
@@ -1592,7 +1670,13 @@ pub(super) fn render_editor_block(
         content = content.pb(px(bottom_padding));
     }
 
-    let content = content.max_w(px(readable_width)).mx_auto();
+    // `w_full()` (set above) plus the typographic cap: the width the column actually gets is
+    // resolved by layout in this pass, so a container that just grew is already obeyed by the text
+    // that is being prepared now. Only the reader's own width limit is a number here, and that one
+    // does not come from the viewport (see `EditorColumnWidths`).
+    let content = content
+        .when_some(column_widths.cap, |content, cap| content.max_w(px(cap)))
+        .mx_auto();
     let mut row = div()
         .relative()
         .id(("editor-block", block.line_index))

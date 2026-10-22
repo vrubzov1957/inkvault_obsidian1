@@ -16,7 +16,9 @@
 //! screen before its boundary arrives.
 
 use super::*;
-use crate::models::spelling_state::{capitalization_plan, with_initial_capital};
+use crate::models::spelling_state::{
+    capitalization_plan, suggestion_with_owed_case, word_opens_sentence,
+};
 use crate::models::{AcceptOutcome, AcceptRefusal, RevertOutcome, SystemPlan};
 use crate::spelling::{
     self, DictionaryAdd, ProposalDisposition, ProposedAnswer, SpellingCommand, popup_state,
@@ -233,32 +235,45 @@ impl WorkspaceWindow {
     /// `cmd+z` does not require the underline to be under the caret, and requiring it was the defect:
     /// the mark was dropped on the way out, so an undo a few words later found nothing to veto, and
     /// the correction the reader had just taken back was landed again by the pass already in flight.
+    ///
+    /// **The candidate that answers is the one the undo actually restored**, not the newest one
+    /// (iteration 91, second correction). The two are not the same record: a correction that landed
+    /// later in the document sits at the front of the memory while the undo is still working
+    /// backwards through an earlier one, and asking only the newest made the earlier correction
+    /// invisible — the undo reverted it, nothing was suppressed, the deferred apply landed it again,
+    /// and only the next `cmd+z` stuck. So every candidate is asked, and the answer is the one whose
+    /// window now spells its own `original` while no longer spelling its `corrected`. That is also
+    /// strictly safer than the old check, which vetoed on "no longer spells the correction" alone: a
+    /// record whose range had merely drifted past the reader's edits used to qualify.
     pub(super) fn veto_taken_back_correction(
         &mut self,
         document_id: DocumentId,
     ) -> Option<Range<SourceOffset>> {
-        // The mark first — it is the one the reader can see, and when both exist it is the newer.
-        let (slot, applied) = popup_state::correction_for_veto(&self.spelling, document_id)?;
-        let applied = applied.clone();
-        let correction_stands = self
+        let candidates = popup_state::corrections_for_veto(&self.spelling, document_id);
+        // One read of the document for the whole scan: the candidates are compared against the same
+        // text, and an undo press must not copy the buffer once per correction in the memory.
+        let source = self
             .vault
             .documents
             .get(&document_id)
-            .is_some_and(|document| {
-                document
-                    .editor
-                    .slice(applied.range.start.0..applied.range.end.0)
-                    .as_deref()
-                    == Some(applied.corrected.as_str())
-            });
-        if correction_stands {
-            return None;
-        }
+            .map(|document| document.editor.source())?;
+        let (slot, applied) = candidates.into_iter().find(|(_, applied)| {
+            let restored = SourceOffset(applied.range.start.0)
+                ..SourceOffset(applied.range.start.0 + applied.original.len());
+            let corrected_stands = source.get(applied.range.start.0..applied.range.end.0)
+                == Some(applied.corrected.as_str());
+            let original_restored =
+                source.get(restored.start.0..restored.end.0) == Some(applied.original.as_str());
+            !corrected_stands && original_restored
+        })?;
         popup_state::take_correction(&mut self.spelling, slot);
+        // An engine plan that named the text this undo restored would pass its own window guard on
+        // the next boundary keystroke (the restored text is exactly what it was computed from) and
+        // land the correction the reader just took back. The ordinary edit pipeline clears such a
+        // plan in `on_edit`; the undo runs outside that pipeline, so it is cleared here.
+        popup_state::forget_plan_overlapping(&mut self.spelling, &applied.range);
         // The restored window: the undo puts `original` back at the corrected window's own start,
         // so its end is that start plus the original's length — the two lengths need not agree.
-        let restored = SourceOffset(applied.range.start.0)
-            ..SourceOffset(applied.range.start.0 + applied.original.len());
         let within = popup_state::reverted_word_range(&applied.original, &applied.suppressed_words);
         for word in &applied.suppressed_words {
             self.spelling
@@ -266,24 +281,11 @@ impl WorkspaceWindow {
                 .insert((applied.document_id, word.clone()));
         }
         // Only an undo that restored the record's own text selects the word: anything else is an
-        // undo of some later keystroke, and yanking the selection then would be a theft.
-        let restored_spells = self
-            .vault
-            .documents
-            .get(&document_id)
-            .is_some_and(|document| {
-                document
-                    .editor
-                    .slice(restored.start.0..restored.end.0)
-                    .as_deref()
-                    == Some(applied.original.as_str())
-            });
-        if !restored_spells {
-            return None;
-        }
+        // undo of some later keystroke, and yanking the selection then would be a theft. The
+        // candidate above already required it, so this is the answer the caller acts on.
         Some(
-            SourceOffset(restored.start.0 + within.start)
-                ..SourceOffset(restored.start.0 + within.end),
+            SourceOffset(applied.range.start.0 + within.start)
+                ..SourceOffset(applied.range.start.0 + within.end),
         )
     }
 
@@ -481,9 +483,25 @@ impl WorkspaceWindow {
             .take(PLATFORM_GUESS_DEPTH)
             .next()?
             .clone();
-        if word.chars().next().is_some_and(char::is_uppercase) {
-            suggestion = with_initial_capital(&suggestion);
-        }
+        // Two reasons to capitalise, and they are asked together rather than in two passes
+        // (iteration 91, item 6):
+        //
+        // - the reader capitalized the word, and a correction must keep their case;
+        // - or the word **opens a sentence**, and the platform does not know that. `потмо` at the
+        //   start of a sentence comes back as `потом`, and the capitalization rule — which runs
+        //   *after* this one in `after_spelling_edit` — is never reached, because a landed system
+        //   correction short-circuits the chain. So the sentence rule is applied *inside* the
+        //   correction: one edit, one undo entry, and the reader sees `Потом` rather than a
+        //   correction that silently dropped the capital they were owed.
+        //
+        // The word is in `ranges`, which is the checker's own prose projection, so a word in code,
+        // a link target or a fence never reaches this question — the same exclusion
+        // `capitalization_plan` spells out for itself.
+        suggestion = suggestion_with_owed_case(
+            &suggestion,
+            &word,
+            word_opens_sentence(&source, range.start.0),
+        );
         Some(SystemPlan {
             document_id,
             range,

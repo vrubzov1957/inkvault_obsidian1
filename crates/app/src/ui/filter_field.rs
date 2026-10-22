@@ -40,6 +40,15 @@ pub enum FilterTarget {
     /// The git source-control panel's changed-files filter, in the panel's own header row
     /// (iteration 73, item 9).
     GitChanges,
+    /// The Git history popup's revision filter (iteration 91, item 1).
+    ///
+    /// A filter over the revisions already listed for the active note: it narrows by the commit's
+    /// date and its subject, never by a path — the popup is about one note, and the note is already
+    /// the question. It is the same control as the other four because the reader asked for exactly
+    /// that: the caret, the selection, the IME, the drag and the clear cross must behave as they do
+    /// in the file list, and a second single-line editor built for a popup would be a parallel
+    /// mechanism for something that already works.
+    GitHistory,
     /// The Read Aloud settings panel's proxy address (iteration 76).
     ///
     /// Not a filter. It is here because it is the same *control*, and it is the reason the enum is
@@ -48,6 +57,15 @@ pub enum FilterTarget {
 }
 
 impl FilterTarget {
+    /// How many targets there are — the length of [`Self::ALL`] and of every per-field slot array
+    /// in the window.
+    ///
+    /// A named constant rather than a literal `6` at the array declarations: the two arrays are
+    /// sized from it, `ALL` is sized from it, and the test below asserts that `ALL` has exactly
+    /// this many entries. Adding a variant is then a compile error in the one place that must
+    /// grow, instead of an index that runs off the end of a five-slot array.
+    pub const COUNT: usize = 6;
+
     /// Every target the workspace routes platform input through, in the order it tests them.
     ///
     /// The Settings window's font filter is deliberately absent. It is the same *control* — it holds
@@ -56,11 +74,12 @@ impl FilterTarget {
     /// arrays from this array. A variant here would give it an `index()` past the end of those
     /// arrays and a match arm in `filter_field()` for a field the workspace does not own, so the
     /// Settings window keeps its own ids and its own placeholder instead.
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; Self::COUNT] = [
         Self::Sidebar,
         Self::Outline,
         Self::VerticalTabs,
         Self::GitChanges,
+        Self::GitHistory,
         Self::ReadAloudProxy,
     ];
 
@@ -75,7 +94,8 @@ impl FilterTarget {
             Self::Outline => 1,
             Self::VerticalTabs => 2,
             Self::GitChanges => 3,
-            Self::ReadAloudProxy => 4,
+            Self::GitHistory => 4,
+            Self::ReadAloudProxy => 5,
         }
     }
 
@@ -92,6 +112,7 @@ impl FilterTarget {
             Self::Outline => "outline-filter",
             Self::VerticalTabs => "vertical-tabs-filter",
             Self::GitChanges => "git-changes-filter",
+            Self::GitHistory => "git-history-filter",
             Self::ReadAloudProxy => "read-aloud-proxy",
         }
     }
@@ -104,6 +125,7 @@ impl FilterTarget {
             Self::Outline => "outline-filter-input",
             Self::VerticalTabs => "vertical-tabs-filter-input",
             Self::GitChanges => "git-changes-filter-input",
+            Self::GitHistory => "git-history-filter-input",
             Self::ReadAloudProxy => "read-aloud-proxy-input",
         }
     }
@@ -116,6 +138,7 @@ impl FilterTarget {
             Self::Outline => "outline-filter-text",
             Self::VerticalTabs => "vertical-tabs-filter-text",
             Self::GitChanges => "git-changes-filter-text",
+            Self::GitHistory => "git-history-filter-text",
             Self::ReadAloudProxy => "read-aloud-proxy-text",
         }
     }
@@ -128,6 +151,7 @@ impl FilterTarget {
             Self::Outline => "outline-filter-clear",
             Self::VerticalTabs => "vertical-tabs-filter-clear",
             Self::GitChanges => "git-changes-filter-clear",
+            Self::GitHistory => "git-history-filter-clear",
             Self::ReadAloudProxy => "read-aloud-proxy-clear",
         }
     }
@@ -140,6 +164,7 @@ impl FilterTarget {
             Self::Outline => "Filter headings…",
             Self::VerticalTabs => "Filter tabs…",
             Self::GitChanges => "Filter changed files…",
+            Self::GitHistory => "Filter by date or message…",
             // An example rather than an instruction: the accepted forms are four and the hint under
             // the row names the rest.
             Self::ReadAloudProxy => "socks5h://127.0.0.1:2080",
@@ -157,6 +182,7 @@ impl FilterTarget {
             Self::Outline => "Clear the heading filter",
             Self::VerticalTabs => "Clear the tab filter",
             Self::GitChanges => "Clear the changed-files filter",
+            Self::GitHistory => "Clear the history filter",
             Self::ReadAloudProxy => "Clear the proxy address",
         }
     }
@@ -549,6 +575,11 @@ mod tests {
 
     #[test]
     fn every_target_has_a_distinct_prefix_placeholder_and_tooltip() {
+        assert_eq!(
+            FilterTarget::ALL.len(),
+            FilterTarget::COUNT,
+            "ALL and the arrays the window sizes from it must agree, or a target has no slot"
+        );
         let mut prefixes = FilterTarget::ALL
             .iter()
             .map(|target| target.row_id())

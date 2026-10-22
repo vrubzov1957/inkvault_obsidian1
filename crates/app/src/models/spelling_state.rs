@@ -13,8 +13,17 @@ use inkvault_core::{
     document::{EditOutcome, EditorAdapter, GuardedEdit, RangedEditError},
     spelling::{DictionaryStatus, SpellingProposal},
 };
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 use std::ops::Range;
+
+/// How many departed corrections the veto keeps.
+///
+/// A bound, not a promise: the editor's undo stack is deeper than this, so a reader who undoes past
+/// the thirty-second correction of a sitting can still reach one this state has forgotten — and then
+/// the deferred apply lands it again, exactly as before. The number is chosen so that is a session's
+/// worth of corrections rather than a handful: the records are four small strings each, and a
+/// correction that leaves this stack is memory of an act the reader is very unlikely to undo.
+pub const DEPARTED_CAPACITY: usize = 32;
 
 /// A correction the reader can still take back as one unit (ADR-0090).
 ///
@@ -184,7 +193,8 @@ pub struct SpellingState {
     /// This is the **mark**: the correction whose underline the reader can still see, and the one
     /// `Escape` takes back out. It is dropped the moment the caret leaves it.
     pub applied: Option<AppliedCorrection>,
-    /// The correction whose mark the caret has left (iteration 87, item 4) — **memory, not a mark**.
+    /// The corrections whose mark the caret has left (iteration 87, item 4; a **stack** since
+    /// iteration 91's second correction) — **memory, not a mark**.
     ///
     /// `applied` used to be both, and that was the bug: `on_caret` dropped it as soon as the caret
     /// moved more than `CARET_SLACK_BYTES` past the correction, and `cmd+z` a moment later then
@@ -198,9 +208,13 @@ pub struct SpellingState {
     /// correction is **not** a rejection (ADR-0093 D1), so the word must stay correctable — it just
     /// has to be recognisable if the reader undoes it.
     ///
-    /// One slot, newest wins, for the same reason `applied` has one: undo is last-in-first-out, so
-    /// the correction an undo can reach is the most recent one.
-    pub departed: Option<AppliedCorrection>,
+    /// It was one slot until iteration 91's second correction, on the argument that "undo is
+    /// last-in-first-out, so the correction an undo can reach is the most recent one". That argument
+    /// is wrong in the case the reader reported: a **newer** correction lands while an older one is
+    /// still in the undo stack, the caret leaves the newer one, and the older record is evicted —
+    /// after which the undo reaches the older correction with nothing to recognise it. Newest first,
+    /// bounded by [`DEPARTED_CAPACITY`].
+    pub departed: VecDeque<AppliedCorrection>,
     /// `(document, lowercased source word)` for every change the reader has dismissed this session
     /// (handbook §5.2.3). Session-scoped on purpose: it is a statement about this sitting, not a
     /// durable preference — a word added to the user dictionary is the durable form of the same
@@ -220,7 +234,7 @@ impl Default for SpellingState {
             pending: None,
             shown: None,
             applied: None,
-            departed: None,
+            departed: VecDeque::new(),
             suppressed: HashSet::new(),
             dismissed: None,
         }
@@ -383,6 +397,19 @@ impl SpellingState {
     /// reader may have typed since, and an undo would take *their* keystrokes with it. The revert is
     /// a guarded edit like any other — the range must still spell the correction — so a document
     /// that moved under it is refused instead of overwritten.
+    ///
+    /// **The words are suppressed here, not by the caller** (iteration 91, item 5). Taking a
+    /// correction back out is a rejection, exactly as `cmd+z` is (ADR-0093), and the one record that
+    /// names the words is consumed by this call — so the post-edit pipeline's `on_edit`, which is
+    /// where every *other* route records the veto, finds nothing left to suppress. Without this the
+    /// next boundary keystroke re-derives the same correction and lands it again: the report was
+    /// "undo reverts it and then it comes back a second later", and the second press of `cmd+z` that
+    /// the reader then needs is the same defect seen from the keyboard.
+    ///
+    /// A **refusal** is not a rejection, so the record is put back on the two refusals that leave it
+    /// meaningful. Losing it was a second, quieter defect: a revert refused because an IME
+    /// composition was open left the reader with no record at all, and no way back from the
+    /// correction by either `escape` or `cmd+z`.
     pub fn revert(
         &mut self,
         active_document: Option<DocumentId>,
@@ -393,9 +420,11 @@ impl SpellingState {
             return RevertOutcome::NoOp;
         };
         if !editable || editor.is_composing() {
+            self.applied = Some(applied);
             return RevertOutcome::Refused(AcceptRefusal::Policy);
         }
         if active_document != Some(applied.document_id) {
+            self.applied = Some(applied);
             return RevertOutcome::Refused(AcceptRefusal::Document);
         }
         if editor
@@ -411,11 +440,21 @@ impl SpellingState {
             replacement: applied.original.clone(),
         }];
         match editor.apply_ranged_edits_as_transaction(&edits) {
-            Ok(Some(outcome)) => RevertOutcome::Reverted {
-                document_id: applied.document_id,
-                outcome: Box::new(outcome),
-            },
-            Ok(None) => RevertOutcome::NoOp,
+            Ok(Some(outcome)) => {
+                for word in &applied.suppressed_words {
+                    self.suppressed.insert((applied.document_id, word.clone()));
+                }
+                RevertOutcome::Reverted {
+                    document_id: applied.document_id,
+                    outcome: Box::new(outcome),
+                }
+            }
+            // Nothing moved, so nothing was taken back out: the record goes back rather than being
+            // lost to a no-op.
+            Ok(None) => {
+                self.applied = Some(applied);
+                RevertOutcome::NoOp
+            }
             Err(error) => RevertOutcome::Refused(AcceptRefusal::Internal(error)),
         }
     }
@@ -467,6 +506,91 @@ pub(crate) fn with_initial_capital(word: &str) -> String {
     }
     capitalized.push_str(characters.as_str());
     capitalized
+}
+
+/// Whether the word that starts at `word_start` opens a sentence (ADR-0091, revised by ADR-0099).
+///
+/// One rule, and now two callers: the boundary pass asks it to decide whether to capitalise the word
+/// it has just closed, and the platform-correction path asks it to decide whether the suggestion it
+/// is about to land must carry a capital (iteration 91, item 6). Two copies of this question would be
+/// two answers to "is this the start of a sentence", and the reader would see one of them applied and
+/// the other not — which is exactly the defect item 6 names.
+///
+/// Everything it reads lies in `source[..word_start]`, so it says nothing about the word itself and
+/// nothing about what follows it:
+///
+/// - the word opens its own line, or the line's text before it is nothing but a list marker
+///   ([`inkvault_core::spelling::line_prefix_opens_block`]) — one Enter is enough, and a bullet or a
+///   numbered marker counts too;
+/// - or the text before it, with a run of *closing* quotes and brackets stripped, ends a sentence
+///   (`. ! ? …`), with no digit before the punctuation, because `2.` is a list marker or a decimal.
+///
+/// The first bullet runs first and wins, which is the one place the two readings of `2.` meet: at
+/// the start of a line it is a numbered marker and opens a block, and after a word it is a decimal
+/// and does not open a sentence. Answering it any other way would make this predicate contradict
+/// [`inkvault_core::spelling::line_prefix_opens_block`], which the capitalisation pass has always
+/// asked.
+///
+/// `false` for an offset that is not a character boundary, rather than a panic: this is asked from a
+/// projection over text the reader is still typing into.
+#[must_use]
+pub fn word_opens_sentence(source: &str, word_start: usize) -> bool {
+    let Some(before) = source.get(..word_start) else {
+        return false;
+    };
+    // What the word follows: whitespace stripped, then a run of *closing* quotes and brackets
+    // stripped (an opening quote is word decoration, not context).
+    let mut context = before.trim_end();
+    while let Some(last) = context.chars().last() {
+        if !matches!(last, '»' | '"' | '\'' | ')' | ']' | '}' | '’' | '”') {
+            break;
+        }
+        context = &context[..context.len() - last.len_utf8()];
+    }
+    // The prefix is the line's text before the word, so a marker has to be the whole of it: `* item`
+    // asked about a word later in the item is not a block start.
+    let line_start = before.rfind('\n').map_or(0, |index| index + 1);
+    inkvault_core::spelling::line_prefix_opens_block(&before[line_start..])
+        || match context.chars().last() {
+            None => true,
+            Some('.') | Some('!') | Some('?') | Some('…') => {
+                // `2.` is a list marker or a decimal, not a sentence end.
+                !context
+                    .chars()
+                    .rev()
+                    .nth(1)
+                    .is_some_and(|character| character.is_ascii_digit())
+            }
+            _ => false,
+        }
+}
+
+/// The suggestion a landed correction must carry, with the case the reader is owed
+/// (iteration 91, item 6).
+///
+/// Two reasons to capitalise, and they are **one** function so the boundary's own rule and the
+/// platform's correction cannot disagree:
+///
+/// - the reader capitalised the word, and a correction must keep their case;
+/// - or the word opens a sentence, which the platform does not know. `потмо` at the start of a
+///   sentence comes back from the checker as `потом`, and the capitalisation rule never runs for it,
+///   because a landed system correction short-circuits `after_spelling_edit`'s chain. Applying the
+///   rule *inside* the correction is what makes the two rules work together instead of one silently
+///   cancelling the other: one edit, one undo entry, and the reader sees `Потом`.
+///
+/// Already-capitalised suggestions pass through [`with_initial_capital`] unchanged, so asking this
+/// twice is the same as asking it once.
+#[must_use]
+pub(crate) fn suggestion_with_owed_case(
+    suggestion: &str,
+    word: &str,
+    opens_sentence: bool,
+) -> String {
+    if opens_sentence || word.chars().next().is_some_and(char::is_uppercase) {
+        with_initial_capital(suggestion)
+    } else {
+        suggestion.to_owned()
+    }
 }
 
 /// The word the boundary just closed, capitalized — when it opens a sentence or a paragraph
@@ -535,37 +659,9 @@ pub fn capitalization_plan(
     {
         return None;
     }
-    // What the word follows: whitespace stripped, then a run of *closing* quotes and brackets
-    // stripped (an opening quote is word decoration now, not context).
-    let mut context = before[..word_start].trim_end();
-    while let Some(last) = context.chars().last() {
-        if !matches!(last, '»' | '"' | '\'' | ')' | ']' | '}' | '’' | '”') {
-            break;
-        }
-        context = &context[..context.len() - last.len_utf8()];
-    }
-    // A word that opens its own line opens a block — one Enter is enough, and a bullet or a numbered
-    // marker counts too (iteration 79, item 1; ADR-0099 replaces the `\n\n`-only rule ADR-0091 set).
-    // The prefix is the line's text before the word, so a marker has to be the whole of it: `* item`
-    // asked about a word later in the item is not a block start.
-    let line_start = before[..word_start]
-        .rfind('\n')
-        .map_or(0, |index| index + 1);
-    let opens_sentence =
-        inkvault_core::spelling::line_prefix_opens_block(&before[line_start..word_start])
-            || match context.chars().last() {
-                None => true,
-                Some('.') | Some('!') | Some('?') | Some('…') => {
-                    // `2.` is a list marker or a decimal, not a sentence end.
-                    !context
-                        .chars()
-                        .rev()
-                        .nth(1)
-                        .is_some_and(|character| character.is_ascii_digit())
-                }
-                _ => false,
-            };
-    if !opens_sentence {
+    // What the word follows is [`word_opens_sentence`]'s question, asked once here and once by the
+    // platform-correction path, so the two can never disagree about where a sentence begins.
+    if !word_opens_sentence(source, word_start) {
         return None;
     }
     Some(SystemPlan {
@@ -718,6 +814,80 @@ mod tests {
             AcceptOutcome::Refused(AcceptRefusal::Document)
         ));
         assert_eq!(editor.source(), "тчерез ");
+    }
+
+    /// The record of a landed system correction, at `range` in `corrected`'s place.
+    fn landed_correction(
+        range: Range<SourceOffset>,
+        original: &str,
+        corrected: &str,
+    ) -> AppliedCorrection {
+        AppliedCorrection {
+            document_id: DocumentId(7),
+            range: range.clone(),
+            marks: vec![range],
+            original: original.to_owned(),
+            corrected: corrected.to_owned(),
+            replacement: corrected.to_owned(),
+            suppressed_words: vec![original.to_lowercase()],
+        }
+    }
+
+    /// Iteration 91, item 5: a correction taken back out must not be landed again a second later.
+    ///
+    /// `revert` **consumes** the record that names the words, so the post-edit pipeline's `on_edit` —
+    /// where every other veto is recorded — finds nothing to suppress. The words therefore have to
+    /// go into the suppression set here, or the next boundary keystroke re-derives the same
+    /// correction and lands it: "undo reverts it and then it comes back", and the second `cmd+z` the
+    /// reader then needs.
+    ///
+    /// The second half is the quieter defect in the same function: it took the record before it
+    /// asked whether it could act, so a refusal lost it and left the reader with no way back from
+    /// the correction by `escape` or `cmd+z`.
+    #[test]
+    fn a_reverted_correction_suppresses_its_word_and_a_refusal_keeps_the_record() {
+        // «я через » — «через» is five two-byte letters at 3..13.
+        let mut editor = EditorAdapter::new("я через ");
+        let mut state = SpellingState::new();
+        state.applied = Some(landed_correction(
+            SourceOffset(3)..SourceOffset(13),
+            "тчерез",
+            "через",
+        ));
+        assert!(!state.is_suppressed(DocumentId(7), "тчерез"));
+        match state.revert(Some(DocumentId(7)), true, &mut editor) {
+            RevertOutcome::Reverted { .. } => {}
+            other => panic!("expected a revert, got {other:?}"),
+        }
+        assert_eq!(editor.source(), "я тчерез ");
+        assert!(state.applied.is_none(), "the record is consumed");
+        assert!(
+            state.is_suppressed(DocumentId(7), "тчерез"),
+            "the words are suppressed by the revert itself, or the next boundary lands it again"
+        );
+        assert!(
+            !state.is_suppressed(DocumentId(8), "тчерез"),
+            "and only for the document it happened in"
+        );
+
+        // A refusal is not a rejection: nothing was taken back out, so the record stays.
+        let mut editor = EditorAdapter::new("я через ");
+        let mut state = SpellingState::new();
+        state.applied = Some(landed_correction(
+            SourceOffset(3)..SourceOffset(13),
+            "тчерез",
+            "через",
+        ));
+        assert!(matches!(
+            state.revert(Some(DocumentId(7)), false, &mut editor),
+            RevertOutcome::Refused(AcceptRefusal::Policy)
+        ));
+        assert!(
+            state.applied.is_some(),
+            "a refused revert may not swallow the record"
+        );
+        assert!(!state.is_suppressed(DocumentId(7), "тчерез"));
+        assert_eq!(editor.source(), "я через ", "and it changed nothing");
     }
 
     #[test]
@@ -985,10 +1155,17 @@ mod tests {
         ));
     }
 
-    /// A locked editor refuses the revert for the same reason it refuses the accept, and the record
-    /// goes with it: a popup that survives its own failed gesture is a popup that lies.
+    /// A locked editor refuses the revert for the same reason it refuses the accept.
+    ///
+    /// The record **stays**, and that is a rule change (iteration 91, item 5). It used to be dropped
+    /// on the reasoning that "a popup that survives its own failed gesture is a popup that lies" —
+    /// but the popup is `shown`, not the record, and the record is the reader's only way back from
+    /// the correction by either `escape` or `cmd+z`. Dropping it on a refusal caused by an open IME
+    /// composition left the correction permanently undoable-only-by-hand *and* left nothing to
+    /// suppress, so the next boundary keystroke could land it again: the same defect the suppression
+    /// above answers, reached by a different door. A refusal is not a rejection.
     #[test]
-    fn a_locked_editor_refuses_the_revert_and_drops_the_record() {
+    fn a_locked_editor_refuses_the_revert_and_keeps_the_record() {
         let (mut editor, shown) = proposal_at("тчерез ", "тчерез", "через");
         let mut state = SpellingState::new();
         state.shown = Some(shown);
@@ -1002,7 +1179,10 @@ mod tests {
             RevertOutcome::Refused(AcceptRefusal::Policy)
         ));
         assert_eq!(editor.source(), "через ");
-        assert!(state.applied.is_none());
+        assert!(
+            state.applied.is_some(),
+            "a refused revert leaves the record where it was"
+        );
     }
 
     /// ADR-0091: the word a boundary closed right after a sentence end gets capitalized, as one
@@ -1097,6 +1277,89 @@ mod tests {
         assert!(
             capitalization_plan(DocumentId(7), "стоп. делать", 22, &excluded).is_none(),
             "code and its kin are never sentences"
+        );
+    }
+
+    /// Iteration 91, item 6: a platform correction and the sentence rule must compose, not compete.
+    ///
+    /// The checker does not know about sentences, so its suggestion for a sentence-opening word
+    /// arrives lowercase. The capitalisation rule would fix that — but it runs *after* the system
+    /// plan in `after_spelling_edit`'s chain, and a landed correction short-circuits the chain, so it
+    /// never runs. The capital therefore has to be part of the correction itself: one edit, one undo
+    /// entry, `Потом` rather than `потом`.
+    #[test]
+    fn a_landed_correction_carries_the_capital_the_sentence_rule_owes_it() {
+        assert_eq!(
+            suggestion_with_owed_case("потом", "потмо", true),
+            "Потом",
+            "a sentence-opening word keeps the capital the platform dropped"
+        );
+        assert_eq!(
+            suggestion_with_owed_case("потом", "потмо", false),
+            "потом",
+            "mid-sentence, the platform's own case stands"
+        );
+        assert_eq!(
+            suggestion_with_owed_case("потом", "Потмо", false),
+            "Потом",
+            "a reader who capitalised the word keeps their case"
+        );
+        assert_eq!(
+            suggestion_with_owed_case("«потом", "«потмо", true),
+            "«Потом",
+            "decoration rides along, and the capital lands on the first letter behind it"
+        );
+        assert_eq!(
+            suggestion_with_owed_case("Потом", "потмо", true),
+            "Потом",
+            "asking twice is the same as asking once"
+        );
+    }
+
+    /// The shared predicate both callers now ask, so "where does a sentence begin" has one answer.
+    ///
+    /// Every offset here is the start of the word, in bytes: Cyrillic is two bytes a letter, so
+    /// `стоп. делать` puts the word at 10 and `2. пункт` puts it at 3.
+    #[test]
+    fn a_word_opens_a_sentence_after_a_period_a_line_or_a_marker() {
+        assert!(
+            word_opens_sentence("стоп. делать", 10),
+            "a period before the word opens a sentence"
+        );
+        assert!(
+            !word_opens_sentence("и делать", 3),
+            "a word mid-sentence does not"
+        );
+        assert!(
+            word_opens_sentence("первая строка\nвторая", 26),
+            "one Enter is a block start"
+        );
+        assert!(word_opens_sentence("- слово", 2), "a bullet opens a block");
+        assert!(
+            !word_opens_sentence("* первый пункт", 9),
+            "a marker has to be the whole of the line before the word"
+        );
+        // `2.` is two different things depending on where it stands, and the two rules that meet
+        // here already disagreed about it before this predicate existed. After a word it is a
+        // decimal or an enumeration, and the capitalisation rule has never treated it as a
+        // sentence end — that is what the digit guard is for. At the start of a line it is a
+        // numbered list marker, which `line_prefix_opens_block` has always called a block start,
+        // and this predicate must not be the one place that contradicts it.
+        assert!(
+            !word_opens_sentence("строка 2. пункт", 16),
+            "a digit before the period is a decimal or an enumeration, not a sentence end"
+        );
+        assert!(
+            word_opens_sentence("2. пункт", 3),
+            "the same marker at the start of a line is a list marker, which opens a block"
+        );
+        assert!(
+            word_opens_sentence("он сказал. «делать", 19),
+            "the closing quote is context, and the opening one rides on the word"
+        );
+        assert!(
+            !word_opens_sentence("стоп. делать", 7),
+            "an offset inside a character is not a sentence, and not a panic"
         );
     }
 

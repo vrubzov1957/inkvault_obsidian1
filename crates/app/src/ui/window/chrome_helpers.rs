@@ -144,52 +144,90 @@ pub(super) fn tree_label_color(color: TreeLabelColor) -> Rgba {
     }
 }
 
-/// The ground of one tab: the theme's own active or inactive surface, tinted by the tab's colour
-/// label when it has one.
+/// The ground of one tab in the strip (iteration 91, item 2).
 ///
-/// One blend over a surface the tab would have painted anyway, so a labelled strip costs one
-/// `Rgba::blend` per tab per frame over a handful of tabs. Nothing is cached, nothing is measured
-/// and nothing on the row-shaping path is touched — the performance the report flagged as critical
-/// is the editor's, and it does not see this.
+/// **Every** tab is the strip's own ground; only the active one is lifted off it. That is the
+/// Zed model the reader asked for: a strip of one colour with the tab you are reading standing a
+/// shade lighter, instead of a row of chips each carrying its own tint.
 ///
-/// A tab with no label returns the theme's surface **unchanged**, so an unlabelled strip is
-/// byte-identical to what it was before labels existed.
-pub(super) fn tab_ground(active: bool, color: Option<TreeLabelColor>) -> Rgba {
-    let base = if active {
+/// The two roles are the theme's, and the contract they already satisfy is the one this needs —
+/// `tab.active_background` is the editor's ground (so the note continues into its tab) and
+/// `tab.inactive_background` is darker (so an inactive tab recedes into the shelf). The strip
+/// paints `BG_TAB_INACTIVE` as its own ground, which is what makes an inactive tab disappear into
+/// it: "единого цвета" is a statement about the *pair*, not about a literal.
+///
+/// A tab's colour label is **not** here any more. It is a stripe along the tab's top edge
+/// ([`TAB_LABEL_STRIPE_WIDTH`]), so labelling a tab changes its colour without changing its ground —
+/// which is exactly the "no colour/saturation change while inactive" the reader asked to turn off.
+pub(super) fn tab_ground(active: bool) -> Rgba {
+    if active {
         BG_TAB_ACTIVE.rgba()
     } else {
         BG_TAB_INACTIVE.rgba()
-    };
-    tint_tab_ground(base, active, color)
+    }
 }
 
 /// The ground of one **vertical** tab row: the selected sidebar row when active, the sidebar
-/// surface when inactive, tinted by the tab's colour label.
+/// surface when inactive.
 ///
 /// The right pane's list is a sidebar list (iteration 88, item 2), so it borrows the two grounds
-/// every other sidebar row uses rather than the strip's. The label tint is the same pair of alphas
-/// [`tab_ground`] uses, which is what keeps a labelled tab reading as the same label in both
-/// orientations.
-pub(super) fn vertical_tab_ground(active: bool, color: Option<TreeLabelColor>) -> Rgba {
-    let base = if active {
+/// every other sidebar row uses rather than the strip's. Its colour label is a stripe on the inner
+/// right edge for the same reason the strip's is a stripe on top: the ground states *where the tab
+/// is*, the label states *which tab it is*, and neither borrows the other's surface.
+pub(super) fn vertical_tab_ground(active: bool) -> Rgba {
+    if active {
         BG_SELECTED.rgba()
     } else {
         BG_SIDEBAR.rgba()
-    };
-    tint_tab_ground(base, active, color)
+    }
 }
 
-fn tint_tab_ground(base: Rgba, active: bool, color: Option<TreeLabelColor>) -> Rgba {
-    let Some(color) = color else {
-        return base;
-    };
-    let mut tint = tree_label_color(color);
-    tint.a = if active {
-        TAB_LABEL_TINT_ALPHA_ACTIVE
+/// The width of a tab's colour-label stripe, in points before the interface zoom.
+///
+/// A pixel and a half: a hairline that reads as a colour without reading as a border. The reader's
+/// second correction made it thinner and fainter on purpose — "мы немного обозначаем чтобы быстро
+/// человек мог найти, но не акцентируем внимания" — so the stripe is now a cue you find, not a
+/// mark that competes with the label. The stripe is painted **inside** the tab (an absolutely
+/// positioned child), so a labelled tab is exactly as tall as an unlabelled one — the reader asked
+/// for that explicitly ("не раздувая высоту таба, а внутри области таба скорее").
+pub(super) const TAB_LABEL_STRIPE_WIDTH: f32 = 1.5;
+
+/// How much of the swatch survives in the stripe, on an inactive tab and on the active one.
+///
+/// The stripe is a *line*, so it is faded by compositing the swatch over the tab's own ground
+/// rather than by tinting the ground: the ground states where the tab is (and is the theme's
+/// business), the line states which tab it is. An inactive tab carries the fainter version — a
+/// quarter of the swatch, enough to recognise a colour at a glance — and the active tab carries
+/// the stronger one, so the tab the reader is in is the one whose colour is actually legible.
+/// Both are well below full opacity, which is the point: this marks, it does not announce.
+pub(super) const TAB_LABEL_STRIPE_ALPHA: f32 = 0.28;
+pub(super) const TAB_LABEL_STRIPE_ALPHA_ACTIVE: f32 = 0.62;
+
+/// The colour of a tab's label stripe: the swatch, faded into the ground it is drawn on.
+///
+/// Composited here rather than left as an alpha channel on the painted quad, because the stripe is
+/// a child of the tab and its answer must not depend on what the compositor happens to have behind
+/// it: the two grounds are known, so the result is a plain opaque colour.
+pub(super) fn tab_label_stripe(color: TreeLabelColor, active: bool) -> Rgba {
+    tab_ground(active).blend(faded_swatch(color, active))
+}
+
+/// The same stripe for a **vertical** tab row, which stands on the sidebar grounds rather than the
+/// strip's (see [`vertical_tab_ground`]).
+pub(super) fn vertical_tab_label_stripe(color: TreeLabelColor, active: bool) -> Rgba {
+    vertical_tab_ground(active).blend(faded_swatch(color, active))
+}
+
+fn faded_swatch(color: TreeLabelColor, active: bool) -> Rgba {
+    let alpha = if active {
+        TAB_LABEL_STRIPE_ALPHA_ACTIVE
     } else {
-        TAB_LABEL_TINT_ALPHA
+        TAB_LABEL_STRIPE_ALPHA
     };
-    base.blend(tint)
+    Rgba {
+        a: alpha,
+        ..tree_label_color(color)
+    }
 }
 
 /// The name a notice gives one label colour, so the confirmation says which swatch landed.
@@ -253,6 +291,15 @@ pub(super) fn unix_now_ms() -> i64 {
 /// twice — arithmetic in the cycle, a phrase in the menu — and two literals would let them drift.
 pub(super) const AUTO_COMMIT_ONCE_A_DAY_MINUTES: u32 = 24 * 60;
 
+/// The period a vault starts with when the reader gives it its first repository (iteration 93,
+/// item 3).
+///
+/// Hourly rather than the five-minute step the ladder starts at: the point of enabling history for
+/// a vault is that it accumulates on its own, and a five-minute cadence would fill a fresh history
+/// with dozens of one-paragraph commits before the reader had read the toast that announced it. It
+/// is a *default*, not a lock — the Settings row cycles away from it like any other step.
+pub(super) const AUTO_COMMIT_AFTER_INIT_MINUTES: u32 = 60;
+
 /// The next period in the auto-commit cycle: off, five minutes, then the longer ones, then a day.
 ///
 /// Five minutes and "once a day" are the two the reader asked for (iteration 84): the old ladder
@@ -286,62 +333,201 @@ pub(super) fn git_history_day_label(value: &str) -> String {
     value.get(0..10).unwrap_or(value).to_owned()
 }
 
+/// Which window-control arrangement a platform has, as far as the **landing window's** top inset
+/// is concerned.
+///
+/// The distinction is not "which operating system" but "does the app draw over the same pixels the
+/// system's own controls occupy". Only macOS does (`bootstrap.rs` asks for a transparent title bar
+/// and places the traffic lights at `(16, 16)` over the app's own surface). Windows creates its
+/// windows without `WS_CAPTION` and paints its caption cluster at the top **right**, so the left
+/// column needs no reservation; Linux is untested on this host, and gpui's Linux window takes the
+/// same undecorated path as Windows, so it answers the same.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum WindowControlArrangement {
+    /// The traffic lights are drawn over the app's own top-left corner while windowed.
+    MacosTrafficLights,
+    /// The window manager's controls are outside the client area, or drawn by the app at the top
+    /// right: nothing overlaps the landing window's own content.
+    ///
+    /// `cfg_attr` rather than a blanket `allow`: on macOS this arm is only built by the tests below,
+    /// and on every other platform it is the arm the `cfg` in `window_control_arrangement`
+    /// constructs.
+    #[cfg_attr(target_os = "macos", allow(dead_code))]
+    NoReservedCorner,
+}
+
+/// The arrangement this build runs under. One `cfg` site, so a platform added later has one place
+/// to answer rather than a `#[cfg]` per renderer.
+pub(super) const fn window_control_arrangement() -> WindowControlArrangement {
+    #[cfg(target_os = "macos")]
+    {
+        WindowControlArrangement::MacosTrafficLights
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        WindowControlArrangement::NoReservedCorner
+    }
+}
+
+/// The blank header the landing window leaves above each of its two columns, in points at 100%.
+///
+/// The two numbers are the heights the columns' first rows need to clear the macOS traffic lights
+/// where `bootstrap.rs` puts them (`(16, 16)` plus the three 12 pt buttons): the sidebar's "Recent
+/// Vaults" heading and the main column's own top edge. Fullscreen is the case the reader named —
+/// the lights are gone with the menu bar and the window starts at the display's own top — so the
+/// reservation there is zero. A windowed macOS app keeps it.
+pub(super) const fn landing_top_insets(
+    arrangement: WindowControlArrangement,
+    fullscreen: bool,
+) -> LandingTopInsets {
+    match arrangement {
+        WindowControlArrangement::MacosTrafficLights if !fullscreen => LandingTopInsets {
+            sidebar: 66.0,
+            main: 70.0,
+        },
+        _ => LandingTopInsets {
+            sidebar: 0.0,
+            main: 0.0,
+        },
+    }
+}
+
+/// The landing window's two top insets. A named pair rather than a tuple so a call site cannot swap
+/// them and put the main column's number over the sidebar.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct LandingTopInsets {
+    pub(super) sidebar: f32,
+    pub(super) main: f32,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    /// A colour label is a **tint of the ground**, and a weaker one on the tab that is already
-    /// receding (iteration 87, item 5).
+    /// A tab's ground states *where it is*, and its label states *which tab it is* (iteration 91,
+    /// item 2; the fade and the thinner line are its second correction).
     ///
-    /// The tab grounds are the theme's job and `theme::loader` asserts their contract for every
-    /// bundled variant. What is *this* module's job is the label: if the inactive tint were the
-    /// stronger of the two, a labelled inactive tab would be the most saturated thing on the strip
-    /// and the label would become the reason a reader can tell the tabs apart — which is exactly
-    /// backwards. The two alphas are private to the window, which is why this assertion lives here
-    /// and not beside the theme's.
+    /// The reader asked for two things at once: one colour for every tab, with only the active one
+    /// lifted, and the custom tab colour kept — as a stripe rather than as a wash. So the ground
+    /// must be a function of the active flag **alone**, and the stripe must be a *faded* swatch: a
+    /// cue you find at a glance, not a mark that competes with the label. A tint that survived on
+    /// the inactive ground would make a labelled inactive tab the most saturated thing on the strip
+    /// again, which is the defect the stripe removes.
     #[test]
-    fn a_label_tints_the_inactive_tab_more_weakly_than_the_active_one() {
-        // Both operands are constants, so the claims are const assertions — checked at every
-        // compile, not only under `cargo test`. The messages carry no interpolation: const
-        // asserts cannot call the formatting machinery, and the values are named constants a
-        // reader can look up two lines above.
+    fn a_tab_ground_answers_only_the_active_flag_and_the_label_is_a_faded_stripe() {
+        assert_eq!(tab_ground(false), BG_TAB_INACTIVE.rgba());
+        assert_eq!(tab_ground(true), BG_TAB_ACTIVE.rgba());
+        assert_ne!(
+            tab_ground(false),
+            tab_ground(true),
+            "the tab the reader is reading has to be tellable from the ones they are not"
+        );
+        let inactive_stripe = tab_label_stripe(TreeLabelColor::Purple, false);
+        let active_stripe = tab_label_stripe(TreeLabelColor::Purple, true);
+        assert_ne!(
+            inactive_stripe,
+            tree_label_color(TreeLabelColor::Purple),
+            "the stripe is a faded swatch, not the swatch itself"
+        );
+        // Opaque *and* faded: the fade is composited into the ground, so the painted quad carries
+        // no alpha of its own and cannot depend on what the compositor has behind it.
+        assert_eq!(inactive_stripe.a, 1.0);
+        assert_eq!(active_stripe.a, 1.0);
+        // The active tab's line is the stronger of the two, and both stay below the swatch.
+        assert!(
+            distance(active_stripe, tab_ground(true))
+                > distance(inactive_stripe, tab_ground(false)),
+            "the tab the reader is in must carry the more legible of the two stripes"
+        );
+        assert!(
+            distance(active_stripe, tab_ground(true))
+                < distance(tree_label_color(TreeLabelColor::Purple), tab_ground(true))
+        );
+        // A const block rather than a runtime assert: the width is a compile-time constant, so this
+        // is the compiler's assertion, and clippy is right that an `assert!` on a literal is a test
+        // that can never fail at the moment it runs.
         const {
             assert!(
-                TAB_LABEL_TINT_ALPHA < TAB_LABEL_TINT_ALPHA_ACTIVE,
-                "the inactive tint must stay weaker than the active one"
+                TAB_LABEL_STRIPE_WIDTH >= 1.0 && TAB_LABEL_STRIPE_WIDTH <= 2.0,
+                "the stripe is a hairline, not a border and not a band"
             );
-            assert!(
-                TAB_LABEL_TINT_ALPHA > 0.0 && TAB_LABEL_TINT_ALPHA_ACTIVE <= 1.0,
-                "both tints have to be visible and neither may overshoot"
-            );
-        }
+        };
     }
 
-    /// A vertical tab row takes the sidebar's two grounds, not the strip's (iteration 88, item 2).
-    ///
-    /// The right pane's list is a sidebar list: its inactive row is the pane's own surface and its
-    /// active row is the selected-row highlight the outline and the file tree already use. The
-    /// label is the same tint over either base, so a coloured tab reads as the same label in both
-    /// orientations.
+    /// How far apart two colours are, as the largest channel difference — the same measure the
+    /// theme's tab-ground contract uses, so the two answers cannot disagree about "faded".
+    fn distance(left: Rgba, right: Rgba) -> f32 {
+        (left.r - right.r)
+            .abs()
+            .max((left.g - right.g).abs())
+            .max((left.b - right.b).abs())
+    }
+
+    /// A vertical tab row takes the sidebar's two grounds, not the strip's (iteration 88, item 2),
+    /// and its label is a stripe on the inner right edge (iteration 91, item 2).
     #[test]
     fn a_vertical_tab_row_borrows_the_sidebar_grounds() {
-        assert_eq!(vertical_tab_ground(false, None), BG_SIDEBAR.rgba());
-        assert_eq!(vertical_tab_ground(true, None), BG_SELECTED.rgba());
-        let labelled_inactive = vertical_tab_ground(false, Some(TreeLabelColor::Blue));
-        let labelled_active = vertical_tab_ground(true, Some(TreeLabelColor::Blue));
+        assert_eq!(vertical_tab_ground(false), BG_SIDEBAR.rgba());
+        assert_eq!(vertical_tab_ground(true), BG_SELECTED.rgba());
         assert_ne!(
-            labelled_inactive,
-            BG_SIDEBAR.rgba(),
-            "a label must tint the inactive row too, or a coloured tab disappears from the list"
-        );
-        assert_ne!(
-            labelled_active,
-            BG_SELECTED.rgba(),
-            "a label must tint the active row"
-        );
-        assert_ne!(
-            labelled_inactive, labelled_active,
+            vertical_tab_ground(false),
+            vertical_tab_ground(true),
             "the two states have to stay tellable apart"
+        );
+        // The ground is the same answer for a labelled tab: the label moved to the stripe.
+        assert_eq!(vertical_tab_ground(false), BG_SIDEBAR.rgba());
+    }
+
+    /// The vault chooser reserves the traffic-light strip only where the system actually draws over
+    /// its own pixels: windowed macOS. Windows, Linux and macOS fullscreen all start at the top
+    /// (iteration 93, item 6).
+    #[test]
+    fn only_a_windowed_mac_lands_below_the_traffic_lights() {
+        let mac = landing_top_insets(WindowControlArrangement::MacosTrafficLights, false);
+        assert!(mac.sidebar > 0.0 && mac.main > 0.0);
+        assert!(
+            mac.main >= mac.sidebar,
+            "the main column starts as low as the sidebar, never above it"
+        );
+
+        let mac_fullscreen = landing_top_insets(WindowControlArrangement::MacosTrafficLights, true);
+        assert_eq!(mac_fullscreen.sidebar, 0.0);
+        assert_eq!(mac_fullscreen.main, 0.0);
+
+        let elsewhere = landing_top_insets(WindowControlArrangement::NoReservedCorner, false);
+        assert_eq!(elsewhere.sidebar, 0.0);
+        assert_eq!(elsewhere.main, 0.0);
+        // A window that has no reservation in windowed mode has none in fullscreen either: the
+        // inset is a property of the controls, not of the window's mode.
+        assert_eq!(
+            landing_top_insets(WindowControlArrangement::NoReservedCorner, true),
+            elsewhere
+        );
+    }
+
+    /// One date formatter for both surfaces that state a commit's date (iteration 91, item 3).
+    ///
+    /// The Git history list parses `%cI` (`2026-10-21T18:42:11+03:00`) while a `%ci` reading
+    /// (`2026-10-21 18:42:11 +0300`) is what Git's porcelain format gives; the settings row and the
+    /// popup must read the same either way, or the same commit shows two different times in two
+    /// places. Both forms agree because the first sixteen bytes are the date and the time in both,
+    /// and that is exactly what this pins.
+    #[test]
+    fn a_commit_date_reads_the_same_from_strict_iso_and_from_porcelain() {
+        assert_eq!(
+            git_history_date_label("2026-10-21T18:42:11+03:00"),
+            "2026-10-21 18:42"
+        );
+        assert_eq!(
+            git_history_date_label("2026-10-21 18:42:11 +0300"),
+            "2026-10-21 18:42"
+        );
+        // A value that carries no time at all is a date, not a truncated one.
+        assert_eq!(git_history_date_label("2026-10-21"), "2026-10-21");
+        assert_eq!(git_history_date_label(""), "");
+        assert_eq!(
+            git_history_day_label("2026-10-21T18:42:11+03:00"),
+            "2026-10-21"
         );
     }
 }

@@ -1,0 +1,238 @@
+//! The window's half of the development control channel (iteration 92, item 4).
+//!
+//! The socket, the protocol and the request queue live in `crate::debug_bridge`; this file is what
+//! the UI thread does with a command. Two rules shape it:
+//!
+//! * **A command is one call into the reader's own path.** Text goes through the platform input
+//!   handler, a key goes through `Window::dispatch_keystroke` and therefore through the keymap and
+//!   the action handlers, and a resize goes through `Window::resize`. A harness that reached into
+//!   the model directly would be able to prove things about a state the real app cannot reach.
+//! * **The snapshot reports what the window holds, not what it intends.** Widths are the ones the
+//!   last frame shaped at, the scrollbar reads the same `scrollbar_metrics` the renderer draws from,
+//!   and the spelling state is the live one — which is what makes the two open defects measurable
+//!   instead of described.
+
+use super::*;
+use crate::debug_bridge::Command;
+
+/// What the last completed frame painted, for the snapshot.
+///
+/// Sampled during `render_editor`, because that is the one place the width the glyphs were shaped at
+/// exists. Reading it from the snapshot instead would answer with the *next* frame's inputs and make
+/// a latency measurement impossible to interpret.
+#[derive(Clone, Copy, Debug, Default)]
+pub(super) struct DebugFrame {
+    /// Frames built since the window opened. A resize that has not repainted yet shows up as an
+    /// unchanged count, which is how "the frame landed" is told apart from "the state changed".
+    pub(super) frames: u64,
+    /// The width the rows were shaped at, in logical pixels.
+    pub(super) readable_width: f32,
+    /// The editor list's viewport width as the last frame saw it.
+    pub(super) viewport_width: f32,
+    /// The width the editor scroll surface actually had when it painted, recorded by the
+    /// reconciliation canvas. A value that differs from `viewport_width` means the rows in that
+    /// frame were shaped at the previous width and the follow-up frame is already requested.
+    pub(super) painted_viewport_width: f32,
+    /// The wrap width published to every readout that models wrapping.
+    pub(super) wrap_columns: usize,
+}
+
+/// Apply one input command to the window. Returns the reply the driver receives.
+///
+/// `State`, `Quit` and the snapshot live on the entity side (`WorkspaceWindow::debug_snapshot`), so
+/// this function only sees the commands that need a `&mut Window`.
+pub(super) fn apply_window_command(
+    command: &Command,
+    window: &mut Window,
+    cx: &mut App,
+) -> serde_json::Value {
+    match command {
+        Command::Type { text } => {
+            let mut typed = 0usize;
+            for character in text.chars() {
+                let stroke = match character {
+                    ' ' => "space".to_owned(),
+                    '\n' => "enter".to_owned(),
+                    '\t' => "tab".to_owned(),
+                    other => other.to_string(),
+                };
+                if dispatch_stroke(&stroke, window, cx) {
+                    typed += 1;
+                }
+            }
+            serde_json::json!({"ok": true, "typed": typed})
+        }
+        Command::Key { stroke } => {
+            let handled = dispatch_stroke(stroke, window, cx);
+            serde_json::json!({"ok": true, "handled": handled})
+        }
+        Command::Resize { width, height } => {
+            window.resize(gpui::size(gpui::px(*width), gpui::px(*height)));
+            serde_json::json!({"ok": true})
+        }
+        Command::State | Command::Quit => {
+            serde_json::json!({"ok": false, "error": "this command is executed on the entity"})
+        }
+        // Clicks are the driver's job: GPUI 0.2.2 answers `dispatch_event` with a private result
+        // type (`gpui::window::DispatchEventResult` is not exported), so a click cannot be
+        // synthesized from this crate — the call does not even compile with the result dropped,
+        // which iteration 93 measured directly rather than assumed. The driver sends a real pointer
+        // event through the OS instead (`ux_probe.py click`), which is one step *closer* to the
+        // reader than a synthetic event would have been.
+        //
+        // What works without a pointer on a non-Windows host is every keyboard route: `key` and
+        // `type` are dispatched through the window's own keystroke path, so `cmd-n`, `cmd-p` and
+        // `cmd-\\` open a note, the spotlight and the sidebar exactly as they do for a reader.
+        Command::Click { .. } => {
+            serde_json::json!({"ok": false, "error": "clicks are delivered by the driver"})
+        }
+    }
+}
+
+/// One keystroke, through the keymap and the action handlers exactly as a pressed key is.
+///
+/// `Keystroke::parse` answers `None` for a string that is not a binding, and that is a request
+/// error rather than a silent no-op: a driver that typed `cmd+shift+z` instead of `cmd-shift-z`
+/// should be told, not left to believe the app ignored the key.
+fn dispatch_stroke(stroke: &str, window: &mut Window, cx: &mut App) -> bool {
+    let Ok(keystroke) = gpui::Keystroke::parse(stroke) else {
+        tracing::warn!(target: "inkvault::debug", stroke, "unparseable keystroke");
+        return false;
+    };
+    window.dispatch_keystroke(keystroke, cx)
+}
+
+impl WorkspaceWindow {
+    /// The state the window holds, as JSON.
+    ///
+    /// Deliberately flat and small: this is read by a script and by a person looking at one line of
+    /// output, so the values are the ones a defect has to be described with — the width the last
+    /// frame shaped at, whether the scrollbar was drawn, the caret, and the correction records that
+    /// `Cmd+Z` reads.
+    pub(super) fn debug_snapshot(&self) -> serde_json::Value {
+        let viewport = self.editor_list.viewport_bounds();
+        let scrollbar = self.scrollbar_metrics(ScrollbarKind::Editor).map(
+            |(_origin_y, viewport_height, visible_fraction, progress)| {
+                serde_json::json!({
+                    "viewport_height": viewport_height,
+                    "visible_fraction": visible_fraction,
+                    "progress": progress,
+                })
+            },
+        );
+        // The text is included for a note small enough to be a fixture. A probe that cannot read
+        // the buffer has to infer what happened from offsets, and "the word came back" is exactly
+        // what must not be inferred.
+        const DEBUG_TEXT_LIMIT: usize = 4096;
+        let document = self
+            .vault
+            .active_document
+            .and_then(|document_id| self.vault.documents.get(&document_id))
+            .map(|document| {
+                (
+                    document.relative_path.0.as_str().to_owned(),
+                    document.editor.revision().0,
+                    document.editor.cursor_offset().0,
+                    document
+                        .editor
+                        .selection()
+                        .map(|(start, end)| [start.0, end.0]),
+                    {
+                        let source = document.editor.source();
+                        (source.len() <= DEBUG_TEXT_LIMIT).then_some(source.to_string())
+                    },
+                )
+            });
+        let (path, revision, caret, selection, text) = match document {
+            Some((path, revision, caret, selection, text)) => {
+                (Some(path), Some(revision), Some(caret), selection, text)
+            }
+            None => (None, None, None, None, None),
+        };
+        let departed = self
+            .spelling
+            .departed
+            .iter()
+            .map(|record| {
+                serde_json::json!({
+                    "start": record.range.start.0,
+                    "end": record.range.end.0,
+                    "original": record.original,
+                    "corrected": record.corrected,
+                })
+            })
+            .collect::<Vec<_>>();
+        let applied = self.spelling.applied.as_ref().map(|record| {
+            serde_json::json!({
+                "start": record.range.start.0,
+                "end": record.range.end.0,
+                "original": record.original,
+                "corrected": record.corrected,
+            })
+        });
+        let mut suppressed = self
+            .spelling
+            .suppressed
+            .iter()
+            .filter(|(document_id, _)| Some(*document_id) == self.vault.active_document)
+            .map(|(_, word)| word.clone())
+            .collect::<Vec<_>>();
+        suppressed.sort();
+        let frame = self.debug_frame.get();
+        // The sidebar's missing-Git notice is the only startup surface for this state, so its
+        // visibility is the thing a probe needs to read.
+        let git_missing_notice = matches!(self.git.repo_state, GitRepoState::Missing)
+            && !self.git_missing_notice_dismissed;
+        // The executable the process resolved, so a launch with a stripped `PATH` can name what it
+        // found instead of only reporting the state that resulted from it.
+        let (git_binary_found, git_binary_searched): (Option<String>, Vec<String>) =
+            match crate::git::git_binary() {
+                crate::git::GitBinary::Found(program) => {
+                    (Some(program.display().to_string()), Vec::new())
+                }
+                crate::git::GitBinary::Missing { searched } => (None, searched),
+            };
+        serde_json::json!({
+            "window": {
+                "frames": frame.frames,
+            },
+            "editor": {
+                "path": path,
+                "revision": revision,
+                "caret": caret,
+                "selection": selection,
+                "text": text,
+                "readable_width": frame.readable_width,
+                "viewport_width": frame.viewport_width,
+                "wrap_columns": frame.wrap_columns,
+                "painted_viewport_width": frame.painted_viewport_width,
+                "list_viewport": {
+                    "width": f32::from(viewport.size.width),
+                    "height": f32::from(viewport.size.height),
+                },
+                "scrollbar": scrollbar,
+            },
+            "minimap": {
+                "rows": self.minimap_snapshot.as_ref().map(|snapshot| snapshot.visual_row_count),
+                "panel_width": self.app.settings.minimap_width,
+                "mode": format!("{:?}", self.effective_minimap_mode()),
+            },
+            "git": {
+                "state": format!("{:?}", self.git.repo_state),
+                "missing_notice": git_missing_notice,
+                "binary": git_binary_found,
+                "searched": git_binary_searched,
+            },
+            "spelling": {
+                "dictionary": format!("{:?}", self.spelling.status),
+                "applied": applied,
+                "departed": departed,
+                "suppressed": suppressed,
+                "shown": self.spelling.shown.is_some(),
+                "pending": self.spelling.pending.is_some(),
+                "pass_revision": self.spellcheck_revision.map(|revision| revision.0),
+                "pass_ranges": self.spellcheck_ranges.len(),
+            },
+        })
+    }
+}
