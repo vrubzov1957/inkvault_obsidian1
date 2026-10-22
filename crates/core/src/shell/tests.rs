@@ -553,6 +553,46 @@ fn the_temporary_workspace_forces_standard() {
     }
 }
 
+/// The Temporary-files workspace's file list is one line per file, whatever the stored preference
+/// says (iteration 93, item 4). Its rows are mirrors of external files, and the name is the only
+/// thing about them the reader owns; a second line would preview content that is not vault content.
+#[test]
+fn the_temporary_workspace_paints_a_one_line_file_list() {
+    let settings = AppSettings {
+        flat_list_two_line: true,
+        ..AppSettings::default()
+    };
+    let presentation = VaultPresentationSettings::default();
+    let session = VaultSession::default();
+    let shell = resolve(ShellInput {
+        profile: &PersistedShellProfile::Known(ShellProfile::Standard),
+        base: &settings,
+        soft_overrides: presentation.shell_soft_overrides,
+        session: &session,
+        runtime_surface: SidebarSurface::FlatFiles,
+        base_sidebar_visible: true,
+        temporary_workspace: true,
+        focus_active: false,
+    });
+    assert!(
+        !shell.flat_two_line,
+        "the Temporary-files list is one line per file, whatever the preference says"
+    );
+    // An ordinary vault still reads its own preference: the rule is about the workspace, not a
+    // second default that would silently override the reader everywhere.
+    let ordinary = resolve(ShellInput {
+        profile: &PersistedShellProfile::Known(ShellProfile::Standard),
+        base: &settings,
+        soft_overrides: presentation.shell_soft_overrides,
+        session: &session,
+        runtime_surface: SidebarSurface::FlatFiles,
+        base_sidebar_visible: true,
+        temporary_workspace: false,
+        focus_active: false,
+    });
+    assert!(ordinary.flat_two_line);
+}
+
 /// The file surface lock pins the file list and not the panel: a free profile follows the runtime
 /// choice, a locked one returns to its default, and an allowed temporary surface is shown as it is.
 #[test]

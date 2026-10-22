@@ -1,5 +1,45 @@
 # Changelog
 
+## Iteration 93 — Git history that belongs to one note, a rename field that warns, and a find readout in the status bar — 2026-10-22
+
+- **A note copied from another note no longer inherits its history.** The history popup's `--follow`
+  chain is now bounded at the newest *copy* commit: Git follows copies as eagerly as renames and has
+  no switch for "renames only" (measured), so the chain keeps the commit that created the note and
+  drops the donor's commits. A rename still carries the trail — the in-app rename, the trash move,
+  the rescue of an externally deleted note and the restore are all recorded as renames — and the
+  donor keeps its own history. (ADR-0171)
+- **The rename field turns red while you type a name that is already taken.** The conflict is read
+  from the vault tree (`by_path`), not from a per-keystroke filesystem probe, so the three rename
+  lanes — tree, flat list and header title — answer the same question once per frame. The word is
+  painted in the theme's error colour, selection included.
+- **Initializing Git turns the hourly auto-commit on.** The probe now records *why* it ran; when the
+  repository becomes `Ready` through our own `InitRepo`, the interval is set to 60 minutes and
+  persisted if it was off. The temporary system workspace is never touched. (ADR-0174)
+- **The Temporary-files workspace asks for nothing and shows one-line rows.** Its list is one-line
+  whatever the stored preference says (a rule in the resolver, next to "the temporary workspace has
+  no profile"), it never asks to initialize a repository, and Settings → Files and links carries the
+  Git row that does — with the install guidance when Git is absent from the system. (ADR-0174)
+- **The vault switcher is painted from the theme.** Its active row is `ElementSelected` under `Text`
+  and the inactive rows are `TextChrome`, so a picker's current entry is a selected row rather than
+  an accent-pink label; a source guard keeps the accent out of that popup.
+- **The landing window's top inset follows the platform.** The macOS traffic-light strip is not
+  reserved on Windows (the caption cluster is drawn at the top right) nor on macOS in fullscreen,
+  where the lights are hidden in the system bar; Linux takes the same rule as Windows and is stated
+  as untested. (ADR-0175)
+- **The locked-tab padlock is grey.** It takes the muted icon role like the other secondary glyphs;
+  the accent means activation only. (ADR-0170)
+- **Selected empty lines and rules show their selection.** A selected empty row paints a band one
+  space wide and a selected rule paints the band across the row; nothing is painted when nothing is
+  selected, and no glyph is invented.
+- **The readable column no longer lags behind a widening.** The column is `w_full()` capped by the
+  typographic limit, so layout resolves the width inside the frame that first sees the wider
+  container instead of clamping to the previous frame's measurement; the pixel number survives only
+  where pixels are needed (table cells, the image scale). (ADR-0172)
+- **`Find` goes to the next match below the screen**, and wraps to the first match with a message
+  when there is nothing below; the steppers keep their one-match-no-wrap meaning. The counter and
+  the search's own messages moved out of the panel and into the status bar, present only while the
+  find bar is open. (ADR-0173)
+
 ## Iteration 92 — Git becomes optional, one undo reverts an autocorrection, and the resize frame stops blinking — 2026-10-22
 
 - **Git is no longer a hidden requirement.** One cached resolver checks `INKVAULT_GIT`, the bare

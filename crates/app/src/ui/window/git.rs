@@ -417,6 +417,10 @@ impl WorkspaceWindow {
                 if generation != self.git.repo_generation {
                     return;
                 }
+                // Read before `clear_file_state` forgets it: the answer below is the *first* one a
+                // repository this window just initialized gives, and that is the only case in which
+                // the timed auto-commit changes on the reader's behalf (iteration 93, item 3).
+                let initiated_here = std::mem::take(&mut self.git.init_in_flight);
                 self.git.operation_in_flight = false;
                 self.git.repo_state = state.clone();
                 self.git.error = match &state {
@@ -430,7 +434,29 @@ impl WorkspaceWindow {
                     self.git.status_refresh_due = Some(Instant::now());
                     self.git.changes_refresh_due = Some(Instant::now());
                     self.git.next_auto_commit_due = None;
-                    self.show_notice("Git repository ready");
+                    // A vault that has just been given a repository starts committing on its own, so
+                    // the history the reader asked for actually accumulates. Only `InitRepo`
+                    // answers this (`initiated_here`), only when the timer is off, and never in the
+                    // Temporary-files workspace: that workspace is a staging area for external
+                    // files, and its paths are managed rather than the reader's own notes.
+                    if initiated_here && !self.is_temporary_workspace() {
+                        if self.app.settings.git_auto_commit_interval_minutes == 0 {
+                            self.app.settings.git_auto_commit_interval_minutes =
+                                AUTO_COMMIT_AFTER_INIT_MINUTES;
+                            self.persist_app_settings();
+                            // The sentence names the interval it just chose, from the same label the
+                            // Settings row paints, so the toast and the row cannot disagree.
+                            self.show_notice(format!(
+                                "Git repository ready. Automatic commits: {}.",
+                                git_auto_commit_interval_label(AUTO_COMMIT_AFTER_INIT_MINUTES)
+                                    .to_lowercase()
+                            ));
+                        } else {
+                            self.show_notice("Git repository ready");
+                        }
+                    } else {
+                        self.show_notice("Git repository ready");
+                    }
                 } else if self.sidebar_panel_mode == SidebarPanelMode::GitChanges {
                     self.sidebar_panel_mode = SidebarPanelMode::Tree;
                 }
@@ -868,7 +894,10 @@ impl WorkspaceWindow {
         }
     }
 
-    fn initialize_git_repo(&mut self, cx: &mut Context<Self>) {
+    /// Initialize this vault's repository. The **only** init path: the sidebar callout and the
+    /// Settings row both land here, so the state, the notice and the "a new repository starts
+    /// committing hourly" rule have one owner (iteration 93, items 3 and 4).
+    pub(super) fn initialize_git_repo(&mut self, cx: &mut Context<Self>) {
         if !matches!(self.git.repo_state, GitRepoState::NotRepository)
             || self.git.operation_in_flight
         {
@@ -877,6 +906,7 @@ impl WorkspaceWindow {
         let generation = self.git.next_generation();
         self.git.repo_generation = generation;
         self.git.operation_in_flight = true;
+        self.git.init_in_flight = true;
         self.git.repo_state = GitRepoState::Probing;
         if self
             .git_worker
@@ -1658,6 +1688,14 @@ impl WorkspaceWindow {
     }
 
     pub(super) fn render_git_sidebar_callout(&self, cx: &mut Context<Self>) -> Option<gpui::Div> {
+        // The managed Temporary-files workspace is never asked to initialize a repository
+        // (iteration 93, item 4). Its paths are mirrors of files that live elsewhere, so a repository
+        // over them would version a staging area rather than the reader's own notes — and the mode is
+        // a place files pass through, not a place history is kept. The escape hatch is Settings →
+        // Files and links, which can still initialize one when the reader wants it.
+        if self.is_temporary_workspace() {
+            return None;
+        }
         // A session without Git speaks once, in the same slot as the other repository states. The
         // notice explains a missing *tool*, so it belongs beside the file list rather than above the
         // note, where it competed with the document and clipped its own actions on a narrow window.

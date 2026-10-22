@@ -15,17 +15,17 @@ use gpui::Hsla;
 pub const READ_ONLY_TOPBAR_TINT: ThemeColorToken =
     ThemeColorToken(ThemeColorRole::ReadOnlyTopbarTint);
 
-/// The colour a locked tab's padlock is drawn in: the theme's accent.
+/// The colour a locked tab's padlock is drawn in: the theme's muted icon grey.
 ///
-/// The padlock is a glyph over a surface, not a surface, so it cannot take the bar's wash — 16 % over
-/// a 12 px icon would be a muddy grey with a hint of purple. It says only one thing ("this tab is
-/// locked"), which is the same kind of statement the bottom bar's active toggles make with the accent
-/// and the same one the reader asked for by name. It is **not** the same colour as the read-only wash
-/// any more: locking a tab and switching the vault to read-only are independent facts (ADR-0077), and
-/// two roles carrying two statements is more faithful to that than one hue shared between them.
+/// Iteration 93 turned this from the accent to the ordinary grey a tab strip's other icons already
+/// use (ADR-0170). The statement the glyph makes is carried by its *shape* — a padlock where a note
+/// dot would be — and painting it in the accent made a locked tab read as the selected or live one,
+/// which is a different statement in this shell: the accent marks the active control, and a lock is
+/// a property of the tab rather than an activation. The padlock stays a glyph over a surface (so it
+/// never takes the read-only wash), and the lock remains independent of read-only mode (ADR-0077).
 #[must_use]
 pub fn locked_icon_color() -> Hsla {
-    Hsla::from(ACCENT.rgba())
+    Hsla::from(ICON_MUTED.rgba())
 }
 
 /// The surface `token` resolves to for the top bar, tinted while `read_only` is on.

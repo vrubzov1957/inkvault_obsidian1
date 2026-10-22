@@ -1192,7 +1192,10 @@ check "Iteration-7 own dead-code warnings are consumed or removed" bash -c '! gq
 check "Git restore validates active path and closes history only after successful restore" bash -c 'gq -A65 "fn restore_git_preview" crates/app/src/ui/window | grep -q "current_matches" && gq -A65 "fn restore_git_preview" crates/app/src/ui/window | grep -q "history_open = false" && gq -A65 "fn restore_git_preview" crates/app/src/ui/window | grep -q "Restored Git version from"'
 check "Git commit message is the active filename only" bash -c 'gq -A25 "fn dispatch_git_commit" crates/app/src/ui/window | grep -q "rsplit" && gq -A25 "fn dispatch_git_commit" crates/app/src/ui/window | grep -q "message: file_name.to_owned"'
 check "Git history follows back-forward and commit remains in history header" bash -c 'gq -q "render_git_navigation_controls(cx)" crates/app/src/ui/window && gq -q "git-history-commit-now" crates/app/src/ui/window && ! gq -q "git-commit-active-note" crates/app/src/ui/window'
-check "Git init callout uses accent outline instead of accent fill" bash -c 'gq -A55 "fn render_git_sidebar_callout" crates/app/src/ui/window | grep -q "border_color(ACCENT)" && ! gq -A55 "fn render_git_sidebar_callout" crates/app/src/ui/window | grep -q "\.bg(ACCENT)"'
+# The window is 95 lines because iteration 93 gave the function two state returns ahead of the row
+# (the Temporary-files workspace is never asked, and a missing Git speaks in its own callout). What
+# is pinned is unchanged: an accent outline on the initialize button, never an accent fill.
+check "Git init callout uses accent outline instead of accent fill" bash -c 'gq -A95 "fn render_git_sidebar_callout" crates/app/src/ui/window | grep -q "border_color(ACCENT)" && ! gq -A95 "fn render_git_sidebar_callout" crates/app/src/ui/window | grep -q "\.bg(ACCENT)"'
 check "Git preview badge includes selected commit date" bash -c 'gq -A70 "fn render_git_navigation_controls" crates/app/src/ui/window | grep -q "PREVIEW ·" && gq -A70 "fn render_git_navigation_controls" crates/app/src/ui/window | grep -q "committed_at"'
 check "Git navigation resets stale preview and history generations" bash -c 'gq -A30 "fn reset_git_view_for_navigation" crates/app/src/ui/window | grep -q "history_open = false" && gq -A30 "fn reset_git_view_for_navigation" crates/app/src/ui/window | grep -q "preview_generation"'
 check "Git command regression preserves unrelated staged files" bash -c 'gq -q "commit_history_and_historical_read_are_strictly_file_scoped" crates/app/src/git/command.rs && gq -q "unrelated staged state must survive" crates/app/src/git/command.rs'
@@ -1798,7 +1801,11 @@ check "rename fields support UTF-8-safe selection clipboard and shaped mouse car
 check "Git history switches preserve a physical top-source-line anchor" bash -c 'gq -q "preview_source_line_anchor" crates/app/src/models/git_state.rs && gq -q "fn current_editor_top_source_line" crates/app/src/ui/window && gq -q "pending_scroll_source_line = source_line_anchor" crates/app/src/ui/window && gq -q "block_index_for_source_line(source_line)" crates/app/src/ui/window && gq -q "block_index_for_source_line(999)" crates/core/tests/display_map_golden.rs'
 check "transform diff is host-derived once paired in one ListState and absent from guest ABI" bash -c 'gq -q "pub fn build_preview_diff" crates/app/src/plugins/transform.rs && gq -q "No frame replays edits" crates/app/src/plugins/transform.rs && gq -q "rows: Arc<\[crate::plugins::transform::TransformPreviewRow\]>" crates/app/src/ui/window && gq -q "transform_diff_list: ListState" crates/app/src/ui/window && gq -q "plugin-transform-diff-scroll" crates/app/src/ui/window && gq -q "ThemeColorRole::Success" crates/app/src/theme/mod.rs && ! tree_grep_q "diff" wit sdk/rust/inkvault-plugin-sdk/src'
 check "Iteration 21 correction removes obsolete compact preview dead code" bash -c '! gq -q "fn compact_preview" crates/app/src/plugins/transform.rs'
-check "line-number chrome never expands the authoritative readable editor width" bash -c 'gq -q "max_w(px(readable_width)).mx_auto()" crates/app/src/ui/window && gq -q "code_local_gutter" crates/app/src/ui/window && ! gq -q "max_w(px(readable_width + line_number_gutter_width" crates/app/src/ui/window'
+# Iteration 93 item 9 moved the readable column from a pixel number to a layout constraint: the block
+# is `w_full()` capped by `EditorColumnWidths::cap`, which taffy resolves inside the pass that is
+# running, so a widening is obeyed by the frame that first sees it. The invariant is the same one the
+# original guard stated: the gutter is drawn outside the column and never added to it.
+check "line-number chrome never expands the authoritative readable editor width" bash -c 'gq -q "when_some(column_widths.cap, |content, cap| content.max_w(px(cap)))" crates/app/src/ui/window && gq -q "struct EditorColumnWidths" crates/app/src/ui/window && gq -q "resolved: readable_width," crates/app/src/ui/window && gq -q "code_local_gutter" crates/app/src/ui/window && ! gq -q "max_w(px(readable_width + line_number_gutter_width" crates/app/src/ui/window'
 check "plugin rail opens a host-owned command picker for multi-command transforms" bash -c 'gq -q "struct PluginCommandPicker" crates/app/src/ui/window && gq -q "open_plugin_command_picker_or_run" crates/app/src/ui/window && gq -q "plugin-command-picker" crates/app/src/ui/window && gq -q "Choose a transform mode" crates/app/src/ui/window'
 check "plugin execution worker warms enabled components and reuses one WASI linker" bash -c 'gq -q "pub fn preload_component" crates/plugin-runtime/src/lib.rs && gq -q "linker: Linker<HostState>" crates/plugin-runtime/src/lib.rs && gq -q "plugin component warm-up finished" crates/app/src/plugins/worker.rs && gq -q "plugin_worker.warm_component" crates/app/src/ui/window'
 check "editor font metrics are cached inside the isolated editor surface" bash -c 'gq -q "struct EditorFontMetricsCache" crates/app/src/ui/window && gq -q "struct EditorSurface" crates/app/src/ui/window && gq -q "fn editor_text_metrics" crates/app/src/ui/window && gq -q "self.editor_text_metrics(workspace, window, document_code_like)" crates/app/src/ui/window && ! gq -q "self.editor_text_metrics(window)" crates/app/src/ui/window'
@@ -4017,11 +4024,16 @@ assert "FIND_END_OF_MATCHES_NOTICE" in step and "FIND_START_OF_MATCHES_NOTICE" i
 assert "false," in step, "running out of matches is not an error"
 assert "% len" not in step, "an unnamed stepper must never wrap"
 reveal = body("reveal_find_match")
-# Find shows the match the counter names. It must not touch the index at all: the advance a writer
-# sees after editing the query is the *re-anchor* the new result performs, not this control moving.
-assert "active_index" not in reveal, "Find shows the current match; it never changes it"
-assert "% len" not in reveal, "and it never wraps"
-assert "show_find_event(" not in reveal, "Find never stops at an edge"
+# Iteration 93 item 10 superseded "Find only re-finds": the control now means "the next match below
+# where I am looking", which is the gesture a reader pressing a search button expects, and it wraps
+# with a message rather than going silent. What must survive is that this control is not a stepper:
+# the choice belongs to the pure, tested `find_next_below`, not to a step count, and the arrows keep
+# their clamp (above).
+assert "find_next_below(" in reveal, "the choice belongs to the pure helper, not to a step count"
+assert "self.find.active_index = target.index;" in reveal, "and only its answer moves the index"
+assert "target.wrapped" in reveal and "FIND_WRAPPED_NOTICE" in reveal, "a wrap is said out loud"
+assert "self.show_find_event(" in reveal, "on the find readout, not as a window-wide toast"
+assert "% len" not in reveal, "the wrap is the helper answer, never a modulo in the control"
 assert "show_notice(" not in reveal
 replace_step = body("replace_active_find_match_and_navigate")
 assert "self.show_find_event(" in replace_step, "replace-and-step says it stopped too"
@@ -4043,7 +4055,7 @@ from pathlib import Path
 source = __import__("window_source").text()
 def body(name):
     start = source.index("fn " + name + "(")
-    seps = ("\nfn ", "\n    fn ", "\npub fn ", "\n    pub fn ", "\n}", "\n#[cfg(test)]")
+    seps = ("\nfn ", "\n    fn ", "\npub fn ", "\n    pub fn ", "\n    pub(super) fn ", "\n}", "\n#[cfg(test)]")
     ends = [source.find(sep, start + 1) for sep in seps]
     return source[start:min(end for end in ends if end != -1)]
 render = body("render_find_panel")
@@ -4055,13 +4067,17 @@ assert "FIND_BAR_ALL_WIDTH * zoom" in render, "All spans the query row last two 
 # the column template the two rows share, and the panel being *composition* rather than overlay.
 assert "width_strip" not in render and "find-width-toggle" not in render, "the width strip retired with the width model"
 assert "FindBarWidth" not in render, "no width state is left to read"
-assert ".id(\"find-count\")" in render and ".id(\"find-panel\")" in render, "the counter is its own block beside the rows, not a row in them"
-assert "FIND_COUNT_ALPHA" in render and "FIND_EVENT_ALPHA" in render, "the counter is a pale readout, not a control"
-assert "event_fade" in render, "the counter cross-fades between the count and the message"
+# Iteration 93 item 11 moved the counter and the search messages to the status bar
+# (`find_status_readout`), so the panel is the rows again and pays no column of its width for a
+# readout. The template the two rows share is what this guard is about.
+assert ".id(\"find-panel\")" in render, "the panel is the surface the two rows live on"
+assert ".id(\"find-count\")" not in render, "the counter is no longer a block beside the rows"
+readout = body("find_status_readout")
+assert "FIND_COUNT_ALPHA" in readout and "FIND_EVENT_ALPHA" in readout, "the counter is a pale readout, not a control"
+assert "self.find.open" in readout, "and the readout exists only while the bar is open"
 # Composition, not overlay: the panel is a border-top row of the window column, so it pushes the
-# content up instead of floating over it. The chain is pinned whole because `absolute()` *does*
-# appear in the body -- inside the counter block, whose cross-fade layers are positioned within
-# their own surface -- so a bare "no absolute" would be vacuous and a bare "border" would be too.
+# content up instead of floating over it. The chain is pinned whole rather than as a bare "no
+# absolute", which would be vacuous across the file.
 panel_chain = """.id("find-panel")
             .w_full()
             .flex_none()
@@ -4070,7 +4086,8 @@ panel_chain = """.id("find-panel")
             .border_t_1()
             .border_color(BORDER)"""
 assert panel_chain in render, "the panel is a full-width composition row with a top border"
-assert ".child(rows)" in render and ".child(counter)" in render, "the panel carries the rows and the counter"
+assert ".child(rows)" in render, "the panel carries the rows"
+assert ".child(counter)" not in render, "and no readout column: that is the job of the status bar now"
 # Both rows must resolve the field the same way: a percentage width would make the field the row and
 # the fixed columns would then shrink alongside it, drifting `replace down` off `down`.
 assert ".flex_1()\n            .min_w(rems(0.0 / 16.0))\n            .px_2()" in body("render_find_field"), "the field takes the leftover width, not 100 percent"
@@ -4129,38 +4146,39 @@ assert "row_x" in rects, "the row own start is the rebase"
 assert "bounds.left() + x0" not in rects, "the unwrapped x of the segment is not its painted x"
 assert "size((x1 - x0)" in rects, "the width is the two glyph x values difference"
 PY54J'
-check "Iteration 54 the find bar own events cross-fade on the strip for three seconds" bash -c 'gq -Fq "pub struct FindEvent {" crates/app/src/models/find_state.rs && gq -Fq "pub event: Option<FindEvent>," crates/app/src/models/find_state.rs && gq -Fq "pub event_fade: f32," crates/app/src/models/find_state.rs && gq -Fq "pub use find_state::{FindEvent, FindField, FindOptions, FindRevealAnchor, FindState};" crates/app/src/models/mod.rs && gq -Fq "const FIND_EVENT_TTL: Duration = Duration::from_secs(3);" crates/app/src/ui/window && gq -Fq "const FIND_EVENT_FADE: Duration = Duration::from_millis(160);" crates/app/src/ui/window && gq -Fq "fn show_find_event(&mut self, message: impl Into<String>, is_error: bool)" crates/app/src/ui/window && gq -Fq "let (event_label, event_color) = match self.find.event.as_ref() {" crates/app/src/ui/window && python3 -S - <<"PY54K"
+# Iteration 93 item 11 superseded the cross-fade: the message and the counter moved to the status
+# bar, where a strip of readouts sits side by side and there is no second layer to fade against. The
+# message now simply holds the slot for its lifetime. The structure of the old rule that survives is
+# the important half: a find-local message is reported on the find readout, never as a window-wide
+# toast over the note, and it clears itself from the frame tick with no dismissal step.
+check "Iteration 93 a find message holds the status readout for three seconds and then clears itself" bash -c 'gq -Fq "pub struct FindEvent {" crates/app/src/models/find_state.rs && gq -Fq "pub event: Option<FindEvent>," crates/app/src/models/find_state.rs && gq -Fq "pub use find_state::{FindEvent, FindField, FindOptions, FindRevealAnchor, FindState};" crates/app/src/models/mod.rs && gq -Fq "const FIND_EVENT_TTL: Duration = Duration::from_secs(3);" crates/app/src/ui/window && gq -Fq "fn show_find_event(&mut self, message: impl Into<String>, is_error: bool)" crates/app/src/ui/window && ! gq -q "event_fade" crates/app/src/ui/window && ! gq -q "FIND_EVENT_FADE" crates/app/src/ui/window && python3 -S - <<"PY54K"
 from pathlib import Path
 source = __import__("window_source").text()
 def body(name):
     start = source.index("fn " + name + "(")
-    seps = ("\nfn ", "\n    fn ", "\npub fn ", "\n    pub fn ", "\n}", "\n#[cfg(test)]")
+    seps = ("\nfn ", "\n    fn ", "\npub fn ", "\n    pub fn ", "\n    pub(super) fn ", "\n}", "\n#[cfg(test)]")
     ends = [source.find(sep, start + 1) for sep in seps]
     return source[start:min(end for end in ends if end != -1)]
 # A regex error and a stepper that hit an edge are both *about this search*, so they belong on the
-# bar own line rather than in the window-wide notice that drops a toast over the note.
+# readout rather than in the window-wide notice that drops a toast over the note.
 for name in ("apply_find_result", "navigate_find_match", "replace_active_find_match_and_navigate", "replace_all_find_matches"):
-    assert "show_find_event(" in body(name), name + " must report on the find bar own strip"
+    assert "show_find_event(" in body(name), name + " must report on the find readout"
 assert "show_notice(" not in body("apply_find_result"), "a regex error is no longer a window-wide toast"
 # A replacement reports itself in characters and does not go to the window notice either: the
 # matched text is gone by the time the message is read, so its length is the only evidence left.
 assert "replacement_summary(" in body("apply_find_replacement"), "a replacement is summarised in characters"
 assert "show_notice(" not in body("apply_find_replacement"), "a failed replacement is a find-local message"
-# The message borrows the line for its lifetime and then the counter comes back on its own: the
+# The message holds the readout for its lifetime and then the counter comes back on its own: the
 # expiry lives in the same frame tick that already drives the caret blink, so there is no dismissal
-# step and no timer of its own. It is a *cross-fade*, so the message outlives its expiry by one fade
-# and is only dropped once the strip has faded back to the counter.
+# step, no timer of its own and no fade state to step.
 tick = body("tick")
 assert "self.find.event = None;" in tick, "an expired find event clears itself"
-assert "expires_at > Instant::now()" in tick, "the fade target is time-based, not a dismissal step"
-assert "let fade_target = if event_live { 1.0 } else { 0.0 };" in tick, "the strip fades toward the live/dead target"
-assert "self.find.event_fade" in tick, "the strip cross-fades under the frame tick"
-assert "EVENT_PUMP.as_secs_f32() / FIND_EVENT_FADE.as_secs_f32()" in tick, "the fade step is the frame pump over the fade duration"
-assert "!event_live && self.find.event_fade <= 0.0" in tick, "the message is dropped only once the strip has faded back"
+assert "expires_at <= Instant::now()" in tick, "the expiry is time-based, not a dismissal step"
+assert "self.find.event_fade" not in tick, "there is no fade state left to step"
 assert "self.next_caret_toggle = Instant::now() + CARET_BLINK;" in tick, "the event shares the frame tick"
-# The message replaces the counter in place, so a second message must not reset the fade and flash
-# the counter back between the two.
-assert "self.find.event_fade =" not in body("show_find_event"), "a second message does not reset the cross-fade"
+# The readout is where it is painted: the message while it is alive, the counter otherwise.
+readout = body("find_status_readout")
+assert "self.find.event" in readout and "find_count_label(" in readout, "the message and the counter share the slot"
 PY54K'
 check "Iteration 54 the caret slot is always in the layout and only its colour changes" bash -c 'python3 -S - <<"PY54L"
 from pathlib import Path
@@ -5000,7 +5018,10 @@ assert "if request.centred {" in tween and "request.centre_offset," in tween
 request = body("request_editor_scroll_tween")
 assert "centre_offset," in request, "the byte and the line are one request, not two fields that can disagree"
 PY55T'
-check "Iteration 55 the find counter reads as a sentence and sits beside the rows, never in one" bash -c 'gq -Fq "fn find_count_label(active_index: usize, total: usize) -> String {" crates/app/src/ui/window && gq -Fq "fn find_counter_reads_as_a_sentence_and_clamps_a_stale_index()" crates/app/src/ui/window && gq -q "let count_label = if matches_live {" crates/app/src/ui/window && gq -q "find_count_label(self.find.active_index, total)" crates/app/src/ui/window && python3 -S - <<"PY55U"
+# Iteration 93 item 11 moved the counter out of the find panel and into the status bar, where the
+# shell already keeps its readouts. The sentence the counter reads as is unchanged and is still what
+# this guard is about; what changed is where it is painted, and the guard is re-pinned to that.
+check "Iteration 93 the find counter reads as a sentence in the status bar, never in a row" bash -c 'gq -Fq "fn find_count_label(active_index: usize, total: usize) -> String {" crates/app/src/ui/window && gq -Fq "fn find_counter_reads_as_a_sentence_and_clamps_a_stale_index()" crates/app/src/ui/window && gq -q "let label = if matches_live {" crates/app/src/ui/window && gq -q "find_count_label(self.find.active_index, total)" crates/app/src/ui/window && gq -q "status-find-count" crates/app/src/ui/window && python3 -S - <<"PY55U"
 from pathlib import Path
 source = __import__("window_source").text()
 label = source[source.index("fn find_count_label("):]
@@ -5008,24 +5029,23 @@ label = label[: label.index("\n}")]
 assert "No matches" in label, "nothing found is a statement, not a zeroed fraction"
 assert "of {total}" in label, "the reading is a sentence"
 assert "/" not in label, "and never the slash form"
-render = source[source.index("fn render_find_panel("):]
-render = render[: render.index("\n    fn ", 1)]
-# The counter is the rows sibling, not one of them (re-pinned for the iteration-80 bottom panel:
-# the floating corner attachment retired with the overlay). A row inside the panel would read as a
-# third field; beside the rows, vertically centred, it reads as the readout it is.
-assert ".id(\"find-panel\")" in render, "the panel is the counter surface"
-assert ".child(rows)" in render and ".child(counter)" in render, "the panel carries the rows and then the counter"
-assert "rows = rows.child(strip);" not in render, "the counter is not a row of the panel"
-assert "width_strip" not in render, "and neither is the retired width gutter"
-rows_children = render[render.index("let mut rows = div()"):]
-rows_children = rows_children[: rows_children.index(".child(counter)")]
-assert "counter" not in rows_children, "the rows column carries the query and replace rows only"
-# The block is as wide as its own reading, not the panel, and it is its own surface.
-counter_block = render[render.index(".id(\"find-count\")"):render.index("let mut rows = div()")]
-assert ".w_full()" not in counter_block, "a block the width of the panel is a strip, not a readout"
-assert ".bg(BG_TAB)" in counter_block and ".rounded_md()" in counter_block, "it is its own surface"
-assert ".invisible()" in counter_block, "an invisible copy of both readings is what sizes it"
-assert ".flex_col()" in counter_block, "so it does not resize when a message replaces the count"
+def body(name):
+    start = source.index("fn " + name + "(")
+    seps = ("\nfn ", "\n    fn ", "\npub fn ", "\n    pub fn ", "\n    pub(super) fn ", "\n}", "\n#[cfg(test)]")
+    ends = [source.find(sep, start + 1) for sep in seps]
+    return source[start:min(end for end in ends if end != -1)]
+render = body("render_find_panel")
+readout = body("find_status_readout")
+status = body("render_status")
+# The panel is the two fields and their controls; the readout is a line of its own in the status bar.
+assert ".id(\"find-panel\")" in render, "the panel is the field surface"
+assert ".id(\"find-count\")" not in render, "the panel carries no counter block any more"
+assert "find_count_label(" in readout, "the counter belongs to the status readout"
+assert "self.find.open" in readout, "present only while the bar is open: not a number about nothing"
+assert "find_readout" in status, "and the status bar is where it is painted"
+# A status readout is one line of text, not a surface with borders of its own.
+assert ".id(\"status-find-count\")" in status, "the counter has a slot of its own in the bar"
+assert ".rounded_md()" not in status[status.index("status-find-count"):][:400], "a readout, not a boxed control"
 PY55U'
 check "Iteration 55 a command card is never the child that gives way" bash -c 'python3 -S - <<"PY55V"
 from pathlib import Path
@@ -7034,24 +7054,21 @@ assert "read_only" not in tabs, (
     "the tab lock must be independent of read-only mode: no read-only flag may gate anything in a tab"
 )
 assert "icons::icon( icons::LOCK, 12.0, crate::ui::shell::locked_icon_color(), )" in tabs, (
-    "the padlock on a locked tab must be drawn in the shell violet"
+    "the padlock on a locked tab must be drawn by the shell padlock helper, not an inline literal"
 )
-assert "icons::icon(icons::LOCK, 12.0, ICON_MUTED)" not in tabs, (
-    "the padlock must not fall back to the muted icon colour, which says nothing about the lock"
-)
-# Iteration 64 replaced the shared hue literal (ADR-0078): the padlock is the theme accent and the
-# wash is a theme role of its own. The actual subject of ADR-0077 -- that a locked tab and read-only mode
-# are independent states -- is unchanged, and so is the rule that the padlock takes its colour at full
-# strength rather than the wash.
+# Iteration 93 turned the padlock grey (ADR-0170). The shape of the glyph carries the statement;
+# the accent means "this is the active one", and a lock is a property, not an activation. What is
+# pinned here is the one carrier: every padlock asks the helper, and the helper answers the muted
+# icon role. (No apostrophes in this block: it lives inside a single-quoted bash string.)
 shell = flat(Path("crates/app/src/ui/shell.rs").read_text(encoding="utf-8"))
 assert "pub const READ_ONLY_TOPBAR_TINT: ThemeColorToken =" in shell, (
     "the read-only wash must be a theme role, not a fixed literal"
 )
-assert "pub fn locked_icon_color() -> Hsla { Hsla::from(ACCENT.rgba()) }" in shell, (
-    "the padlock colour must be the theme accent at full strength, not a blend over a surface"
+assert "pub fn locked_icon_color() -> Hsla { Hsla::from(ICON_MUTED.rgba()) }" in shell, (
+    "the padlock is the standard muted icon grey, like the other secondary glyphs of the strip"
 )
 assert "Hsla::from(READ_ONLY_TOPBAR_TINT)" not in shell, (
-    "the padlock must take the accent, not the wash; a wash over a 12 px glyph is a muddy grey"
+    "the padlock must not take the wash; a wash over a 12 px glyph is a muddy grey"
 )
 # ... and the header still carries read-only on its own, which is the whole reason the tab strip does
 # not have to.
@@ -7228,10 +7245,11 @@ assert "border_color(ACCENT) .text_color(ACCENT)" in callout, (
 )
 assert "LINK" not in callout, "the Git callout must not speak the link blue"
 
-# The padlock is the accent at full strength, and the wash is a role the bar blends.
+# The padlock is the muted icon grey (ADR-0170, superseding the accent in this record), and the wash is
+# a role the bar blends.
 shell = flat(Path("crates/app/src/ui/shell.rs").read_text(encoding="utf-8"))
-assert "pub fn locked_icon_color() -> Hsla { Hsla::from(ACCENT.rgba()) }" in shell, (
-    "the padlock on a locked tab must be drawn in the theme accent"
+assert "pub fn locked_icon_color() -> Hsla { Hsla::from(ICON_MUTED.rgba()) }" in shell, (
+    "the padlock on a locked tab is the standard muted icon grey"
 )
 assert (
     "pub const READ_ONLY_TOPBAR_TINT: ThemeColorToken = "
@@ -11196,6 +11214,39 @@ assert "- Status: Accepted" in original, (
     "ADR-0161 stays accepted as history; only ADR-0165 answers the question the reader asks now"
 )
 PY91I'
+
+# Iteration 93: the same bundle for this iteration, plus the two contracts the guards above were
+# re-pinned to (the find readout in the status bar, the readable column as a layout constraint).
+# A decision record that is not indexed, a report that does not name its ADRs, or a CHANGELOG that
+# does not carry the iteration are the three ways the documentation drifts away from the code.
+check "Iteration 93 the decision records, worklog and report are bundled" bash -c 'python3 -S - <<"PY93H"
+from pathlib import Path
+
+def read(rel):
+    return Path(rel).read_text(encoding="utf-8")
+
+adrs = [
+    "0170-iteration-93-a-lock-states-a-property-so-it-is-not-the-accent.md",
+    "0171-iteration-93-a-notes-history-is-its-own-path-lineage.md",
+    "0172-iteration-93-the-readable-column-is-a-layout-constraint.md",
+    "0173-iteration-93-the-find-readout-lives-in-the-status-bar.md",
+    "0174-iteration-93-a-vault-that-gains-a-repository-starts-with-an-hourly-auto-commit.md",
+    "0175-iteration-93-the-landing-window-reserves-a-corner-only-where-the-app-draws-over-the-system.md",
+]
+index = read("docs/adr/README.md")
+for name in adrs:
+    text = read("docs/adr/" + name)
+    assert "- Status: Accepted" in text, name
+    assert "- Date: 2026-10-22" in text, name
+    assert name in index, name + " is not indexed"
+changelog = read("CHANGELOG.md")
+assert "## Iteration 93 " in changelog
+assert Path("docs/working/inkvault-iteration-93-worklog.md").is_file()
+report = read("docs/iteration_reports/inkvault-iteration-93-report.md")
+assert "- Status:" in report or "**Status:" in report
+for number in range(170, 176):
+    assert "ADR-0%d" % number in report, number
+PY93H'
 
 # --- Worker: report and stop -------------------------------------------------
 #

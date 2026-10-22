@@ -136,6 +136,42 @@ pub(super) fn normalize_rename_stem(value: &str) -> String {
     value.trim().to_owned()
 }
 
+/// Whether the stem in the rename lane names an entry that already exists beside this one
+/// (iteration 93, item 2).
+///
+/// Read from the **vault tree**, not from the filesystem. The tree is the snapshot every row of this
+/// frame is painted against — so the red mark, the row the reader is looking at and the name they
+/// are typing all describe the same folder — and `by_path` is one lookup, which is what makes the
+/// question cheap enough to ask on every keystroke. A `stat` per keystroke would also answer for
+/// files the vault does not show (ignored names, unsupported extensions) and would tell the reader
+/// their note collides with something they cannot see.
+///
+/// Four answers are deliberately "no":
+///
+/// * an **empty** stem — the field is mid-composition, and a name that is not there yet collides
+///   with nothing;
+/// * the **unchanged** name — typing the current stem back into the field is not a collision;
+/// * a stem that **cannot be a path** (`/`, `\`) — [`validate_rename_stem`] refuses it on commit, and
+///   a path-shaped stem must not be turned into a folder lookup here;
+/// * a name that differs only by **case** in a tree that holds one entry per path. A case-only rename
+///   of the same note computes the same path and is caught above; two entries that differ only by
+///   case cannot both be in a case-insensitive folder, and on a case-sensitive one they really are
+///   two different names.
+#[must_use]
+pub(super) fn rename_target_conflicts(
+    tree: &inkvault_core::vault::VaultTreeSnapshot,
+    source: &VaultRelativePath,
+    stem: &str,
+    is_file: bool,
+) -> bool {
+    let stem = normalize_rename_stem(stem);
+    if stem.is_empty() || stem.contains(['/', '\\']) || matches!(stem.as_str(), "." | "..") {
+        return false;
+    }
+    let target = rename_target_relative_path(source, &stem, is_file);
+    &target != source && tree.by_path(&target).is_some()
+}
+
 pub(super) fn rename_scroll_offset(caret_x: f32, text_width: f32, viewport_width: f32) -> f32 {
     let viewport_width = viewport_width.max(1.0);
     let max_scroll = (text_width - viewport_width).max(0.0);
@@ -205,6 +241,63 @@ mod tests {
         rename_select_toward(&mut edit, true, false);
         assert_eq!(edit.cursor, 4);
         assert_eq!(edit.selection_anchor, None);
+    }
+
+    /// A stem that is already a name in the **same** folder is a collision while typing, and the
+    /// name the reader already has is not (iteration 93, item 2).
+    #[test]
+    fn a_stem_that_names_another_entry_beside_it_collides() {
+        let node = |id: u64, path: &str| VaultNode {
+            id: FileId(id),
+            parent: None,
+            name: path.rsplit('/').next().unwrap_or(path).to_owned(),
+            relative_path: VaultRelativePath(path.into()),
+            kind: VaultNodeKind::Markdown,
+            flags: inkvault_core::vault::VaultNodeFlags::None,
+            created: None,
+            modified: None,
+            size: 0,
+        };
+        let tree = VaultTreeSnapshot {
+            version: 1,
+            nodes: Arc::from(vec![
+                node(1, "notes/Obsidian.md"),
+                node(2, "notes/Other.md"),
+                node(3, "archive/Obsidian.md"),
+            ]),
+            root_children: Arc::from([]),
+            unsupported: Arc::from([]),
+        };
+        let source = VaultRelativePath("notes/Other.md".into());
+        assert!(
+            rename_target_conflicts(&tree, &source, "Obsidian", true),
+            "a sibling with that name is a collision before Enter"
+        );
+        assert!(
+            rename_target_conflicts(&tree, &source, "  Obsidian  ", true),
+            "the stems are compared the way the commit normalizes them"
+        );
+        assert!(
+            !rename_target_conflicts(&tree, &source, "Other", true),
+            "the note's own name is not a collision with itself"
+        );
+        assert!(
+            !rename_target_conflicts(&tree, &source, "Nothing", true),
+            "a name nobody has is free"
+        );
+        // The same name in another folder is a different path, so it is free.
+        assert!(!rename_target_conflicts(
+            &tree,
+            &VaultRelativePath("notes/Other.md".into()),
+            "Missing",
+            true
+        ));
+        // A folder rename asks about folders, and the extension is not appended there.
+        let folder = VaultRelativePath("notes".into());
+        assert!(!rename_target_conflicts(&tree, &folder, "notes", false));
+        // Mid-composition answers: an empty stem, and a stem the commit will refuse anyway.
+        assert!(!rename_target_conflicts(&tree, &source, "   ", true));
+        assert!(!rename_target_conflicts(&tree, &source, "a/b", true));
     }
 
     /// A second `Shift+Up` keeps the anchor where the gesture started instead of dragging it along.

@@ -291,6 +291,15 @@ pub(super) fn unix_now_ms() -> i64 {
 /// twice — arithmetic in the cycle, a phrase in the menu — and two literals would let them drift.
 pub(super) const AUTO_COMMIT_ONCE_A_DAY_MINUTES: u32 = 24 * 60;
 
+/// The period a vault starts with when the reader gives it its first repository (iteration 93,
+/// item 3).
+///
+/// Hourly rather than the five-minute step the ladder starts at: the point of enabling history for
+/// a vault is that it accumulates on its own, and a five-minute cadence would fill a fresh history
+/// with dozens of one-paragraph commits before the reader had read the toast that announced it. It
+/// is a *default*, not a lock — the Settings row cycles away from it like any other step.
+pub(super) const AUTO_COMMIT_AFTER_INIT_MINUTES: u32 = 60;
+
 /// The next period in the auto-commit cycle: off, five minutes, then the longer ones, then a day.
 ///
 /// Five minutes and "once a day" are the two the reader asked for (iteration 84): the old ladder
@@ -322,6 +331,73 @@ pub(super) fn git_history_date_label(value: &str) -> String {
 
 pub(super) fn git_history_day_label(value: &str) -> String {
     value.get(0..10).unwrap_or(value).to_owned()
+}
+
+/// Which window-control arrangement a platform has, as far as the **landing window's** top inset
+/// is concerned.
+///
+/// The distinction is not "which operating system" but "does the app draw over the same pixels the
+/// system's own controls occupy". Only macOS does (`bootstrap.rs` asks for a transparent title bar
+/// and places the traffic lights at `(16, 16)` over the app's own surface). Windows creates its
+/// windows without `WS_CAPTION` and paints its caption cluster at the top **right**, so the left
+/// column needs no reservation; Linux is untested on this host, and gpui's Linux window takes the
+/// same undecorated path as Windows, so it answers the same.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum WindowControlArrangement {
+    /// The traffic lights are drawn over the app's own top-left corner while windowed.
+    MacosTrafficLights,
+    /// The window manager's controls are outside the client area, or drawn by the app at the top
+    /// right: nothing overlaps the landing window's own content.
+    ///
+    /// `cfg_attr` rather than a blanket `allow`: on macOS this arm is only built by the tests below,
+    /// and on every other platform it is the arm the `cfg` in `window_control_arrangement`
+    /// constructs.
+    #[cfg_attr(target_os = "macos", allow(dead_code))]
+    NoReservedCorner,
+}
+
+/// The arrangement this build runs under. One `cfg` site, so a platform added later has one place
+/// to answer rather than a `#[cfg]` per renderer.
+pub(super) const fn window_control_arrangement() -> WindowControlArrangement {
+    #[cfg(target_os = "macos")]
+    {
+        WindowControlArrangement::MacosTrafficLights
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        WindowControlArrangement::NoReservedCorner
+    }
+}
+
+/// The blank header the landing window leaves above each of its two columns, in points at 100%.
+///
+/// The two numbers are the heights the columns' first rows need to clear the macOS traffic lights
+/// where `bootstrap.rs` puts them (`(16, 16)` plus the three 12 pt buttons): the sidebar's "Recent
+/// Vaults" heading and the main column's own top edge. Fullscreen is the case the reader named —
+/// the lights are gone with the menu bar and the window starts at the display's own top — so the
+/// reservation there is zero. A windowed macOS app keeps it.
+pub(super) const fn landing_top_insets(
+    arrangement: WindowControlArrangement,
+    fullscreen: bool,
+) -> LandingTopInsets {
+    match arrangement {
+        WindowControlArrangement::MacosTrafficLights if !fullscreen => LandingTopInsets {
+            sidebar: 66.0,
+            main: 70.0,
+        },
+        _ => LandingTopInsets {
+            sidebar: 0.0,
+            main: 0.0,
+        },
+    }
+}
+
+/// The landing window's two top insets. A named pair rather than a tuple so a call site cannot swap
+/// them and put the main column's number over the sidebar.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct LandingTopInsets {
+    pub(super) sidebar: f32,
+    pub(super) main: f32,
 }
 
 #[cfg(test)]
@@ -400,6 +476,33 @@ mod tests {
         );
         // The ground is the same answer for a labelled tab: the label moved to the stripe.
         assert_eq!(vertical_tab_ground(false), BG_SIDEBAR.rgba());
+    }
+
+    /// The vault chooser reserves the traffic-light strip only where the system actually draws over
+    /// its own pixels: windowed macOS. Windows, Linux and macOS fullscreen all start at the top
+    /// (iteration 93, item 6).
+    #[test]
+    fn only_a_windowed_mac_lands_below_the_traffic_lights() {
+        let mac = landing_top_insets(WindowControlArrangement::MacosTrafficLights, false);
+        assert!(mac.sidebar > 0.0 && mac.main > 0.0);
+        assert!(
+            mac.main >= mac.sidebar,
+            "the main column starts as low as the sidebar, never above it"
+        );
+
+        let mac_fullscreen = landing_top_insets(WindowControlArrangement::MacosTrafficLights, true);
+        assert_eq!(mac_fullscreen.sidebar, 0.0);
+        assert_eq!(mac_fullscreen.main, 0.0);
+
+        let elsewhere = landing_top_insets(WindowControlArrangement::NoReservedCorner, false);
+        assert_eq!(elsewhere.sidebar, 0.0);
+        assert_eq!(elsewhere.main, 0.0);
+        // A window that has no reservation in windowed mode has none in fullscreen either: the
+        // inset is a property of the controls, not of the window's mode.
+        assert_eq!(
+            landing_top_insets(WindowControlArrangement::NoReservedCorner, true),
+            elsewhere
+        );
     }
 
     /// One date formatter for both surfaces that state a commit's date (iteration 91, item 3).

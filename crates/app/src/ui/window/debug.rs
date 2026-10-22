@@ -74,9 +74,15 @@ pub(super) fn apply_window_command(
             serde_json::json!({"ok": false, "error": "this command is executed on the entity"})
         }
         // Clicks are the driver's job: GPUI 0.2.2 answers `dispatch_event` with a private result
-        // type, so a click cannot be synthesized from this crate. The driver sends a real pointer
+        // type (`gpui::window::DispatchEventResult` is not exported), so a click cannot be
+        // synthesized from this crate — the call does not even compile with the result dropped,
+        // which iteration 93 measured directly rather than assumed. The driver sends a real pointer
         // event through the OS instead (`ux_probe.py click`), which is one step *closer* to the
         // reader than a synthetic event would have been.
+        //
+        // What works without a pointer on a non-Windows host is every keyboard route: `key` and
+        // `type` are dispatched through the window's own keystroke path, so `cmd-n`, `cmd-p` and
+        // `cmd-\\` open a note, the spotlight and the sidebar exactly as they do for a reader.
         Command::Click { .. } => {
             serde_json::json!({"ok": false, "error": "clicks are delivered by the driver"})
         }

@@ -101,6 +101,93 @@ pub(super) fn find_count_label(active_index: usize, total: usize) -> String {
     )
 }
 
+/// The source line each match starts on, in **one** pass over the text.
+///
+/// `starts` must be in document order, which is what the find worker produces (`find_iter` walks the
+/// haystack once). A line per match could be counted independently — `source[..offset]` for every
+/// one — but a note with twenty thousand matches would then re-scan its own prefix twenty thousand
+/// times on a click, and the reader would feel it on the largest note they have.
+#[must_use]
+pub(super) fn match_start_lines(
+    source: &str,
+    starts: impl IntoIterator<Item = usize>,
+) -> Vec<usize> {
+    let mut lines = Vec::new();
+    let mut line = 0usize;
+    let mut scanned = 0usize;
+    for start in starts {
+        let start = start.min(source.len());
+        if start > scanned {
+            line += source.get(scanned..start).map_or(0, |slice| {
+                slice.bytes().filter(|byte| *byte == b'\n').count()
+            });
+            scanned = start;
+        }
+        lines.push(line);
+    }
+    lines
+}
+
+/// Where the `Find` control sends the reader, and whether it had to wrap.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct FindNext {
+    pub(super) index: usize,
+    /// The set was exhausted below the screen, so the answer is the first match in the note.
+    pub(super) wrapped: bool,
+}
+
+/// The match `Find` lands on: the next one **below the top of the screen** (iteration 93, item 10).
+///
+/// The control used to show whichever match the counter named, wherever that was — often a match the
+/// reader had already scrolled past. The screen is the reader's position, so it is what the gesture
+/// starts from:
+///
+/// * the active match is on screen and below the top line → **the next match after it**, which is
+///   what a second press should do;
+/// * otherwise (the active match is above the screen, or the screen has been scrolled past it) → the
+///   first match whose line is below the top visible line;
+/// * nothing below → the first match in the note, `wrapped`.
+///
+/// A match that starts on the top visible line itself is not "below" it, so it is skipped when the
+/// active match is elsewhere: the reader is looking at that line already, and a control that
+/// re-showed it would appear to do nothing.
+#[must_use]
+pub(super) fn find_next_below(
+    lines: &[usize],
+    top_line: usize,
+    active_index: usize,
+    active_on_screen: bool,
+) -> Option<FindNext> {
+    if lines.is_empty() {
+        return None;
+    }
+    let active_is_below = lines.get(active_index).is_some_and(|line| *line > top_line);
+    if active_on_screen && active_is_below {
+        let next = active_index.saturating_add(1);
+        return Some(if next < lines.len() {
+            FindNext {
+                index: next,
+                wrapped: false,
+            }
+        } else {
+            FindNext {
+                index: 0,
+                wrapped: true,
+            }
+        });
+    }
+    Some(match lines.iter().position(|line| *line > top_line) {
+        Some(index) => FindNext {
+            index,
+            wrapped: false,
+        },
+        None => FindNext {
+            index: 0,
+            wrapped: true,
+        },
+    })
+}
+
 /// The outline quads for the find matches that fall inside one shaped layout.
 ///
 /// The find bar's matches are *outlined* rather than filled, so the matched text keeps its own
@@ -195,4 +282,75 @@ pub(super) fn clip_highlights(
             (start < end).then(|| (start - slice.start..end - slice.start, *style))
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// One pass, in order, and a start that lands exactly on a line break belongs to the line the
+    /// break ends.
+    #[test]
+    fn match_lines_are_counted_in_one_pass() {
+        let source = "alpha\nbeta\ngamma";
+        let lines = match_start_lines(source, [0, 6, 7, 11, 11, source.len()]);
+        assert_eq!(lines, vec![0, 1, 1, 2, 2, 2]);
+        // A start past the end is clamped rather than panicking: the match set can outlive an edit
+        // by one frame, and a row of the note is the only thing worth answering with.
+        assert_eq!(match_start_lines(source, [999]), vec![2]);
+        assert!(match_start_lines("", []).is_empty());
+    }
+
+    /// `Find` starts from the screen, not from the counter: a match below the top visible line is
+    /// the answer even when the active match is far above it, and a second press steps past the one
+    /// it just showed (iteration 93, item 10).
+    #[test]
+    fn find_next_starts_from_the_screen_and_wraps_at_the_end() {
+        // Matches on lines 1, 4, 4 and 9.
+        let lines = [1usize, 4, 4, 9];
+        // Nothing visible yet, active match above the screen: the first match below line 0.
+        assert_eq!(
+            find_next_below(&lines, 0, 3, false),
+            Some(FindNext {
+                index: 0,
+                wrapped: false
+            })
+        );
+        // Scrolled to line 4: a match on that line is not "below" it, so the answer is the one on
+        // line 9.
+        assert_eq!(
+            find_next_below(&lines, 4, 0, false),
+            Some(FindNext {
+                index: 3,
+                wrapped: false
+            })
+        );
+        // The active match is on screen and below the top: step to the next one, even on the same
+        // line, which is what a second press has to do.
+        assert_eq!(
+            find_next_below(&lines, 3, 1, true),
+            Some(FindNext {
+                index: 2,
+                wrapped: false
+            })
+        );
+        // The last match is on screen: the next one is the first in the note, and that is a wrap.
+        assert_eq!(
+            find_next_below(&lines, 3, 3, true),
+            Some(FindNext {
+                index: 0,
+                wrapped: true
+            })
+        );
+        // Nothing below the screen at all.
+        assert_eq!(
+            find_next_below(&lines, 9, 0, false),
+            Some(FindNext {
+                index: 0,
+                wrapped: true
+            })
+        );
+        // No matches is not a position.
+        assert_eq!(find_next_below(&[], 0, 0, false), None);
+    }
 }

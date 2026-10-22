@@ -1305,7 +1305,59 @@ pub fn history_file(root: &Path, path: &str, limit: usize) -> Result<Vec<GitHist
         }
         return Err(message);
     }
-    parse::parse_history(&output.stdout)
+    let mut entries = parse::parse_history(&output.stdout)?;
+    // `--follow` follows copies as happily as renames, so a note created by pasting another note's
+    // text inherits its donor's whole history as soon as it is renamed. A rename consumes its
+    // source and a copy leaves it in place, so the copy is where this note's own history begins.
+    if let Some(boundary) = copy_boundary(root, path)? {
+        if let Some(index) = entries.iter().position(|entry| entry.oid == boundary) {
+            entries.truncate(index + 1);
+        }
+    }
+    Ok(entries)
+}
+
+/// The newest commit in which the followed path came into existence as a **copy** of another path.
+///
+/// Git's `--follow` forces copy detection internally: `-M` alone, `--no-renames` and
+/// `diff.renames=false` all still walk into the source of a `C100` entry (measured, not assumed).
+/// There is no knob for "renames only", so the chain has to be bounded here instead: Git already
+/// names the boundary in the diff, and `--diff-filter=C` reads it back without parsing a second
+/// output format.
+///
+/// `-n1` is enough because the newest copy is the one that created the path as it is now named —
+/// anything older is already behind the cut. A commit that renames the note is an `R` entry and is
+/// deliberately absent here: that trail is the one we must keep.
+fn copy_boundary(root: &Path, path: &str) -> Result<Option<String>, String> {
+    let mut command = git_command(root);
+    command.args([
+        "--no-optional-locks",
+        "log",
+        "--follow",
+        "--find-renames",
+        "--find-copies",
+        "--diff-filter=C",
+        "-n1",
+        "--format=%H",
+        "--",
+    ]);
+    command.arg(path);
+    let output = run(command)?;
+    if !output.status.success() {
+        let message = stderr_message(&output);
+        if message.contains("does not have any commits yet")
+            || message.contains("bad default revision")
+        {
+            return Ok(None);
+        }
+        // A history listing that already succeeded must not fail because the boundary probe did;
+        // the un-bounded chain is the older behaviour and is still better than an empty popup.
+        return Ok(None);
+    }
+    let text = String::from_utf8(output.stdout)
+        .map_err(|_| "Git log returned an object name that is not valid UTF-8".to_owned())?;
+    let oid = text.trim();
+    Ok((!oid.is_empty()).then(|| oid.to_owned()))
 }
 
 /// The date of the commit `HEAD` points at, or `None` when the branch has no commits yet
@@ -1612,6 +1664,50 @@ mod tests {
                 .expect("historical old path"),
             "historical body\n"
         );
+
+        let _ = fs::remove_dir_all(root);
+    }
+
+    /// The reader's report (iteration 93, item 1): a new note whose body was pasted from an
+    /// existing note, committed by the auto-commit and then renamed, showed the donor's whole
+    /// history as its own.
+    #[test]
+    fn a_copied_note_does_not_inherit_the_history_of_its_donor() {
+        if !git_available() {
+            return;
+        }
+        let root = temp_repo();
+        init_repo(&root);
+
+        fs::write(root.join("donor.md"), "one\n").expect("write donor");
+        assert_git_ok(&root, &["add", "--", "donor.md"]);
+        assert_git_ok(&root, &["commit", "-m", "donor one"]);
+        fs::write(root.join("donor.md"), "one\ntwo\n").expect("extend donor");
+        assert_git_ok(&root, &["add", "--", "donor.md"]);
+        assert_git_ok(&root, &["commit", "-m", "donor two"]);
+
+        // The paste: a brand-new note with the donor's bytes, donor left in place.
+        fs::copy(root.join("donor.md"), root.join("Untitled 4.md")).expect("copy note");
+        assert_git_ok(&root, &["add", "--", "Untitled 4.md"]);
+        assert_git_ok(&root, &["commit", "-m", "InkVault automatic commit"]);
+        // The in-app rename, which is the commit that used to drag the donor's trail along.
+        rename_file_with_commit(&root, "Untitled 4.md", "obs-93.md").expect("rename");
+
+        let history = history_file(&root, "obs-93.md", 20).expect("copied note history");
+        let subjects: Vec<&str> = history.iter().map(|entry| entry.subject.as_str()).collect();
+        assert_eq!(
+            subjects,
+            vec![
+                "Rename Untitled 4.md to obs-93.md",
+                "InkVault automatic commit"
+            ],
+            "a copy starts a new history; only the copy commit and what came after belong to it"
+        );
+
+        // The donor keeps its own trail — cutting the copy must not be done by stealing it.
+        let donor = history_file(&root, "donor.md", 20).expect("donor history");
+        let donor_subjects: Vec<&str> = donor.iter().map(|entry| entry.subject.as_str()).collect();
+        assert_eq!(donor_subjects, vec!["donor two", "donor one"]);
 
         let _ = fs::remove_dir_all(root);
     }

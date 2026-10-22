@@ -188,3 +188,20 @@ Changes to the architectural rules in the implementation handbook require an ADR
 - [ADR-0169](0169-iteration-92-the-debug-bridge-is-a-development-socket-not-a-release-feature.md) —
   iteration 92: the debug bridge is a closed JSON-line development socket, installed only in debug
   builds.
+- [ADR-0170](0170-iteration-93-a-lock-states-a-property-so-it-is-not-the-accent.md) —
+  iteration 93: the padlock takes the muted icon role; the accent means activation only.
+- [ADR-0171](0171-iteration-93-a-notes-history-is-its-own-path-lineage.md) —
+  iteration 93: a note's history is its own path lineage; a rename carries it and a copy starts a
+  new one.
+- [ADR-0172](0172-iteration-93-the-readable-column-is-a-layout-constraint.md) —
+  iteration 93: the readable column is a layout constraint, not a measurement from the previous
+  frame.
+- [ADR-0173](0173-iteration-93-the-find-readout-lives-in-the-status-bar.md) —
+  iteration 93: the find readout is a status-bar line, and `Find` means the next match below the
+  screen.
+- [ADR-0174](0174-iteration-93-a-vault-that-gains-a-repository-starts-with-an-hourly-auto-commit.md) —
+  iteration 93: initializing a repository turns the hourly auto-commit on; the temporary workspace
+  is never versioned or asked.
+- [ADR-0175](0175-iteration-93-the-landing-window-reserves-a-corner-only-where-the-app-draws-over-the-system.md) —
+  iteration 93: the landing window reserves the top-left corner only on windowed macOS, where the
+  app draws over the system's own controls.

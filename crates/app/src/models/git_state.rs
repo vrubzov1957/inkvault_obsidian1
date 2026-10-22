@@ -55,6 +55,14 @@ pub struct GitUiState {
     pub preview: Option<HistoricalPreview>,
     pub pending_commit: Option<PendingGitCommit>,
     pub operation_in_flight: bool,
+    /// Whether the `RepoState` answer the worker is about to deliver belongs to an
+    /// `InitRepo` request this window made (iteration 93, item 3).
+    ///
+    /// `operation_in_flight` cannot answer this: it is also true while a commit or a rename runs,
+    /// and a startup `ProbeRepo` leaves it false. A repository that *gains* its first commit has to
+    /// be told apart from one that already had history, because only the first turns the timed
+    /// auto-commit on.
+    pub init_in_flight: bool,
     pub error: Option<String>,
     /// The InkVault trash (iteration 82, item 81.12), newest first. Loaded when the trash mode is
     /// entered and after every restore or purge, so the list is always the folder's own answer.
@@ -93,6 +101,7 @@ impl Default for GitUiState {
             preview: None,
             pending_commit: None,
             operation_in_flight: false,
+            init_in_flight: false,
             error: None,
             trash_entries: Arc::from([]),
             trash_loading: false,
@@ -122,6 +131,7 @@ impl GitUiState {
         self.preview_source_line_anchor = None;
         self.preview = None;
         self.pending_commit = None;
+        self.init_in_flight = false;
         self.status_generation = 0;
         self.history_generation = 0;
         self.preview_generation = 0;

@@ -575,15 +575,8 @@ const FIND_BAR_ALL_WIDTH: f32 = FIND_BAR_COLUMNS[5] + FIND_BAR_GAP + FIND_BAR_CO
 /// because nothing else reads this entry. Checked at compile time so the two cannot drift.
 const _: () = assert!(FIND_BAR_COLUMNS[FIND_BAR_FIELD_COLUMN] == 0.0);
 
-/// How long a find-local event message replaces the counter before the counter comes back.
+/// How long a find-local event message holds the status readout before the counter comes back.
 const FIND_EVENT_TTL: Duration = Duration::from_secs(3);
-
-/// How long the cross-fade between the counter and an event message takes.
-///
-/// The two texts are stacked and their alphas sum to one, so the line never blinks: at a hard swap
-/// the strip goes from one message to another between two frames, and a readout that changes under
-/// the eye with no transition is the thing that reads as a glitch.
-const FIND_EVENT_FADE: Duration = Duration::from_millis(160);
 
 /// The counter block's text alphas.
 ///
@@ -610,6 +603,10 @@ const FIND_REGEX_METACHARACTERS: &[char] = &[
 /// that no longer wraps.
 const FIND_END_OF_MATCHES_NOTICE: &str = "No more matches below";
 const FIND_START_OF_MATCHES_NOTICE: &str = "No more matches above";
+/// Shown when the `Find` control ran off the end of the match set and continued from the top
+/// (iteration 93, item 10). It names what happened rather than reporting a failure: the control
+/// wrapped, which is what a reader pressing "next" at the end of the note is asking for.
+const FIND_WRAPPED_NOTICE: &str = "Reached the end — continued from the top";
 /// The counter's reading while the match set does not belong to the note's current revision.
 ///
 /// Not "No matches": that is a claim about the note, and at this moment nobody knows it. The worker
@@ -3648,28 +3645,16 @@ impl WorkspaceWindow {
             self.app.notice = None;
             changed = true;
         }
-        // The bar's event line cross-fades rather than swapping. Both directions are driven from
-        // here and not from the render, so the fade is a function of elapsed time: a render-driven
-        // one would run at whatever rate the view happened to repaint at, which is exactly when the
-        // strip is *not* moving.
-        let event_live = self
+        // The bar's message is a readout with a lifetime, not an animation: it holds the status bar
+        // until it expires and is then dropped (iteration 93, item 11). The cross-fade it used to
+        // have belonged to the panel block that stacked the counter and the message in one place;
+        // that block is gone, so a fade state would be an animation nobody paints.
+        if self
             .find
             .event
             .as_ref()
-            .is_some_and(|event| event.expires_at > Instant::now());
-        let fade_target = if event_live { 1.0 } else { 0.0 };
-        if (self.find.event_fade - fade_target).abs() > f32::EPSILON {
-            let step = (EVENT_PUMP.as_secs_f32() / FIND_EVENT_FADE.as_secs_f32()).clamp(0.05, 1.0);
-            self.find.event_fade = if fade_target > self.find.event_fade {
-                (self.find.event_fade + step).min(fade_target)
-            } else {
-                (self.find.event_fade - step).max(fade_target)
-            };
-            changed = true;
-        }
-        // The message outlives its own expiry by one fade, so the strip fades back to the counter
-        // instead of cutting to it.
-        if self.find.event.is_some() && !event_live && self.find.event_fade <= 0.0 {
+            .is_some_and(|event| event.expires_at <= Instant::now())
+        {
             self.find.event = None;
             changed = true;
         }
@@ -6849,6 +6834,24 @@ impl WorkspaceWindow {
             .set_cursor(source, extend)
             .ok()?;
         Some(preferred_x)
+    }
+
+    /// Whether the name currently in the rename lane already names another entry beside it
+    /// (iteration 93, item 2).
+    ///
+    /// One answer per frame for the one lane that can be open, so the three surfaces that paint a
+    /// rename (tree, flat list, header title) ask the same question and a keystroke costs one tree
+    /// lookup rather than one per row.
+    fn rename_target_conflicts(&self) -> bool {
+        let Some(edit) = self.rename_edit.as_ref() else {
+            return false;
+        };
+        let is_file = self
+            .vault
+            .tree
+            .node(edit.file_id)
+            .is_some_and(|node| !matches!(node.kind, VaultNodeKind::Folder));
+        rename_target_conflicts(&self.vault.tree, &edit.relative_path, &edit.value, is_file)
     }
 
     fn begin_rename_selected(&mut self) {
@@ -16187,6 +16190,10 @@ impl WorkspaceWindow {
         let rename_edit = self.rename_edit.clone();
         let pending_rename = self.pending_rename_preview.clone();
         let rename_lane_bounds = self.rename_lane_bounds.clone();
+        // A name that is already taken beside this note is painted in the theme's error colour while
+        // the reader is still typing it (iteration 93, item 2). One answer for the frame: there is
+        // at most one lane open, and every row of a frame must agree about it.
+        let rename_conflict = self.rename_target_conflicts();
         let caret_visible = self.caret_visible;
         let tree_font_family = self.app.settings.tree_font_family.clone();
         let tree_font_size = self.app.settings.tree_font_size;
@@ -16302,12 +16309,16 @@ impl WorkspaceWindow {
             if let Some(edit) = rename_edit.as_ref().filter(|edit| edit.file_id == id) {
                 if edit.surface == RenameSurface::Tree {
                     let cursor = clamp_char_boundary(&edit.value, edit.cursor);
+                    // The whole word goes red while it names something already beside this note; the
+                    // selection inside it keeps the same colour so "the whole word" means the whole
+                    // word (iteration 93, item 2).
+                    let rename_color = if rename_conflict { ERROR } else { TEXT };
                     let highlights = rename_selection_range(edit)
                         .map(|range| {
                             vec![(
                                 range,
                                 HighlightStyle {
-                                    color: Some(Hsla::from(TEXT)),
+                                    color: Some(Hsla::from(rename_color)),
                                     background_color: Some(Hsla::from(ACCENT.with_alpha(0.30))),
                                     ..Default::default()
                                 },
@@ -16334,7 +16345,7 @@ impl WorkspaceWindow {
                     let shape_runs = [TextRun {
                         len: edit.value.len(),
                         font: shape_font,
-                        color: Hsla::from(TEXT),
+                        color: Hsla::from(rename_color),
                         background_color: None,
                         underline: None,
                         strikethrough: None,
@@ -16392,7 +16403,7 @@ impl WorkspaceWindow {
                         .relative()
                         .flex()
                         .items_center()
-                        .text_color(TEXT)
+                        .text_color(rename_color)
                         .cursor(CursorStyle::IBeam)
                         .on_mouse_down(
                             MouseButton::Left,
@@ -16698,6 +16709,10 @@ impl WorkspaceWindow {
         let rename_edit = self.rename_edit.clone();
         let pending_rename = self.pending_rename_preview.clone();
         let rename_lane_bounds = self.rename_lane_bounds.clone();
+        // A name that is already taken beside this note is painted in the theme's error colour while
+        // the reader is still typing it (iteration 93, item 2). One answer for the frame: there is
+        // at most one lane open, and every row of a frame must agree about it.
+        let rename_conflict = self.rename_target_conflicts();
         let caret_visible = self.caret_visible;
         let tree_font_family = self.app.settings.tree_font_family.clone();
         let tree_font_size = self.app.settings.tree_font_size;
@@ -16797,12 +16812,15 @@ impl WorkspaceWindow {
                 .filter(|edit| edit.file_id == id && edit.surface == RenameSurface::Flat)
             {
                 let cursor = clamp_char_boundary(&edit.value, edit.cursor);
+                // As in the tree: a name that is already taken beside this note is red as it is
+                // typed, selection included (iteration 93, item 2).
+                let rename_color = if rename_conflict { ERROR } else { TEXT };
                 let highlights = rename_selection_range(edit)
                     .map(|range| {
                         vec![(
                             range,
                             HighlightStyle {
-                                color: Some(Hsla::from(TEXT)),
+                                color: Some(Hsla::from(rename_color)),
                                 background_color: Some(Hsla::from(ACCENT.with_alpha(0.30))),
                                 ..Default::default()
                             },
@@ -16824,7 +16842,7 @@ impl WorkspaceWindow {
                 let shape_runs = [TextRun {
                     len: edit.value.len(),
                     font: font(tree_font_family.clone()),
-                    color: Hsla::from(TEXT),
+                    color: Hsla::from(rename_color),
                     background_color: None,
                     underline: None,
                     strikethrough: None,
@@ -16879,7 +16897,7 @@ impl WorkspaceWindow {
                     .relative()
                     .flex()
                     .items_center()
-                    .text_color(TEXT)
+                    .text_color(rename_color)
                     .cursor(CursorStyle::IBeam)
                     .on_mouse_down(
                         MouseButton::Left,
@@ -21698,6 +21716,9 @@ impl WorkspaceWindow {
             .read_aloud_session_active()
             .then(|| self.status_read_aloud_button(cx));
         let readouts = self.shell().status_readouts_visible;
+        // Built before the chain, like the speaker: one value, read once, so the bar cannot paint a
+        // counter from one frame and a message from another.
+        let find_readout = self.find_status_readout();
         let save = self
             .vault
             .active_document
@@ -21769,6 +21790,21 @@ impl WorkspaceWindow {
                     // and it is outside the `readouts` gate: it is the way back to the voice, not a
                     // statistic about the file.
                     .when_some(read_aloud_button, |bar, button| bar.child(button))
+                    // The find bar's readout lives here now (iteration 93, item 11): the counter and
+                    // the search's own messages are readouts about the open note, and the panel
+                    // that used to carry them paid a column of its width for one. It is outside the
+                    // `readouts` gate because it is not a document statistic — it is the answer to
+                    // the question the reader is actively asking.
+                    .when_some(find_readout, |bar, (label, color)| {
+                        bar.child(
+                            div()
+                                .id("status-find-count")
+                                .flex_none()
+                                .whitespace_nowrap()
+                                .text_color(color)
+                                .child(label),
+                        )
+                    })
                     .when(readouts, |bar| {
                         bar.child(save.to_owned())
                             // The bar carries **state**, never news (iteration 86, item 4). It used
@@ -22708,6 +22744,12 @@ impl WorkspaceWindow {
             }
             visible_count += 1;
             let active = path == current;
+            // The active vault is a **selected row**, not an accented label (iteration 93, item 5).
+            // The accent is this shell's mark for "this control is live", and a picker's current
+            // entry is a position in a list — the same statement the spotlight and the file lists
+            // already make with `ElementSelected` under `Text`. It also keeps the popup legible in
+            // palettes whose accent is a strong hue (the InkVault themes' pink): a whole row lettered
+            // in it read as an error or a link rather than as "you are here".
             let mut row = div()
                 .id(if is_system_temporary {
                     SharedString::from("vault-switcher-system-temporary")
@@ -22725,7 +22767,8 @@ impl WorkspaceWindow {
                 .overflow_hidden()
                 .whitespace_nowrap()
                 .text_size(ui_text_px(&self.app.settings, 10.75))
-                .text_color(if active { ACCENT } else { TEXT_CHROME })
+                .text_color(if active { TEXT } else { TEXT_CHROME })
+                .when(active, |row| row.bg(BG_SELECTED))
                 .child(name);
             if active {
                 row = row.on_click(cx.listener(|this, _, _, cx| {
@@ -24973,6 +25016,18 @@ impl Render for EditorSurface {
         } else {
             available_content_width
         };
+        // The row's column width: a number for the pixel layouts, and — separately — the typographic
+        // cap the block is clamped by in layout, so a widening is obeyed by the frame that first sees
+        // the wider container instead of the one after it (iteration 93, item 9). `readable_width`
+        // above cannot serve both: it is `min(available, cap)` from the *previous* frame's viewport.
+        let column_widths = EditorColumnWidths {
+            resolved: readable_width,
+            cap: workspace
+                .app
+                .settings
+                .limit_editor_width
+                .then_some(readable_width_cap),
+        };
         // The wrap width this frame's rows are about to be shaped at, in columns. Computed once and
         // used for the publication below, the debug frame, and the paint-time reconciliation, so the
         // three cannot disagree about the width the glyphs were given.
@@ -25229,7 +25284,7 @@ impl Render for EditorSurface {
                 fast_path_width,
                 ui_zoom,
                 indent_space_advance,
-                readable_width,
+                column_widths,
                 &table_metrics,
                 &table_scroll_x,
                 typography_generation,
