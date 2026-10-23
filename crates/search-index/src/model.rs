@@ -101,6 +101,13 @@ pub struct SearchOptions {
     pub whole_word: bool,
     /// Enable keyboard-layout and conservative typo correction. Ignored while regex is active.
     pub smart_match: bool,
+    /// Treat the whole query as one phrase rather than a set of terms (iteration 95, item 2).
+    ///
+    /// The palette's leading `/` is the reader's way of saying "these words, in this order, with
+    /// these spaces". `literal_fts_query` then emits a single quoted FTS5 string — which *is* a
+    /// phrase query — and the host-side verifier stops treating the last term as a prefix, because a
+    /// phrase that may end mid-word is not a phrase. Ignored while regex is active.
+    pub phrase: bool,
 }
 
 impl Default for SearchOptions {
@@ -110,6 +117,7 @@ impl Default for SearchOptions {
             case_sensitive: false,
             whole_word: false,
             smart_match: true,
+            phrase: false,
         }
     }
 }

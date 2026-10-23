@@ -45,10 +45,33 @@ ROOT = Path(__file__).resolve().parent.parent
 SOURCE_ROOT = ROOT / "crates/app/src"
 CATALOG_ROOT = ROOT / "crates/app/assets/locales"
 
-TR_LITERAL = re.compile(r'(?<![A-Za-z0-9_])(?:tr|tr_args)\(\s*"((?:[^"\\]|\\.)*)"')
+TR_LITERAL = re.compile(r'(?<![A-Za-z0-9_])(?:tr|tr_args)\(\s*"((?:[^"\\]|\\.)*)"', re.S)
 TR_ANY = re.compile(r"(?<![A-Za-z0-9_])(?:tr|tr_args)\(\s*([^\"\s)]|$)")
 PLACEHOLDER = re.compile(r"\{([A-Za-z0-9_]+)\}")
 KEY_LINE = re.compile(r'^\s*"((?:[^"\\]|\\.)*)"\s*:', re.M)
+
+# A Rust line continuation: a backslash, the newline, then the next line's leading whitespace.
+LINE_CONTINUATION = re.compile(r"\\\n[ \t]*")
+
+
+def rust_id(body: str) -> str:
+    """The string a Rust literal body actually produces, for the escapes a message id can hold.
+
+    This is not a general Rust unescaper and deliberately so — a half-implemented one would be worse
+    than a documented limit. Two escapes matter, and both of them break the lookup silently if left
+    encoded:
+
+    * `\\<newline>` is a *line continuation*: Rust drops the newline **and** the next line's leading
+      whitespace, so a sentence wrapped for the source editor is one string at runtime. Recording the
+      id with the newline in it produces a key no call site can ever match, and the label reads
+      English forever — the exact defect this script exists to catch, hidden inside the catcher.
+    * `\\"` is a quote. Same failure, one character wide.
+
+    Before iteration 95 the pattern could not cross a newline at all (`re`'s `.` does not match one
+    unless asked), so a multi-line id was not recorded *wrongly* — it was not recorded at all, and
+    six of them were sitting in the source while `--coverage` reported 100 %.
+    """
+    return LINE_CONTINUATION.sub("", body).replace('\\"', '"')
 
 
 def strip_comments(text: str) -> str:
@@ -106,7 +129,8 @@ def message_ids() -> set[str]:
     for path in SOURCE_ROOT.rglob("*.rs"):
         if "i18n" in path.parts:
             continue
-        ids.update(TR_LITERAL.findall(strip_comments(path.read_text(encoding="utf-8"))))
+        for body in TR_LITERAL.findall(strip_comments(path.read_text(encoding="utf-8"))):
+            ids.add(rust_id(body))
     return ids
 
 

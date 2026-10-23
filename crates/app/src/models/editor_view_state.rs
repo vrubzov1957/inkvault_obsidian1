@@ -20,6 +20,10 @@ struct SourceSnapshotCache {
 struct DocumentStatsCache {
     document_id: DocumentId,
     revision: Revision,
+    /// The language the label was built in. Part of the key, not decoration: the label is a
+    /// translated sentence, so a cached one survives a language switch and shows the reader the
+    /// previous language until the document is edited — which reads as "the switch did not work".
+    language: inkvault_core::session::Language,
     label: String,
 }
 
@@ -166,18 +170,25 @@ impl EditorViewState {
         if let Some(cache) = &self.document_stats
             && cache.document_id == document_id
             && cache.revision == revision
+            && cache.language == crate::i18n::language()
         {
             return cache.label.clone();
         }
 
-        let label = format!(
-            "Words: {}   Characters: {}",
-            source.split_whitespace().count(),
-            source.chars().count()
+        // Iteration 95, item 4: the label is a sentence, so it is translated. The counts are numbers
+        // and travel as slots — a translator must not be able to reorder them into the wrong half of
+        // the sentence without also seeing that they are slots.
+        let label = crate::i18n::tr_args(
+            "Words: {words}   Characters: {characters}",
+            &[
+                ("words", &source.split_whitespace().count().to_string()),
+                ("characters", &source.chars().count().to_string()),
+            ],
         );
         self.document_stats = Some(DocumentStatsCache {
             document_id,
             revision,
+            language: crate::i18n::language(),
             label: label.clone(),
         });
         label
@@ -375,9 +386,23 @@ mod tests {
         let cached = state.document_stats_label(DocumentId(4), Revision(5), "ignored");
         let refreshed = state.document_stats_label(DocumentId(4), Revision(6), "one two three");
 
-        assert_eq!(first, "Words: 2   Characters: 7");
+        // Asserted against the message id rather than against "Words: 2   Characters: 7": the label
+        // is translated now, and the tests in this binary run in threads — the one test that flips
+        // the process-wide language would make a literal English assertion flake. What this test is
+        // for is the *arithmetic* and the cache, and both are still pinned: the expected string is
+        // built from the same two counts, so a wrong count or a stale cache still fails.
+        let expected = |words: usize, characters: usize| {
+            crate::i18n::tr_args(
+                "Words: {words}   Characters: {characters}",
+                &[
+                    ("words", &words.to_string()),
+                    ("characters", &characters.to_string()),
+                ],
+            )
+        };
+        assert_eq!(first, expected(2, 7));
         assert_eq!(cached, first);
-        assert_eq!(refreshed, "Words: 3   Characters: 13");
+        assert_eq!(refreshed, expected(3, 13));
     }
 
     #[test]

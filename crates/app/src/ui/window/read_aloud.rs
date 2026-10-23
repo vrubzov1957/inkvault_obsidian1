@@ -1544,7 +1544,7 @@ impl WorkspaceWindow {
         let active = self.read_aloud_panel_open;
         self.rail_button(
             "rail-read-aloud",
-            active,
+            RailEntry::new(active, tr("Read Aloud")),
             item,
             cx,
             |color| icons::icon(icons::TTS_SPEAKER, RAIL_ICON_SIZE, color),
@@ -1690,7 +1690,7 @@ impl WorkspaceWindow {
                     setting(
                         tr("REQUEST MODE"),
                         tr("Auto serializes Local OpenAI-compatible/Vox requests and keeps bounded parallel lookahead for remote providers. Sequential and Parallel are explicit overrides.").into(),
-                        self.app.settings.read_aloud.request_mode.label().into(),
+                        tts_request_mode_label(self.app.settings.read_aloud.request_mode).into(),
                     )
                     .id("read-aloud-request-mode-setting")
                     .cursor_pointer()

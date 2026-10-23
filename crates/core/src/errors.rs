@@ -1,3 +1,4 @@
+use crate::vault::lock::VaultOwner;
 use std::{io, path::PathBuf};
 use thiserror::Error;
 
@@ -11,6 +12,14 @@ pub enum CoreError {
         #[source]
         source: io::Error,
     },
+    /// Another process holds this vault's instance lock (iteration 95, item 1).
+    ///
+    /// A variant rather than a `Metadata` string, because the two answers it carries are different
+    /// questions: *that* the vault is busy is what protects the database, and *who* holds it is what
+    /// lets the refused window offer to switch instead of opening a second one. A string would force
+    /// the app to parse its own error to tell the two apart.
+    #[error("this vault is already open in another InkVault window")]
+    VaultBusy { owner: Option<VaultOwner> },
     #[error("vault path is not a directory: {0}")]
     NotDirectory(PathBuf),
     #[error("path is outside the current vault: {0}")]

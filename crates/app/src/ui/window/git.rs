@@ -8,7 +8,7 @@ use crate::git::AutoCommitScope;
 use crate::git::GitChange;
 use crate::git::GitHistoryEntry;
 use crate::git::TrashAction;
-use crate::i18n::tr;
+use crate::i18n::{tr, tr_args};
 
 impl WorkspaceWindow {
     pub(super) fn dispatch_git_rename_operation(
@@ -447,10 +447,16 @@ impl WorkspaceWindow {
                             self.persist_app_settings();
                             // The sentence names the interval it just chose, from the same label the
                             // Settings row paints, so the toast and the row cannot disagree.
-                            self.show_notice(format!(
-                                "Git repository ready. Automatic commits: {}.",
-                                git_auto_commit_interval_label(AUTO_COMMIT_AFTER_INIT_MINUTES)
-                                    .to_lowercase()
+                            // Iteration 95, item 4: the interval travels as a slot. It used to be
+                            // spliced in and lower-cased, which is an English-only trick — a
+                            // translated interval would have had its first letter flattened too.
+                            self.show_notice(tr_args(
+                                "Git repository ready. Automatic commits: {interval}.",
+                                &[(
+                                    "interval",
+                                    git_auto_commit_interval_label(AUTO_COMMIT_AFTER_INIT_MINUTES)
+                                        .as_str(),
+                                )],
                             ));
                         } else {
                             self.show_notice(tr("Git repository ready"));
@@ -1712,15 +1718,16 @@ impl WorkspaceWindow {
                 true,
             ),
             GitRepoState::InheritedRepository { top_level } => (
-                format!(
-                    "This vault is inside another Git repository ({}). One-click Git is disabled for safety.",
-                    top_level.display()
+                tr_args(
+                    "This vault is inside another Git repository ({path}). One-click Git is disabled for safety.",
+                    &[("path", &top_level.display().to_string())],
                 ),
                 false,
             ),
-            GitRepoState::Unavailable(message) | GitRepoState::Error(message) => {
-                (format!("Git unavailable: {message}"), false)
-            }
+            GitRepoState::Unavailable(message) | GitRepoState::Error(message) => (
+                tr_args("Git unavailable: {message}", &[("message", message)]),
+                false,
+            ),
             // `Missing` was answered above; the remaining states have nothing to say in the sidebar.
             GitRepoState::Missing | GitRepoState::Probing | GitRepoState::Ready => return None,
         };
@@ -1848,7 +1855,7 @@ impl WorkspaceWindow {
             self.app.sidebar_visible && self.sidebar_panel_mode == SidebarPanelMode::GitChanges;
         self.rail_button(
             "rail-git-changes",
-            active,
+            RailEntry::new(active, tr("Git changes")),
             item,
             cx,
             |color| icons::icon(icons::GIT_BRANCH, RAIL_ICON_SIZE, color),
@@ -2383,7 +2390,7 @@ impl WorkspaceWindow {
                     // otherwise. The hints are discoverable on the first visit, and the reader who
                     // is stepping through history is reading the snapshot, not the help line.
                     .child(snapshot_details.unwrap_or_else(|| {
-                        "↑/↓ previews revisions · ▶ restores locally".to_owned()
+                        tr("↑/↓ previews revisions · ▶ restores locally").to_owned()
                     })),
             )
     }
@@ -2463,9 +2470,9 @@ impl WorkspaceWindow {
                                     .text_size(ui_text_px(&self.app.settings, 12.0))
                                     .line_height(ui_text_px(&self.app.settings, 18.0))
                                     .text_color(TEXT_MUTED)
-                                    .child(
+                                    .child(tr(
                                         "A plain filesystem rename can make the existing history harder to follow. InkVault can perform the move through Git and create a rename commit, or rename only on disk without touching Git.",
-                                    ),
+                                    )),
                             )
                             .child(
                                 div()

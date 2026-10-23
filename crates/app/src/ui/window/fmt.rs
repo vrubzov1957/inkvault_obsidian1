@@ -5,18 +5,89 @@
 
 use super::chrome_helpers::AUTO_COMMIT_ONCE_A_DAY_MINUTES;
 use super::*;
-use crate::i18n::tr;
+use crate::i18n::{tr, tr_args};
 
+/// The auto-commit interval, named the way the reader asked for it.
+///
+/// Iteration 95, item 4: the two arithmetic branches used to be `format!("Every {} hours", …)` and
+/// `format!("Every {minutes} min")` — hardcoded English in a file whose siblings were already
+/// translated, which is the exact shape of a label that stays English forever: the ladder's named
+/// rungs ("Every hour", "Once a day") went through `tr` and its computed rungs did not, so a Russian
+/// build read "Каждый час", "Раз в день", "Every 15 min". The counts travel as slots so a translator
+/// can put them where the language puts them.
 pub(super) fn git_auto_commit_interval_label(minutes: u32) -> String {
     match minutes {
-        0 => "Off".into(),
+        0 => tr("Off").into(),
         60 => tr("Every hour").into(),
         // The ladder's last step, and the only one the reader names as a habit rather than an
         // interval: "every 24 hours" is arithmetic, "once a day" is the thing they asked for. The
         // constant is the ladder's own, so the label cannot outlive the step it names.
         AUTO_COMMIT_ONCE_A_DAY_MINUTES => tr("Once a day").into(),
-        minutes if minutes % 60 == 0 => format!("Every {} hours", minutes / 60),
-        minutes => format!("Every {minutes} min"),
+        // `minutes % 60 == 0` and not 60 rules out 60, so this branch is always plural.
+        minutes if minutes % 60 == 0 => tr_args(
+            "Every {hours} hours",
+            &[("hours", &(minutes / 60).to_string())],
+        ),
+        minutes => tr_args("Every {minutes} min", &[("minutes", &minutes.to_string())]),
+    }
+}
+
+/// The four enum labels the interface draws, one literal per arm.
+///
+/// The core owns each enum *and* its `label()`, and the label it returns is the English text —
+/// which is exactly a message id. Translating it here rather than there is forced by the layering:
+/// the core has no interface and therefore no catalog, so `tr` cannot be called from it.
+///
+/// Spelling the mapping out arm by arm rather than writing `tr(mode.label())` is forced by the
+/// layer's own guard: `scripts/i18n_catalog.py` refuses a computed message id, because a translator
+/// reads the source for ids and `tr(some_expression)` hides one. A literal per arm is the only
+/// shape that is both translated and visible to the catalog. The `match` is exhaustive, so a new
+/// variant cannot be added without this file failing to compile — which is the point: an
+/// untranslated new mode would otherwise appear as English in the one language nobody tests.
+pub(super) fn tree_sort_label(mode: TreeSortMode) -> &'static str {
+    match mode {
+        TreeSortMode::NameAscending => tr("Name A-Z"),
+        TreeSortMode::NameDescending => tr("Name Z-A"),
+        TreeSortMode::ModifiedNewest => tr("Modified newest"),
+        TreeSortMode::ModifiedOldest => tr("Modified oldest"),
+        TreeSortMode::CreatedNewest => tr("Created newest"),
+        TreeSortMode::CreatedOldest => tr("Created oldest"),
+        TreeSortMode::Manual => tr("Manual"),
+    }
+}
+
+pub(super) fn minimap_mode_label(mode: MinimapMode) -> &'static str {
+    match mode {
+        MinimapMode::Off => tr("Off"),
+        MinimapMode::Auto => tr("Auto"),
+        MinimapMode::Always => tr("Always"),
+    }
+}
+
+pub(super) fn right_pane_mode_label(mode: RightPaneMode) -> &'static str {
+    match mode {
+        RightPaneMode::Outline => tr("Outline"),
+        RightPaneMode::Tabs => tr("Tabs"),
+    }
+}
+
+pub(super) fn tts_request_mode_label(mode: inkvault_core::session::TtsRequestMode) -> &'static str {
+    match mode {
+        inkvault_core::session::TtsRequestMode::Auto => tr("Auto"),
+        inkvault_core::session::TtsRequestMode::Sequential => tr("Sequential"),
+        inkvault_core::session::TtsRequestMode::Parallel => tr("Parallel"),
+    }
+}
+
+/// The shell profile's name, as a message id per arm.
+///
+/// Separate from the three above only because the type lives in `inkvault_core::shell` rather than
+/// `session`; the reasoning is identical.
+pub(super) fn shell_profile_label(profile: ShellProfile) -> &'static str {
+    match profile {
+        ShellProfile::Standard => tr("Standard"),
+        ShellProfile::Code => tr("Code"),
+        ShellProfile::Notes => tr("Notes"),
     }
 }
 
@@ -61,24 +132,46 @@ pub(super) fn middle_ellipsis(value: &str, max_chars: usize) -> String {
     compact
 }
 
+/// The breadcrumb's `(… ago)` suffix.
+///
+/// Iteration 95, item 4: this was six hardcoded Russian literals — the one place in the interface
+/// where a *Russian* build read correctly and an English one did not, which is the mirror image of
+/// the usual defect and therefore invisible to anyone reviewing in Russian. The age ladder is not
+/// language: the five bands are the same in both, so they are structure and the sentences are
+/// messages. The Russian translations are the literals this function used to return, unchanged, so
+/// the Russian breadcrumb is byte-identical to what shipped.
 pub(super) fn relative_modified_label(value: Option<SystemTime>) -> String {
     let Some(value) = value else {
         return String::new();
     };
-    let Ok(age) = SystemTime::now().duration_since(value) else {
-        return "изм. сейчас".into();
-    };
-    let seconds = age.as_secs();
+    let seconds = SystemTime::now()
+        .duration_since(value)
+        .map(|age| age.as_secs())
+        // A modification stamp in the future is a clock that moved, not an error: it is younger
+        // than "just now" by every measure the reader cares about.
+        .unwrap_or(0);
     if seconds < 60 {
-        "изм. сейчас".into()
+        tr("edited just now").into()
     } else if seconds < 3_600 {
-        format!("изм. {} мин. назад", seconds / 60)
+        tr_args(
+            "edited {minutes} min ago",
+            &[("minutes", &(seconds / 60).to_string())],
+        )
     } else if seconds < 86_400 {
-        format!("изм. {} ч. назад", seconds / 3_600)
+        tr_args(
+            "edited {hours} h ago",
+            &[("hours", &(seconds / 3_600).to_string())],
+        )
     } else if seconds < 30 * 86_400 {
-        format!("изм. {} дн. назад", seconds / 86_400)
+        tr_args(
+            "edited {days} d ago",
+            &[("days", &(seconds / 86_400).to_string())],
+        )
     } else {
-        format!("изм. {} мес. назад", seconds / (30 * 86_400))
+        tr_args(
+            "edited {months} mo ago",
+            &[("months", &(seconds / (30 * 86_400)).to_string())],
+        )
     }
 }
 
@@ -136,6 +229,7 @@ pub(super) fn civil_from_days(days_since_unix_epoch: i64) -> (i64, i64, i64) {
 mod tests {
     use super::chrome_helpers::{AUTO_COMMIT_ONCE_A_DAY_MINUTES, next_git_auto_commit_interval};
     use super::*;
+    use std::time::Duration;
 
     /// Both periods the reader asked for (iteration 84, item 4) must be reachable from "off" by
     /// clicking, and the cycle must come back to "off" — a ladder that never returns to 0 has no way
@@ -166,15 +260,65 @@ mod tests {
 
     /// The label of the last rung is the reader's own phrase, and it is derived from the same
     /// constant the ladder uses, so the step and its name cannot drift apart.
+    ///
+    /// Asserted against the message ids rather than against English text: the tests in this binary
+    /// run in threads and one of them flips the process-wide language, so a literal "Every 5 min"
+    /// here would pass alone and fail in a full run. What is being pinned is the *arithmetic* — that
+    /// 5 stays minutes, that 120 becomes 2 hours, that 60 and a day are the two named rungs — and
+    /// that survives the change.
     #[test]
     fn the_last_rung_is_named_once_a_day() {
         assert_eq!(
             git_auto_commit_interval_label(AUTO_COMMIT_ONCE_A_DAY_MINUTES),
-            "Once a day"
+            tr("Once a day")
         );
-        assert_eq!(git_auto_commit_interval_label(0), "Off");
-        assert_eq!(git_auto_commit_interval_label(5), "Every 5 min");
-        assert_eq!(git_auto_commit_interval_label(60), "Every hour");
-        assert_eq!(git_auto_commit_interval_label(120), "Every 2 hours");
+        assert_eq!(git_auto_commit_interval_label(0), tr("Off"));
+        assert_eq!(
+            git_auto_commit_interval_label(5),
+            tr_args("Every {minutes} min", &[("minutes", "5")])
+        );
+        assert_eq!(git_auto_commit_interval_label(60), tr("Every hour"));
+        assert_eq!(
+            git_auto_commit_interval_label(120),
+            tr_args("Every {hours} hours", &[("hours", "2")])
+        );
+        // 90 minutes is the one interval that must not take the hours branch: rounding it to "2"
+        // would name a period the ladder does not offer.
+        assert_eq!(
+            git_auto_commit_interval_label(90),
+            tr_args("Every {minutes} min", &[("minutes", "90")])
+        );
+    }
+
+    /// The breadcrumb's suffix is a message, not a Russian literal (iteration 95, item 4). The
+    /// bands are pinned by *age*, so a stamp slightly in the past lands in "just now" and one a day
+    /// old lands in days, whatever the language.
+    #[test]
+    fn the_relative_label_picks_a_band_and_never_returns_russian_untranslated() {
+        let now = SystemTime::now();
+        assert_eq!(
+            relative_modified_label(Some(now)),
+            tr("edited just now"),
+            "a fresh stamp is 'just now'"
+        );
+        assert_eq!(
+            relative_modified_label(Some(now - Duration::from_secs(120))),
+            tr_args("edited {minutes} min ago", &[("minutes", "2")])
+        );
+        assert_eq!(
+            relative_modified_label(Some(now - Duration::from_secs(2 * 3_600))),
+            tr_args("edited {hours} h ago", &[("hours", "2")])
+        );
+        assert_eq!(
+            relative_modified_label(Some(now - Duration::from_secs(2 * 86_400))),
+            tr_args("edited {days} d ago", &[("days", "2")])
+        );
+        assert_eq!(
+            relative_modified_label(Some(now - Duration::from_secs(90 * 86_400))),
+            tr_args("edited {months} mo ago", &[("months", "3")])
+        );
+        // No stamp is an empty suffix, not the word "Unknown": the breadcrumb omits the parenthesised
+        // group entirely, and a word there would put "(Unknown)" beside a file nobody touched.
+        assert_eq!(relative_modified_label(None), "");
     }
 }

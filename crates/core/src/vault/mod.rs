@@ -11,7 +11,10 @@ pub use decorations::{
     TreeLabelColor, VaultDecorations, decorations_dir_for_vault, load_vault_decorations,
     save_vault_decorations,
 };
-pub use lock::{VaultInstanceLock, cache_dir_for_vault, vault_key};
+pub use lock::{
+    VaultInstanceLock, VaultOwner, cache_dir_for_vault, read_owner_in, vault_key,
+    vault_owner_if_busy,
+};
 pub use metadata::{
     NetworkImagePolicy, VaultDocumentMetadata, VaultMetadata, VaultPresentationSettings,
     ensure_metadata, save_metadata,

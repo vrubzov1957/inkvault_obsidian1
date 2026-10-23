@@ -249,12 +249,10 @@ impl SearchDatabase {
         scope: Option<&SearchScope>,
         options: SearchOptions,
     ) -> IndexResult<(Vec<SearchHit>, SearchStats)> {
-        let Some(expression) =
-            query::literal_fts_query_with_options(user_query, options.whole_word)?
-        else {
+        let Some(expression) = query::literal_fts_query_with_options(user_query, &options)? else {
             return Ok((Vec::new(), SearchStats::default()));
         };
-        let terms: Arc<[String]> = Arc::from(query::terms(user_query));
+        let terms: Arc<[String]> = Arc::from(query::terms_with_options(user_query, &options));
         let select = "SELECT f.id,f.rel_path,f.file_name,f.title,\
                       snippet(notes_fts,3,'','', ' … ', 18),\
                       bm25(notes_fts,8.0,4.0,2.0,1.0) AS bm25_score,\
@@ -460,8 +458,10 @@ fn literal_candidate_matches(
 ) -> bool {
     let title = hit.title.as_deref().unwrap_or_default();
     terms.iter().enumerate().all(|(index, term)| {
-        let allow_prefix =
-            !options.whole_word && index + 1 == terms.len() && term.chars().count() >= 3;
+        let allow_prefix = !options.whole_word
+            && !options.phrase
+            && index + 1 == terms.len()
+            && term.chars().count() >= 3;
         [&hit.relative_path, title, body]
             .into_iter()
             .any(|field| !literal_term_ranges(field, term, options, allow_prefix).is_empty())
@@ -479,8 +479,10 @@ fn literal_match_ranges(
         .enumerate()
         .filter(|(_, term)| !term.is_empty())
     {
-        let allow_prefix =
-            !options.whole_word && index + 1 == terms.len() && term.chars().count() >= 3;
+        let allow_prefix = !options.whole_word
+            && !options.phrase
+            && index + 1 == terms.len()
+            && term.chars().count() >= 3;
         ranges.extend(literal_term_ranges(body, term, options, allow_prefix));
     }
     merge_match_ranges(ranges)
@@ -784,6 +786,70 @@ mod tests {
             )
             .expect("folded search");
         assert_eq!(folded_hits.len(), 2);
+    }
+
+    /// Iteration 95, item 2: `/alpha beta` is one phrase, not two words that may sit anywhere.
+    ///
+    /// The three documents are the three ways the loose query differs from a phrase: the words apart,
+    /// the words adjacent in the other order, and the words adjacent in the asked order. Only the last
+    /// one is an answer, and it is one occurrence carrying one range — the range is what the palette
+    /// jumps to and highlights, so a phrase that arrived as two terms would also be a wrong jump.
+    #[test]
+    fn a_phrase_matches_adjacent_words_in_order_only() {
+        let (_dir, database) = search_database_with_docs([
+            test_doc("apart.md", "alpha and then beta"),
+            test_doc("reversed.md", "beta alpha"),
+            test_doc("phrase.md", "before alpha beta after"),
+        ]);
+        let phrase = SearchOptions {
+            phrase: true,
+            ..SearchOptions::default()
+        };
+        let (hits, stats) = database
+            .search_scoped_with_options(QueryGeneration(1), "alpha beta", None, phrase)
+            .expect("phrase search");
+        assert_eq!(stats.matched_files, 1, "{hits:?}");
+        assert_eq!(stats.occurrences, 1);
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].relative_path, "phrase.md");
+        let range = hits[0]
+            .match_range
+            .clone()
+            .expect("phrase carries its range");
+        assert_eq!(&"before alpha beta after"[range], "alpha beta");
+        assert_eq!(hits[0].terms.as_ref(), ["alpha beta".to_owned()]);
+
+        // The same text under the loose query is the two-word search the reader switched away from:
+        // every document matches, and each one matches twice — once per word, because a loose term
+        // is an occurrence and a phrase is one. That difference in *count* is the whole point of the
+        // mode, so it is asserted rather than glossed over with a document count.
+        let (loose, loose_stats) = database
+            .search_scoped_with_options(
+                QueryGeneration(2),
+                "alpha beta",
+                None,
+                SearchOptions::default(),
+            )
+            .expect("loose search");
+        assert_eq!(
+            loose_stats.matched_files, 3,
+            "loose search matches every document"
+        );
+        assert_eq!(loose.len(), 6, "and twice per document: one hit per word");
+    }
+
+    /// A phrase must not end mid-word: `/alpha bet` is a phrase, not a prefix search.
+    #[test]
+    fn a_phrase_does_not_match_a_longer_final_word() {
+        let (_dir, database) = search_database_with_docs([test_doc("a.md", "alpha beta gamma")]);
+        let phrase = SearchOptions {
+            phrase: true,
+            ..SearchOptions::default()
+        };
+        let (hits, _) = database
+            .search_scoped_with_options(QueryGeneration(1), "alpha bet", None, phrase)
+            .expect("phrase search");
+        assert!(hits.is_empty(), "{hits:?}");
     }
 
     #[test]

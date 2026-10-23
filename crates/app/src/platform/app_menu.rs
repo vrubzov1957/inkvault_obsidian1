@@ -12,8 +12,8 @@ pub fn install(cx: &mut App) {
         Menu {
             name: "InkVault".into(),
             items: vec![
-                MenuItem::action("Settings…", OpenSettings),
-                MenuItem::action("Vault Manager…", OpenVaultManager),
+                MenuItem::action(tr("Settings…"), OpenSettings),
+                MenuItem::action(tr("Vault Manager…"), OpenVaultManager),
                 MenuItem::separator(),
                 MenuItem::os_submenu(tr("Services"), SystemMenuType::Services),
             ],

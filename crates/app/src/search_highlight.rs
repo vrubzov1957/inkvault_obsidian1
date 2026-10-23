@@ -181,6 +181,7 @@ mod tests {
             case_sensitive: true,
             whole_word: true,
             smart_match: false,
+            phrase: false,
         };
         let ranges = find_matches_with_options("Варса варса Варсавия XВарса", "Варса", options);
         assert_eq!(ranges, vec![SourceOffset(0)..SourceOffset("Варса".len())]);

@@ -355,9 +355,9 @@ impl WorkspaceWindow {
         };
         self.shell_notice(
             ShellNoticeKind::BlockedSurface,
-            format!(
-                "{} is available after exiting to Standard.",
-                surface_label(surface)
+            tr_args(
+                "{surface} is available after exiting to Standard.",
+                &[("surface", surface_label(surface))],
             ),
         );
         cx.notify();
@@ -419,7 +419,10 @@ impl WorkspaceWindow {
             self.shell_dirty = true;
             self.shell_notice(
                 ShellNoticeKind::LockedRow,
-                format!("Profile saved in memory only: {error}"),
+                tr_args(
+                    "Profile saved in memory only: {error}",
+                    &[("error", &error.to_string())],
+                ),
             );
         } else {
             self.shell_dirty = false;
@@ -428,7 +431,10 @@ impl WorkspaceWindow {
         // The new composition decides whether the panel that was on screen may stay. Git opened
         // temporarily under Code, for instance, is closed by a move to Notes.
         self.close_disallowed_surface(cx);
-        self.show_notice(format!("{} profile", target.label()));
+        self.show_notice(tr_args(
+            "{profile} profile",
+            &[("profile", shell_profile_label(target))],
+        ));
         cx.notify();
         Ok(())
     }
@@ -518,7 +524,15 @@ impl WorkspaceWindow {
         let raw = self.shell_profile.raw_id().unwrap_or_default().to_owned();
         self.shell_notice(
             ShellNoticeKind::UnknownProfile,
-            format!("Unknown profile \"{raw}\"; running as Standard. The stored id is kept."),
+            // Single quotes around the id rather than double. Not a stylistic preference: this
+            // message quotes a raw stored id, and nesting one pair of quotes inside another reads
+            // worse than the single pair does. The extractor decodes `\"` correctly (iteration 95
+            // fixed it — before that a message id containing a quote, or a newline, was recorded
+            // with the escape still in it and could never be looked up).
+            tr_args(
+                "Unknown profile '{id}'; running as Standard. The stored id is kept.",
+                &[("id", &raw)],
+            ),
         );
     }
 }

@@ -6,7 +6,7 @@
 //! uses and which therefore stay in `mod.rs`.
 
 use super::*;
-use crate::i18n::tr;
+use crate::i18n::{tr, tr_args};
 use inkvault_core::session::Language;
 
 /// Standalone settings root. Settings keep their own presentation state, while every mutation is
@@ -106,14 +106,17 @@ enum LastCommit {
     At(String),
 }
 
-/// The font picker's empty-state text (iteration 80, item 1).
-///
-/// The Settings window's own string, not a [`FilterTarget`] placeholder. That enum is the
-/// *workspace's* routing table — the workspace sizes its per-field slot arrays from it and matches
-/// on it to find the focused field — and this field belongs to a different window that the workspace
-/// never paints. Borrowing the enum for an id and a placeholder would have forced a variant the
-/// workspace cannot serve.
-const FONT_FILTER_PLACEHOLDER: &str = "Filter fonts…";
+// The font picker's empty-state text (iteration 80, item 1) lives at its point of use, as
+// `tr("Filter fonts…")`.
+//
+// It used to be a `const` here. The text is the Settings window's own string, not a
+// `FilterTarget` placeholder: that enum is the *workspace's* routing table — the workspace sizes
+// its per-field slot arrays from it and matches on it to find the focused field — and this field
+// belongs to a different window that the workspace never paints. Borrowing the enum for an id and a
+// placeholder would have forced a variant the workspace cannot serve.
+//
+// Iteration 95, item 4: a `const` cannot hold a message id — `tr` hands back a leaked table entry,
+// not a literal — and that is exactly why this field stayed English in every language.
 
 /// The font filter's text size in points, before the interface zoom.
 ///
@@ -292,9 +295,11 @@ impl SettingsWindow {
                     .flex_none()
                     .text_size(ui_text_px(settings, 10.0))
                     .text_color(TEXT_MUTED)
-                    .child(SharedString::from(format!(
-                        "Fixed by {}. Choose Standard to change it.",
-                        shell.profile.label()
+                    // Iteration 95, item 4: the profile's own name is a message id too — "Standard"
+                    // is a word on a button in this very window, so it cannot be spliced in raw.
+                    .child(SharedString::from(tr_args(
+                        "Fixed by {profile}. Choose Standard to change it.",
+                        &[("profile", shell_profile_label(shell.profile))],
                     ))),
             )
         } else {
@@ -395,7 +400,7 @@ impl SettingsWindow {
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.select_target_profile(candidate, cx);
                     }))
-                    .child(candidate.label())
+                    .child(shell_profile_label(candidate))
             }),
         ))
     }
@@ -1327,7 +1332,7 @@ impl SettingsWindow {
         // pushed to the right of the caret: an empty query has its caret at byte zero, which puts
         // the whole placeholder after it.
         let after_text = if query.is_empty() {
-            FONT_FILTER_PLACEHOLDER.to_owned()
+            tr("Filter fonts…").to_owned()
         } else {
             query[caret_byte..].to_owned()
         };
@@ -2566,9 +2571,9 @@ impl SettingsWindow {
                 &self.settings,
                 "settings-theme-install",
                 if self.theme_operation_in_flight {
-                    "Working…"
+                    tr("Working…")
                 } else {
-                    "Install JSON…"
+                    tr("Install JSON…")
                 },
                 cx.listener(|this, _, _, cx| this.install_local_theme(cx)),
             ))
@@ -2682,7 +2687,11 @@ impl SettingsWindow {
                 div()
                     .text_size(ui_text_px(&self.settings, 9.5))
                     .text_color(TEXT_MUTED)
-                    .child(format!("Local themes: {theme_dir}")),
+                    // A path is not language, so only the label in front of it is a message.
+                    .child(tr_args(
+                        "Local themes: {directory}",
+                        &[("directory", &theme_dir.to_string())],
+                    )),
             );
         if let Some(status) = &self.theme_status {
             content = content.child(
@@ -2730,21 +2739,21 @@ impl SettingsWindow {
                     self.target_shell.status_readouts_visible,
                     self.settings.show_status_bar,
                 ) {
-                    "On"
+                    tr("On")
                 } else {
-                    "Off"
+                    tr("Off")
                 };
                 let loose_label = if self.settings.loose_search {
-                    "On"
+                    tr("On")
                 } else {
-                    "Off"
+                    tr("Off")
                 };
                 card = card
                     .child(
                         self.shell_setting_row(
                             ShellKey::StatusReadouts,
                             tr("Status readouts"),
-                            "Show the save/indexing state and the document statistics inside the bottom status bar. The bar itself — including the sidebar toggles that live in it — has its own row under Interface.",
+                            tr("Show the save/indexing state and the document statistics inside the bottom status bar. The bar itself — including the sidebar toggles that live in it — has its own row under Interface."),
                             label,
                             "settings-window-status-bar",
                             cx.listener(|this, _, _, cx| {
@@ -2851,24 +2860,24 @@ impl SettingsWindow {
                     self.target_shell.flat_two_line,
                     self.settings.flat_list_two_line,
                 ) {
-                    "On"
+                    tr("On")
                 } else {
-                    "Off"
+                    tr("Off")
                 };
                 let vertical_tabs = if self.settings.vertical_tabs {
-                    "On"
+                    tr("On")
                 } else {
-                    "Off"
+                    tr("Off")
                 };
                 let tooltips = if self.target_shell.file_tooltips {
-                    "On"
+                    tr("On")
                 } else {
-                    "Off"
+                    tr("Off")
                 };
                 let floating_sidebars = if self.settings.floating_sidebars {
-                    "On"
+                    tr("On")
                 } else {
-                    "Off"
+                    tr("Off")
                 };
                 let name_filters = if self.shell_row_bool(
                     ShellKey::SidebarFilter,
@@ -2973,7 +2982,7 @@ impl SettingsWindow {
                         Self::setting_row(
                             &self.settings,
                             tr("Floating sidebars"),
-                            "When a side panel is hidden, reaching that window edge slides it in as an inset, rounded overlay — the editor keeps the whole width. A panel that is shown stays docked where it is, and each overlay shows the mode its panel was last in. Off is the ordinary shell, with hidden panels staying hidden.",
+                            tr("When a side panel is hidden, reaching that window edge slides it in as an inset, rounded overlay — the editor keeps the whole width. A panel that is shown stays docked where it is, and each overlay shows the mode its panel was last in. Off is the ordinary shell, with hidden panels staying hidden."),
                         )
                         .child(Self::control_button(
                             &self.settings,
@@ -3006,7 +3015,7 @@ impl SettingsWindow {
                         Self::setting_row(
                             &self.settings,
                             tr("Vertical tabs"),
-                            "List the open tabs down the right pane, where their names have room to be read in full. It is a mode of the right pane, not a second strip — pick it with the icon at the bottom of the pane, and it shows the same tabs, in the same order, with the same close, lock, colour and reorder. Off removes the mode and returns the pane to the outline.",
+                            tr("List the open tabs down the right pane, where their names have room to be read in full. It is a mode of the right pane, not a second strip — pick it with the icon at the bottom of the pane, and it shows the same tabs, in the same order, with the same close, lock, colour and reorder. Off removes the mode and returns the pane to the outline."),
                         )
                         .child(Self::control_button(
                             &self.settings,
@@ -3039,7 +3048,7 @@ impl SettingsWindow {
                         self.shell_setting_row(
                             ShellKey::SidebarFilter,
                             tr("Name filter inputs"),
-                            "Show the filter-by-name field above the file tree, above the flat file list and above the outline headings. One row for all three, because they are one feature. The font picker's filter is not covered — it is always visible, so a catalog of a few hundred faces can still be narrowed.",
+                            tr("Show the filter-by-name field above the file tree, above the flat file list and above the outline headings. One row for all three, because they are one feature. The font picker's filter is not covered — it is always visible, so a catalog of a few hundred faces can still be narrowed."),
                             name_filters,
                             "settings-window-name-filters",
                             cx.listener(|this, _, _, cx| {
@@ -3055,7 +3064,7 @@ impl SettingsWindow {
                         self.shell_setting_row(
                             ShellKey::SidebarActions,
                             tr("Panel action rows"),
-                            "Show the small button strips at the panels' edges: create-file and sort under the sidebar's file list, and the mode switcher at the bottom of the right pane. Both functions stay reachable — the tree's context menu creates a file, Settings names the pane's mode.",
+                            tr("Show the small button strips at the panels' edges: create-file and sort under the sidebar's file list, and the mode switcher at the bottom of the right pane. Both functions stay reachable — the tree's context menu creates a file, Settings names the pane's mode."),
                             panel_actions,
                             "settings-window-panel-actions",
                             cx.listener(|this, _, _, cx| {
@@ -3071,7 +3080,7 @@ impl SettingsWindow {
                         self.shell_setting_row(
                             ShellKey::StatusBar,
                             tr("Bottom status bar"),
-                            "Show the bar at the bottom of the workspace: the save and indexing state, the document statistics and the sidebar toggles. Hiding it hides those toggles with it — the keyboard shortcuts keep working, and the readouts' own row is separate.",
+                            tr("Show the bar at the bottom of the workspace: the save and indexing state, the document statistics and the sidebar toggles. Hiding it hides those toggles with it — the keyboard shortcuts keep working, and the readouts' own row is separate."),
                             status_bar,
                             "settings-window-status-bar-visible",
                             cx.listener(|this, _, _, cx| {
@@ -3087,12 +3096,12 @@ impl SettingsWindow {
                         self.shell_setting_row(
                             ShellKey::FileTooltips,
                             tr("File hover tooltips"),
-                            "Show the card that appears over a file row — in the tree, the flat list, \
+                            tr("Show the card that appears over a file row — in the tree, the flat list, \
                              the Git changes list, the note header and the tab strip — after a short \
                              hover. Turning it off removes the card everywhere at once; the right-click \
                              menu still has everything it shows. The active profile supplies a default \
                              (off in Code and Notes); this choice is stored in the vault and wins over \
-                             it.",
+                             it."),
                             tooltips,
                             "settings-window-file-tooltips",
                             cx.listener(|this, _, _, cx| {
@@ -3151,19 +3160,19 @@ impl SettingsWindow {
             SettingsSection::Editor => {
                 let editor_size = format!("{:.0}", self.settings.font_size);
                 let reading = if self.settings.reading_mode {
-                    "On"
+                    tr("On")
                 } else {
-                    "Off"
+                    tr("Off")
                 };
                 let spellcheck = if self.target_shell.spellcheck {
-                    "On"
+                    tr("On")
                 } else {
-                    "Off"
+                    tr("Off")
                 };
                 let autocorrect = if self.target_shell.correction_popup {
-                    "On"
+                    tr("On")
                 } else {
-                    "Off"
+                    tr("Off")
                 };
                 let ignored_words = crate::spelling::user_dictionary_lines();
                 let ignored_count = ignored_words
@@ -3172,28 +3181,37 @@ impl SettingsWindow {
                     .count();
                 let ignored_summary: SharedString = match &self.spelling_status {
                     Some(status) => status.clone().into(),
-                    None => format!("{ignored_count} word(s) ignored").into(),
+                    // A noun phrase plus the count, so no count is ungrammatical: the previous
+                    // "4 word(s) ignored" was the developer's way of avoiding the plural rule, and
+                    // it shipped as visible scaffolding in both languages.
+                    None => tr_args(
+                        "Ignored words: {count}",
+                        &[("count", &ignored_count.to_string())],
+                    )
+                    .into(),
                 };
-                let minimap = self
-                    .shell_row_minimap(self.target_shell.minimap_mode, self.settings.minimap_mode)
-                    .label();
+                let minimap =
+                    minimap_mode_label(self.shell_row_minimap(
+                        self.target_shell.minimap_mode,
+                        self.settings.minimap_mode,
+                    ));
                 let line_numbers = if self.shell_row_bool(
                     ShellKey::LineNumbers,
                     self.target_shell.line_numbers_visible,
                     self.settings.show_line_numbers,
                 ) {
-                    "On"
+                    tr("On")
                 } else {
-                    "Off"
+                    tr("Off")
                 };
                 let minimap_width = format!("{:.0}px", self.settings.minimap_width);
                 let source = if self.settings.show_markdown_source {
-                    "On"
+                    tr("On")
                 } else {
-                    "Off"
+                    tr("Off")
                 };
                 let width_mode = if self.settings.limit_editor_width {
-                    "83 columns"
+                    tr("83 columns")
                 } else {
                     tr("Full width")
                 };
@@ -3260,7 +3278,7 @@ impl SettingsWindow {
                         self.shell_setting_row(
                             ShellKey::Spellcheck,
                             tr("System spell checking"),
-                            "Editor typo highlighting using macOS AppKit or the Windows Spell Checking API. Misspelled words are marked with a red wavy underline. The active profile supplies a default; this choice is stored in the vault and wins over it.",
+                            tr("Editor typo highlighting using macOS AppKit or the Windows Spell Checking API. Misspelled words are marked with a red wavy underline. The active profile supplies a default; this choice is stored in the vault and wins over it."),
                             spellcheck,
                             "settings-window-spellcheck",
                             cx.listener(|this, _, _, cx| {
@@ -3274,7 +3292,7 @@ impl SettingsWindow {
                         self.shell_setting_row(
                             ShellKey::CorrectionPopup,
                             tr("Correct as I type"),
-                            "Fix a word as soon as you type the space after it, underlined in the accent \
+                            tr("Fix a word as soon as you type the space after it, underlined in the accent \
                              until you type the next one. Escape or the popup's close button puts the \
                              original back and remembers the word; ⌥↩ keeps the correction; ⌘Z undoes \
                              it like any other edit. It uses the bundled Russian and English \
@@ -3282,7 +3300,7 @@ impl SettingsWindow {
                              with system spell checking off and on platforms that have no system \
                              spell checker. Spelling suggestions for a word anywhere in the note are \
                              on the editor's right-click menu. The active profile supplies a default; \
-                             this choice is stored in the vault and wins over it.",
+                             this choice is stored in the vault and wins over it."),
                             autocorrect,
                             "settings-window-spelling-popup",
                             cx.listener(|this, _, _, cx| {
@@ -3425,7 +3443,7 @@ impl SettingsWindow {
                         .child(Self::control_button(
                             &self.settings,
                             "settings-window-tree-sort",
-                            self.tree_sort.label(),
+                            tree_sort_label(self.tree_sort),
                             cx.listener(|this, _, _, cx| {
                                 this.tree_sort = this.tree_sort.next();
                                 this.apply_to_workspace(cx);
@@ -3470,17 +3488,17 @@ impl SettingsWindow {
                         Self::setting_row(
                             &self.settings,
                             tr("Media in automatic commits"),
-                            "Off by default. Notes and the vault file are always committed; with this \
+                            tr("Off by default. Notes and the vault file are always committed; with this \
                              on, pictures, PDFs and other attachments join them. Git LFS is \
-                             configured for media when it is installed.",
+                             configured for media when it is installed."),
                         )
                         .child(Self::control_button(
                             &self.settings,
                             "settings-window-git-auto-commit-media",
                             if self.settings.git_auto_commit_media {
-                                "On"
+                                tr("On")
                             } else {
-                                "Off"
+                                tr("Off")
                             },
                             cx.listener(|this, _, _, cx| {
                                 this.settings.git_auto_commit_media =
@@ -3512,14 +3530,19 @@ impl SettingsWindow {
                         .text_size(ui_text_px(&self.settings, 11.5))
                         .line_height(rems(18.0 / 16.0))
                         .text_color(TEXT_MUTED)
-                        .child(format!(
-                            "{count} word{} the checker will not flag again.",
-                            if count == 1 { "" } else { "s" }
+                        // Iteration 95, item 4: the count used to be spliced into an English sentence
+                        // with a hand-rolled `if count == 1 { "" } else { "s" }`, which is English's
+                        // rule rather than the reader's. A noun phrase followed by the number is
+                        // grammatical at every count in both languages, so no plural machinery is
+                        // needed — and the same shape as the status bar's "Words: N".
+                        .child(tr_args(
+                            "Words the checker will not flag again: {count}",
+                            &[("count", &count.to_string())],
                         ))
-                        .child(
+                        .child(tr(
                             "Right-click a marked word and choose Add to Dictionary, or type them \
                              into Editor → Ignored words. Removing one here marks it again.",
-                        ),
+                        )),
                 );
                 if words.is_empty() {
                     card = card.child(
@@ -3556,7 +3579,7 @@ impl SettingsWindow {
                         Self::setting_row(
                             &self.settings,
                             tr("Document Transform host"),
-                            "InkVault owns document identity, revision checks, preview, Undo and persistence. Plugins receive only an immutable UTF-8 snapshot and return bounded source edits.",
+                            tr("InkVault owns document identity, revision checks, preview, Undo and persistence. Plugins receive only an immutable UTF-8 snapshot and return bounded source edits."),
                         )
                         .child(
                             div()
@@ -3574,7 +3597,7 @@ impl SettingsWindow {
                         Self::setting_row(
                             &self.settings,
                             tr("WASM runtime"),
-                            "Components execute off the GPUI foreground thread through a narrow Wasmtime Component Model boundary. No vault filesystem, network, process, GPUI or core object handles are granted by this profile.",
+                            tr("Components execute off the GPUI foreground thread through a narrow Wasmtime Component Model boundary. No vault filesystem, network, process, GPUI or core object handles are granted by this profile."),
                         )
                         .child(
                             div()
@@ -3590,7 +3613,7 @@ impl SettingsWindow {
             }
             SettingsSection::CommunityPlugins => {
                 let install_label = if self.plugin_operation_in_flight {
-                    "Working…"
+                    tr("Working…")
                 } else {
                     tr("Install local plugin")
                 };
@@ -3864,7 +3887,11 @@ impl SettingsWindow {
                                         tr("Offline TTS provider — note text is not sent to a network origin.")
                                             .to_owned()
                                     } else {
-                                        format!("Declared TTS network origin(s): {origins}")
+                                        // A host name is not language, so it travels as a slot.
+                                        tr_args(
+                                            "Declared TTS network origins: {origins}",
+                                            &[("origins", &origins)],
+                                        )
                                     })
                                     .child(if enabled {
                                         tr("Credentials are stored by the host in the OS credential store; plugin guests do not receive a credential-store handle.")
@@ -3976,7 +4003,7 @@ impl Render for SettingsWindow {
                     .pb_2()
                     .text_size(ui_text_px(&self.settings, 10.0))
                     .text_color(TEXT_MUTED)
-                    .child("SETTINGS"),
+                    .child(tr("SETTINGS")),
             )
             .child(self.nav_item(SettingsSection::General, cx))
             .child(self.nav_item(SettingsSection::Appearance, cx))
@@ -4111,20 +4138,28 @@ fn font_filter_highlights(
 /// itself is `RepoDiskReport::suggests_reinit`'s decision, not this function's: what is decided here
 /// is only what to *say*, and the two must not be able to disagree.
 fn repository_size_note(report: crate::git::RepoDiskReport) -> String {
-    let head = format!(
-        "The .git folder holds {} while the tracked notes total {}.",
-        crate::git::format_bytes(report.git_bytes),
-        crate::git::format_bytes(report.live_bytes)
+    // Iteration 95, item 4: two sizes travel as slots, and the sentence around them is a message.
+    // The "about N times" clause is a second message rather than a `format!` appended to the first,
+    // because a translator has to be able to move the clause — and because appending English to a
+    // translated sentence is exactly how the first half of a row ends up in one language.
+    let head = tr_args(
+        "The .git folder holds {git} while the tracked notes total {notes}.",
+        &[
+            ("git", &crate::git::format_bytes(report.git_bytes)),
+            ("notes", &crate::git::format_bytes(report.live_bytes)),
+        ],
     );
     if !report.suggests_reinit() {
         return head;
     }
     let ratio = report.git_bytes / report.live_bytes.max(1);
-    format!(
-        "{head} That is about {ratio} times the notes themselves, so most of it is the history of \
-files this vault no longer has. Re-initialising the repository would reclaim it — InkVault never \
-does that on its own."
-    )
+    let advice = tr_args(
+        "That is about {ratio} times the notes themselves, so most of it is the history of files \
+this vault no longer has. Re-initialising the repository would reclaim it — InkVault never does \
+that on its own.",
+        &[("ratio", &ratio.to_string())],
+    );
+    format!("{head} {advice}")
 }
 
 #[cfg(test)]

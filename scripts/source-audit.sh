@@ -8787,7 +8787,15 @@ render = body(settings, "render_font_filter_field")
 assert "div().w(px(0.0)).flex_none().text_color(TEXT).child(caret)" in render, (
     "the caret has no width of its own"
 )
-assert "FONT_FILTER_PLACEHOLDER.to_owned()" in render, "the placeholder is the after half"
+# Iteration 95, item 4: the placeholder is drawn through the layer now. It used to be a
+# `FONT_FILTER_PLACEHOLDER` const, and a const cannot hold a message id -- `tr` hands back a leaked
+# table entry, not a literal -- which is exactly why this one field stayed English in every
+# language. The pin is therefore the call, and the second assertion keeps the const from coming
+# back, because a const would pass a looser pin while silently re-breaking the translation.
+assert "tr(\"Filter fonts…\").to_owned()" in render, "the placeholder is the after half"
+assert "FONT_FILTER_PLACEHOLDER" not in settings, (
+    "the placeholder must not go back to a const: a const cannot hold a message id"
+)
 assert "FONT_FILTER_TEXT_SIZE" in render, "the text size is one named constant"
 handler = body(settings, "handle_font_filter_key")
 # The old handler returned early on any modifier, which is exactly why the chords did nothing.
@@ -8868,7 +8876,7 @@ assert "if self.shell().sidebar_filter_visible {" in header, (
     "the filter is gated on the name-filter row for every mode"
 )
 assert "self.render_filter_field(target, cx)" in header, "the field is the one shared builder"
-assert ".child(mode.label())" in header, "with the row off the pane keeps a bare title"
+assert ".child(right_pane_mode_label(mode))" in header, "with the row off the pane keeps a bare title"
 # Iteration 82 split the pane into a wrapper and `render_right_pane_panel(floating)`, the same
 # shape the sidebar took: the wrapper decides floating-ness, the panel paints. The mode
 # switcher lives in the panel, so the slice follows it there.
@@ -10047,7 +10055,19 @@ assert "    /// The open tabs, as a vertical list (iteration 87, item 9)." in pa
 # The filter target: its own four ids, its own placeholder, its own slot.
 assert "    VerticalTabs,\n" in field
 assert "Self::VerticalTabs => \"vertical-tabs-filter\"," in field
-assert "Self::VerticalTabs => \"Filter tabs…\"," in field
+# Iteration 95, item 4: every placeholder is a message now. Pinned arm by arm rather than as a
+# count, because "the placeholder is translated" is a per-arm fact and a count would pass with one
+# arm left in English. The proxy arm is the deliberate exception: it is an address example, and an
+# address is not language.
+for arm in ("Sidebar => tr(\"Filter by name…\"),",
+            "Outline => tr(\"Filter headings…\"),",
+            "VerticalTabs => tr(\"Filter tabs…\"),",
+            "GitChanges => tr(\"Filter changed files…\"),",
+            "GitHistory => tr(\"Filter by date or message…\"),"):
+    assert "Self::" + arm in field, "this placeholder is not translated: " + arm
+assert "ReadAloudProxy => \"socks5h://127.0.0.1:2080\"," in field, (
+    "the proxy example is an address, not a message id"
+)
 assert "Self::VerticalTabs => 2," in field
 assert "Self::GitChanges => 3," in field
 # Iteration 91 sized the array from `COUNT` (the window keeps one slot per target) and added the
@@ -11304,6 +11324,73 @@ check "Iteration 94 every locale catalog parses, no key is dead and no message i
 check "Iteration 94 every catalog translates every message id the source draws" bash -c '
   python3 -S scripts/i18n_catalog.py --coverage
 '
+
+# The extractor must record the string *Rust produces*, not the text the source file holds.
+#
+# Iteration 95 found this the hard way. `TR_LITERAL`'s pattern used `.`, which does not match a
+# newline, so a message id wrapped across two lines with a `\` continuation matched nowhere: it was
+# not recorded wrongly, it was not recorded at all. Six such ids were in the source while
+# `--coverage` reported 100 %, and a quoted id was recorded with its backslash still in it -- a
+# catalog key no call site can match, so the label reads English forever and every check passes.
+# A guard whose pattern is narrower than the language it scans is exactly as vacuous as an
+# assertion weaker than its own message, so the probe is a known answer over a synthetic snippet:
+# it fails if `rust_id` is ever reduced to the identity function, and it fails if the pattern stops
+# crossing a newline again.
+check "Iteration 95 the catalog extractor records the string Rust produces" bash -c 'python3 -S - <<"PY95I18N"
+import i18n_catalog as catalog
+
+# A line continuation collapses to nothing: Rust drops the newline and the next line indentation,
+# and keeps whatever preceded the backslash — which is the single space that separates the words.
+wrapped = "alpha \\\n   beta"
+assert catalog.rust_id(wrapped) == "alpha beta", catalog.rust_id(wrapped)
+
+# An escaped quote becomes a quote.
+assert catalog.rust_id("say \\\"hi\\\"") == "say \"hi\"", catalog.rust_id("say \\\"hi\\\"")
+
+# A body with no escapes is unchanged: the 594 ids that predate this fix must not move.
+assert catalog.rust_id("Plain text") == "Plain text"
+assert catalog.rust_id("Slots {count} stay") == "Slots {count} stay"
+
+# And the pattern itself must cross a newline. This is the half a `rust_id` fix alone would miss.
+found = catalog.TR_LITERAL.findall("tr(\"one \\\n   two\")")
+assert found == ["one \\\n   two"], found
+PY95I18N'
+
+# The bundle: five decision records, the worklog, the report and the changelog entry. Iteration 94's
+# guard of this shape covered its own five; this one covers this iteration's. A decision record that
+# is not indexed, a report that does not name its ADRs, or a changelog that does not carry the
+# iteration are the three ways documentation drifts away from the code, and none of them fails a
+# build on its own.
+check "Iteration 95 the decision records, worklog and report are bundled" bash -c 'python3 -S - <<"PY95B"
+from pathlib import Path
+
+
+def read(rel):
+    return Path(rel).read_text(encoding="utf-8")
+
+
+adrs = [
+    "0181-iteration-95-the-vault-lock-is-taken-before-the-vault-is-touched.md",
+    "0182-iteration-95-a-refused-window-asks-the-holder-over-a-loopback-socket.md",
+    "0183-iteration-95-the-palette-commits-to-a-new-tab-when-locked-and-a-slash-makes-a-phrase.md",
+    "0184-iteration-95-the-message-id-is-the-string-rust-produces.md",
+    "0185-iteration-95-horizon-bright-surfaces-are-neutral-and-the-accent-carries-the-colour.md",
+]
+index = read("docs/adr/README.md")
+for name in adrs:
+    text = read("docs/adr/" + name)
+    assert "- Status: Accepted" in text, name
+    assert "- Date: 2026-10-24" in text, name
+    assert name in index, name + " is not indexed"
+    # A decision record that never states a decision is a note, not a record.
+    assert "## Decision" in text and "## Consequences" in text, name
+assert "## Iteration 95 " in read("CHANGELOG.md"), "the changelog does not carry the iteration"
+assert Path("docs/working/inkvault-iteration-95-worklog.md").is_file(), "the worklog is missing"
+report = read("docs/iteration_reports/inkvault-iteration-95-report.md")
+assert "- Status:" in report or "**Status:" in report, "the report does not state a verdict"
+for number in range(181, 186):
+    assert "ADR-0%d" % number in report, number
+PY95B'
 
 # The layer itself. Three of these assertions are the design and one is the failure mode that
 # motivated it: a label nobody translated comes back as its id, and its id is a finished English

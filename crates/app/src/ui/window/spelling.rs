@@ -16,7 +16,7 @@
 //! screen before its boundary arrives.
 
 use super::*;
-use crate::i18n::tr;
+use crate::i18n::{tr, tr_args};
 use crate::models::spelling_state::{
     capitalization_plan, suggestion_with_owed_case, word_opens_sentence,
 };
@@ -714,17 +714,21 @@ impl WorkspaceWindow {
         let message = match crate::spelling::add_to_user_dictionary(word) {
             Ok(DictionaryAdd::Added) => {
                 self.refresh_spelling_dictionary();
-                format!("“{word}” added to the dictionary")
+                tr_args("“{word}” added to the dictionary", &[("word", word)])
             }
             Ok(DictionaryAdd::AlreadyKnown) => {
-                format!("“{word}” was already in the dictionary")
+                tr_args("“{word}” was already in the dictionary", &[("word", word)])
             }
-            Ok(DictionaryAdd::NotAWord) => {
-                format!("“{word}” is not a word the dictionary can hold")
-            }
+            Ok(DictionaryAdd::NotAWord) => tr_args(
+                "“{word}” is not a word the dictionary can hold",
+                &[("word", word)],
+            ),
             Err(error) => {
                 tracing::warn!(%error, "could not save the spelling user dictionary");
-                format!("Could not add “{word}”: {error}")
+                tr_args(
+                    "Could not add “{word}”: {error}",
+                    &[("word", word), ("error", &error.to_string())],
+                )
             }
         };
         self.show_notice(message);

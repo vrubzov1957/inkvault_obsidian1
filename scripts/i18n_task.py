@@ -167,14 +167,20 @@ def source_map() -> dict[str, str]:
     The layer's own directory is skipped: `i18n/mod.rs` forwards ids it was given and holds a few in
     its tests, so a scan of it would put test fixtures in front of a translator. Everywhere else, an
     id found in a test is still a real id — the label it asserts on is drawn by the same module.
+
+    The id goes through `catalog.rust_id` for the same reason the catalog's own inventory does
+    (iteration 95): the pattern matches the *source text* of a literal, and a message wrapped across
+    two lines with a `\\` continuation is one string at runtime. Exporting the source text would hand
+    the translator a key with a newline in it, and the answer would come back for a key no call site
+    can look up — a translation that is complete, accepted, and never displayed.
     """
     found: dict[str, str] = {}
     for path in sorted(catalog.SOURCE_ROOT.rglob("*.rs")):
         if "i18n" in path.parts:
             continue
         text = catalog.strip_comments(path.read_text(encoding="utf-8"))
-        for msgid in catalog.TR_LITERAL.findall(text):
-            found.setdefault(msgid, path.name)
+        for body in catalog.TR_LITERAL.findall(text):
+            found.setdefault(catalog.rust_id(body), path.name)
     return found
 
 

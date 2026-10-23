@@ -899,7 +899,7 @@ impl WorkspaceWindow {
                         item_base("context-document-find")
                             .gap_2()
                             .child(div().w(rems(1.0)).flex_none())
-                            .child("Find…")
+                            .child(tr("Find…"))
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.context_menu = None;
                                 this.open_find_in_file(cx);
@@ -955,7 +955,7 @@ impl WorkspaceWindow {
                         item_base("context-document-settings")
                             .gap_2()
                             .child(div().w(rems(1.0)).flex_none())
-                            .child("Settings…")
+                            .child(tr("Settings…"))
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.context_menu = None;
                                 this.open_settings(window, cx);

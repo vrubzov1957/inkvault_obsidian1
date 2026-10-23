@@ -5,11 +5,49 @@
 
 use super::*;
 use crate::i18n::tr;
+use inkvault_core::vault::{VaultOwner, vault_owner_if_busy};
 
 #[derive(Clone, Debug)]
 struct VaultManagerMenuState {
     path: std::path::PathBuf,
     position: Point<Pixels>,
+}
+
+/// A vault this process may not open because another process already has it (iteration 95, item 1).
+///
+/// `owner` is what the holder published: the pid, and the loopback endpoint that can raise its
+/// window. A holder that published nothing still makes the vault *busy* — the lock is the authority —
+/// so the banner says so and simply offers no switch.
+#[derive(Clone, Debug)]
+pub struct BusyVault {
+    path: std::path::PathBuf,
+    owner: VaultOwner,
+}
+
+/// Probe `path` and answer the busy state, if any.
+///
+/// Read-only: the probe takes a shared lock and releases it, and creates nothing. It is called when
+/// the landing window is built and when the reader picks a vault, never per frame.
+fn busy_vault_at(path: &std::path::Path) -> Option<BusyVault> {
+    vault_owner_if_busy(path).map(|owner| BusyVault {
+        path: path.to_path_buf(),
+        owner,
+    })
+}
+
+/// The recent vaults another process currently holds.
+///
+/// Probed once per landing window rather than per frame: each probe is an open plus a shared lock
+/// attempt, and a row that asked every frame would spend more time in the filesystem than the window
+/// spends painting. The answer is refreshed when the reader actually picks a vault, which is the
+/// moment the answer has to be right.
+fn probe_recent_vaults(settings: &AppSettings) -> std::collections::HashSet<std::path::PathBuf> {
+    settings
+        .recent_vaults
+        .iter()
+        .filter(|path| vault_owner_if_busy(path).is_some())
+        .cloned()
+        .collect()
 }
 
 pub struct LandingWindow {
@@ -19,6 +57,10 @@ pub struct LandingWindow {
     landing_notice: Option<String>,
     target_workspace: Option<AnyWindowHandle>,
     vault_manager_menu: Option<VaultManagerMenuState>,
+    /// The vault the reader just tried to open and could not, because another process holds it.
+    busy: Option<BusyVault>,
+    /// The recent vaults another process holds, probed once when this window was built.
+    busy_recent: std::collections::HashSet<std::path::PathBuf>,
     _theme_appearance_subscription: gpui::Subscription,
 }
 
@@ -28,6 +70,7 @@ impl LandingWindow {
         let theme_appearance_subscription = window.observe_window_appearance(|window, cx| {
             theme::on_system_appearance(window.appearance(), cx);
         });
+        let busy_recent = probe_recent_vaults(&settings);
         Self {
             settings,
             diagnostics,
@@ -35,6 +78,8 @@ impl LandingWindow {
             landing_notice: None,
             target_workspace: None,
             vault_manager_menu: None,
+            busy: None,
+            busy_recent,
             _theme_appearance_subscription: theme_appearance_subscription,
         }
     }
@@ -49,6 +94,7 @@ impl LandingWindow {
         let theme_appearance_subscription = window.observe_window_appearance(|window, cx| {
             theme::on_system_appearance(window.appearance(), cx);
         });
+        let busy_recent = probe_recent_vaults(&settings);
         Self {
             settings,
             diagnostics,
@@ -56,6 +102,8 @@ impl LandingWindow {
             landing_notice: None,
             target_workspace: Some(target_workspace),
             vault_manager_menu: None,
+            busy: None,
+            busy_recent,
             _theme_appearance_subscription: theme_appearance_subscription,
         }
     }
@@ -70,6 +118,7 @@ impl LandingWindow {
         let theme_appearance_subscription = window.observe_window_appearance(|window, cx| {
             theme::on_system_appearance(window.appearance(), cx);
         });
+        let busy_recent = probe_recent_vaults(&settings);
         Self {
             settings,
             diagnostics,
@@ -77,8 +126,182 @@ impl LandingWindow {
             landing_notice: None,
             target_workspace: None,
             vault_manager_menu: None,
+            busy: None,
+            busy_recent,
             _theme_appearance_subscription: theme_appearance_subscription,
         }
+    }
+
+    /// Mark the vault this window was opened *for* as busy, when that is why it was refused.
+    ///
+    /// The cold start asks for the last vault and lands here when it fails; the message it carries is
+    /// a string by then, so the landing asks the same question itself rather than parsing it. A path
+    /// that is free answers `None` and the ordinary error stays on screen.
+    #[must_use]
+    pub fn with_busy_vault(mut self, path: Option<std::path::PathBuf>) -> Self {
+        self.busy = path.as_deref().and_then(busy_vault_at);
+        self
+    }
+
+    /// Ask the holder of `busy`'s vault to come forward, and close this window when it agrees.
+    ///
+    /// The close is conditional on the acknowledgement on purpose: a request that timed out must
+    /// leave the landing on screen, because closing it would leave the reader with no window at all.
+    fn switch_to_holder(
+        &mut self,
+        busy: BusyVault,
+        source_window: AnyWindowHandle,
+        cx: &mut Context<Self>,
+    ) {
+        if !busy.owner.can_activate() {
+            self.landing_notice = Some(
+                tr(
+                    "That window was opened by an older InkVault build that cannot be asked to come forward. Close it there and open this vault again.",
+                )
+                .into(),
+            );
+            cx.notify();
+            return;
+        }
+        cx.spawn(async move |this, cx| {
+            let path = busy.path.clone();
+            let owner = busy.owner.clone();
+            let acknowledged =
+                gpui::background_executor()
+                    .spawn(async move { crate::activation::request_activation(&owner, &path) })
+                    .await;
+            if acknowledged {
+                let _ = source_window.update(cx, |_, window, _| window.remove_window());
+            } else {
+                let _ = this.update(cx, |landing, cx| {
+                    landing.landing_notice = Some(
+                        tr(
+                            "The other InkVault window did not answer. Close it there and open this vault again.",
+                        )
+                        .into(),
+                    );
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    /// The banner that replaces an ordinary open when another process holds the vault.
+    ///
+    /// It is a *state*, not an error toast: the reader did nothing wrong, the vault is simply in use,
+    /// and the useful action is a button rather than a message to dismiss. The switch button is drawn
+    /// only when the holder published an endpoint — a button that cannot work is worse than a
+    /// sentence that says why.
+    fn render_busy_banner(
+        &self,
+        busy: &BusyVault,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> gpui::Div {
+        let name = busy
+            .path
+            .file_name()
+            .and_then(|value| value.to_str())
+            .unwrap_or("Vault")
+            .to_owned();
+        let source_window = window.window_handle();
+        let switch_busy = busy.clone();
+        let can_switch = busy.owner.can_activate();
+        let mut banner = div()
+            .mt_4()
+            .w_full()
+            .max_w(rems(680.0 / 16.0))
+            .p_4()
+            .rounded_md()
+            .bg(BG_SELECTED)
+            .border_1()
+            .border_color(BORDER)
+            .flex()
+            .flex_col()
+            .gap_3()
+            .child(
+                div()
+                    .text_size(ui_text_px(&self.settings, 14.0))
+                    .text_color(TEXT)
+                    .child(tr("This vault is open in another InkVault window")),
+            )
+            .child(
+                div()
+                    .text_size(ui_text_px(&self.settings, 11.0))
+                    .text_color(TEXT_MUTED)
+                    .child(name),
+            )
+            .child(
+                div()
+                    .text_size(ui_text_px(&self.settings, 12.0))
+                    .line_height(ui_text_px(&self.settings, 18.0))
+                    .text_color(TEXT_MUTED)
+                    .child(tr(
+                        "Opening it here as well would let two windows write the same notes and settings. Switch to the window that already has it.",
+                    )),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .when(can_switch, |row| {
+                        row.child(
+                            div()
+                                .id("landing-switch-to-holder")
+                                .h(rems(34.0 / 16.0))
+                                .px_4()
+                                .rounded_md()
+                                .bg(ACCENT)
+                                .border_1()
+                                .border_color(ACCENT)
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .cursor_pointer()
+                                .text_size(ui_text_px(&self.settings, 12.0))
+                                .text_color(TEXT)
+                                .on_click(cx.listener(move |this, _, _window, cx| {
+                                    this.switch_to_holder(switch_busy.clone(), source_window, cx);
+                                }))
+                                .child(tr("Switch to that window")),
+                        )
+                    })
+                    .child(
+                        div()
+                            .id("landing-busy-choose-another")
+                            .h(rems(34.0 / 16.0))
+                            .px_4()
+                            .rounded_md()
+                            .bg(BG_TAB)
+                            .border_1()
+                            .border_color(BORDER)
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .cursor_pointer()
+                            .text_size(ui_text_px(&self.settings, 12.0))
+                            .text_color(TEXT)
+                            .hover(|style| style.bg(BG_HOVER))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.busy = None;
+                                cx.notify();
+                            }))
+                            .child(tr("Dismiss")),
+                    ),
+            );
+        if !can_switch {
+            banner = banner.child(
+                div()
+                    .text_size(ui_text_px(&self.settings, 10.5))
+                    .text_color(TEXT_MUTED)
+                    .child(tr(
+                        "That window cannot be asked to come forward; close it there and open this vault again.",
+                    )),
+            );
+        }
+        banner
     }
 
     fn open_path(
@@ -87,6 +310,19 @@ impl LandingWindow {
         source_window: AnyWindowHandle,
         cx: &mut Context<Self>,
     ) {
+        // The one question that has to be asked before anything is opened (iteration 95, item 1).
+        // Two windows over one vault is two writers over one database; the lock would refuse the
+        // open a moment later, but by then the reader would have been shown an error instead of the
+        // window that already has their notes.
+        if let Some(busy) = busy_vault_at(&path) {
+            self.error = None;
+            self.landing_notice = None;
+            self.busy = Some(busy);
+            self.busy_recent.insert(path);
+            cx.notify();
+            return;
+        }
+        self.busy = None;
         if let Some(target) = self.target_workspace {
             let Some(target) = target.downcast::<WorkspaceWindow>() else {
                 self.error = Some(
@@ -316,6 +552,7 @@ impl LandingWindow {
                 let display_path = path.to_string_lossy().to_string();
                 let open_path = path.clone();
                 let menu_path = path.clone();
+                let open_elsewhere = self.busy_recent.contains(&path);
                 recent = recent.child(
                     div()
                         .id(SharedString::from(format!("landing-recent-vault-{index}")))
@@ -359,7 +596,23 @@ impl LandingWindow {
                                                 .text_color(TEXT_MUTED)
                                                 .whitespace_nowrap()
                                                 .child(display_path),
-                                        ),
+                                        )
+                                        // A row the reader cannot open here, because another
+                                        // window has it (iteration 95, item 1). The label is the
+                                        // whole reason the row is still clickable: clicking it
+                                        // offers the switch rather than a failure.
+                                        .when(open_elsewhere, |column| {
+                                            column.child(
+                                                div()
+                                                    .w_full()
+                                                    .min_w(rems(0.0 / 16.0))
+                                                    .overflow_hidden()
+                                                    .text_size(ui_text_px(&self.settings, 10.0))
+                                                    .text_color(ACCENT)
+                                                    .whitespace_nowrap()
+                                                    .child(tr("Open in another window")),
+                                            )
+                                        }),
                                 )
                                 .child(
                                     div()
@@ -651,6 +904,9 @@ impl Render for LandingWindow {
                                     ),
                             ),
                     )
+                    .when_some(self.busy.clone(), |this, busy| {
+                        this.child(self.render_busy_banner(&busy, window, cx))
+                    })
                     .when_some(self.error.clone(), |this, error| {
                         this.child(
                             div()

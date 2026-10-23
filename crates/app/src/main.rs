@@ -10,6 +10,9 @@
 )]
 
 mod app_events;
+// The process's activation endpoint (iteration 95, item 1): a loopback socket a refused second
+// window uses to ask the holder of a vault to come forward.
+mod activation;
 mod assets;
 mod bootstrap;
 mod commands;

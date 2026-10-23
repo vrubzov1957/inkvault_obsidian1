@@ -220,3 +220,18 @@ Changes to the architectural rules in the implementation handbook require an ADR
 - [ADR-0180](0180-iteration-94-the-message-id-is-the-english-text.md) —
   iteration 94: the message id is the English text, so a missing translation is a sentence rather
   than a blank label.
+- [ADR-0181](0181-iteration-95-the-vault-lock-is-taken-before-the-vault-is-touched.md) —
+  iteration 95: the vault lock is taken before the vault is touched, and the holder publishes a
+  record naming itself, so a refused instance has written nothing and knows who to ask.
+- [ADR-0182](0182-iteration-95-a-refused-window-asks-the-holder-over-a-loopback-socket.md) —
+  iteration 95: a refused window asks the holder to come forward over a loopback socket with a
+  per-run token, rather than adding a fourth unsafe platform module.
+- [ADR-0183](0183-iteration-95-the-palette-commits-to-a-new-tab-when-locked-and-a-slash-makes-a-phrase.md) —
+  iteration 95: the palette commits to a new tab when the current one is locked or absent, and a
+  leading slash makes the whole query one phrase.
+- [ADR-0184](0184-iteration-95-the-message-id-is-the-string-rust-produces.md) —
+  iteration 95: the message id is the string Rust produces, so the catalog extractor crosses newlines
+  and decodes escapes — six ids were invisible and every quoted id was unmatchable.
+- [ADR-0185](0185-iteration-95-horizon-bright-surfaces-are-neutral-and-the-accent-carries-the-colour.md) —
+  iteration 95: Horizon Bright's surfaces are neutral (red channel at most blue), the accent and the
+  heading colour keep the family's hue, and the inactive tab keeps its 6 L\* step.

@@ -1,4 +1,7 @@
-use inkvault_search_index::query::{literal_fts_query, literal_fts_query_with_options};
+use inkvault_search_index::SearchOptions;
+use inkvault_search_index::query::{
+    literal_fts_query, literal_fts_query_with_options, terms_with_options,
+};
 
 #[test]
 fn user_input_is_quoted_not_interpreted_as_fts_syntax() {
@@ -40,10 +43,70 @@ fn cyrillic_final_token_gets_host_generated_body_prefix_branch() {
 #[test]
 fn whole_word_disables_body_prefix_branch() {
     assert_eq!(
-        literal_fts_query_with_options("Варса", true)
+        literal_fts_query_with_options(
+            "Варса",
+            &SearchOptions {
+                whole_word: true,
+                ..SearchOptions::default()
+            }
+        )
+        .expect("query")
+        .as_deref(),
+        Some("\"Варса\"")
+    );
+}
+
+/// Iteration 95, item 2: a leading `/` in the palette means "this exact phrase".
+///
+/// The assertion is on the *shape* the reader asked for, not on a substring: one quoted string
+/// containing the spaces, which is FTS5's phrase query, and no `AND`, because `AND` is what the loose
+/// mode produces and what makes the words independent of each other.
+#[test]
+fn a_phrase_is_one_quoted_string_with_no_prefix_and_no_and() {
+    let phrase = SearchOptions {
+        phrase: true,
+        ..SearchOptions::default()
+    };
+    assert_eq!(
+        literal_fts_query_with_options("alpha beta", &phrase)
             .expect("query")
             .as_deref(),
-        Some("\"Варса\"")
+        Some("\"alpha beta\"")
+    );
+    // The trailing prefix branch of the loose query is exactly what a phrase must not have.
+    let loose = literal_fts_query_with_options("alpha beta", &SearchOptions::default())
+        .expect("query")
+        .expect("query");
+    assert!(loose.contains(" AND "), "{loose}");
+    // A quote in the reader's text is still escaped by doubling, inside the phrase.
+    assert_eq!(
+        literal_fts_query_with_options("alpha \"beta\"", &phrase)
+            .expect("query")
+            .as_deref(),
+        Some("\"alpha \"\"beta\"\"\"")
+    );
+    // Whitespace alone is no phrase at all.
+    assert_eq!(
+        literal_fts_query_with_options("   ", &phrase).expect("query"),
+        None
+    );
+}
+
+/// The terms a hit carries are what the UI highlights, so a phrase must arrive as one term.
+#[test]
+fn a_phrase_travels_as_one_term_and_loose_text_as_many() {
+    let phrase = SearchOptions {
+        phrase: true,
+        ..SearchOptions::default()
+    };
+    assert_eq!(
+        terms_with_options("alpha beta", &phrase),
+        vec!["alpha beta"]
+    );
+    assert_eq!(terms_with_options("  ", &phrase), Vec::<String>::new());
+    assert_eq!(
+        terms_with_options("alpha beta", &SearchOptions::default()),
+        vec!["alpha", "beta"]
     );
 }
 

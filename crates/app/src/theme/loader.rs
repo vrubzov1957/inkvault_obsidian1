@@ -564,6 +564,74 @@ mod tests {
         );
     }
 
+    /// Horizon Bright's *surfaces* are neutral; its colour lives in the marks (iteration 95, item 3).
+    ///
+    /// The reader's complaint was that the light theme looked "slightly orange in all sorts of
+    /// places". The palette it was built from (`tmp/horizon-light.json`) is a warm one: cream
+    /// backgrounds, peach hovers, a brownish muted grey. Those roles are *surfaces* — they are the
+    /// ground a label sits on, so a cast in them reads as a cast on every label in the window, which
+    /// is exactly the "orange headings everywhere" the reader described. The Horizon identity is
+    /// supposed to live in `accent` and in the heading/strong/emphasis colours, so the rule this test
+    /// pins is one-sided: **no surface may be warmer than neutral** (red must not exceed blue), while
+    /// the accent and the headings keep their hue.
+    ///
+    /// It is deliberately not an equality list: a future palette may pick a different neutral, and a
+    /// test that named ten hex strings would have to be edited for a one-shade change while catching
+    /// nothing. Warmth is the property the reader asked about.
+    #[test]
+    fn horizon_bright_surfaces_carry_no_warm_cast() {
+        let document: serde_json::Value =
+            serde_json::from_slice(include_bytes!("../../assets/themes/inkvault-horizon.json"))
+                .expect("horizon theme JSON parses");
+        let bright = document["themes"]
+            .as_array()
+            .expect("themes array")
+            .iter()
+            .find(|theme| theme["name"] == "Horizon Bright")
+            .expect("Horizon Bright variant");
+        let style = &bright["style"];
+        // The ground under text, the chrome around it, and the muted text itself. Selection, search
+        // matches and the read-aloud band are absent on purpose: they are marks, and the accent is
+        // allowed to tint them.
+        for role in [
+            "background",
+            "surface.background",
+            "sidebar.background",
+            "tab_bar.background",
+            "tab.active_background",
+            "tab.inactive_background",
+            "element.hover",
+            "element.selected",
+            "border",
+            "text.muted",
+            "icon.muted",
+            "editor.background",
+            "editor.code_block.background",
+            "minimap.code_block.background",
+            "scrollbar.thumb",
+        ] {
+            let hex = style[role]
+                .as_str()
+                .unwrap_or_else(|| panic!("{role} is not a colour"));
+            let channels = |offset: usize| {
+                u8::from_str_radix(&hex[offset..offset + 2], 16)
+                    .unwrap_or_else(|_| panic!("{role}: {hex} is not a hex colour"))
+            };
+            let (red, blue) = (channels(1), channels(5));
+            assert!(
+                red <= blue,
+                "{role} is {hex}: a surface must not be warmer than neutral, or every label on it \
+                 reads orange (iteration 95, item 3)"
+            );
+        }
+        // The identity is kept where the reader asked for it.
+        assert_eq!(style["accent"].as_str(), Some("#E84A72FF"));
+        assert_eq!(
+            style["syntax"]["markdown.heading"]["color"].as_str(),
+            Some("#DA103FFF")
+        );
+    }
+
     #[test]
     fn portable_classic_dark_matches_emergency_fallback_palette() {
         let family: ThemeFamilySpec =

@@ -1,4 +1,4 @@
-use crate::i18n::tr;
+use crate::i18n::{tr, tr_args};
 use crate::platform::media_session::{
     MediaSession, MediaSessionEvent, MediaSessionMetadata, MediaSessionPlayback,
 };
@@ -1014,6 +1014,27 @@ enum ActivityRailSection {
 struct ActivityRailItem {
     section: ActivityRailSection,
     key: String,
+}
+
+/// What a rail button says about itself: whether it is lit, and the name its hover card carries.
+///
+/// A struct rather than two parameters because the pair is one thing — "how this entry presents" —
+/// and because `rail_button` had reached the argument limit (iteration 95, item 4 added the name to
+/// a helper that already took seven). There is no `Default`: an entry with no name is the defect the
+/// type exists to prevent, and the compiler refusing to build one is the guard.
+#[derive(Clone, Debug)]
+struct RailEntry {
+    active: bool,
+    tooltip: SharedString,
+}
+
+impl RailEntry {
+    fn new(active: bool, tooltip: impl Into<SharedString>) -> Self {
+        Self {
+            active,
+            tooltip: tooltip.into(),
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -2835,6 +2856,14 @@ mod shell_policy;
 use shell_policy::ShellNoticeDeduper;
 
 impl WorkspaceWindow {
+    /// The canonical root of the vault this window shows.
+    ///
+    /// The activation endpoint matches a request to a window by this, not by title: the request names
+    /// a vault, and a workspace window *is* a vault (iteration 95, item 1).
+    pub(crate) fn vault_root_native(&self) -> &std::path::Path {
+        &self.vault.root.native
+    }
+
     pub fn new(
         init: WorkspaceInit,
         mut app: AppModel,
@@ -9098,6 +9127,18 @@ impl WorkspaceWindow {
 
         let now_ms = unix_now_ms();
         let query = self.search.query.trim().to_owned();
+        // A phrase is a search, not a switcher (iteration 95, item 2). The palette's rows are file
+        // names and command titles matched against the text as a *set of characters*; under a leading
+        // slash the same text is one phrase with an order and spaces that matter, so offering a file
+        // whose name happens to contain those letters would be answering a question nobody asked.
+        if self.search.phrase_mode() {
+            self.search.spotlight_commands.clear();
+            self.search.spotlight_paths.clear();
+            self.search.spotlight_recent_files.clear();
+            self.search.spotlight_recent_queries.clear();
+            self.search.spotlight_navigation_layout = None;
+            return;
+        }
         if query.is_empty() {
             self.search.spotlight_commands = if self.vault.active_document.is_some() {
                 vec![crate::spotlight::commands::current_file_search()]
@@ -9249,7 +9290,7 @@ impl WorkspaceWindow {
         }
 
         self.search.spotlight_navigation_layout = None;
-        if self.search.regex_search {
+        if self.search.regex_search || self.search.phrase_mode() {
             self.search.global_paths.clear();
             self.search.mark_paths_changed();
             return;
@@ -9371,7 +9412,27 @@ impl WorkspaceWindow {
         }
     }
 
+    /// Which tab a palette jump opens into (iteration 95, item 2).
+    ///
+    /// `Cmd+P` is a jump: the reader typed a name and expects to arrive. A locked tab refuses that by
+    /// design — the lock is a statement about *this* tab, not about the file — and a refusal is the
+    /// one answer a jump must not give, because the reader asked to go somewhere, not to be told that
+    /// a tab they are not looking at is pinned. So the palette opens a new tab instead, which is the
+    /// same rule the lock already states everywhere else.
+    ///
+    /// With no tabs at all the answer is the same one. `navigate_active` would create a tab anyway,
+    /// but saying it here means the two cases have one answer rather than two code paths that happen
+    /// to agree today.
+    fn palette_navigation_disposition(&self) -> NavigationDisposition {
+        if self.vault.active_tab_is_locked() || self.vault.active_tab.is_none() {
+            NavigationDisposition::NewTab
+        } else {
+            NavigationDisposition::CurrentTab
+        }
+    }
+
     fn activate_search_selection(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let disposition = self.palette_navigation_disposition();
         match self.search.mode {
             SearchMode::Spotlight => {
                 let Some(item) = self.search.spotlight_item_at(self.search.selected) else {
@@ -9387,7 +9448,7 @@ impl WorkspaceWindow {
                     SpotlightItem::Path(path) => {
                         self.search.pending_jump = None;
                         self.close_spotlight();
-                        self.navigate_to_file(path.file_id, NavigationDisposition::CurrentTab);
+                        self.navigate_to_file(path.file_id, disposition);
                     }
                     SpotlightItem::Content(hit) => {
                         let file_id = self
@@ -9413,7 +9474,7 @@ impl WorkspaceWindow {
                             range_hint: hit.match_range,
                         });
                         self.close_spotlight();
-                        self.navigate_to_file(file_id, NavigationDisposition::CurrentTab);
+                        self.navigate_to_file(file_id, disposition);
                     }
                     SpotlightItem::RecentQuery(query) => {
                         if self
@@ -9443,7 +9504,7 @@ impl WorkspaceWindow {
                     {
                         self.mark_session_dirty();
                     }
-                    self.navigate_to_file(path.file_id, NavigationDisposition::CurrentTab);
+                    self.navigate_to_file(path.file_id, disposition);
                     self.search.input_focused = false;
                     return;
                 }
@@ -9477,7 +9538,7 @@ impl WorkspaceWindow {
                     {
                         self.mark_session_dirty();
                     }
-                    self.navigate_to_file(file_id, NavigationDisposition::CurrentTab);
+                    self.navigate_to_file(file_id, disposition);
                     self.search.input_focused = false;
                 }
             }
@@ -9714,7 +9775,7 @@ impl WorkspaceWindow {
         }
         let request = SearchRequest {
             generation: self.search.generation,
-            user_query: self.search.query.clone(),
+            user_query: self.search.dispatch_query(),
             scope: scope.clone(),
             options,
             forced_raw,
@@ -16808,12 +16869,24 @@ impl WorkspaceWindow {
                 })
                 .flatten();
             let tooltip_headline = SharedString::from(soft_wrap_filename(&display_name));
+            // Iteration 95, item 4: the hover card is three translated labels and three stamps. The
+            // stamps stay as they are — a `YYYY-MM-DD hh:mm UTC` string is the same in every
+            // language — but the words in front of them were English in a Russian build.
             let mut tooltip_details = vec![
-                SharedString::from(format!("Created: {}", utc_timestamp_label(node.created))),
-                SharedString::from(format!("Modified: {}", utc_timestamp_label(node.modified))),
+                SharedString::from(tr_args(
+                    "Created: {stamp}",
+                    &[("stamp", &utc_timestamp_label(node.created))],
+                )),
+                SharedString::from(tr_args(
+                    "Modified: {stamp}",
+                    &[("stamp", &utc_timestamp_label(node.modified))],
+                )),
             ];
             if let Some(folder) = folder_path.as_ref() {
-                tooltip_details.push(SharedString::from(format!("Folder: {folder}")));
+                tooltip_details.push(SharedString::from(tr_args(
+                    "Folder: {folder}",
+                    &[("folder", folder.as_str())],
+                )));
             }
             let tree_label = decorations.tree_label(&node.relative_path);
             let folder_max_width = (sidebar_width / 3.0).max(0.0);
@@ -18203,7 +18276,7 @@ impl WorkspaceWindow {
             .px_3()
             .text_size(ui_text_px(&self.app.settings, 11.5))
             .text_color(TEXT_MUTED)
-            .child(mode.label())
+            .child(right_pane_mode_label(mode))
             .into_any_element()
     }
 
@@ -18756,7 +18829,7 @@ impl WorkspaceWindow {
         active: bool,
         cx: &mut Context<Self>,
     ) -> gpui::Stateful<gpui::Div> {
-        let tooltip = mode.label();
+        let tooltip = right_pane_mode_label(mode);
         div()
             .id(right_pane::mode_button_id(mode))
             .size(rems(right_pane::RIGHT_PANE_SWITCH_SIZE / 16.0))
@@ -18983,7 +19056,7 @@ impl WorkspaceWindow {
         };
         self.rail_button(
             "rail-search",
-            false,
+            RailEntry::new(false, tr("Search notes and commands")),
             item,
             cx,
             |color| icons::icon(icons::SEARCH, RAIL_ICON_SIZE, color),
@@ -19006,7 +19079,7 @@ impl WorkspaceWindow {
         let active = self.app.sidebar_visible && self.sidebar_panel_mode == SidebarPanelMode::Tree;
         self.rail_button(
             "rail-files-tree",
-            active,
+            RailEntry::new(active, tr("File tree")),
             item,
             cx,
             |color| icons::icon(icons::FOLDER, RAIL_ICON_SIZE, color),
@@ -19029,7 +19102,7 @@ impl WorkspaceWindow {
             self.app.sidebar_visible && self.sidebar_panel_mode == SidebarPanelMode::FlatFiles;
         self.rail_button(
             "rail-files-flat",
-            active,
+            RailEntry::new(active, tr("Flat file list")),
             item,
             cx,
             |color| icons::icon(icons::FILES_FLAT, RAIL_ICON_SIZE, color),
@@ -19070,9 +19143,16 @@ impl WorkspaceWindow {
         let visual_color =
             plugin_manifest_color(plugin.and_then(|plugin| plugin.manifest.color.as_deref()));
         let has_icon = plugin.is_some_and(|plugin| plugin.manifest.icon.is_some());
+        // The plugin's own name, and the one tooltip in the interface that must not be
+        // translated: it is a proper noun the plugin's author chose, and a translated one would
+        // name a plugin that is not installed. A manifest with no name falls back to its id,
+        // which is at least something the reader can match against the plugin list.
+        let tooltip = plugin
+            .map(|plugin| plugin.manifest.name.clone())
+            .unwrap_or_else(|| plugin_id.clone());
         self.rail_button(
             element_id,
-            false,
+            RailEntry::new(false, tooltip),
             item,
             cx,
             move |_| {
@@ -19815,7 +19895,7 @@ impl WorkspaceWindow {
         }
         let prompt_before = StyledText::new(before_text).with_highlights(before_highlights);
         let after_text = if query.is_empty() {
-            "Search notes…".to_owned()
+            tr("Search notes…").to_owned()
         } else {
             query[caret_byte..].to_owned()
         };
@@ -20139,8 +20219,10 @@ impl WorkspaceWindow {
             }
             let is_file = index + 1 == parts.len();
             let full_name = SharedString::from(soft_wrap_filename(&node.name));
-            let full_modified =
-                SharedString::from(format!("Modified: {}", utc_timestamp_label(node.modified)));
+            let full_modified = SharedString::from(tr_args(
+                "Modified: {stamp}",
+                &[("stamp", &utc_timestamp_label(node.modified))],
+            ));
             // The **name** never shrinks. It used to be one more `min_w(0)` flex item, and on
             // Windows — where the bar also carries the caption cluster and the two drag pads — the
             // over-subscribed line compressed it to zero while the modified label, being
@@ -21920,15 +22002,23 @@ impl WorkspaceWindow {
     /// for its state, which is what lets a plugin's own icon keep its manifest colour while a system
     /// mode follows the accent. `activate` runs only for an ordinary click: a drag that reorders the
     /// rail consumes the gesture and must not also launch the action it was dragged from.
+    ///
+    /// The entry's name is required rather than optional (iteration 95, item 4). The rail is five
+    /// glyphs with no words under them, so it is the one strip where the hover card is the *only*
+    /// name a control has — and a plugin's entry is named by the plugin's own manifest name, which is
+    /// not a message id and must not be translated. Carrying it in [`RailEntry`] rather than as a
+    /// loose parameter is what keeps a new rail entry from shipping nameless: the struct has no
+    /// default, so the compiler asks for it.
     fn rail_button(
         &self,
         id: impl Into<gpui::ElementId>,
-        active: bool,
+        entry: RailEntry,
         item: ActivityRailItem,
         cx: &mut Context<Self>,
         glyph: impl FnOnce(Hsla) -> gpui::Svg,
         activate: impl Fn(&mut Self, &MouseUpEvent, &mut gpui::Window, &mut Context<Self>) + 'static,
     ) -> gpui::Stateful<gpui::Div> {
+        let RailEntry { active, tooltip } = entry;
         let insertion_line = self.activity_rail_insertion_line_for(&item);
         let down_item = item.clone();
         let up_item = item;
@@ -21941,6 +22031,15 @@ impl WorkspaceWindow {
             .items_center()
             .justify_center()
             .cursor_pointer()
+            // Cloned per show rather than moved: the tooltip closure is an `Fn` because the card is
+            // built every time the pointer enters the button, and a `SharedString` clone is a
+            // reference-count bump.
+            .tooltip(move |_, app| {
+                app.new(|_| ControlTooltip {
+                    text: tooltip.clone(),
+                })
+                .into()
+            })
             .hover(move |style| {
                 let style = style.bg(BG_HOVER).text_color(TEXT);
                 if insertion_line {
@@ -22308,7 +22407,8 @@ impl WorkspaceWindow {
             }
         } else {
             if !commands.is_empty() {
-                results = results.child(self.render_spotlight_section_header("COMMANDS".into()));
+                results =
+                    results.child(self.render_spotlight_section_header(tr("COMMANDS").into()));
                 for (command_index, command) in commands.iter().take(5).enumerate() {
                     let numeric = format!("Cmd/Ctrl+{}", command_index + 1);
                     let trailing = if command.spec.shortcut.is_empty() {
@@ -22346,7 +22446,15 @@ impl WorkspaceWindow {
                     flat_index += 1;
                 }
             }
-            results = results.child(self.render_spotlight_section_header("CONTENT".into()));
+            // A phrase says so in the header, because the marker that turns it on is a single
+            // character at the far end of the field and the mode changes what the rows *mean*
+            // (iteration 95, item 2). The loose mode keeps the plain header it always had.
+            let content_header = if self.search.phrase_mode() {
+                format!("{} · {}", tr("CONTENT"), tr("EXACT PHRASE"))
+            } else {
+                tr("CONTENT").to_owned()
+            };
+            results = results.child(self.render_spotlight_section_header(content_header));
             if content.is_empty() {
                 let hint = if indexed_query_ready {
                     tr("Indexed content results stream in after the fast matches")
@@ -23730,26 +23838,26 @@ impl WorkspaceWindow {
             SettingsSection::Editor => {
                 let font_label = format!("{:.0} px", self.app.settings.font_size);
                 let minimap_width_label = format!("{:.0} px", self.app.settings.minimap_width);
-                let minimap_mode_label = self.app.settings.minimap_mode.label();
+                let minimap_mode_label = minimap_mode_label(self.app.settings.minimap_mode);
                 let reading_label = if self.app.settings.reading_mode {
-                    "On"
+                    tr("On")
                 } else {
-                    "Off"
+                    tr("Off")
                 };
                 let spellcheck_label = if self.app.settings.spellcheck {
-                    "On"
+                    tr("On")
                 } else {
-                    "Off"
+                    tr("Off")
                 };
                 let line_numbers_label = if self.app.settings.show_line_numbers {
-                    "On"
+                    tr("On")
                 } else {
-                    "Off"
+                    tr("Off")
                 };
                 let source_label = if self.app.settings.show_markdown_source {
-                    "On"
+                    tr("On")
                 } else {
-                    "Off"
+                    tr("Off")
                 };
                 let width_label = if self.app.settings.limit_editor_width {
                     "83 columns"
@@ -24001,7 +24109,7 @@ impl WorkspaceWindow {
                 );
             }
             SettingsSection::FilesAndLinks => {
-                let sort_label = self.vault.tree_sort.label();
+                let sort_label = tree_sort_label(self.vault.tree_sort);
                 let auto_commit = git_auto_commit_interval_label(
                     self.app.settings.git_auto_commit_interval_minutes,
                 );
@@ -24035,8 +24143,8 @@ impl WorkspaceWindow {
                             Self::settings_row(
                                 &self.app.settings,
                                 tr("Automatic Git commits"),
-                                "Off by default. Commits the vault's notes and its own config; a \
-                                 tick with nothing changed writes no commit at all.",
+                                tr("Off by default. Commits the vault's notes and its own config; a \
+                                 tick with nothing changed writes no commit at all."),
                             )
                             .child(Self::settings_button(
                                 &self.app.settings,
@@ -24064,9 +24172,9 @@ impl WorkspaceWindow {
                             .child(Self::settings_button(
                                 &self.app.settings,
                                 if self.app.settings.git_auto_commit_media {
-                                    "On"
+                                    tr("On")
                                 } else {
-                                    "Off"
+                                    tr("Off")
                                 },
                                 "settings-git-auto-commit-media",
                                 cx.listener(|this, _, _, cx| {
@@ -24099,9 +24207,9 @@ impl WorkspaceWindow {
                     .text_size(ui_text_px(&self.app.settings, 11.5))
                     .line_height(rems(17.0 / 16.0))
                     .text_color(TEXT_MUTED)
-                    .child(format!(
-                        "{count} word{} the checker will not flag again.",
-                        if count == 1 { "" } else { "s" }
+                    .child(tr_args(
+                        "Words the checker will not flag again: {count}",
+                        &[("count", &count.to_string())],
                     ));
                 if !words.is_empty() {
                     summary = summary.child(
@@ -24111,7 +24219,7 @@ impl WorkspaceWindow {
                             .child(words.into_iter().collect::<Vec<_>>().join(", ")),
                     );
                 }
-                summary = summary.child("Removed in Settings → User Dictionary.");
+                summary = summary.child(tr("Removed in Settings → User Dictionary."));
                 content = content.child(summary);
             }
             SettingsSection::Hotkeys
@@ -24128,7 +24236,7 @@ impl WorkspaceWindow {
                         .text_size(ui_text_px(&self.app.settings, 11.5))
                         .line_height(rems(17.0 / 16.0))
                         .text_color(TEXT_MUTED)
-                        .child("This section is intentionally present as product-shell scaffolding. Its backing subsystem is not part of this iteration and the controls are not presented as functional."),
+                        .child(tr("This section is intentionally present as product-shell scaffolding. Its backing subsystem is not part of this iteration and the controls are not presented as functional.")),
                 );
             }
         }
@@ -24168,7 +24276,7 @@ impl WorkspaceWindow {
                     .text_size(ui_text_px(&self.app.settings, 11.5))
                     .text_color(TEXT_MUTED)
                     .child(icons::icon(icons::SEARCH, 15.0, ICON_MUTED))
-                    .child("Search settings…"),
+                    .child(tr("Search settings…")),
             )
             .child(
                 div()
@@ -24176,7 +24284,7 @@ impl WorkspaceWindow {
                     .py_1()
                     .text_size(ui_text_px(&self.app.settings, 10.0))
                     .text_color(TEXT_MUTED)
-                    .child("SETTINGS"),
+                    .child(tr("SETTINGS")),
             )
             .child(self.settings_nav_item(SettingsSection::General, cx))
             .child(self.settings_nav_item(SettingsSection::Appearance, cx))

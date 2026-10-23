@@ -278,6 +278,9 @@ pub fn launch(cx: &mut App, options: LaunchOptions) {
     // registry beside it: it is installed before the first frame, and the language it is given is the
     // *persisted request*, which the layer resolves to a language this build can actually draw.
     crate::i18n::set_language(settings.language);
+    // Before any window: a vault lock publishes the port this endpoint listens on, and a record that
+    // named a port nobody bound would offer the reader a switch that cannot work (iteration 95).
+    crate::activation::install(cx);
     let _ = DIAGNOSTICS_ENABLED.set(options.diagnostics);
 
     if !options.paths.is_empty() {
@@ -456,9 +459,13 @@ pub fn prepare_external_and_open(
     let task = cx.background_executor().spawn(async move {
         let root_path = ensure_external_workspace_root().map_err(|error| error.to_string())?;
         let root = VaultRoot::open(&root_path).map_err(|error| error.to_string())?;
+        // The lock comes before the metadata (iteration 95, item 1). `ensure_metadata` *writes* the
+        // vault's `vault.json` — schema bump, version stamp, presentation normalisation — and doing
+        // that before asking whether another process already has the vault open is how a second
+        // instance rewrites the first one's database on its way to being refused.
+        let lock = VaultInstanceLock::acquire(&root).map_err(|error| error.to_string())?;
         let metadata = ensure_metadata(&root.native, env!("CARGO_PKG_VERSION"))
             .map_err(|error| error.to_string())?;
-        let lock = VaultInstanceLock::acquire(&root).map_err(|error| error.to_string())?;
 
         // The managed session/cache is mutable user state. Acquire the vault lock before import so
         // a concurrent process fails closed instead of updating the shared cache and only then
@@ -521,6 +528,9 @@ fn prepare_and_open_with_window_role(
     owns_main_window_state: bool,
     cx: &mut App,
 ) {
+    // Kept for the failure arm: a refusal caused by another process holding this vault has to name
+    // the vault, so the landing window can offer the switch instead of only the error.
+    let refused_vault = path.clone();
     let task = cx
         .background_executor()
         .spawn(async move { prepare_workspace(path, clear_cache) });
@@ -537,6 +547,7 @@ fn prepare_and_open_with_window_role(
                     settings,
                     diagnostics,
                     message,
+                    Some(refused_vault),
                     owns_main_window_state,
                     cx,
                 );
@@ -563,9 +574,11 @@ fn prepare_workspace_internal(path: PathBuf, clear_cache: bool) -> Result<Worksp
     };
     let root = VaultRoot::open(&path).map_err(|e| e.to_string())?;
     let managed_external = is_external_workspace_root(&root.native);
+    // The lock precedes every write this path makes (iteration 95, item 1): `ensure_metadata` writes
+    // `vault.json`, and a process that is about to be refused must not have written it first.
+    let lock = VaultInstanceLock::acquire(&root).map_err(|e| e.to_string())?;
     let metadata =
         ensure_metadata(&root.native, env!("CARGO_PKG_VERSION")).map_err(|e| e.to_string())?;
-    let lock = VaultInstanceLock::acquire(&root).map_err(|e| e.to_string())?;
 
     if managed_external {
         // Opening the system workspace from the Vault chooser is a first-class operation, but it
@@ -609,10 +622,18 @@ fn sync_external_document_languages(
 
 fn prepare_workspace_from_locked_root(
     root: VaultRoot,
-    lock: VaultInstanceLock,
+    mut lock: VaultInstanceLock,
     metadata: VaultMetadata,
     clear_cache: bool,
 ) -> Result<WorkspaceInit, String> {
+    // Publish who holds this vault, for the process that is about to be refused (iteration 95,
+    // item 1). Best-effort: the lock is the authority, and a failed publish costs the refused window
+    // the *name* of this one, not the protection.
+    if let Some(endpoint) = crate::activation::endpoint()
+        && let Err(error) = lock.publish_owner(&endpoint.owner())
+    {
+        tracing::warn!(%error, "could not publish this process as the vault's owner");
+    }
     if clear_cache {
         for name in ["index.sqlite", "index.sqlite-wal", "index.sqlite-shm"] {
             let file = lock.cache_dir.join(name);
@@ -712,13 +733,16 @@ pub(crate) fn resolve_workspace_presentation(init: &mut WorkspaceInit, settings:
 }
 
 fn open_landing_with_error(settings: AppSettings, diagnostics: bool, error: String, cx: &mut App) {
-    open_landing_with_error_role(settings, diagnostics, error, true, cx);
+    open_landing_with_error_role(settings, diagnostics, error, None, true, cx);
 }
 
+/// Open the landing window carrying an error, and — when the failure was a vault another process
+/// holds — the path that lets it say so and offer to switch (iteration 95, item 1).
 fn open_landing_with_error_role(
     settings: AppSettings,
     diagnostics: bool,
     error: String,
+    refused_vault: Option<PathBuf>,
     owns_main_window_state: bool,
     cx: &mut App,
 ) {
@@ -743,6 +767,9 @@ fn open_landing_with_error_role(
                 true
             });
         }
-        cx.new(|_| LandingWindow::with_error(settings, diagnostics, error, window))
+        cx.new(|_| {
+            LandingWindow::with_error(settings, diagnostics, error, window)
+                .with_busy_vault(refused_vault)
+        })
     });
 }

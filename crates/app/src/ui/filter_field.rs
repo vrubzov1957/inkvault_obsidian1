@@ -158,16 +158,20 @@ impl FilterTarget {
     }
 
     /// The field's empty-state text.
+    ///
+    /// Every branch but the proxy example is a message: an empty filter field is the one piece of
+    /// chrome the reader sees before any content exists, so it is also the first thing that betrays
+    /// an untranslated screen.
     #[must_use]
     pub fn placeholder(self) -> &'static str {
         match self {
-            Self::Sidebar => "Filter by name…",
-            Self::Outline => "Filter headings…",
-            Self::VerticalTabs => "Filter tabs…",
-            Self::GitChanges => "Filter changed files…",
-            Self::GitHistory => "Filter by date or message…",
+            Self::Sidebar => tr("Filter by name…"),
+            Self::Outline => tr("Filter headings…"),
+            Self::VerticalTabs => tr("Filter tabs…"),
+            Self::GitChanges => tr("Filter changed files…"),
+            Self::GitHistory => tr("Filter by date or message…"),
             // An example rather than an instruction: the accepted forms are four and the hint under
-            // the row names the rest.
+            // the row names the rest. An address is not language, so it is not a message id.
             Self::ReadAloudProxy => "socks5h://127.0.0.1:2080",
         }
     }

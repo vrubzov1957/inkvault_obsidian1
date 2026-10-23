@@ -1,5 +1,63 @@
 # Changelog
 
+## Iteration 95 — one process per vault, a palette that respects a locked tab and searches phrases, neutral Horizon Bright, and a finished Russian interface — 2026-10-24
+
+- **A second instance can no longer overwrite the first one's database.** The lock was correct and in
+  the wrong place: both open paths wrote `vault.json` through `ensure_metadata` *before* acquiring it,
+  so a second instance's first act on a held vault was to rewrite the holder's settings. The lock is
+  now taken first, and a refused instance has touched nothing. The holder publishes `owner.json`
+  beside the lock — pid, port, per-run token — so "busy" carries "and here is who", and
+  `vault_owner_if_busy` answers without creating anything: a probe on an unopened vault leaves no
+  trace. One process per vault stays the design; several processes on *different* vaults are
+  untouched, because the lock is keyed by vault root and nothing in it is process-global. (ADR-0181)
+- **"Switch to that window" works, without a fourth unsafe module.** A refused instance posts one line
+  to a loopback endpoint the holder published, and the holder raises the window whose
+  `vault_root_native()` matches the vault named in the request — a window *is* a vault, so the request
+  never has to know the holder's window list. Every socket sets a 400 ms timeout, and the answer is
+  acknowledged before the landing window closes itself: an unacknowledged request must leave it on
+  screen, because closing it would leave the reader with no window at all. The three refusals — no
+  endpoint, no answer, an older build — are separate sentences, because they ask the reader to do
+  different things. (ADR-0182)
+- **The landing screen and the vault picker say when a vault is open elsewhere.** The landing window
+  shows a banner naming the reason and offering the switch, and marks the recent vault it refused in
+  the list, so the reader does not arrive at the refusal by clicking it again.
+- **`cmd-p` opens a new tab when the current one is locked, or when there is no tab at all.** All four
+  commit sites used `CurrentTab` unconditionally; one `palette_navigation_disposition()` is now
+  computed once and used by all four, so a fifth cannot be added with the old behaviour by copying a
+  neighbour.
+- **A leading `/` searches an exact phrase.** `/alpha beta` is one quoted FTS5 phrase — spaces and word
+  order included — where the loose query matches the words apart or reversed. The mode is a
+  `SearchOptions` field, so debounce, spinner and result generations keep working unchanged; the
+  trailing-prefix branch is off, so a phrase is not a prefix search; and the command and path sections
+  are cleared, because a command whose *name* contains the words is not an answer to a quotation. The
+  header reads `CONTENT · EXACT PHRASE` so the mode is visible where it changes the answer. (ADR-0183)
+- **Horizon Bright is no longer slightly orange.** Its raised panels, code-block ground, hover,
+  selection, border, tab shelf and muted greys carried a warm cast (`#FDFAF9`, `#FCF7F5`, `#F7EDEA`,
+  `#E9DEDA`); they are neutral now, and the accent and the heading colour keep the family's hue. The
+  rule is a property the test asserts — on a surface role the red channel is at most the blue one —
+  rather than a list of hex strings. The inactive tab keeps its 6 L\* step (`#EDEDEF`, 6.2), which is
+  what the tab-ground contract requires and what the first neutral value broke. Horizon Dark is
+  untouched. (ADR-0185)
+- **The Russian interface is finished, and the guard that should have caught the gaps was blind.** 87
+  message ids were translated and 600/600 now covered, including the filter placeholders, `SETTINGS`,
+  `Find…`, `Settings…`, `Vault Manager…`, the word and character counts, every Settings row
+  description, the file hover card, the sort and minimap and right-pane mode labels, the
+  `Every N min` rungs, the repository-size sentence and the dictionary toasts. Four translations were
+  wrong and are corrected: `On`/`Off` → `Вкл`/`Выкл`, `Shown`/`Hidden` → `Показано`/`Скрыто`,
+  `System` → `Система`, and `Pulley first` → `Сначала Pulley` (the old text translated the Wasmtime
+  backend's name as a mechanical pulley). The `(изм. … назад)` breadcrumb suffix was six hardcoded
+  Russian literals — the one place an English build read wrong — and is now five messages, with the
+  Russian byte-identical to what shipped. **The rail's five glyphs got accessibility tooltips**, and a
+  plugin's entry is named by its own manifest name, which is deliberately not translated. (ADR-0184)
+- **The catalog extractor recorded the source text, not the string Rust produces.** Its pattern could
+  not cross a newline, so six wrapped message ids were invisible while `--coverage` reported 100 %, and
+  an escaped quote was recorded with its backslash — a key no call site can match, so the label reads
+  English forever and every check passes. The pattern crosses newlines, `rust_id` decodes the two
+  escapes a message id can hold, and the translator handoff uses the same function so the payload and
+  the inventory are one set by construction. A new audit guard is a known-answer probe, mutated both
+  ways before it was accepted. `--coverage` went from 594 to 600 ids with no source change: that is
+  what the guard had been missing.
+
 ## Iteration 94 — selection marks for rows with no glyphs, a caret that takes no room, new default themes, a fullscreen top bar, and a translation layer — 2026-10-23
 
 - **A selection that crosses empty lines and rules now paints a continuous band.** The marker was a

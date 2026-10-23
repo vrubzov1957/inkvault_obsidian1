@@ -596,11 +596,44 @@ impl SearchState {
 
     #[must_use]
     pub fn options(&self) -> SearchOptions {
+        let phrase = self.phrase_mode();
         SearchOptions {
             regex: self.regex_search,
             case_sensitive: self.case_sensitive,
             whole_word: self.whole_word,
-            smart_match: self.loose_search,
+            // A phrase is exact by definition: typo and keyboard-layout correction would change the
+            // very words the reader pinned with the leading slash (iteration 95, item 2).
+            smart_match: self.loose_search && !phrase,
+            phrase,
+        }
+    }
+
+    /// Whether the field's leading `/` asks for one exact phrase (iteration 95, item 2).
+    ///
+    /// The marker is Obsidian's own: everything after a leading slash is one phrase, spaces and word
+    /// order included. It is read from the *trimmed* query, so a stray space before the slash does not
+    /// silently turn the mode off, and it never applies while the regex mode owns the field — there a
+    /// slash is an ordinary character in a pattern.
+    #[must_use]
+    pub fn phrase_mode(&self) -> bool {
+        !self.regex_search && self.query.trim_start().starts_with('/')
+    }
+
+    /// The text a dispatch carries: the query as typed, minus the mode's own marker.
+    ///
+    /// The field keeps showing `/alpha beta` — the marker is what tells the reader which mode they
+    /// are in — while the worker must receive `alpha beta`, because the slash is punctuation of the
+    /// *interface*, not part of the phrase being searched for.
+    #[must_use]
+    pub fn dispatch_query(&self) -> String {
+        if self.phrase_mode() {
+            self.query
+                .trim_start()
+                .trim_start_matches('/')
+                .trim_start()
+                .to_owned()
+        } else {
+            self.query.clone()
         }
     }
 
