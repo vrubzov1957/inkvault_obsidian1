@@ -373,8 +373,8 @@ impl SettingsWindow {
         Self::setting_row(
             &self.settings,
             tr("Profile"),
-            "Applies to this vault and is saved in vault.json. Code and Notes pin some shell rows; \
-             locked rows are restored by selecting Standard.",
+            tr("Applies to this vault and is saved in vault.json. Code and Notes pin some shell rows; \
+                locked rows are restored by selecting Standard."),
         )
         .child(div().flex_none().flex().items_center().gap_2().children(
             ShellProfile::ALL.into_iter().map(|candidate| {
@@ -2169,7 +2169,10 @@ impl SettingsWindow {
             return None;
         }
         match self.last_commit.as_ref()? {
-            LastCommit::At(at) => Some(format!("Last commit: {}.", git_history_date_label(at))),
+            LastCommit::At(at) => Some(tr_args(
+                "Last commit: {date}.",
+                &[("date", &git_history_date_label(at))],
+            )),
             LastCommit::NoneYet => Some(tr("No commits yet.").to_owned()),
         }
     }
@@ -3314,9 +3317,9 @@ impl SettingsWindow {
                         Self::setting_row(
                             &self.settings,
                             tr("Ignored words"),
-                            "Words listed here are never corrected. They live in \
-                             spelling-user-dictionary.json in the app's configuration folder, outside \
-                             any vault, so they are not synced with the notes.",
+                            tr("Words listed here are never corrected. They live in \
+                                spelling-user-dictionary.json in the app's configuration folder, \
+                                outside any vault, so they are not synced with the notes."),
                         )
                         .child(
                             div()
@@ -3425,13 +3428,16 @@ impl SettingsWindow {
                 // anything needs the date of the last commit, and it belongs next to the control
                 // rather than in a second place they have to find.
                 let auto_commit_note = match self.last_commit_clause() {
-                    Some(clause) => format!(
+                    Some(clause) => tr_args(
                         "Off by default. When enabled, commit only paths reported by Git as \
-                         changed. {clause}"
+                         changed. {clause}",
+                        &[("clause", &clause)],
                     ),
-                    None => "Off by default. When enabled, commit only paths reported by Git as \
-                             changed."
-                        .to_owned(),
+                    None => tr(
+                        "Off by default. When enabled, commit only paths reported by Git as \
+                         changed.",
+                    )
+                    .to_owned(),
                 };
                 card = card
                     .child(
@@ -4019,7 +4025,7 @@ impl Render for SettingsWindow {
                     .pb_1()
                     .text_size(ui_text_px(&self.settings, 10.0))
                     .text_color(TEXT_MUTED)
-                    .child("PLUGINS"),
+                    .child(tr("PLUGINS")),
             )
             .child(self.nav_item(SettingsSection::CorePlugins, cx))
             .child(self.nav_item(SettingsSection::CommunityPlugins, cx));
@@ -4058,7 +4064,10 @@ impl Render for SettingsWindow {
                             .items_center()
                             .text_size(ui_text_px(&self.settings, 13.0))
                             .text_color(TEXT_CHROME)
-                            .child(format!("Settings — {}", self.section.title())),
+                            .child(tr_args(
+                                "Settings — {section}",
+                                &[("section", self.section.title())],
+                            )),
                     )
                     .child(
                         div()

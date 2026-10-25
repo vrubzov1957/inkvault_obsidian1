@@ -62,9 +62,9 @@ fn create_note_and_folder_are_immediately_visible_after_reconcile_scan() {
     let root = VaultRoot::open(temp.path()).expect("vault");
     let baseline = scan_vault(&root, 1).expect("baseline scan");
 
-    let first_note = create_note(&root, None).expect("create note");
-    let second_note = create_note(&root, None).expect("create second note");
-    let folder = create_folder(&root, None).expect("create folder");
+    let first_note = create_note(&root, None, "Untitled").expect("create note");
+    let second_note = create_note(&root, None, "Untitled").expect("create second note");
+    let folder = create_folder(&root, None, "New Folder").expect("create folder");
     assert_ne!(first_note, second_note, "new notes must get unique names");
 
     let (tree, deltas) = full_reconcile(&root, &baseline).expect("reconcile");
@@ -83,6 +83,35 @@ fn create_note_and_folder_are_immediately_visible_after_reconcile_scan() {
     assert!(folder.is_dir());
 }
 
+/// Iteration 96, item 1: the created name is the caller's, so a localized base is the name on disk and
+/// the collision rule appends its number to *that* base rather than to an English one.
+///
+/// This is the half a test of the app cannot pin: the app passes a translated string, and what the
+/// filesystem ends up holding is this function's answer. The second note is the interesting one —
+/// `Без названия 2.md` is only produced if the numbering reads the base it was given.
+#[test]
+fn create_note_numbers_a_localized_base_and_refuses_a_path_shaped_one() {
+    use inkvault_core::vault::{create_folder, create_note};
+
+    let temp = tempfile::tempdir().expect("tempdir");
+    let root = VaultRoot::open(temp.path()).expect("vault");
+
+    let first = create_note(&root, None, "Без названия").expect("first note");
+    let second = create_note(&root, None, "Без названия").expect("second note");
+    let folder = create_folder(&root, None, "Новая папка").expect("folder");
+    assert_eq!(first.file_name().unwrap(), "Без названия.md");
+    assert_eq!(second.file_name().unwrap(), "Без названия 2.md");
+    assert_eq!(folder.file_name().unwrap(), "Новая папка");
+    assert!(
+        create_note(&root, None, "").is_err(),
+        "a caller that hands over no name gets an error, not a file called `.md`"
+    );
+    assert!(
+        create_note(&root, None, "a/b").is_err(),
+        "a stem is a name; a path would escape the folder the reader chose"
+    );
+}
+
 #[test]
 fn create_note_uses_the_selected_folder_as_parent() {
     use inkvault_core::{
@@ -94,7 +123,7 @@ fn create_note_uses_the_selected_folder_as_parent() {
     let root = VaultRoot::open(temp.path()).expect("vault");
     let baseline = scan_vault(&root, 1).expect("baseline scan");
 
-    create_folder(&root, None).expect("create folder");
+    create_folder(&root, None, "New Folder").expect("create folder");
     let (tree, _) = full_reconcile(&root, &baseline).expect("folder reconcile");
     let folder = tree
         .nodes
@@ -103,7 +132,7 @@ fn create_note_uses_the_selected_folder_as_parent() {
         .expect("folder in tree");
     let parent = VaultRelativePath(folder.relative_path.0.clone());
 
-    let note = create_note(&root, Some(&parent)).expect("create nested note");
+    let note = create_note(&root, Some(&parent), "Untitled").expect("create nested note");
     let expected = temp
         .path()
         .canonicalize()

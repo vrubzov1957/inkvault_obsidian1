@@ -62,7 +62,11 @@ impl WorkspaceWindow {
     /// implemented. Cached per revision because the scan is linear in the document and the popup is
     /// asked about on the keystroke path; the cache holds one entry, so it can only ever answer for
     /// the revision it was built from.
-    fn spelling_exclusions_for(
+    ///
+    /// `pub(super)` since iteration 96: `spellcheck.rs` asks the same question about the same
+    /// revision when it adopts a pass, and the two must share the cache rather than each pay for a
+    /// scan of the note. One question, one answer, one place.
+    pub(super) fn spelling_exclusions_for(
         &mut self,
         document_id: DocumentId,
         revision: Revision,

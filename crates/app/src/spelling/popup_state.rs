@@ -765,6 +765,28 @@ fn overlaps(left: &Range<SourceOffset>, right: &Range<SourceOffset>) -> bool {
     left.start.0 < right.end.0 && right.start.0 < left.end.0
 }
 
+/// `ranges` without the ones that touch `exclusions`.
+///
+/// Iteration 96, item 2. The platform scan has no Markdown structure: it flags every word of the
+/// source, including the inside of a fenced block and of an inline code span. The red wave already
+/// refused to *paint* there, run by run — which is exactly why the reader saw no underline and still
+/// got a correction: the autocorrect plan and the right-click menu read the same range list, and
+/// neither of them asked where the word was. Dropping the ranges once, where the pass is adopted, is
+/// what makes the three surfaces one answer instead of three opinions.
+#[must_use]
+pub fn ranges_outside_exclusions(
+    ranges: Vec<Range<SourceOffset>>,
+    exclusions: &[Range<SourceOffset>],
+) -> Vec<Range<SourceOffset>> {
+    if exclusions.is_empty() {
+        return ranges;
+    }
+    ranges
+        .into_iter()
+        .filter(|range| !exclusions.iter().any(|block| overlaps(block, range)))
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1887,5 +1909,37 @@ mod tests {
         let mut layout = ordinary;
         layout.changes[0].score_permille = LAYOUT_SCORE_PERMILLE;
         assert!(is_layout_correction(&layout));
+    }
+
+    /// Iteration 96, item 2: a word inside a fenced block is not prose, so its flagged range never
+    /// reaches the wave, the menu or the autocorrect plan — and a word beside the fence still does.
+    ///
+    /// The exclusion list is what `non_prose_ranges` produces for a note with a fence, and the two
+    /// ranges are the two words the platform checker would flag. A test that only asserted the code
+    /// word was gone would pass with a filter that dropped everything, so the prose word is asserted
+    /// to survive in the same call.
+    #[test]
+    fn a_flagged_word_inside_a_code_block_is_not_a_prose_range() {
+        let exclusions = [SourceOffset(10)..SourceOffset(30)];
+        let prose = SourceOffset(0)..SourceOffset(6);
+        let code = SourceOffset(14)..SourceOffset(20);
+        // A word that starts before the fence and ends inside it is not prose either: half of it is
+        // code, and a correction would rewrite the half that is not.
+        let straddling = SourceOffset(6)..SourceOffset(12);
+
+        let kept = ranges_outside_exclusions(vec![prose.clone(), code, straddling], &exclusions);
+        assert_eq!(kept, vec![prose]);
+    }
+
+    /// With no exclusions the list is returned untouched — a note with no code must not pay for a
+    /// filter it cannot need, and the identity is what proves the early return is not a filter that
+    /// happens to agree.
+    #[test]
+    fn no_exclusions_leaves_every_range_alone() {
+        let ranges = vec![
+            SourceOffset(0)..SourceOffset(3),
+            SourceOffset(9)..SourceOffset(12),
+        ];
+        assert_eq!(ranges_outside_exclusions(ranges.clone(), &[]), ranges);
     }
 }

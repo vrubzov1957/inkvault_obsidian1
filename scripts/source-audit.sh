@@ -10910,7 +10910,11 @@ clause = fn_body(settings, "last_commit_clause")
 assert "if self.settings.git_auto_commit_interval_minutes == 0 {" in clause, (
     "the reader asked for the fact where the timer is enabled, and nowhere else"
 )
-assert "Some(format!(\"Last commit: {}.\", git_history_date_label(at)))" in clause, (
+assert "Some(tr_args(" in clause and "Last commit: {date}." in clause, (
+    "the date is a slot in a translated sentence (iteration 96), not a prefix glued onto it: a "
+    "language that puts the date first would otherwise read English forever"
+)
+assert "&[(\"date\", &git_history_date_label(at))]" in clause, (
     "the same date label the history popup paints"
 )
 assert "Some(tr(\"No commits yet.\").to_owned())" in clause, (
@@ -11579,6 +11583,293 @@ try:
 finally:
     shutil.rmtree(work, ignore_errors=True)
 PY94E'
+
+# --- Iteration 96: the interface's words stop being produced where they cannot be translated -----
+#
+# Four items, and three of them are one failure seen from three angles: a string that belongs to the
+# interface was *produced* somewhere that cannot translate it. The core created a note from a
+# hardcoded `"Untitled"` while the rename prompt already offered `Без названия` for the same file; the
+# spelling pass adopted a list the platform produced with no knowledge of Markdown, so the wave and
+# the autocorrect asked different questions of the same words; the command palette kept its labels in
+# a `const`, where a message id cannot live. None of the three fails a test, because English is the
+# language every test runs in -- each one renders correctly in the source language and wrongly in the
+# only language it exists for.
+#
+# The guards below are structural on purpose. A test can pin the *result* of one call path; only the
+# shape of the call itself says that the next creation path, the next adoption branch and the next
+# const table cannot reintroduce the defect.
+check "Iteration 96 a created item is named by its caller, not by the core" bash -c 'python3 -S - <<"PY96A"
+import re
+from pathlib import Path
+
+
+def read(rel):
+    return Path(rel).read_text(encoding="utf-8")
+
+
+def body(text, marker, indent):
+    """The whole declaration a marker sits in, from its line to the brace that closes it."""
+    lines = text.splitlines()
+    start = next(i for i, line in enumerate(lines) if marker in line)
+    close = " " * indent + "}"
+    end = next(i for i in range(start + 1, len(lines)) if lines[i] == close)
+    return "\n".join(lines[start : end + 1])
+
+
+def code_only(text):
+    """The same text with its comments dropped: a doc comment naming the old literal is the record of
+    why it is gone, and a guard that cannot tell an explanation from a call would forbid explaining."""
+    return "\n".join(line for line in text.splitlines() if not line.lstrip().startswith("//"))
+
+
+operations = read("crates/core/src/vault/operations.rs")
+for name in ("create_note", "create_folder"):
+    text = body(operations, "pub fn %s(" % name, 0)
+    # The stem is a parameter: the core owns `Language`, but it holds no interface text, so it cannot
+    # invent a name a translator would have to reach.
+    assert "stem: &str" in text, name + " does not take its stem from the caller"
+    assert "create_unique(&dir, stem," in text, name + " ignores the stem it was handed"
+# The literals must be gone from the file, not merely unused: a leftover default is how the defect
+# comes back the next time somebody adds a third creation entry point.
+assert "\"Untitled\"" not in code_only(operations), "the core still spells a name in English"
+assert "\"New Folder\"" not in code_only(operations), "the core still spells a name in English"
+
+# The unsourced mirror carried the same constant, which is why a file created in a Russian interface
+# and the row that later represented it could disagree about what it was called.
+mirror = read("crates/core/src/external_workspace.rs")
+for name in ("create_unsourced_mirror", "create_unsourced_mirror_entry"):
+    text = body(mirror, "pub fn %s(" % name, 0)
+    assert "display_name: &str" in text, name + " does not take its display name from the caller"
+    assert "UNTITLED_DISPLAY_NAME" not in code_only(text), (
+        name + " still reaches for the English constant"
+    )
+
+# The app resolves both names once, before the work leaves the UI thread, and moves them in. A `tr`
+# call inside the spawned closure would need the catalogue on a worker thread; a literal there would
+# need a translator to find a string the compiler is happy with.
+window = read("crates/app/src/ui/window/mod.rs")
+spawn = body(window, "fn spawn_create_with_parent", 4)
+assert "tr(\"Untitled\")" in spawn, "the new note is not named in the reader language"
+assert "tr(\"New Folder\")" in spawn, "the new folder is not named in the reader language"
+assert spawn.index("tr(\"Untitled\")") < spawn.index("thread::spawn"), (
+    "the name is resolved inside the spawned closure, off the catalogue"
+)
+
+# And the numbering rule still works on the localized base -- the half a `tr` call alone would not
+# prove, and the half the reader would notice first: two new notes in a row.
+integration = read("crates/core/tests/vault_integration.rs")
+test = body(integration, "fn create_note_numbers_a_localized_base", 0)
+assert "\"Без названия 2.md\"" in test, "the localized base is not numbered"
+assert "create_folder(&root, None, \"Новая папка\")" in test, "the folder base is untested"
+assert "create_note(&root, None, \"a/b\")" in test, "a path-shaped stem is accepted"
+PY96A'
+
+# The spelling pass adopts prose only. Three surfaces read one list -- the red wave, the right-click
+# menu and the autocorrect plan (ADR-0090) -- and before iteration 96 each asked its own question:
+# the paint excluded code spans, the menu asked nothing, and the plan gated on the *whole document*
+# being code. A fenced block inside a `.md` note was therefore corrected but not underlined.
+#
+# The fix is one filter at the single point where a pass becomes the window's answer, so the guard
+# counts that point. One call is the stale-revision branch and one is the fresh branch; a result that
+# is adopted through either has passed the filter, and a branch that loses it would still compile,
+# still underline prose, and still correct the code.
+check "Iteration 96 the spelling pass adopts prose only, through both branches" bash -c 'python3 -S - <<"PY96B"
+from pathlib import Path
+
+
+def read(rel):
+    return Path(rel).read_text(encoding="utf-8")
+
+
+def body(text, marker, indent):
+    lines = text.splitlines()
+    start = next(i for i, line in enumerate(lines) if marker in line)
+    close = " " * indent + "}"
+    end = next(i for i in range(start + 1, len(lines)) if lines[i] == close)
+    return "\n".join(lines[start : end + 1])
+
+
+popup = read("crates/app/src/spelling/popup_state.rs")
+filter_fn = body(popup, "pub fn ranges_outside_exclusions", 0)
+assert "overlaps(" in filter_fn, "the filter does not drop a range that touches an exclusion"
+# The rule is a pure function so it can be pinned without a window, and the two cases that matter are
+# the ones the reader reported: a word wholly inside a block, and a word the checker split across the
+# block edge. A straddling range is not a prose word either -- a correction there rewrites code.
+assert "fn a_flagged_word_inside_a_code_block_is_not_a_prose_range" in popup
+assert "fn no_exclusions_leaves_every_range_alone" in popup
+
+spellcheck = read("crates/app/src/ui/window/spellcheck.rs")
+adopt = body(spellcheck, "pub(super) fn apply_spellcheck_result", 4)
+assert adopt.count("prose_only_spellcheck_ranges(") == 2, (
+    "a result can be adopted without passing the prose filter: %d adoption sites, expected 2"
+    % adopt.count("prose_only_spellcheck_ranges(")
+)
+assert "self.spellcheck_ranges = ranges.into()" in adopt, "the stale branch stores a rebased list"
+assert ".prose_only_spellcheck_ranges(" in adopt, "the fresh branch stores an unfiltered list"
+
+helper = body(spellcheck, "fn prose_only_spellcheck_ranges", 4)
+# The exclusions are the popup menu own per-revision cache, already paid for on the typing path, so
+# asking them costs no second scan of the note. A fresh scan here would be a new O(n) on every
+# keystroke and the guard below would not notice.
+assert "spelling_exclusions_for(" in helper, "the filter scans the note instead of reading the cache"
+assert "ranges_outside_exclusions(" in helper, "the filter is not the shared pure rule"
+assert "pub(super) fn spelling_exclusions_for" in read("crates/app/src/ui/window/spelling.rs"), (
+    "the shared per-revision cache is private again"
+)
+PY96B'
+
+# The find bar's controls are a glyph or two, and the editor header's are icons: their meaning lives
+# entirely in a tip, so a control without one is a control nobody can name. Both builders take the
+# tip as a parameter rather than each call site attaching its own `.tooltip`, which means the guard
+# has to read the *arguments* -- a bare literal compiles just as happily as `tr("...")` and is the
+# exact shape this iteration removed.
+check "Iteration 96 every glyph control explains itself in the reader language" bash -c 'python3 -S - <<"PY96C"
+import re
+from pathlib import Path
+
+
+def read(rel):
+    return Path(rel).read_text(encoding="utf-8")
+
+
+def body(text, marker, indent):
+    lines = text.splitlines()
+    start = next(i for i, line in enumerate(lines) if marker in line)
+    close = " " * indent + "}"
+    end = next(i for i in range(start + 1, len(lines)) if lines[i] == close)
+    return "\n".join(lines[start : end + 1])
+
+
+find = read("crates/app/src/ui/window/find.rs")
+panel = body(find, "pub(super) fn render_find_panel", 4)
+# One place decides how a tip is drawn, and it is the status bar own `ControlTooltip`.
+assert "ControlTooltip" in panel, "the bar draws its own tip instead of the status bar one"
+assert ".tooltip(tip(tooltip))" in panel, "a builder takes a tip and does not attach it"
+
+squares = re.findall(r"square_control\(\s*\"([a-z-]+)\",\s*([^\n]{0,60})", panel)
+options = re.findall(r"option_button\(\s*\"([a-z-]+)\",\s*\"([^\"]*)\",\s*([^\n]{0,40})", panel)
+assert {cid for cid, _ in squares} == {
+    "find-next",
+    "find-previous",
+    "find-toggle-replace",
+    "find-close",
+    "find-replace-next",
+    "find-replace-previous",
+}, "the set of glyph controls changed: %s" % sorted(cid for cid, _ in squares)
+assert {cid for cid, _, _ in options} == {"find-case", "find-word", "find-regex"}
+for cid, arg in squares:
+    assert arg.startswith("tr(\""), "%s is tipped with a literal: %s" % (cid, arg)
+for cid, label, arg in options:
+    assert arg.startswith("tr(\""), "%s is tipped with a literal: %s" % (cid, arg)
+# The two wide buttons are built inline rather than through a builder, so they carry their own tip --
+# and the replace-all one is the reason `All` went through the catalogue in the same iteration.
+for tip in ("Find the next match from here", "Replace all"):
+    assert "tr(\"%s\")" % tip in panel, tip + " lost its translation"
+assert ".child(tr(\"All\"))" in panel, "the replace-all label is still a bare literal"
+
+# The header: four builders, each an icon with no label. A builder that draws one must attach a tip,
+# and the tip must be a message id -- so both halves are read out of the builder body, not the call
+# site, because the call site of `page_control` names the direction and nothing else.
+window = read("crates/app/src/ui/window/mod.rs")
+for marker, tip in (
+    ("fn page_control(", "Page up (Shift: to the top)"),
+    ("fn history_button(", "Previous file"),
+    ("fn render_document_more_control(", "More"),
+    ("fn render_editor_focus_control(", "Toggle editor focus mode"),
+):
+    text = body(window, marker, 4)
+    assert ".tooltip(" in text, marker + " draws an icon with no tip"
+    assert "tr(\"%s\")" % tip in text, marker + " lost its translated tip"
+
+git = read("crates/app/src/ui/window/git.rs")
+toggle = git[git.index(".id(\"git-history-toggle\")") :][:1400]
+assert ".tooltip(" in toggle and "tr(\"File history\")" in toggle, (
+    "the history toggle says nothing about whose history it opens"
+)
+PY96C'
+
+# The command palette is the one place a translated *label* is also a search key, and the first attempt
+# at it doubled the haystack: in the source language `localized_title()` is the message id, so every
+# word entered the search text twice. That is invisible in a screenshot and in every other test, but a
+# subsequence search over a doubled string is twice as permissive -- `zzzzzz` reached the focus command
+# through `zen ... maximize ... zoom`, counted twice, and the ranking test that exists to prove
+# *unrelated* commands are filtered is what caught it. Two invariants came out of that, and both are
+# cheap to state: a part of the haystack is added only when it is not already there, and the language a
+# lookup reads is a parameter, so a test can rank in Russian without switching the interface.
+#
+# The extractor half is a known-answer probe rather than a reading of the regex, for the reason
+# iteration 95 wrote down: a pattern narrower than the language it scans is exactly as vacuous as an
+# assertion weaker than its own message, and `tr_in` is a third spelling of the same call site.
+check "Iteration 96 the ranking takes its language and counts no part twice" bash -c 'python3 -S - <<"PY96E"
+from pathlib import Path
+
+import i18n_catalog as catalog
+
+source = Path("crates/app/src/spotlight/commands.rs").read_text(encoding="utf-8")
+assert "pub fn localized_title(self, language: Language)" in source, (
+    "the title lookup reads the process-wide language again"
+)
+assert "pub fn localized_keywords(self, language: Language)" in source
+assert "pub fn ranked_in(" in source, "the ranking cannot be asked about a named language"
+assert "language: Language," in source
+
+# The dedup itself. A haystack built by joining five parts unconditionally is the defect, so the guard
+# reads the shape that replaces it rather than a score: a part joins only when no earlier part is equal.
+assert "if !parts.iter().any(|seen| seen == part)" in source, (
+    "the haystack counts a part twice again, which is how zzzzzz reached a command"
+)
+assert "parts.join(\" \")" in source, "the haystack is no longer built from its parts"
+
+# And no arm may go back to the active language: two spellings of one lookup in one file is how the
+# translated name and the searched name drift apart.
+region = source[source.index("pub fn localized_title") : source.index("fn fuzzy_score")]
+assert "tr(\"" not in region, "an arm reads the active language instead of the one it was given"
+
+# The extractor must see all three spellings of a lookup. A known answer each, because the failure mode
+# is silence: an id the extractor cannot see is an id no catalog covers, and `--coverage` reports 100 %.
+assert catalog.TR_LITERAL.findall("tr_in(language, \"New note\")") == ["New note"]
+assert catalog.TR_LITERAL.findall("tr_args(\"A {x}\", &[(\"x\", \"y\")])") == ["A {x}"]
+assert catalog.TR_LITERAL.findall("tr(\"Plain\")") == ["Plain"]
+# A computed id is still refused, in both shapes -- otherwise teaching it the new spelling would have
+# taught it to accept `tr_in(language, some_variable)`.
+assert catalog.TR_ANY.findall("tr(id)") == ["i"]
+assert catalog.TR_IN_ANY.findall("tr_in(language, id)") == ["i"]
+assert catalog.TR_IN_ANY.findall("tr_in(language, \"x\")") == []
+PY96E'
+
+# The bundle: three decision records, the worklog, the report and the changelog entry. The previous
+# iterations' guards of this shape covered their own records; this one covers this iteration's. A
+# record that is not indexed, a report that does not name its ADRs, or a changelog that does not carry
+# the iteration are the three ways documentation drifts away from the code, and none of them fails a
+# build on its own.
+check "Iteration 96 the decision records, worklog and report are bundled" bash -c 'python3 -S - <<"PY96D"
+from pathlib import Path
+
+
+def read(rel):
+    return Path(rel).read_text(encoding="utf-8")
+
+
+adrs = [
+    "0186-iteration-96-a-created-items-name-arrives-from-the-caller.md",
+    "0187-iteration-96-the-spelling-pass-adopts-prose-only.md",
+    "0188-iteration-96-a-const-table-holds-message-ids.md",
+]
+index = read("docs/adr/README.md")
+for name in adrs:
+    text = read("docs/adr/" + name)
+    assert "- Status: Accepted" in text, name
+    assert "- Date: 2026-10-25" in text, name
+    assert name in index, name + " is not indexed"
+    # A decision record that never states a decision is a note, not a record.
+    assert "## Decision" in text and "## Consequences" in text, name
+assert "## Iteration 96 " in read("CHANGELOG.md"), "the changelog does not carry the iteration"
+assert Path("docs/working/inkvault-iteration-96-worklog.md").is_file(), "the worklog is missing"
+report = read("docs/iteration_reports/inkvault-iteration-96-report.md")
+assert "- Status:" in report or "**Status:" in report, "the report does not state a verdict"
+for number in range(186, 189):
+    assert "ADR-0%d" % number in report, number
+PY96D'
 
 # --- Worker: report and stop -------------------------------------------------
 #

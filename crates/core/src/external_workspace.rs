@@ -313,12 +313,17 @@ pub fn prepare_external_workspace(
 
 /// Create an unsourced Markdown mirror. Content is durable in the managed vault immediately;
 /// Cmd+S may later attach an external source without changing mirror identity or organization.
+///
+/// `display_name` is the reader's word for a note with no name yet, and it is an argument for the same
+/// reason [`crate::vault::create_note`] takes its stem as one (iteration 96, item 1): the core holds no
+/// translatable text, so a localized name can only arrive from the app.
 pub fn create_unsourced_mirror(
     root: &Path,
     session: &mut ExternalWorkspaceSession,
     parent: Option<&VaultRelativePath>,
+    display_name: &str,
 ) -> Result<VaultRelativePath, ExternalWorkspaceError> {
-    let entry = create_unsourced_mirror_entry(root, session, parent)?;
+    let entry = create_unsourced_mirror_entry(root, session, parent, display_name)?;
     let relative = entry.cache_relative_path.clone();
     session.entries.push(entry);
     save_external_session(root, session)?;
@@ -332,6 +337,7 @@ pub fn create_unsourced_mirror_entry(
     root: &Path,
     session: &ExternalWorkspaceSession,
     parent: Option<&VaultRelativePath>,
+    display_name: &str,
 ) -> Result<ExternalEntry, ExternalWorkspaceError> {
     let (entry_id, mirror_file_name) = allocate_mirror_identity(root, session, None)?;
     let relative = parent.map_or_else(
@@ -346,7 +352,7 @@ pub fn create_unsourced_mirror_entry(
         mirror_file_name,
         original_path: None,
         cache_relative_path: relative.clone(),
-        display_name: UNTITLED_DISPLAY_NAME.into(),
+        display_name: display_name.into(),
         language: DocumentLanguage::Markdown,
         base_external_fingerprint: None,
         observed_external_fingerprint: None,
@@ -1096,7 +1102,7 @@ mod tests {
         fs::create_dir_all(root.join(".inkvault")).unwrap();
         ensure_marker(&root).unwrap();
         let mut session = ExternalWorkspaceSession::default();
-        let relative = create_unsourced_mirror(&root, &mut session, None).unwrap();
+        let relative = create_unsourced_mirror(&root, &mut session, None, "Untitled").unwrap();
         let cache = root.join(relative.0.as_std_path());
         fs::write(&cache, "# Draft name\nbody").unwrap();
         let fp = ContentFingerprint::from_bytes(b"# Draft name\nbody");
@@ -1388,7 +1394,7 @@ mod tests {
         fs::create_dir_all(root.join(".inkvault")).unwrap();
         ensure_marker(&root).unwrap();
         let mut session = ExternalWorkspaceSession::default();
-        create_unsourced_mirror(&root, &mut session, None).unwrap();
+        create_unsourced_mirror(&root, &mut session, None, "Untitled").unwrap();
         let target = temp.path().join("existing.txt");
         fs::write(&target, "keep").unwrap();
         assert!(matches!(
@@ -1405,7 +1411,7 @@ mod tests {
         fs::create_dir_all(root.join(".inkvault")).unwrap();
         ensure_marker(&root).unwrap();
         let mut session = ExternalWorkspaceSession::default();
-        let relative = create_unsourced_mirror(&root, &mut session, None).unwrap();
+        let relative = create_unsourced_mirror(&root, &mut session, None, "Untitled").unwrap();
         let cache = root.join(relative.0.as_std_path());
         fs::write(&cache, "only durable copy").unwrap();
         let fingerprint = ContentFingerprint::from_bytes(b"only durable copy");

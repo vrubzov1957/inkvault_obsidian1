@@ -4,14 +4,32 @@ use std::{
     path::{Path, PathBuf},
 };
 
-pub fn create_note(root: &VaultRoot, parent: Option<&VaultRelativePath>) -> CoreResult<PathBuf> {
+/// Create an empty note named after `stem`.
+///
+/// `stem` is the reader's word for "a note with no name yet", and it is an **argument** rather than a
+/// constant here (iteration 96, item 1). The core owns `Language` because the preference is persisted,
+/// but it does not own the interface, so it cannot hold a translatable string: a hardcoded `"Untitled"`
+/// is exactly how a Russian reader got an English filename from a Russian rename suggestion. The app
+/// passes `tr("Untitled")`, and the collision rule below appends the number to whatever it was given.
+pub fn create_note(
+    root: &VaultRoot,
+    parent: Option<&VaultRelativePath>,
+    stem: &str,
+) -> CoreResult<PathBuf> {
     let dir = parent.map_or_else(|| root.native.clone(), |p| root.resolve(p));
-    create_unique(&dir, "Untitled", ".md", false)
+    validate_rename_stem(stem)?;
+    create_unique(&dir, stem, ".md", false)
 }
 
-pub fn create_folder(root: &VaultRoot, parent: Option<&VaultRelativePath>) -> CoreResult<PathBuf> {
+/// Create an empty folder named after `stem`; see [`create_note`] for why the name is an argument.
+pub fn create_folder(
+    root: &VaultRoot,
+    parent: Option<&VaultRelativePath>,
+    stem: &str,
+) -> CoreResult<PathBuf> {
     let dir = parent.map_or_else(|| root.native.clone(), |p| root.resolve(p));
-    create_unique(&dir, "New Folder", "", true)
+    validate_rename_stem(stem)?;
+    create_unique(&dir, stem, "", true)
 }
 
 pub fn rename(root: &VaultRoot, source: &VaultRelativePath, new_stem: &str) -> CoreResult<PathBuf> {

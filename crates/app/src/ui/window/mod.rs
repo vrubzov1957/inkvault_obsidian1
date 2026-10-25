@@ -14985,12 +14985,12 @@ impl WorkspaceWindow {
 
     fn on_new_note(&mut self, _: &NewNote, _: &mut Window, cx: &mut Context<Self>) {
         self.spawn_create(false);
-        self.show_notice("Creating note…");
+        self.show_notice(tr("Creating note…"));
         cx.notify();
     }
     fn on_new_folder(&mut self, _: &NewFolder, _: &mut Window, cx: &mut Context<Self>) {
         self.spawn_create(true);
-        self.show_notice("Creating folder…");
+        self.show_notice(tr("Creating folder…"));
         cx.notify();
     }
     fn spawn_create(&self, folder: bool) {
@@ -15018,15 +15018,26 @@ impl WorkspaceWindow {
         let root = self.vault.root.clone();
         let baseline = self.vault.tree.clone();
         let external_session = self.external_workspace.clone();
+        // The name the new item is born with, resolved on this thread (iteration 96, item 1): the
+        // worker must not read the language itself, because the reader can switch it while a create is
+        // in flight and the file on disk would then disagree with the frame that asked for it. The
+        // core holds no translatable string, so this is the only place the word can come from.
+        let note_stem = tr("Untitled").to_owned();
+        let folder_stem = tr("New Folder").to_owned();
         thread::spawn(move || {
+            let stem = if folder {
+                folder_stem.as_str()
+            } else {
+                note_stem.as_str()
+            };
             let result: Result<(std::path::PathBuf, Option<ExternalEntry>), String> =
                 if let Some(session) = external_session {
                     if folder {
-                        create_folder(&root, parent.as_ref())
+                        create_folder(&root, parent.as_ref(), stem)
                             .map(|path| (path, None))
                             .map_err(|error| error.to_string())
                     } else {
-                        create_unsourced_mirror_entry(&root.native, &session, parent.as_ref())
+                        create_unsourced_mirror_entry(&root.native, &session, parent.as_ref(), stem)
                             .map(|entry| {
                                 let path = root.resolve(&entry.cache_relative_path);
                                 (path, Some(entry))
@@ -15034,11 +15045,11 @@ impl WorkspaceWindow {
                             .map_err(|error| error.to_string())
                     }
                 } else if folder {
-                    create_folder(&root, parent.as_ref())
+                    create_folder(&root, parent.as_ref(), stem)
                         .map(|path| (path, None))
                         .map_err(|error| error.to_string())
                 } else {
-                    create_note(&root, parent.as_ref())
+                    create_note(&root, parent.as_ref(), stem)
                         .map(|path| (path, None))
                         .map_err(|error| error.to_string())
                 };
@@ -15046,7 +15057,7 @@ impl WorkspaceWindow {
             match result {
                 Ok((path, created_external_entry)) => {
                     let display_name = if created_external_entry.is_some() {
-                        tr("Untitled").to_owned()
+                        stem.to_owned()
                     } else {
                         path.file_name()
                             .and_then(|n| n.to_str())
@@ -15074,8 +15085,9 @@ impl WorkspaceWindow {
                         }
                         (Err(error), _) | (_, Err(error)) => {
                             let _ = tx.send_blocking(AppEvent::OperationFailed {
-                                message: format!(
-                                    "Created {display_name}, but refresh failed: {error}"
+                                message: tr_args(
+                                    "Created {name}, but refresh failed: {error}",
+                                    &[("name", &display_name), ("error", &error.to_string())],
                                 ),
                             });
                         }
@@ -19470,25 +19482,37 @@ impl WorkspaceWindow {
             if let Some(interpretation) = self.search.interpretation.as_ref() {
                 match interpretation.kind {
                     QueryInterpretationKind::LayoutCorrection => (
-                        format!(
-                            "Searching as “{}” · keyboard layout corrected",
-                            interpretation.effective_query
+                        tr_args(
+                            "Searching as “{query}” · keyboard layout corrected",
+                            &[("query", &interpretation.effective_query)],
                         ),
                         tr("Search as typed"),
                     ),
                     QueryInterpretationKind::TypoSuggestion => {
                         let suggestion = interpretation.suggestion.clone()?;
                         action_suggestion = Some(suggestion.clone());
-                        (format!("Did you mean “{suggestion}”?"), tr("Search"))
+                        (
+                            tr_args(
+                                "Did you mean “{suggestion}”?",
+                                &[("suggestion", &suggestion)],
+                            ),
+                            tr("Search"),
+                        )
                     }
                     QueryInterpretationKind::TypoFallback => (
-                        format!("Showing results for “{}”", interpretation.effective_query),
+                        tr_args(
+                            "Showing results for “{query}”",
+                            &[("query", &interpretation.effective_query)],
+                        ),
                         tr("Search as typed"),
                     ),
                     QueryInterpretationKind::Raw => {
                         let remapped = self.search.spotlight_navigation_layout.clone()?;
                         (
-                            format!("File matches use keyboard layout “{remapped}”"),
+                            tr_args(
+                                "File matches use keyboard layout “{layout}”",
+                                &[("layout", &remapped)],
+                            ),
                             tr("Search as typed"),
                         )
                     }
@@ -19496,7 +19520,10 @@ impl WorkspaceWindow {
             } else {
                 let remapped = self.search.spotlight_navigation_layout.clone()?;
                 (
-                    format!("File matches use keyboard layout “{remapped}”"),
+                    tr_args(
+                        "File matches use keyboard layout “{layout}”",
+                        &[("layout", &remapped)],
+                    ),
                     tr("Search as typed"),
                 )
             };
@@ -20840,6 +20867,12 @@ impl WorkspaceWindow {
             .flex()
             .items_center()
             .justify_center()
+            .tooltip(move |_, app| {
+                app.new(|_| ControlTooltip {
+                    text: SharedString::from(tr("More")),
+                })
+                .into()
+            })
             .when(enabled, |button| {
                 button
                     .cursor_pointer()
@@ -20971,6 +21004,14 @@ impl WorkspaceWindow {
         } else {
             icons::CHEVRON_DOWN
         };
+        // The pair is two unlabelled chevrons, and `Shift` turns each of them into the end of the
+        // document — a gesture nothing else on screen mentions. The tip is attached whether or not
+        // the move is possible: a dimmed control's tip is where the reader learns what it would do.
+        let tooltip = if up {
+            tr("Page up (Shift: to the top)")
+        } else {
+            tr("Page down (Shift: to the end)")
+        };
         div()
             .id(id)
             .w(rems(TOPBAR_CONTROL_WIDTH / 16.0))
@@ -20980,6 +21021,12 @@ impl WorkspaceWindow {
             .flex()
             .items_center()
             .justify_center()
+            .tooltip(move |_, app| {
+                app.new(|_| ControlTooltip {
+                    text: SharedString::from(tooltip),
+                })
+                .into()
+            })
             .when(enabled, |button| {
                 button
                     .cursor_pointer()
@@ -21015,6 +21062,14 @@ impl WorkspaceWindow {
             .flex()
             .items_center()
             .justify_center()
+            // The palette's own message id, not a second sentence for the same command: two ids for
+            // one action drift the day one of them is reworded.
+            .tooltip(move |_, app| {
+                app.new(|_| ControlTooltip {
+                    text: SharedString::from(tr("Toggle editor focus mode")),
+                })
+                .into()
+            })
             .when(enabled, |button| {
                 button
                     .cursor_pointer()
@@ -21037,6 +21092,13 @@ impl WorkspaceWindow {
         cx: &mut Context<Self>,
     ) -> gpui::Stateful<gpui::Div> {
         let color = if enabled { TEXT_CHROME } else { TEXT_MUTED };
+        // Two arrows with no label. They step the *tab's* file history, which is not the same thing
+        // as the file list above them, so the tip names the file rather than the direction alone.
+        let tooltip = if back {
+            tr("Previous file")
+        } else {
+            tr("Next file")
+        };
         let mut button = div()
             .id(id)
             .w(rems(TOPBAR_CONTROL_WIDTH / 16.0))
@@ -21045,6 +21107,12 @@ impl WorkspaceWindow {
             .flex()
             .items_center()
             .justify_center()
+            .tooltip(move |_, app| {
+                app.new(|_| ControlTooltip {
+                    text: SharedString::from(tooltip),
+                })
+                .into()
+            })
             .child(icons::icon(icon_path, TOPBAR_ICON_SIZE, color));
         if enabled {
             button = button
@@ -22354,7 +22422,7 @@ impl WorkspaceWindow {
                 for command in commands.iter() {
                     results = results.child(self.render_spotlight_row(
                         flat_index,
-                        command.spec.title.into(),
+                        command.spec.localized_title(crate::i18n::language()).into(),
                         tr("Tab or Enter: highlight matches without navigation").into(),
                         command.spec.shortcut.into(),
                         &highlight_terms,
@@ -22416,14 +22484,19 @@ impl WorkspaceWindow {
                     } else {
                         format!("{}  ·  {}", numeric, command.spec.shortcut)
                     };
-                    results = results.child(self.render_spotlight_row(
-                        flat_index,
-                        command.spec.title.into(),
-                        command.spec.keywords.into(),
-                        trailing,
-                        &highlight_terms,
-                        cx,
-                    ));
+                    results = results.child(
+                        self.render_spotlight_row(
+                            flat_index,
+                            command.spec.localized_title(crate::i18n::language()).into(),
+                            command
+                                .spec
+                                .localized_keywords(crate::i18n::language())
+                                .into(),
+                            trailing,
+                            &highlight_terms,
+                            cx,
+                        ),
+                    );
                     flat_index += 1;
                 }
             }
@@ -22520,9 +22593,9 @@ impl WorkspaceWindow {
             format!("{kind} {} ›", scope.display_name)
         });
         let placeholder = match scope.as_ref().map(|scope| scope.kind) {
-            Some(SpotlightScopeKind::CurrentFile) => "Highlight text in current file…",
-            Some(_) => "Search indexed content…",
-            None => "Search commands, files, folders, and content…",
+            Some(SpotlightScopeKind::CurrentFile) => tr("Highlight text in current file…"),
+            Some(_) => tr("Search indexed content…"),
+            None => tr("Search commands, files, folders, and content…"),
         };
         let caret_utf16 = self.search_input_caret_utf16();
         let caret_byte = utf8_offset_for_utf16_in_str(&query, caret_utf16, false);
@@ -22739,7 +22812,7 @@ impl WorkspaceWindow {
                             .justify_between()
                             .text_size(ui_text_px(&self.app.settings, 9.5))
                             .text_color(TEXT_MUTED)
-                            .child("↑↓ select   Enter open   Tab narrow")
+                            .child(tr("↑↓ select   Enter open   Tab narrow"))
                             .child(tr("Esc back / close")),
                     ),
             )
@@ -24299,7 +24372,7 @@ impl WorkspaceWindow {
                     .pb_1()
                     .text_size(ui_text_px(&self.app.settings, 10.0))
                     .text_color(TEXT_MUTED)
-                    .child("PLUGINS"),
+                    .child(tr("PLUGINS")),
             )
             .child(self.settings_nav_item(SettingsSection::CorePlugins, cx))
             .child(self.settings_nav_item(SettingsSection::CommunityPlugins, cx));
@@ -24348,7 +24421,10 @@ impl WorkspaceWindow {
                                 div()
                                     .text_size(ui_text_px(&self.app.settings, 13.0))
                                     .text_color(TEXT_CHROME)
-                                    .child(format!("Settings — {}", self.settings_section.title())),
+                                    .child(tr_args(
+                                        "Settings — {section}",
+                                        &[("section", self.settings_section.title())],
+                                    )),
                             )
                             .child(
                                 div()

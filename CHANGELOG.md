@@ -1,5 +1,44 @@
 # Changelog
 
+## Iteration 96 — a created note is named in the reader's language, a code block is never autocorrected, the find bar and the editor header explain themselves, and the palette speaks Russian — 2026-10-25
+
+- **A new note is called `Без названия`, not `Untitled`.** The name was produced in the core from a
+  hardcoded stem, while the rename field for that same note already offered `Без названия` — one idea
+  spelled twice, once in English. The core owns `Language` but no interface text, so
+  `create_note`/`create_folder` now take the stem as an argument and the app passes `tr("Untitled")` /
+  `tr("New Folder")`; the managed external mirror's display name arrives the same way. The collision
+  rule is unchanged and now pinned with a localized base: `Без названия.md`, then `Без названия 2.md`.
+  The words are resolved before the create worker starts, so a language switch mid-create cannot name
+  the file after the frame that did not ask for it. (ADR-0186)
+- **A code block is no longer autocorrected.** The red wave was already suppressed inside a code run
+  and the autocorrect was not, because the wave asked about the *run* and the plan asked about the
+  *document*: a fenced block in a `.md` file answered "not a code file" and was corrected on the next
+  space. The pass now subtracts the revision's non-prose set (fenced blocks, frontmatter, inline code,
+  links, images, bare URLs) once, where it is adopted, so the wave, the right-click menu and the plan
+  cannot disagree about a word. The exclusion set is the popup's own cached one, so no new scan runs on
+  the keystroke path. (ADR-0187)
+- **The find bar and the editor header explain their glyphs.** Case, whole word, regex, `Find`, next,
+  previous, toggle-replace, close, `Replace`, replace-next, replace-previous and `All` each carry a
+  tooltip, and so do page up, page down, previous file, next file, file history, the `⋯` menu and
+  editor focus mode. The tips are the same `ControlTooltip` the status bar uses, they are built by the
+  two control builders rather than added at twelve call sites, and the focus tip reuses the palette's
+  own message id so one command cannot acquire two sentences.
+- **The palette speaks Russian.** The nine commands' names and their keyword lines were English inside
+  a Russian interface. A `const` cannot hold a message id, so the table keeps the English text as its
+  ids and two accessors translate it arm by arm — exhaustive over the action enum, every id still a
+  literal the catalog can see. The search haystack now carries both languages, so «создать папку»
+  reaches "New folder" while every English keyword keeps working. The language is a *parameter* of the
+  ranking rather than the process-wide setting, so a test can rank in Russian without switching the
+  interface for the whole binary, and each haystack part is added once: in English every translation is
+  the message id, and a doubled haystack made `zzzzzz` reach the focus command through `zen … maximize …
+  zoom`. (ADR-0188)
+- **The remaining Settings and palette chrome goes through the layer.** `Profile`'s and `Ignored
+  words`' descriptions, the automatic-commit sentence with its last-commit clause (`Last commit:
+  {date}.` is a slot in a translated sentence, not a prefix glued onto one), `PLUGINS`, the
+  `Settings — <section>` header in both the window and the overlay, the three palette placeholders,
+  the `↑↓ select · Enter open · Tab narrow` legend, the four keyboard-layout strips and the Read Aloud
+  status tip. 56 ids added; `--coverage` is 656/656.
+
 ## Iteration 95 — one process per vault, a palette that respects a locked tab and searches phrases, neutral Horizon Bright, and a finished Russian interface — 2026-10-24
 
 - **A second instance can no longer overwrite the first one's database.** The lock was correct and in

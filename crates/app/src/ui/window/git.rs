@@ -1907,6 +1907,14 @@ impl WorkspaceWindow {
                 .flex()
                 .items_center()
                 .justify_center()
+                // The branch glyph says "Git" and nothing more; what this control opens is *this
+                // file's* revisions, so the tip says so (iteration 96, item 3).
+                .tooltip(move |_, app| {
+                    app.new(|_| ControlTooltip {
+                        text: SharedString::from(tr("File history")),
+                    })
+                    .into()
+                })
                 .on_click(cx.listener(|this, _, _, cx| this.toggle_git_history(cx)))
                 .child(icons::icon(
                     icons::GIT_BRANCH,

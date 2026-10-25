@@ -1177,22 +1177,37 @@ impl WorkspaceWindow {
         // widened the whole surface and pushed the controls the pointer was aiming at. The toggle
         // carries the state and the sentence goes to the bar's own event strip, under the rows.
         let regex_error = regex_active && self.find.error.is_some();
-        let option_button = |id: &'static str, label: &'static str, color: Hsla| {
-            div()
-                .id(id)
-                .flex_none()
-                .size(px(option_size * zoom))
-                .rounded_sm()
-                .flex()
-                .items_center()
-                .justify_center()
-                .cursor_pointer()
-                .hover(|style| style.bg(BG_HOVER))
-                .text_size(ui_text_px(&self.app.settings, 9.5))
-                .text_color(color)
-                .child(label)
+        // A control in this bar is a glyph or two, so its *meaning* lives in its tip rather than in a
+        // label — `Aa`, `W` and `.*` are conventions, and the arrows do not say which of the four
+        // things they step through. The tip is a parameter of both builders rather than a `.tooltip`
+        // added at twelve call sites: one place decides how a tip is drawn, the same
+        // `ControlTooltip` the status bar's own controls use (iteration 96, item 3).
+        let tip = |text: &'static str| {
+            move |_: &mut Window, app: &mut App| {
+                app.new(|_| ControlTooltip {
+                    text: SharedString::from(text),
+                })
+                .into()
+            }
         };
-        let square_control = |id: &'static str| {
+        let option_button =
+            |id: &'static str, label: &'static str, tooltip: &'static str, color: Hsla| {
+                div()
+                    .id(id)
+                    .flex_none()
+                    .size(px(option_size * zoom))
+                    .rounded_sm()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .cursor_pointer()
+                    .hover(|style| style.bg(BG_HOVER))
+                    .text_size(ui_text_px(&self.app.settings, 9.5))
+                    .text_color(color)
+                    .tooltip(tip(tooltip))
+                    .child(label)
+            };
+        let square_control = |id: &'static str, tooltip: &'static str| {
             div()
                 .id(id)
                 .flex_none()
@@ -1203,6 +1218,7 @@ impl WorkspaceWindow {
                 .justify_center()
                 .cursor_pointer()
                 .hover(|style| style.bg(BG_HOVER))
+                .tooltip(tip(tooltip))
         };
         // One fixed-width column, so the two rows' fields start at the same x whatever buttons each
         // row shows.
@@ -1222,6 +1238,7 @@ impl WorkspaceWindow {
         let case_button = option_button(
             "find-case",
             "Aa",
+            tr("Match case"),
             if case_active {
                 Hsla::from(LINK)
             } else {
@@ -1236,6 +1253,7 @@ impl WorkspaceWindow {
         let word_button = option_button(
             "find-word",
             "W",
+            tr("Whole word"),
             if word_active {
                 Hsla::from(LINK)
             } else {
@@ -1250,6 +1268,7 @@ impl WorkspaceWindow {
         let regex_button = option_button(
             "find-regex",
             ".*",
+            tr("Regular expression"),
             if regex_error {
                 Hsla::from(ERROR)
             } else if regex_active {
@@ -1297,21 +1316,22 @@ impl WorkspaceWindow {
                     .hover(|style| style.bg(BG_HOVER))
                     .text_size(ui_text_px(&self.app.settings, 11.0))
                     .text_color(TEXT_CHROME)
+                    .tooltip(tip(tr("Find the next match from here")))
                     .on_click(cx.listener(|this, _, _, cx| this.reveal_find_match(cx)))
                     .child(tr("Find")),
             )
             .child(
-                square_control("find-next")
+                square_control("find-next", tr("Next match"))
                     .on_click(cx.listener(|this, _, _, cx| this.navigate_find_match(true, cx)))
                     .child(icons::icon(icons::CHEVRON_DOWN, 15.0, ICON_MUTED)),
             )
             .child(
-                square_control("find-previous")
+                square_control("find-previous", tr("Previous match"))
                     .on_click(cx.listener(|this, _, _, cx| this.navigate_find_match(false, cx)))
                     .child(icons::icon(icons::CHEVRON_UP, 15.0, ICON_MUTED)),
             )
             .child(
-                square_control("find-toggle-replace")
+                square_control("find-toggle-replace", tr("Toggle replace"))
                     .on_click(cx.listener(|this, _, _, cx| this.toggle_find_replace_row(cx)))
                     .child(icons::icon(
                         icons::FIND_REPLACE_TOGGLE,
@@ -1320,7 +1340,7 @@ impl WorkspaceWindow {
                     )),
             )
             .child(
-                square_control("find-close")
+                square_control("find-close", tr("Close find"))
                     .on_click(cx.listener(|this, _, _, cx| this.close_find_in_file(cx)))
                     .child(icons::icon(icons::CLOSE, 14.0, ICON_MUTED)),
             );
@@ -1355,18 +1375,19 @@ impl WorkspaceWindow {
                         .hover(|style| style.bg(BG_HOVER))
                         .text_size(ui_text_px(&self.app.settings, 11.0))
                         .text_color(TEXT_CHROME)
+                        .tooltip(tip(tr("Replace")))
                         .on_click(cx.listener(|this, _, _, cx| this.replace_active_find_match(cx)))
                         .child(tr("Replace")),
                 )
                 .child(
-                    square_control("find-replace-next")
+                    square_control("find-replace-next", tr("Replace and find next"))
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.replace_active_find_match_and_navigate(true, cx);
                         }))
                         .child(icons::icon(icons::FIND_REPLACE_DOWN, 15.0, ICON_MUTED)),
                 )
                 .child(
-                    square_control("find-replace-previous")
+                    square_control("find-replace-previous", tr("Replace and find previous"))
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.replace_active_find_match_and_navigate(false, cx);
                         }))
@@ -1386,8 +1407,9 @@ impl WorkspaceWindow {
                         .hover(|style| style.bg(BG_HOVER))
                         .text_size(ui_text_px(&self.app.settings, 10.0))
                         .text_color(TEXT_MUTED)
+                        .tooltip(tip(tr("Replace all")))
                         .on_click(cx.listener(|this, _, _, cx| this.replace_all_find_matches(cx)))
-                        .child("All"),
+                        .child(tr("All")),
                 )
         });
 

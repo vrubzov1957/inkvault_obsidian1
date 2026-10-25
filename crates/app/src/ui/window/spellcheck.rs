@@ -142,6 +142,22 @@ impl WorkspaceWindow {
         }
     }
 
+    /// The flagged ranges that sit in prose, for one revision (iteration 96, item 2).
+    ///
+    /// `spelling_exclusions_for` is cached per revision and already paid for on the typing path, so
+    /// this asks a question the window can answer without a second scan of the note. A range that
+    /// merely *touches* an exclusion is dropped too: a word the checker split across the edge of a
+    /// code span is not a prose word, and a correction there would rewrite code.
+    fn prose_only_spellcheck_ranges(
+        &mut self,
+        document_id: DocumentId,
+        revision: Revision,
+        ranges: Vec<Range<SourceOffset>>,
+    ) -> Vec<Range<SourceOffset>> {
+        let exclusions = self.spelling_exclusions_for(document_id, revision);
+        crate::spelling::popup_state::ranges_outside_exclusions(ranges, &exclusions)
+    }
+
     pub(super) fn apply_spellcheck_result(
         &mut self,
         result: SpellcheckResult,
@@ -184,6 +200,11 @@ impl WorkspaceWindow {
                 return false;
             }
             let ranges = rebase_ranges_by_text(&result.source, &current_source, &result.ranges);
+            // The pass flags the whole source; the prose is the part a reader asked to have checked
+            // (iteration 96, item 2). Filtered here — the single point where a pass becomes the
+            // window's answer — so the wave, the right-click menu and the autocorrect plan cannot
+            // disagree about a word inside a code block.
+            let ranges = self.prose_only_spellcheck_ranges(result.document_id, current, ranges);
             let suggestions = suggestions_for_ranges(
                 &current_source,
                 &ranges,
@@ -233,7 +254,13 @@ impl WorkspaceWindow {
         self.spellcheck_last_error = None;
         self.spellcheck_document = Some(result.document_id);
         self.spellcheck_revision = Some(result.revision);
-        self.spellcheck_ranges = result.ranges;
+        self.spellcheck_ranges = self
+            .prose_only_spellcheck_ranges(
+                result.document_id,
+                result.revision,
+                result.ranges.to_vec(),
+            )
+            .into();
         // The corrections ride in with the ranges, so every word the right-click menu is allowed to
         // ask about is answered before that menu is opened rather than while it is on screen.
         self.spellcheck_suggestions = result

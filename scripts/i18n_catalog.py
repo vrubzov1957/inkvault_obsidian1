@@ -11,7 +11,8 @@ the only files this script guards are the others: `crates/app/assets/locales/<co
 
 1. **Every catalog parses, and every value is a non-empty string.** A malformed catalog is caught here
    rather than at runtime, where it would silently degrade to English.
-2. **No dead key.** Every key in a catalog must appear as a `tr("…")` message id somewhere in
+2. **No dead key.** Every key in a catalog must appear as a `tr("…")` message id (or a
+   `tr_args("…", …)` / `tr_in(language, "…")` one) somewhere in
    `crates/app/src`. A key nothing uses is a translation that can never be displayed — the usual cause
    is a message id that was reworded, and the usual symptom without this check is a catalog that
    grows stale for a year without anyone noticing.
@@ -45,8 +46,20 @@ ROOT = Path(__file__).resolve().parent.parent
 SOURCE_ROOT = ROOT / "crates/app/src"
 CATALOG_ROOT = ROOT / "crates/app/assets/locales"
 
-TR_LITERAL = re.compile(r'(?<![A-Za-z0-9_])(?:tr|tr_args)\(\s*"((?:[^"\\]|\\.)*)"', re.S)
+# The three spellings of a lookup: `tr(id)`, `tr_args(id, args)` and `tr_in(language, id)`. The last
+# one is the pure half a test or a ranking call uses (iteration 96, item 4), and it is the same kind of
+# call site: a literal id that a translator must be able to see. The optional group skips the leading
+# language argument, which is a bare identifier or a path with no comma or quote in it.
+TR_LITERAL = re.compile(
+    r'(?<![A-Za-z0-9_])(?:tr|tr_args|tr_in)\(\s*(?:[^",]*?,\s*)?"((?:[^"\\]|\\.)*)"',
+    re.S,
+)
 TR_ANY = re.compile(r"(?<![A-Za-z0-9_])(?:tr|tr_args)\(\s*([^\"\s)]|$)")
+# The language-taking form is checked on its *second* argument, which is the message id. Two patterns
+# rather than one with an optional skip: a single pattern cannot tell "the first argument was skipped,
+# so the next thing is the id" from "there was no first argument", and the ambiguous version reported
+# every `tr_in(language, "…")` as a computed id.
+TR_IN_ANY = re.compile(r"(?<![A-Za-z0-9_])tr_in\([^\",]*?,\s*([^\"\s)]|$)")
 PLACEHOLDER = re.compile(r"\{([A-Za-z0-9_]+)\}")
 KEY_LINE = re.compile(r'^\s*"((?:[^"\\]|\\.)*)"\s*:', re.M)
 
@@ -146,9 +159,10 @@ def computed_calls() -> list[str]:
         if "i18n" in path.parts:
             continue
         text = strip_comments(path.read_text(encoding="utf-8"))
-        for match in TR_ANY.finditer(text):
-            line = text.count("\n", 0, match.start()) + 1
-            offenders.append(f"{path.relative_to(ROOT)}:{line}")
+        for pattern in (TR_ANY, TR_IN_ANY):
+            for match in pattern.finditer(text):
+                line = text.count("\n", 0, match.start()) + 1
+                offenders.append(f"{path.relative_to(ROOT)}:{line}")
     return offenders
 
 

@@ -235,3 +235,12 @@ Changes to the architectural rules in the implementation handbook require an ADR
 - [ADR-0185](0185-iteration-95-horizon-bright-surfaces-are-neutral-and-the-accent-carries-the-colour.md) —
   iteration 95: Horizon Bright's surfaces are neutral (red channel at most blue), the accent and the
   heading colour keep the family's hue, and the inactive tab keeps its 6 L\* step.
+- [ADR-0186](0186-iteration-96-a-created-items-name-arrives-from-the-caller.md) —
+  iteration 96: a created note or folder is named by its caller, because the core holds `Language` but
+  no interface text — so a Russian interface creates `Без названия.md` and not `Untitled.md`.
+- [ADR-0187](0187-iteration-96-the-spelling-pass-adopts-prose-only.md) —
+  iteration 96: the spelling pass subtracts the revision's non-prose set when it is adopted, so the
+  wave, the right-click menu and the autocorrect plan cannot disagree about a word inside a code block.
+- [ADR-0188](0188-iteration-96-a-const-table-holds-message-ids.md) —
+  iteration 96: a `const` table holds message ids and a label is translated where it is drawn, arm by
+  arm; the palette's search surface carries both languages so neither query loses a command.

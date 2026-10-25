@@ -2763,20 +2763,28 @@ impl WorkspaceWindow {
             .plan
             .as_ref()
             .and_then(|plan| self.file_id_for_document(plan.document_id));
+        // Two whole sentences rather than one template with a `{verb}` slot (iteration 96, item 4):
+        // the Russian for "is reading" and for "is paused on" agree with the file name differently,
+        // so a slot in the middle would produce a sentence no translator can make correct.
         let tooltip = SharedString::from(
             spoken_file
                 .and_then(|file_id| self.vault.tree.node(file_id))
-                .map(|node| {
-                    let verb = if audible {
-                        "is reading"
-                    } else {
-                        "is paused on"
-                    };
-                    format!("Read Aloud {verb} {} — go to the position", node.name)
-                })
-                .unwrap_or_else(|| {
-                    "Read Aloud is playing — go to the position being read".to_owned()
-                }),
+                .map_or_else(
+                    || tr("Read Aloud is playing — go to the position being read").to_owned(),
+                    |node| {
+                        if audible {
+                            tr_args(
+                                "Read Aloud is reading {name} — go to the position",
+                                &[("name", &node.name)],
+                            )
+                        } else {
+                            tr_args(
+                                "Read Aloud is paused on {name} — go to the position",
+                                &[("name", &node.name)],
+                            )
+                        }
+                    },
+                ),
         );
         div()
             .id("status-read-aloud")
