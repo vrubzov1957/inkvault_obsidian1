@@ -138,8 +138,9 @@ pub struct PreparedBlock {
     ///
     /// [`Self::caret_byte`] is gated on `caret_visible`, which is the blink phase: it goes `None`
     /// for half of every second. Anything that has to hold still while the caret blinks cannot read
-    /// it. The image row is exactly that case (iteration 97, item 7a): the picture under a revealed
-    /// source line must not disappear and come back every 500 ms.
+    /// it. The image row is exactly that case (iteration 97, item 7a): the picture on a line with
+    /// the caret must not disappear and come back every 500 ms. As amended later in the iteration,
+    /// the caret no longer turns the source strip on — it only keeps the picture painted.
     pub caret_here: bool,
     pub hanging_prefix_byte: Option<usize>,
     pub primary_style: TextStyleId,

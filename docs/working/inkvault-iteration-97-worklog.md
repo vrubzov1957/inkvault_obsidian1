@@ -173,3 +173,11 @@ two screenshots (`tmp/portrait-ink.png`, `tmp/portrait-obsidian.png`) and one sa
   an `assert!` over a constant, so item 6's test asserts the extracted decision function),
   `cargo test --workspace` pass (1161), `source-audit.sh` pass (978). `cargo deny` not installed —
   **not-run**.
+- **2026-10-26 05:20** — amendment, reader's correction: the caret on an image line must **not**
+  auto-reveal the source. `revealed_image` now requires `source_pinned`; a clicked picture keeps just
+  the picture and its controls, and `</>` is the only thing that shows the code. The "preview
+  unavailable" row lost its auto-strip too and carries the same `</>` control to the right of its
+  label (`toggle_image_source_pin`). PY97I re-anchored to the amended line and to the failed control,
+  both mutations caught. ADR-0190 amended in place (the iteration was still uncommitted); report §1
+  7a/7b, §2 evidence, §6 checklist and §7 limits updated. Gates re-run: fmt/clippy/tests (1161)/audit
+  (978) all green. No new i18n ids — the control reuses `Show source`.

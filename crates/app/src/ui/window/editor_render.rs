@@ -799,8 +799,11 @@ pub(super) fn render_editor_block(
         None => None,
     };
     // The row draws its own source line (through the ordinary text path) and the picture goes
-    // **under** it. Nothing else in the renderer needs to know which of the two states it is in.
-    let revealed_image = standalone_image.is_none() && image_subject.is_some();
+    // **under** it — but only when the reader pinned the strip with `</>`. A caret on the line is
+    // *not* a request for the source (the iteration-97 amendment): clicking the picture must keep
+    // the picture and hide the code, so an unpinned caret line is drawn exactly like a collapsed
+    // one, and only the pin turns the strip on.
+    let revealed_image = standalone_image.is_none() && image_subject.is_some() && source_pinned;
     let inline_preview = image_subject.as_ref().and_then(|image| {
         let target = source.get(image.target.clone())?;
         // A remote target is only resolvable once this note has said yes to the network. `None` is
@@ -1012,20 +1015,60 @@ pub(super) fn render_editor_block(
                 .text_color(TEXT_MUTED)
                 .cursor(CursorStyle::IBeam)
                 .child(subject.label.clone()),
-            InlineImageState::Failed => div()
-                .w_full()
-                .pl(px(image_indent))
-                .font_family(text_font_family.to_owned())
-                .text_size(px(
-                    editor_block::font_px_for_mode(style, reading_mode) * font_scale
-                ))
-                .line_height(px(editor_block::line_height_px_for_mode(
-                    style,
-                    reading_mode,
-                ) * font_scale))
-                .text_color(TEXT_MUTED)
-                .cursor(CursorStyle::IBeam)
-                .child(tr("IMAGE · preview unavailable")),
+            InlineImageState::Failed => {
+                // No auto-revealed source here either (the iteration-97 amendment): the row shows
+                // its label, and the code is one press away — the same `</>` the healthy picture
+                // carries, sitting to the right of the label where the reader is already looking.
+                let control_weak = gpui::WeakEntity::clone(weak);
+                let source_label = SharedString::from(tr("Show source"));
+                div()
+                    .w_full()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .pl(px(image_indent))
+                    .font_family(text_font_family.to_owned())
+                    .text_size(px(
+                        editor_block::font_px_for_mode(style, reading_mode) * font_scale
+                    ))
+                    .line_height(px(editor_block::line_height_px_for_mode(
+                        style,
+                        reading_mode,
+                    ) * font_scale))
+                    .text_color(TEXT_MUTED)
+                    .cursor(CursorStyle::IBeam)
+                    .child(tr("IMAGE · preview unavailable"))
+                    .child(
+                        div()
+                            .id(SharedString::from(format!(
+                                "image-source-failed-{}-{index}",
+                                document_id.0
+                            )))
+                            .size(rems(1.0))
+                            .rounded_sm()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .cursor_pointer()
+                            .hover(|style| style.bg(BG_HOVER))
+                            // A press on the control is not a press on the line: without this the
+                            // editor body would move the caret before the click ever lands.
+                            .on_mouse_down(MouseButton::Left, |_, _, app| app.stop_propagation())
+                            .tooltip(move |_, app| {
+                                app.new(|_| ControlTooltip {
+                                    text: source_label.clone(),
+                                })
+                                .into()
+                            })
+                            .on_click(move |_, _, app| {
+                                app.stop_propagation();
+                                let _ = control_weak.update(app, |this, cx| {
+                                    this.toggle_image_source_pin(document_id, index, cx);
+                                });
+                            })
+                            .child(icons::icon(icons::CODE, 12.0, IMAGE_CONTROL_GLYPH)),
+                    )
+            }
         })
     };
     // The collapsed row's picture. Taken by the image branch below rather than rebuilt there: a row
@@ -1849,14 +1892,14 @@ pub(super) fn render_editor_block(
             row
         }
     };
-    // Item 7a: the caret on an image's line reveals the source **above** the picture instead of
-    // replacing it. The row already draws the source — that is what a revealed line is — so the
-    // picture is appended under it and the text path above is untouched.
+    // The pinned image row: the source the reader asked for with `</>` is drawn by the ordinary
+    // text path, and the picture is appended under it (iteration 97, item 7a, as amended — the
+    // caret alone no longer turns the strip on).
     //
     // In flow, not as an overlay: rows are painted in document order inside one virtualised list, so
     // an absolutely positioned strip would be painted *before* the rows below it and their glyphs
     // would cover it; and the list's height arithmetic is captured at prepaint, so a row that paints
-    // outside its own box desynchronises the scrollbar. The consequence is that entering the line
+    // outside its own box desynchronises the scrollbar. The consequence is that pinning the strip
     // grows the row by one text line instead of overlaying — stated in the report (worklog, D4).
     let picture_below = if revealed_image { picture(false) } else { None };
     let inner = inner.when_some(picture_below, |row, picture| {

@@ -22,8 +22,8 @@ window; everything else is pinned by a test, a mutation-probed source guard, or 
 | 4 | After using the sidebar name filter, clicking the virtual filename leaves typing going to the filter | Fixed on **both** click paths. The filter's focus is a `bool` no `window.focus` releases, and the inline title's press stopped propagation before the editor body could release it. `begin_rename_on` releases the fields, and so does the "rename already in flight" branch, which never reaches `begin_rename_on` at all. |
 | 5 | `Enter` on the virtual filename must go to the start of the note, not the end | Fixed. `Enter` on the `Header` surface now sets `focus_editor_after_commit`, exactly what `Tab` has always done there; the tree and flat-list surfaces keep a plain commit, because the reader is still in the sidebar. |
 | 6 | A second window opens fullscreen; keep the mechanism but hide it behind a disabled constant | Done. `RESTORE_FULLSCREEN = false` gates the decision through `remembered_bounds_are_fullscreen`; the state is still written and still read. A test asserts the *decision*, because clippy refuses an `assert!` over a constant and an assertion the build cannot run is a comment. |
-| 7a | Hovering and clicking a picture must not show code that hides it | Fixed by re-deriving the picture from the line (ADR-0190). The projection is unchanged on purpose — a caret on the line must yield editable source text, and the image run genuinely is not there. `lone_embedded_image` asks the projection's own rule of the raw line, and the row draws the source **above** the picture. The state that decides it is `PreparedBlock::caret_here`, "the caret is in this row" *regardless of the blink*: `caret_byte` is gated on the blink phase and would have flickered the picture twice a second. |
-| 7b | `⤢` opens a fullscreen viewer, `</>` temporarily shows the source above the picture without hiding it | Done. Both controls live in a pill on a fixed dark scrim (the pill is on a photograph in every palette); the pill stops the press so it cannot move the caret. `</>` pins the strip, keyed by `(document, block)` and dropped on a document change. |
+| 7a | Hovering and clicking a picture must not show code that hides it | Fixed by re-deriving the picture from the line (ADR-0190). The projection is unchanged on purpose — a caret on the line must yield editable source text, and the image run genuinely is not there. `lone_embedded_image` asks the projection's own rule of the raw line, and the row keeps drawing the picture. **Amended before the commit, on the reader's correction:** the caret alone does *not* turn the source strip on — a clicked picture keeps just the picture and its controls, and only `</>` shows the code. `revealed_image` is therefore `standalone_image.is_none() && image_subject.is_some() && source_pinned`. The state that keeps the picture painted is `PreparedBlock::caret_here`, "the caret is in this row" *regardless of the blink*: `caret_byte` is gated on the blink phase and would have flickered the picture twice a second. |
+| 7b | `⤢` opens a fullscreen viewer, `</>` temporarily shows the source above the picture without hiding it | Done. Both controls live in a pill on a fixed dark scrim (the pill is on a photograph in every palette); the pill stops the press so it cannot move the caret. `</>` pins the strip, keyed by `(document, block)` and dropped on a document change. A failed preview ("предпросмотр недоступен") carries the same `</>` control to the right of its label — no auto-revealed code there either; the code is one press away. |
 | 7c | A fullscreen image viewer | Done. Fit to the window, never enlarged, closed by `Escape`, by a click outside the picture and by its own `×`. It holds the decoded frame, not a target string, so it never has to fetch or decode anything after the reader opens it, and a scroll that carries the row out of the virtualised window cannot close it. |
 
 ## 2. Evidence and measurements
@@ -38,6 +38,7 @@ window; everything else is pinned by a test, a mutation-probed source guard, or 
 | 3c's scan finds every target | `scan_network_images` replicated over the note | 3 targets, fence closed at EOF |
 | the annotation rule is derived once | `non_prose.rs`'s `frontmatter_end` now delegates to `frontmatter::block_line_count`; no other file in the workspace contains a second derivation | guarded (PY97A, PY97B) |
 | the caret does not flicker the picture | `PreparedBlock::caret_here` is derived from `caret_byte.is_some()` *before* the `caret_visible` gate, which is the blink phase | guarded (PY97I) |
+| the caret alone cannot reveal the source | `revealed_image` requires `source_pinned`; the amendment's mutation probes removed the pin term and renamed the failed preview's control — both caught | confirmed (probed) |
 | the i18n layer covers the new labels | `--check` and `--coverage` over `ru.json` | **667 / 667**, both green |
 
 ## 3. Changed and new files
@@ -125,7 +126,8 @@ Three things need eyes on a running window, because they are about pixels and so
    indistinguishable from one that was never wrong in a synthetic image.
 2. **The image row's controls and viewer.** Hover a picture: the pill must be legible over the
    picture; `⤢` must fill the window with the picture and close on `Escape`, on a click outside, and
-   on its `×`; `</>` must show the raw line above the picture and survive moving the caret away.
+   on its `×`; clicking the picture itself must keep the picture and show **no** code; `</>` must show
+   the raw line above the picture and survive moving the caret away, and `</>` again must hide it.
 3. **The timed auto-commit toast is Russian.** Wait for the timer with unsaved changes; the toast
    must read «Все изменения Git зафиксированы» (and «…; медиафайлы ушли в Git LFS» when media went
    through LFS).
@@ -135,16 +137,16 @@ Three things need eyes on a running window, because they are about pixels and so
 - **The "floating preview that does not push content down" is not implemented.** The reader's item 7
   ends with a nuance this report has to be honest about: in Obsidian, while the reader *types* an
   `![…](…)` line, a preview appears under the field and does not move the lines below it, and the
-  settled state only arrives when typing ends. The state machine — preview while the caret is on the
-  line, picture alone when it leaves — is implemented (§1, item 7a); the *floating* is not. The strip
-  is in flow, so entering the line grows the row by one text line. An overlay was rejected on
-  documented grounds (ADR-0190): rows paint in document order inside one virtualised list and the
-  list's height arithmetic is captured at prepaint, so a row that paints outside its own box would be
-  covered by the rows below it and would desynchronise the scrollbar. Doing it properly means
-  painting the preview in a later phase than the rows — a window-level overlay anchored to the row's
-  painted bounds, which are one frame stale by construction (the frame is usually one turn stale).
-  That is a real piece of machinery, not a tweak, and it deserves its own iteration with its own
-  report.
+  settled state only arrives when typing ends. The state machine — the picture alone while the caret
+  is on the line, source only by pin — is implemented (§1, item 7a, as amended); the *floating* is
+  not. The pinned strip is in flow, so pinning it grows the row by one text line. An overlay was
+  rejected on documented grounds (ADR-0190): rows paint in document order inside one virtualised list
+  and the list's height arithmetic is captured at prepaint, so a row that paints outside its own box
+  would be covered by the rows below it and would desynchronise the scrollbar. Doing it properly
+  means painting the preview in a later phase than the rows — a window-level overlay anchored to the
+  row's painted bounds, which are one frame stale by construction (the frame is usually one turn
+  stale). That is a real piece of machinery, not a tweak, and it deserves its own iteration with its
+  own report.
 - **The controls are always visible, not hover-only.** gpui 0.2.2 has no `visible_on_hover`, and the
   row elements are not rebuilt while the document and revision are unchanged, so a hover flag would
   have to re-splice every visible row on every enter and leave. An `opacity(0)` pill would keep its

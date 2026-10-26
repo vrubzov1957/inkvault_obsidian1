@@ -12104,14 +12104,16 @@ PY97H'
 
 # The image row keeps its picture (ADR-0190). The projection is unchanged on purpose; the renderer
 # re-derives the picture from the line, and the state that decides it must be the caret's *presence*,
-# never the blink phase — which is what would flicker the picture twice a second.
-check "Iteration 97 an image row draws its source above its picture" bash -c 'python3 -S - <<"PY97I"
+# never the blink phase — which is what would flicker the picture twice a second. As amended in the
+# same iteration: the caret alone no longer turns the source strip on — only the `</>` pin does, so
+# clicking the picture keeps the picture and hides the code.
+check "Iteration 97 an image row keeps its picture and shows its source only by pin" bash -c 'python3 -S - <<"PY97I"
 from pathlib import Path
 
 render = Path("crates/app/src/ui/window/editor_render.rs").read_text(encoding="utf-8")
 for needle in (
     "lone_embedded_image(source_line)",
-    "let revealed_image = standalone_image.is_none() && image_subject.is_some();",
+    "let revealed_image = standalone_image.is_none() && image_subject.is_some() && source_pinned;",
     "struct ImageSubject",
     "prepared.caret_here",
 ):
@@ -12121,6 +12123,13 @@ assert "(standalone_image.as_ref(), inline_preview)" not in render, (
 )
 assert "caret_byte.is_some() =>" not in render, "the reveal state must not read the blink"
 assert "when_some(picture_below" in render, "the picture is not appended under the source"
+# The caret must not be able to turn the strip on by itself: `revealed_image` is the only producer
+# of the in-flow strip, and it now names the pin.
+assert "image_subject.is_some() && source_pinned" in render, (
+    "the caret alone can reveal the source again"
+)
+# The failed preview carries its own code control instead of an auto-revealed strip.
+assert "image-source-failed-" in render, "the failed preview lost its code control"
 block = Path("crates/app/src/ui/editor_block.rs").read_text(encoding="utf-8")
 assert "pub caret_here: bool" in block, "the caret-presence flag is gone"
 assert "caret_here: caret_byte.is_some()" in block, "the flag is not derived from the caret"
