@@ -6,6 +6,7 @@
 
 use super::*;
 use crate::i18n::tr;
+use gpui::RenderImage;
 
 /// The element id of one profile row in the document menu. Static per profile, so the id is a
 /// constant the tests and the guards can name rather than a formatted string.
@@ -1589,4 +1590,180 @@ impl WorkspaceWindow {
             .text_color(TEXT)
             .child(notice.message.clone())
     }
+
+    /// Open the fullscreen viewer on one already-decoded picture (iteration 97, item 7c).
+    ///
+    /// The frame and its dimensions arrive together because both come from the same decode: a
+    /// viewer that measured the picture again would be a second answer to "how big is it", and one
+    /// that took only the frame could not fit it to the window without unwrapping the frame's own
+    /// descriptor on the paint path.
+    pub(super) fn open_image_viewer(
+        &mut self,
+        image: Arc<RenderImage>,
+        width: u32,
+        height: u32,
+        label: String,
+        cx: &mut Context<Self>,
+    ) {
+        self.image_viewer = Some(ImageViewer {
+            image,
+            width,
+            height,
+            label,
+        });
+        cx.notify();
+    }
+
+    pub(super) fn close_image_viewer(&mut self, cx: &mut Context<Self>) {
+        if self.image_viewer.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    /// Pin or unpin the source strip of one image row.
+    ///
+    /// A toggle rather than a set: the reader asked for "temporarily show the source above this
+    /// picture", and a second pinned row would answer a question nobody asked. Keyed by block
+    /// because a block index is what the row renderer knows; the document is part of the key
+    /// because the same index means a different line in another note.
+    pub(super) fn toggle_image_source_pin(
+        &mut self,
+        document: DocumentId,
+        block: usize,
+        cx: &mut Context<Self>,
+    ) {
+        let key = (document, block);
+        self.image_source_pin = (self.image_source_pin != Some(key)).then_some(key);
+        cx.notify();
+    }
+
+    /// The fullscreen image viewer, or an empty element when none is open.
+    ///
+    /// The backdrop is the dismiss target: a press anywhere outside the picture closes the viewer,
+    /// which is what every lightbox does and what makes `Escape` a convenience rather than the only
+    /// way out. The picture itself stops the propagation, so a press on the picture is not a press
+    /// outside it.
+    pub(super) fn render_image_viewer(
+        &mut self,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> gpui::Stateful<gpui::Div> {
+        let Some(viewer) = self.image_viewer.as_ref() else {
+            return div().id("image-viewer-empty");
+        };
+        let zoom = self.app.settings.ui_zoom;
+        let viewport = window.viewport_size();
+        // The margin is what makes the picture read as *inside* a frame rather than as a background
+        // that happens to have edges: a picture touching the window edge looks like a wallpaper.
+        let margin = 32.0 * zoom;
+        let available_width = (f32::from(viewport.width) - 2.0 * margin).max(64.0);
+        let available_height = (f32::from(viewport.height) - 2.0 * margin).max(64.0);
+        let natural_width = viewer.width.max(1) as f32;
+        let natural_height = viewer.height.max(1) as f32;
+        // Fit, never enlarge. A 32 px icon blown up to fill a 4K window is a blur with a caption;
+        // the reason to open the viewer is a picture the column's ceiling made too small, and that
+        // picture is larger than the ceiling, not smaller than the window.
+        let scale = (available_width / natural_width)
+            .min(available_height / natural_height)
+            .min(1.0)
+            .clamp(0.01, 1.0);
+        let display_width = (natural_width * scale).max(1.0);
+        let display_height = (natural_height * scale).max(1.0);
+        let image = viewer.image.clone();
+        let label = viewer.label.clone();
+        div()
+            .id("image-viewer")
+            .absolute()
+            .top(rems(0.0 / 16.0))
+            .right(rems(0.0 / 16.0))
+            .bottom(rems(0.0 / 16.0))
+            .left(rems(0.0 / 16.0))
+            .flex()
+            .flex_col()
+            .items_center()
+            .justify_center()
+            .gap_3()
+            .bg(Rgba {
+                r: 0.0,
+                g: 0.0,
+                b: 0.0,
+                a: 0.86,
+            })
+            .occlude()
+            .on_click(cx.listener(|this, _: &gpui::ClickEvent, _, cx| this.close_image_viewer(cx)))
+            .child(
+                div()
+                    .id("image-viewer-picture")
+                    .rounded_md()
+                    .overflow_hidden()
+                    .shadow_lg()
+                    // A press on the picture is not a press outside it. Without this the viewer
+                    // would close on the one surface the reader opened it to look at.
+                    .on_click(|_, _, app| app.stop_propagation())
+                    .child(
+                        canvas(
+                            |_, _, _| (),
+                            move |bounds, _, window, _| {
+                                let _ = window.paint_image(
+                                    bounds,
+                                    Default::default(),
+                                    image.clone(),
+                                    0,
+                                    false,
+                                );
+                            },
+                        )
+                        .w(px(display_width))
+                        .h(px(display_height)),
+                    ),
+            )
+            .when(!label.is_empty(), |viewer| {
+                viewer.child(
+                    div()
+                        .max_w(px(available_width))
+                        .text_size(ui_text_px(&self.app.settings, 12.0))
+                        .text_color(TEXT_MUTED)
+                        .child(label),
+                )
+            })
+            .child(
+                div()
+                    .id("image-viewer-close")
+                    .absolute()
+                    .top(px(margin / 2.0))
+                    .right(px(margin / 2.0))
+                    .size(rems(26.0 / 16.0))
+                    .rounded_sm()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .cursor_pointer()
+                    .hover(|style| style.bg(BG_HOVER))
+                    .tooltip(|_, app| {
+                        app.new(|_| ControlTooltip {
+                            text: SharedString::from(tr("Close image viewer")),
+                        })
+                        .into()
+                    })
+                    .on_click(
+                        cx.listener(|this, _: &gpui::ClickEvent, _, cx| {
+                            this.close_image_viewer(cx)
+                        }),
+                    )
+                    .child(icons::icon(icons::CLOSE, 14.0, TEXT_CHROME)),
+            )
+    }
+}
+
+/// One open fullscreen image viewer (iteration 97, item 7c).
+///
+/// It carries the decoded frame rather than the target string on purpose — see
+/// `WorkspaceWindow::image_viewer` — and the dimensions beside it so the fit-to-window scale is
+/// arithmetic over numbers the decode already produced.
+pub(super) struct ImageViewer {
+    pub(super) image: Arc<RenderImage>,
+    pub(super) width: u32,
+    pub(super) height: u32,
+    /// The alt text, or the target when the note gave no alt text. The viewer's one line of type.
+    pub(super) label: String,
 }

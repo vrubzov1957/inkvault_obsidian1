@@ -154,6 +154,42 @@ pub enum TrashAction {
     Purge,
 }
 
+/// What a finished Git request wants to tell the reader.
+///
+/// Two kinds, and the difference is *who owns the sentence* (iteration 97, item 2). Most notices are
+/// composed by the caller that asked for the work — they already name a path or a count, and the UI
+/// thread is the only place a translated sentence can be built. The timed auto-commit is the other
+/// kind: the worker knows what happened (`committed`, and whether the media went through LFS) and
+/// cannot know what to call it, because the Git module holds no interface text. So it answers with
+/// the fact and the window spells it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum GitNotice {
+    /// A sentence the caller composed. Shown as it is.
+    Text(String),
+    /// One timed auto-commit, described by what it did rather than by what it says.
+    AutoCommit { media_via_lfs: bool },
+    /// One path staged or unstaged from the Git panel.
+    StagedPath { path: String, staged: bool },
+    /// Every path of one panel tick staged or unstaged.
+    StagedCount { files: usize, staged: bool },
+    /// A revert of one change, which the worker can only name by path.
+    Reverted { path: String },
+    /// A commit the reader asked for from the Git panel.
+    Committed,
+}
+
+impl From<String> for GitNotice {
+    fn from(text: String) -> Self {
+        Self::Text(text)
+    }
+}
+
+impl From<&str> for GitNotice {
+    fn from(text: &str) -> Self {
+        Self::Text(text.to_owned())
+    }
+}
+
 #[derive(Clone, Debug)]
 pub enum GitResult {
     RepoState {
@@ -201,7 +237,7 @@ pub enum GitResult {
     Changes {
         generation: u64,
         result: Result<Vec<GitChange>, String>,
-        notice: Option<String>,
+        notice: Option<GitNotice>,
     },
     TrashList {
         generation: u64,
@@ -402,11 +438,7 @@ fn process_request(root: &std::path::Path, request: GitRequest, tx: &Sender<GitR
             GitResult::Changes {
                 generation,
                 result,
-                notice: Some(if staged {
-                    format!("Staged {path}")
-                } else {
-                    format!("Unstaged {path}")
-                }),
+                notice: Some(GitNotice::StagedPath { path, staged }),
             }
         }
         GitRequest::SetAllStaged {
@@ -419,10 +451,9 @@ fn process_request(root: &std::path::Path, request: GitRequest, tx: &Sender<GitR
             GitResult::Changes {
                 generation,
                 result,
-                notice: Some(if staged {
-                    format!("Staged {} file(s)", paths.len())
-                } else {
-                    format!("Unstaged {} file(s)", paths.len())
+                notice: Some(GitNotice::StagedCount {
+                    files: paths.len(),
+                    staged,
                 }),
             }
         }
@@ -432,7 +463,7 @@ fn process_request(root: &std::path::Path, request: GitRequest, tx: &Sender<GitR
             GitResult::Changes {
                 generation,
                 result,
-                notice: Some(format!("Reverted {path}")),
+                notice: Some(GitNotice::Reverted { path }),
             }
         }
         GitRequest::CommitStaged {
@@ -444,7 +475,7 @@ fn process_request(root: &std::path::Path, request: GitRequest, tx: &Sender<GitR
             GitResult::Changes {
                 generation,
                 result,
-                notice: Some("Committed staged changes".into()),
+                notice: Some(GitNotice::Committed),
             }
         }
         GitRequest::CommitAll {

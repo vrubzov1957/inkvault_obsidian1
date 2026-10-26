@@ -17,7 +17,9 @@
 
 use super::*;
 use crate::i18n::tr;
-use crate::image_media::{LocaliseOutcome, LocaliseRequest, MEDIA_DIRECTORY, scan_network_images};
+use crate::image_media::{
+    LocaliseOutcome, LocaliseRequest, MEDIA_DIRECTORY, media_directory_for, scan_network_images,
+};
 use inkvault_core::vault::NetworkImagePolicy;
 use std::time::Instant;
 
@@ -106,16 +108,19 @@ impl WorkspaceWindow {
             cx.notify();
             return;
         }
+        let note_dir = document.native_path.parent().map_or_else(
+            || self.vault.root.native.clone(),
+            std::path::Path::to_path_buf,
+        );
         let request = LocaliseRequest {
             document_id,
             revision: document.editor.revision(),
             source: source.clone(),
             targets: targets.clone(),
-            media_dir: self.vault.root.native.join(MEDIA_DIRECTORY),
-            note_dir: document.native_path.parent().map_or_else(
-                || self.vault.root.native.clone(),
-                std::path::Path::to_path_buf,
-            ),
+            // The folder is chosen from the note, not from the window: a link that cannot be
+            // resolved from the note is a file written for nobody (iteration 97, item 3c).
+            media_dir: media_directory_for(&self.vault.root.native, &note_dir),
+            note_dir,
         };
         if self
             .image_localise_worker

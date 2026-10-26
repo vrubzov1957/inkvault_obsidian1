@@ -1497,7 +1497,7 @@ check "IME marked-text edits coalesce into one undo transaction" bash -c 'gq -q 
 check "Stage-2 Unicode fixtures cover ZWJ emoji and Japanese composition" bash -c 'gq -q "utf16_roundtrip_handles_zwj_emoji_and_japanese" crates/core/tests/coordinates.rs && gq -q "japanese_ime_composition_replaces_marked_text_without_splitting_utf8" crates/core/tests/editor_properties.rs'
 check "editor command keys close transient IME marked state" bash -c 'gq -A28 "let Some(document_id) = self.vault.active_document else" crates/app/src/ui/window | grep -q "finish_ime_composition" || gq -q "A command key ends the current marked-text transaction" crates/app/src/ui/window'
 check "IME intermediate text is excluded from autosave and session snapshots" bash -c 'gq -A25 "fn maybe_autosave" crates/app/src/ui/window | grep -q "self.ime_document != Some" && gq -A30 "fn capture_live_view_state_if_changed" crates/app/src/ui/window | grep -q "self.ime_document == Some"'
-check "editor indentation guides stop at the real source row" bash -c 'gq -A520 "fn render_editor_block" crates/app/src/ui/window | grep -q "source_line" && gq -A520 "fn render_editor_block" crates/app/src/ui/window | grep -q "line_height_px_for_mode(style, reading_mode).*font_scale"'
+check "editor indentation guides stop at the real source row" bash -c 'gq -A1200 "fn render_editor_block" crates/app/src/ui/window | grep -q "source_line" && gq -A1200 "fn render_editor_block" crates/app/src/ui/window | grep -q "line_height_px_for_mode(style, reading_mode).*font_scale"'
 check "session view state persists selection anchor with schema-1 compatibility" bash -c 'gq -q "selection_anchor_offset: Option<usize>" crates/core/src/session.rs && gq -q "legacy_view_state_without_selection_anchor_deserializes" crates/core/src/session.rs && gq -q "editor_selection_anchor_offset" crates/app/src/ui/window'
 check "shaped TextLayout cache is published only after GPUI prepaint" bash -c 'python3 -S - <<"PY2"
 from pathlib import Path
@@ -7531,7 +7531,9 @@ import re
 window = __import__("window_source").text()
 w = re.sub(r"\s+", " ", window)
 start = w.index("if let Some(copy_range)")
-end = w.index("} else if let (Some(image_meta)", start)
+# Iteration 97 folded the old image branch into a `picture` closure, so the anchor that ended this
+# region moved with it; the region is still "the copy control, up to the next branch".
+end = w.index("} else if let Some(picture) = collapsed_picture.take()", start)
 region = w[start:end]
 
 assert "code-copy-group-" in region, "the label and its cover must share a hover group"
@@ -9583,9 +9585,13 @@ assert "Some(1) => Ok(true)" in helper and "Some(0) => Ok(false)" in helper, (
 )
 notice = text[text.index("impl CommitOutcome {"):]
 notice = notice[: notice.index("\n}")]
-assert "(false, _) => None" in notice, (
-    "a tick that committed nothing must not produce a notice the reader has to dismiss"
+# Iteration 97: the fact leaves the worker, and the sentence belongs to the window. A tick that
+# committed nothing still says nothing, through the then_some form.
+assert "Option<super::worker::GitNotice>" in notice, (
+    "the notice is a sentence in a module that has no interface again"
 )
+assert "GitNotice::AutoCommit {" in notice, "the notice no longer names what happened"
+assert "then_some" in notice, "a tick that committed nothing must not produce a notice"
 for keeper in (
     "fn staged_changes_exist_answers_false_when_the_index_matches_head",
 ):
@@ -11870,6 +11876,315 @@ assert "- Status:" in report or "**Status:" in report, "the report does not stat
 for number in range(186, 189):
     assert "ADR-0%d" % number in report, number
 PY96D'
+
+# The annotation at the top of a note is a *structural* fact, not a rendering preference, and the
+# reader said exactly that: "это не обычная линия разделитель посреди строки, а именно очерчивает
+# границы аннотации и работает только когда определённый паттерн строго в начале файла". The defect
+# had two halves: a scanner existed (in the spelling module, private, answering a byte offset) and the
+# projection did not ask it. Both halves are guarded — the delegation, and the classification that
+# runs before the fences and the tables can read a line.
+check "Iteration 97 the annotation rule is derived once and every reader asks it" bash -c 'python3 -S - <<"PY97A"
+from pathlib import Path
+
+
+def read(rel):
+    return Path(rel).read_text(encoding="utf-8")
+
+
+frontmatter = read("crates/core/src/markdown/frontmatter.rs")
+for needle in (
+    "pub fn block_line_count(source: &str) -> Option<usize>",
+    "pub fn part_at(source: &str, line_index: usize) -> Option<FrontmatterPart>",
+    "pub enum FrontmatterPart",
+    "OpeningDelimiter",
+    "ClosingDelimiter",
+):
+    assert needle in frontmatter, needle
+assert "|| text == " in frontmatter and "..." in frontmatter, (
+    "the closing `...` spelling is not recognised"
+)
+
+# One derivation, not two: the spelling exclusion delegates instead of scanning again.
+non_prose = read("crates/core/src/markdown/non_prose.rs")
+body = non_prose[non_prose.index("fn frontmatter_end") :][:240]
+assert "super::frontmatter::block_line_count(source)?" in body, (
+    "the spelling exclusion scans for the annotation a second time"
+)
+
+# The projection classifies every line through one author, and the two classifiers that could
+# otherwise mis-read YAML skip the lines it marked.
+builder = read("crates/core/src/display_map/builder.rs")
+assert "frontmatter: Option<FrontmatterPart>" in builder, "a line carries no annotation part"
+assert "fn classify_frontmatter" in builder, "the classification has no single author"
+assert "classify_frontmatter(&mut lines, source);" in builder, (
+    "the classification exists but is never run"
+)
+assert "TextStyleId::Frontmatter" in builder, "the block is not given the annotation style"
+fenced = builder[builder.index("fn classify_fenced_code") :][:1200]
+assert "if line.frontmatter.is_some() {" in fenced, (
+    "a fence can open inside the annotation"
+)
+tables = builder[builder.index("fn classify_markdown_tables") :][:3000]
+assert "header.frontmatter.is_some()" in tables, "a table header inside the annotation is read"
+assert "separator.frontmatter.is_some()" in tables, "a table separator inside it is read"
+PY97A'
+
+# The renderer answers the new style in every exhaustive match, which a compile error already covers;
+# what the compiler cannot see is that the annotation is *not* routed through the fenced-code chrome
+# (D2) and that nothing else in the app grew a second frontmatter scanner.
+check "Iteration 97 the annotation is a block classification and not a renderer heuristic" bash -c 'python3 -S - <<"PY97B"
+from pathlib import Path
+
+
+def read(rel):
+    return Path(rel).read_text(encoding="utf-8")
+
+
+block = read("crates/app/src/ui/editor_block.rs")
+# The delimiters are not a rule, and the code font is what makes it metadata rather than a quote.
+assert "TextStyleId::Frontmatter\n            && matches!(trimmed" in block or (
+    "block.block_style != TextStyleId::Frontmatter" in block
+), "an annotation delimiter would be painted as a rule"
+assert "|| block.block_style == TextStyleId::Frontmatter" in block, (
+    "the annotation is not set in the code font"
+)
+# No second scanner: nothing outside the one rule derives "where does the annotation end".
+for path in (
+    "crates/app/src/ui/editor_block.rs",
+    "crates/app/src/ui/window/mod.rs",
+    "crates/app/src/ui/window/editor_render.rs",
+    "crates/core/src/display_map/model.rs",
+):
+    text = read(path)
+    for pattern in ("fn frontmatter_end", "frontmatter_end("):
+        assert pattern not in text, "%s grew a second derivation: %s" % (path, pattern)
+PY97B'
+
+# The frame handed to gpui is BGRA (ADR-0191), and the swap happens exactly once. The known-answer
+# test pins the order; this guard pins the *place*, because a second swap at paint would cancel the
+# first and restore the blue-skin photograph while every test still passed.
+check "Iteration 97 the decoded frame is BGRA at the one decode point" bash -c 'python3 -S - <<"PY97C"
+from pathlib import Path
+
+
+def read(rel):
+    return Path(rel).read_text(encoding="utf-8")
+
+
+decode = read("crates/app/src/inline_image.rs")
+assert "as_chunks_mut::<4>()" in decode, "the channel swap is not the chunked one"
+assert "pixel.swap(0, 2);" in decode, "no swap at the decoder"
+assert decode.count("swap(0, 2)") == 1, "the swap is not a single point"
+# The decode is the only RGBA-shaped buffer in the module: a second `to_rgba8` would be a second
+# frame that never met the swap.
+assert decode.count("to_rgba8") == 1, "a second RGBA buffer appeared beside the swapped one"
+assert "pub pixels: Vec<u8>" in decode, "the buffer moved"
+assert "**BGRA**" in decode, "the buffer no longer says which order its channels are in"
+# No renderer re-swaps what the decoder already got right.
+render = read("crates/app/src/ui/window/editor_render.rs")
+assert "swap(0, 2)" not in render, "the paint path swaps channels a second time"
+mini = read("crates/app/src/minimap/worker.rs")
+assert mini.count("swap(0, 2)") <= 1, "the minimap grew a second swap"
+PY97C'
+
+# The picture's height ceiling is a number of text lines, not the 420 px constant that squeezed a
+# 500x643 portrait to a third of the column (item 3b). The scale is a pure function with tests, so a
+# restored constant is a failing build, but the guard keeps a second ceiling from appearing beside it.
+check "Iteration 97 the image ceiling is typography and not a pixel constant" bash -c 'python3 -S - <<"PY97D"
+from pathlib import Path
+
+render = Path("crates/app/src/ui/window/editor_render.rs").read_text(encoding="utf-8")
+assert "fn image_display_scale(" in render, "the scale stopped being one function"
+assert "image_display_scale(natural_width" in render, "the row no longer calls the scale"
+assert "(natural_width * image_scale)" in render, (
+    "the scale is no longer one number the row reads"
+)
+assert "* IMAGE_MAX_HEIGHT_LINES" in render, "the ceiling is no longer a number of text lines"
+mod = Path("crates/app/src/ui/window/mod.rs").read_text(encoding="utf-8")
+assert "const IMAGE_MAX_HEIGHT_LINES: f32 = 24.0;" in mod, "the ceiling constant moved"
+# The test module reads the constant too; only the painted row may.
+assert render.split("#[cfg(test)]", 1)[0].count("IMAGE_MAX_HEIGHT_LINES") == 1, (
+    "the ceiling is read in more than one place"
+)
+PY97D'
+
+# The media directory is the one a note can reach (item 3c): the vault's `media/` for a note inside
+# the vault, the note's own `media/` otherwise. The defect was `relative_link` returning `None` across
+# roots, which is exactly the case the second arm exists for.
+check "Iteration 97 the media folder is one the note can link against" bash -c 'python3 -S - <<"PY97E"
+from pathlib import Path
+
+media = Path("crates/app/src/image_media.rs").read_text(encoding="utf-8")
+assert "pub fn media_directory_for(" in media, "the chooser moved or was renamed"
+assert "the_media_folder_is_one_the_note_can_reach" in media, "the chooser lost its test"
+prompt = Path("crates/app/src/ui/window/image_prompt.rs").read_text(encoding="utf-8")
+assert "media_directory_for(&self.vault.root.native, &note_dir)" in prompt, (
+    "the prompt picks the media directory some other way"
+)
+PY97E'
+
+# The auto-commit notice is typed, and no interface text lives in a module that has none (ADR-0192).
+# The reader saw English in a Russian window because the sentence existed as a literal that no
+# `tr()` ever saw; the guard keeps the sentence out of the worker for good.
+check "Iteration 97 a git worker never composes a sentence for the reader" bash -c 'python3 -S - <<"PY97F"
+from pathlib import Path
+
+
+def read(rel):
+    return Path(rel).read_text(encoding="utf-8")
+
+
+import re
+for module in ("crates/app/src/git/command.rs", "crates/app/src/git/worker.rs"):
+    text = read(module).split("#[cfg(test)]", 1)[0]
+    # A string literal handed to the window is interface text wherever it sits in the module. The
+    # tests below the split are allowed their fixtures.
+    assert "Some(\"" not in text, module + " answers the window with a literal"
+    assert "Some( \"" not in text, module + " answers the window with a literal"
+command = read("crates/app/src/git/command.rs")
+assert "pub enum GitNotice" not in command, "the notice enum does not belong to a command"
+assert "GitNotice::AutoCommit {" in command, "the command no longer names what happened"
+worker = read("crates/app/src/git/worker.rs")
+assert "pub enum GitNotice" in worker, "the notice enum moved"
+assert "AutoCommit { media_via_lfs: bool }" in worker, "the LFS fact is not carried"
+window = read("crates/app/src/ui/window/git.rs")
+assert "fn git_notice_sentence" in window, "the window stopped building the sentence"
+assert "tr(\"Committed all Git changes; media went to Git LFS\")" in window, (
+    "the LFS variant lost its own sentence"
+)
+assert "tr(\"Committed all Git changes\")" in window, "the plain variant lost its sentence"
+PY97F'
+
+# The rename lane takes the keyboard, and the filter fields are a bool no `window.focus` releases
+# (item 4). Both click paths must release, and the header's `Enter` must mean what `Tab` means
+# (item 5): done renaming, back to the note, at the start.
+check "Iteration 97 the rename lane releases the filter and Enter starts the note" bash -c 'python3 -S - <<"PY97G"
+from pathlib import Path
+
+window = Path("crates/app/src/ui/window/mod.rs").read_text(encoding="utf-8")
+
+
+def body_of(name):
+    start = window.index("fn %s" % name)
+    return window[start : start + 4000]
+
+
+begin = body_of("begin_rename_on")
+assert "self.release_filter_fields();" in begin, "beginning a rename leaves the filter focused"
+assert begin.index("self.search.input_focused = false;") < begin.index(
+    "self.release_filter_fields();"
+), "the release must follow the bool it corrects"
+key = body_of("handle_rename_key")
+enter = key[key.index("\"enter\" => {") : key.index("\"tab\" => {")]
+assert "edit.surface == RenameSurface::Header" in enter, "Enter commits the same on every surface"
+assert "edit.focus_editor_after_commit = true;" in enter, "Enter does not hand the keyboard back"
+assert "self.commit_rename();" in enter, "Enter does not commit"
+render = Path("crates/app/src/ui/window/editor_render.rs").read_text(encoding="utf-8")
+# The second click path — a rename already in flight — never reaches `begin_rename_on`, so it has
+# to release here too; the assertion names the comment that says why.
+assert "so the release has to happen here too (iteration 97, item 4)." in render, (
+    "the in-flight rename click no longer releases the filter"
+)
+assert "this.release_filter_fields();" in render, "the click path lost its release"
+PY97G'
+
+# A second window never opens fullscreen, and the mechanism is kept behind one constant (item 6).
+check "Iteration 97 a window opens windowed and the restore is one gated constant" bash -c 'python3 -S - <<"PY97H"
+from pathlib import Path
+
+bootstrap = Path("crates/app/src/bootstrap.rs").read_text(encoding="utf-8")
+assert "const RESTORE_FULLSCREEN: bool = false;" in bootstrap, "the gate is not a false constant"
+assert "remembered_bounds_are_fullscreen(state.fullscreen)" in bootstrap, (
+    "the read no longer gates the bounds"
+)
+assert "WindowBounds::Windowed(bounds)" in bootstrap, "the windowed branch is gone"
+assert "WindowBounds::Fullscreen(bounds)" in bootstrap, "the mechanism was deleted instead of gated"
+assert "a_remembered_fullscreen_state_is_not_restored" in bootstrap, "the gate lost its test"
+PY97H'
+
+# The image row keeps its picture (ADR-0190). The projection is unchanged on purpose; the renderer
+# re-derives the picture from the line, and the state that decides it must be the caret's *presence*,
+# never the blink phase — which is what would flicker the picture twice a second.
+check "Iteration 97 an image row draws its source above its picture" bash -c 'python3 -S - <<"PY97I"
+from pathlib import Path
+
+render = Path("crates/app/src/ui/window/editor_render.rs").read_text(encoding="utf-8")
+for needle in (
+    "lone_embedded_image(source_line)",
+    "let revealed_image = standalone_image.is_none() && image_subject.is_some();",
+    "struct ImageSubject",
+    "prepared.caret_here",
+):
+    assert needle in render, needle
+assert "(standalone_image.as_ref(), inline_preview)" not in render, (
+    "the old branch replaced the picture with its source"
+)
+assert "caret_byte.is_some() =>" not in render, "the reveal state must not read the blink"
+assert "when_some(picture_below" in render, "the picture is not appended under the source"
+block = Path("crates/app/src/ui/editor_block.rs").read_text(encoding="utf-8")
+assert "pub caret_here: bool" in block, "the caret-presence flag is gone"
+assert "caret_here: caret_byte.is_some()" in block, "the flag is not derived from the caret"
+core = Path("crates/core/src/display_map/builder.rs").read_text(encoding="utf-8")
+assert "pub fn lone_embedded_image(line: &str) -> Option<LoneEmbeddedImage>" in core, (
+    "the rule moved or was renamed"
+)
+PY97I'
+
+# The two controls act, are named in the reader language, and never move the caret (item 7b/7c).
+check "Iteration 97 the image controls are translated and never steal the caret" bash -c 'python3 -S - <<"PY97J"
+from pathlib import Path
+
+render = Path("crates/app/src/ui/window/editor_render.rs").read_text(encoding="utf-8")
+assert "tr(\"Open image fullscreen\")" in render, "the expand control says nothing"
+assert "tr(\"Show source\")" in render, "the source control says nothing"
+assert "on_mouse_down(MouseButton::Left, |_, _, app| app.stop_propagation())" in render, (
+    "a press on the control pill moves the caret into the image line"
+)
+assert "open_image_viewer(" in render and "toggle_image_source_pin(" in render, (
+    "a control does not reach the window"
+)
+overlays = Path("crates/app/src/ui/window/overlays.rs").read_text(encoding="utf-8")
+assert "fn render_image_viewer" in overlays, "the viewer is gone"
+assert "tr(\"Close image viewer\")" in overlays, "the close control says nothing"
+assert "occlude()" in overlays, "the backdrop lets presses through to the editor"
+assert ".on_click(|_, _, app| app.stop_propagation())" in overlays, (
+    "a press on the picture closes the viewer"
+)
+for module in ("crates/app/src/ui/window/mod.rs", "crates/app/src/ui/window/editor_render.rs"):
+    text = Path(module).read_text(encoding="utf-8")
+    for literal in ("Open image fullscreen", "Show source", "Close image viewer"):
+        if "tr(\"%s\")" % literal not in text and literal in text:
+            raise SystemExit("%s uses %r without tr()" % (module, literal))
+PY97J'
+
+check "Iteration 97 the decision records, worklog and report are bundled" bash -c 'python3 -S - <<"PY97K"
+from pathlib import Path
+
+
+def read(rel):
+    return Path(rel).read_text(encoding="utf-8")
+
+
+adrs = [
+    "0189-iteration-97-a-leading-delimiter-block-is-an-annotation.md",
+    "0190-iteration-97-an-image-row-keeps-its-picture.md",
+    "0191-iteration-97-the-frame-handed-to-gpui-is-bgra.md",
+    "0192-iteration-97-a-worker-answers-with-what-happened.md",
+]
+index = read("docs/adr/README.md")
+for name in adrs:
+    text = read("docs/adr/" + name)
+    assert "- Status: Accepted" in text, name
+    assert "- Date: 2026-10-26" in text, name
+    assert name in index, name + " is not indexed"
+    assert "## Decision" in text and "## Consequences" in text, name
+assert "## Iteration 97 " in read("CHANGELOG.md"), "the changelog does not carry the iteration"
+assert Path("docs/working/inkvault-iteration-97-worklog.md").is_file(), "the worklog is missing"
+report = read("docs/iteration_reports/inkvault-iteration-97-report.md")
+assert "- Status:" in report or "**Status:" in report, "the report does not state a verdict"
+for number in range(189, 193):
+    assert "ADR-0%d" % number in report, number
+PY97K'
 
 # --- Worker: report and stop -------------------------------------------------
 #

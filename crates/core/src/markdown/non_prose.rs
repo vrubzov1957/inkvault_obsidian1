@@ -101,20 +101,13 @@ fn scan_fenced_blocks(source: &str, ranges: &mut Vec<Range<usize>>) -> Vec<Range
 }
 
 /// The end offset of a leading `---` frontmatter block, if the document starts with one.
+///
+/// The *rule* lives in [`super::frontmatter`], because the display map needs the same rule to decide
+/// which lines are an annotation; this is only the byte offset of its last line, which is what a
+/// range-merging consumer needs.
 fn frontmatter_end(source: &str) -> Option<usize> {
-    let (first, first_line) = line_spans(source).next()?;
-    debug_assert_eq!(first, 0);
-    if !source[first_line].trim_end().eq_ignore_ascii_case("---") {
-        return None;
-    }
-    for (_, line) in line_spans(source).skip(1) {
-        let text = source[line.clone()].trim_end();
-        if text == "---" || text == "..." {
-            return Some(line.end);
-        }
-    }
-    // An unterminated frontmatter block would swallow the document; treat it as ordinary text.
-    None
+    let count = super::frontmatter::block_line_count(source)?;
+    line_spans(source).nth(count - 1).map(|(_, line)| line.end)
 }
 
 /// The byte range of each line, without its terminator.

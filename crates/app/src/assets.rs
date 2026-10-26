@@ -167,6 +167,7 @@ impl AssetSource for Assets {
             "icons/find-replace-down.svg" => {
                 Some(include_bytes!("../assets/icons/find-replace-down.svg"))
             }
+            "icons/code.svg" => Some(include_bytes!("../assets/icons/code.svg")),
             "icons/InkVault.png" => Some(include_bytes!("../assets/icons/InkVault.png")),
             "themes/inkvault-classic.json" => {
                 Some(include_bytes!("../assets/themes/inkvault-classic.json"))

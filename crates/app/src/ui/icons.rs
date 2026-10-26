@@ -70,6 +70,12 @@ pub const TTS_SPEAKER: &str = "icons/tts-speaker.svg";
 pub const TTS_DOWNLOAD: &str = "icons/tts-download.svg";
 pub const READ_ALOUD_MINIMIZE: &str = "icons/read-aloud-minimize.svg";
 pub const FOCUS_EXPAND: &str = "icons/focus-expand.svg";
+/// The image row's "show the source" control: `</>` — the shape every editor uses for "this is
+/// code". It sits beside [`FOCUS_EXPAND`] on an image row and toggles the raw `![alt](target)` line
+/// above the picture, which is why it must not be mistaken for the expand control: two chevrons
+/// pointing away are "bigger", a slash between two angle brackets is "the text behind it"
+/// (iteration 97, item 7).
+pub const CODE: &str = "icons/code.svg";
 pub const MORE: &str = "icons/more.svg";
 pub const CHECK: &str = "icons/check.svg";
 /// The padlock painted inside a locked tab. A locked tab refuses to close and refuses to change
@@ -148,6 +154,7 @@ pub const ALL: &[&str] = &[
     TTS_DOWNLOAD,
     READ_ALOUD_MINIMIZE,
     FOCUS_EXPAND,
+    CODE,
     MORE,
     CHECK,
     LOCK,

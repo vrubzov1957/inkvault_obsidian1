@@ -1,5 +1,64 @@
 # Changelog
 
+## Iteration 97 — the annotation at the top of a note is an annotation, the pictures are the right colour and the right size, and an image row keeps its picture — 2026-10-26
+
+- **A `---` block that opens a note is drawn as an annotation, not as prose.** YAML frontmatter was
+  body text: `name: x` in the body colour and the closing `---` painted as a rule, because the rule
+  that decides "the document starts with `---`" lived in a private spelling scanner and nothing in the
+  projection asked it anything. `markdown/frontmatter.rs` now owns the rule once — opening delimiter
+  on the document's **first** line, closing `---` or `...`, an unterminated opener is ordinary text —
+  and both the spelling exclusion and the display map ask it. The block gets its own
+  `TextStyleId::Frontmatter`: the code font, the blockquote colour, one raw run per line (so `**x**`
+  keeps its asterisks), no rule for the delimiters, and no fence chrome. A `---` on any other line is
+  still a thematic break. (ADR-0189)
+- **Pictures are no longer blue.** gpui's `RenderImage` is documented as BGRA and the sprite atlas
+  samples `bgra8unorm`; the decoder produced RGBA and handed it over unchanged, which does not fail —
+  it swaps red and blue, so skin went blue and a beige wall went cyan while every white stayed white.
+  The swap now happens once, at the single point where bytes become a texture, and a known-answer
+  test decodes a one-pixel red image and requires `[0, 0, 255, 255]`. (ADR-0191)
+- **Pictures are no longer postage stamps.** The height ceiling was a fixed 420 px — fourteen text
+  lines — so a 500×643 portrait was drawn at a third of the column while Obsidian drew the same file
+  at its natural size. The ceiling is now 24 **body lines**, which follows the reader's zoom and
+  typography, and the width is still capped by the readable column. The scale is a pure function with
+  tests that name both ceilings, so a regression to 420 px fails the build rather than a screenshot.
+- **"Save into media/" lands local copies.** The media directory was always `<vault>/media`, which a
+  note outside the vault root cannot reach, so `relative_link` answered `None` and the note kept its
+  remote addresses. `media_directory_for` picks the vault's `media/` when the note is inside the vault
+  and the note's own `media/` when it is not.
+- **An image row keeps its picture.** Clicking a picture used to replace it with `![alt](target)`,
+  because the projection reveals the markers whenever the caret is on the line and the image run is
+  genuinely gone. The row now re-derives its own picture from the source line through the projection's
+  own rule (`lone_embedded_image`) and draws the source **above** it: click the picture and both are
+  visible, move the caret away and the source hides while the picture stays. The decision is a new
+  `PreparedBlock::caret_here`, which is "the caret is in this row" *regardless of the blink* —
+  `caret_byte` is gated on the blink phase and would have flickered the picture twice a second.
+  (ADR-0190)
+- **An image row has two controls.** A `⤢` opens a fullscreen viewer (fit to the window, never
+  enlarged, closed by `Escape`, by a click outside the picture and by its own `×`), and a `</>` pins
+  the raw source line above the picture. Both sit in a pill on a fixed dark scrim, because the pill is
+  on a photograph in every palette; the pill stops the press so it cannot move the caret. The strip is
+  drawn **in flow**, not as an overlay: rows paint in document order inside one virtualised list and
+  the list's height arithmetic is captured at prepaint, so entering the line grows the row by one text
+  line instead of overlaying.
+- **The auto-commit toast is translated.** `CommitOutcome::notice()` built `"Committed all Git
+  changes"` inside a module that has no interface, and the window showed it verbatim — the one string
+  the reader saw in English that `tr()` had never been asked about, and one `--coverage` could not see
+  because it reads `tr(...)` call sites. The command now answers `GitNotice` (what happened) and the
+  window builds the sentence, including the LFS variant, arm by arm. `git available` in the top bar is
+  the same defect without the structure. (ADR-0192)
+- **The header name hands the keyboard back.** After using the sidebar's name filter, clicking the
+  virtual filename left every keystroke going to the filter: the filter's focus is a `bool` that no
+  `window.focus` releases, and the inline title's press stopped propagation before the editor body
+  could release it. The rename lane now releases the filter fields on both paths — when it begins and
+  when a rename is already in flight.
+- **`Enter` on the header name starts at the beginning.** It committed the name and left the caret
+  where it was, so the next keystroke landed at the end of the note. `Enter` now behaves like `Tab`:
+  commit, then focus the editor body at offset 0.
+- **A second window never opens fullscreen.** A window opened while the main window is in native
+  fullscreen joins that fullscreen space and comes up fullscreen-sized. The mechanism is kept and the
+  decision is gated behind `RESTORE_FULLSCREEN = false`: the state is still written and still read,
+  and turning the behaviour back on is one line — plus a failing test, which is the review.
+
 ## Iteration 96 — a created note is named in the reader's language, a code block is never autocorrected, the find bar and the editor header explain themselves, and the palette speaks Russian — 2026-10-25
 
 - **A new note is called `Без названия`, not `Untitled`.** The name was produced in the core from a

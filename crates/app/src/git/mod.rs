@@ -31,6 +31,6 @@ pub use trash::{
     remove_empty_directories, repo_disk_report, trash_members, trash_paths_with_commit,
 };
 pub use worker::{
-    FileStatus, GitChange, GitHistoryEntry, GitRepoState, GitRequest, GitResult, GitWorker,
-    TrashAction,
+    FileStatus, GitChange, GitHistoryEntry, GitNotice, GitRepoState, GitRequest, GitResult,
+    GitWorker, TrashAction,
 };

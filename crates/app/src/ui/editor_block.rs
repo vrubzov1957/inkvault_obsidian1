@@ -134,6 +134,13 @@ pub struct PreparedBlock {
     /// selection rather than as a hole.
     pub paint: Vec<(Range<usize>, DecorationKind)>,
     pub caret_byte: Option<usize>,
+    /// Whether the caret is in this row **at all**, regardless of the blink.
+    ///
+    /// [`Self::caret_byte`] is gated on `caret_visible`, which is the blink phase: it goes `None`
+    /// for half of every second. Anything that has to hold still while the caret blinks cannot read
+    /// it. The image row is exactly that case (iteration 97, item 7a): the picture under a revealed
+    /// source line must not disappear and come back every 500 ms.
+    pub caret_here: bool,
     pub hanging_prefix_byte: Option<usize>,
     pub primary_style: TextStyleId,
     pub is_rule: bool,
@@ -218,6 +225,10 @@ pub fn color(style: TextStyleId) -> Rgba {
         | TextStyleId::Heading3
         | TextStyleId::Heading => MARKDOWN_HEADING.into(),
         TextStyleId::Dim | TextStyleId::Quote => MARKDOWN_BLOCKQUOTE.into(),
+        // The note's annotation, not its prose: the same secondary role a quote takes, because that
+        // is what the reader has to be able to tell apart from the note itself. What makes it read as
+        // metadata rather than as a quote is the code font (see `use_code_font`), not the colour.
+        TextStyleId::Frontmatter => MARKDOWN_BLOCKQUOTE.into(),
         // The list bullet is a marker, not body text and not a quote: it takes the theme's accent so
         // `*`/`-` and the `•` the projection substitutes for them read as one accented glyph
         // (iteration 73).
@@ -285,7 +296,7 @@ pub fn font_px(style: TextStyleId) -> f32 {
         TextStyleId::Heading1 => 28.0,
         TextStyleId::Heading2 => 22.0,
         TextStyleId::Heading3 | TextStyleId::Heading => 19.0,
-        TextStyleId::Code => 15.5,
+        TextStyleId::Code | TextStyleId::Frontmatter => 15.5,
         _ => 17.0,
     }
 }
@@ -296,7 +307,7 @@ pub fn line_height_px(style: TextStyleId) -> f32 {
         TextStyleId::Heading1 => 38.0,
         TextStyleId::Heading2 => 32.0,
         TextStyleId::Heading3 | TextStyleId::Heading => 29.0,
-        TextStyleId::Code => 25.0,
+        TextStyleId::Code | TextStyleId::Frontmatter => 25.0,
         _ => 29.0,
     }
 }
@@ -660,15 +671,24 @@ pub fn prepare_with_document_language(
 
     let trimmed = text.trim();
     PreparedBlock {
-        is_rule: !block.raw_reveal && matches!(trimmed, "---" | "***" | "___"),
+        is_rule: !block.raw_reveal
+            && block.block_style != TextStyleId::Frontmatter
+            && matches!(trimmed, "---" | "***" | "___"),
         selection_covers_row: selection_covers_block(decorations.selection.as_ref(), &block.source),
         is_blank: text.is_empty() && (!has_source_content || !has_visible_run),
         is_hidden_only: has_source_content && text.is_empty() && !has_visible_run,
         is_code: block.code_block.is_some(),
-        use_code_font: block.code_block.is_some() || document_code_like,
+        // Metadata is machine text, so it is set in the code font — that, and not the colour, is what
+        // makes the block read as an annotation rather than as a quote (iteration 97, item 1). It is
+        // deliberately *not* `is_code`: a frontmatter block gets no fence chrome, no copy button and
+        // no line-number gutter, because it is part of the note and not an example inside it.
+        use_code_font: block.code_block.is_some()
+            || document_code_like
+            || block.block_style == TextStyleId::Frontmatter,
         text,
         highlights,
         paint,
+        caret_here: caret_byte.is_some(),
         caret_byte: decorations.caret_visible.then_some(caret_byte).flatten(),
         hanging_prefix_byte,
         primary_style,

@@ -5,8 +5,9 @@ pub mod model;
 pub mod table;
 
 pub use builder::{
-    build_display_map, build_display_map_with_cursor, build_display_map_with_source_mode,
-    build_plain_display_map, build_reading_display_map, inline_reveal_spans_at,
+    LoneEmbeddedImage, build_display_map, build_display_map_with_cursor,
+    build_display_map_with_source_mode, build_plain_display_map, build_reading_display_map,
+    inline_reveal_spans_at, lone_embedded_image,
 };
 pub use hit_test::visible_byte_to_source;
 pub use model::{

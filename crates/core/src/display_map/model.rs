@@ -43,6 +43,16 @@ pub enum TextStyleId {
     /// the reader can see the bullet in the theme's accent, the way Sublime Text marks a list
     /// marker, without dragging the quote/marker grey along with it (iteration 73).
     ListMarker,
+    /// A line of the note's leading YAML frontmatter block — the note's *annotation*, not its prose
+    /// (iteration 97, item 1).
+    ///
+    /// Its own id rather than `Dim` because three things have to agree about it and only one of them
+    /// is a colour: the block is drawn in the code font (metadata is machine text, and Obsidian sets
+    /// it that way), its `---` delimiters are **not** a thematic rule even though the characters are
+    /// identical, and nothing inside it is Markdown — a `#` in YAML is a comment, not a heading. An
+    /// id is what lets the app answer all three in one place instead of re-deriving "is this the
+    /// first block" from the text.
+    Frontmatter,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]

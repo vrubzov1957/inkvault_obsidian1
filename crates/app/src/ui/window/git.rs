@@ -7,6 +7,7 @@ use super::*;
 use crate::git::AutoCommitScope;
 use crate::git::GitChange;
 use crate::git::GitHistoryEntry;
+use crate::git::GitNotice;
 use crate::git::TrashAction;
 use crate::i18n::{tr, tr_args};
 
@@ -207,6 +208,45 @@ impl WorkspaceWindow {
         } else {
             self.git.changes_refresh_due = Some(Instant::now() + GIT_CHANGES_REFRESH_INTERVAL);
             false
+        }
+    }
+
+    /// The sentence for a notice the Git worker produced.
+    ///
+    /// The worker holds no interface text, so a notice that describes an *outcome* rather than a
+    /// path arrives as a fact and is spelled here (iteration 97, item 2). Everything else was
+    /// composed by the caller that asked for the work and is shown as it is.
+    fn git_notice_sentence(&self, notice: GitNotice) -> String {
+        match notice {
+            GitNotice::Text(text) => text,
+            // Two sentences rather than one with a clause: "media went to Git LFS" is the half the
+            // reader has to be able to see, and a comma-joined variant makes it easy to miss.
+            GitNotice::AutoCommit {
+                media_via_lfs: true,
+            } => tr("Committed all Git changes; media went to Git LFS").to_owned(),
+            GitNotice::AutoCommit {
+                media_via_lfs: false,
+            } => tr("Committed all Git changes").to_owned(),
+            // The panel's own ticks. The worker used to send these as ready-made sentences, which
+            // is the same defect the auto-commit toast had: interface text in a module that holds
+            // none, and therefore English in a Russian window (iteration 97, item 2).
+            GitNotice::StagedPath { path, staged: true } => {
+                tr_args("Staged {path}", &[("path", &path)])
+            }
+            GitNotice::StagedPath {
+                path,
+                staged: false,
+            } => tr_args("Unstaged {path}", &[("path", &path)]),
+            GitNotice::StagedCount {
+                files,
+                staged: true,
+            } => tr_args("Staged {files} file(s)", &[("files", &files.to_string())]),
+            GitNotice::StagedCount {
+                files,
+                staged: false,
+            } => tr_args("Unstaged {files} file(s)", &[("files", &files.to_string())]),
+            GitNotice::Reverted { path } => tr_args("Reverted {path}", &[("path", &path)]),
+            GitNotice::Committed => tr("Committed staged changes").to_owned(),
         }
     }
 
@@ -583,7 +623,7 @@ impl WorkspaceWindow {
                         self.schedule_git_status_refresh();
                         self.git.history_cache.clear();
                         if let Some(notice) = notice {
-                            self.show_notice(notice);
+                            self.show_notice(self.git_notice_sentence(notice));
                         }
                     }
                     Err(message) => {

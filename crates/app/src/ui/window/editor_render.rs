@@ -453,6 +453,10 @@ pub(super) fn render_inline_title_block(
                     app.stop_propagation();
                     let cursor = rename_cursor_for_position(&click_layout, event.position);
                     let _ = rename_weak.update(app, |this, cx| {
+                        // A rename that is already in flight still has to take the keyboard away from
+                        // whatever else holds it — this click path never reaches `begin_rename_on`,
+                        // so the release has to happen here too (iteration 97, item 4).
+                        this.release_filter_fields();
                         if let Some(edit) = this.rename_edit.as_mut().filter(|edit| {
                             edit.file_id == file_id && edit.surface == RenameSurface::Header
                         }) {
@@ -605,6 +609,96 @@ pub(super) struct EditorColumnWidths {
     pub(super) cap: Option<f32>,
 }
 
+/// What one image row must draw, in either of the two states such a row can be in.
+///
+/// The projection answers "there is a picture here" with a [`VisualRun::Image`] — but only while the
+/// line is **collapsed**. A caret on the line reveals the markers, the run becomes ordinary text,
+/// and the row still has to draw the picture underneath that text (iteration 97, item 7a). The
+/// renderer therefore re-derives the same answer from the source line, through the projection's own
+/// rule ([`inkvault_core::display_map::lone_embedded_image`]), and carries both cases in one shape so
+/// that the resolution, the cache and the scaling below have one input.
+///
+/// [`VisualRun::Image`]: inkvault_core::display_map::VisualRun::Image
+struct ImageSubject {
+    /// The target's bytes in the **document**, so `source.get(..)` resolves it in either state: the
+    /// run already holds document offsets, and the lone-embed rule answers line-relative ones.
+    target: Range<usize>,
+    label: String,
+    content_key: Option<inkvault_core::display_map::EmbeddedImageContentKey>,
+}
+
+/// The scrim behind an image row's control pill.
+///
+/// A fixed black rather than a themed surface: the pill sits on a photograph in every palette, so a
+/// themed background would be light-on-light in a light theme and the glyphs would vanish. The
+/// hover value is darker rather than lighter for the same reason — the pill has to stay legible
+/// over an unknown picture, and "darker" is the only direction that is always legible.
+const IMAGE_CONTROL_SCRIM: Rgba = Rgba {
+    r: 0.0,
+    g: 0.0,
+    b: 0.0,
+    a: 0.55,
+};
+const IMAGE_CONTROL_SCRIM_HOVER: Rgba = Rgba {
+    r: 0.0,
+    g: 0.0,
+    b: 0.0,
+    a: 0.82,
+};
+/// The glyph colour inside the pill, for the reason above: a themed `TEXT` is dark in a light theme
+/// and would be invisible on the scrim.
+const IMAGE_CONTROL_GLYPH: Rgba = Rgba {
+    r: 1.0,
+    g: 1.0,
+    b: 1.0,
+    a: 0.94,
+};
+
+/// The raw source line of an image row, drawn above the picture (iteration 97, item 7b).
+///
+/// Deliberately **not** `font_px_for_mode`: that helper exists so a caret row never jumps when
+/// Markdown structure changes its metrics, and this strip is not a caret row — it is a quotation of
+/// the line, so it keeps the source metrics in both modes. The code font and the code colour are the
+/// same distinction `TextStyleId::Code` makes everywhere else: this is syntax, not prose.
+fn image_source_strip(
+    text: &str,
+    code_font_family: &str,
+    font_scale: f32,
+    indent: f32,
+) -> gpui::Div {
+    use inkvault_core::display_map::TextStyleId;
+    div()
+        .w_full()
+        .pl(px(indent))
+        .pb(rems(2.0 / 16.0))
+        .font_family(code_font_family.to_owned())
+        .text_size(px(editor_block::font_px(TextStyleId::Code) * font_scale))
+        .line_height(px(
+            editor_block::line_height_px(TextStyleId::Code) * font_scale
+        ))
+        .text_color(editor_block::color(TextStyleId::Code))
+        .child(text.to_owned())
+}
+
+/// The scale one picture is drawn at inside the readable column.
+///
+/// Split out from the row so the ceiling can be tested without a text system, because the rule
+/// **is** the numbers (iteration 97, item 3b): the defect was a fixed 420 px ceiling — fourteen
+/// text lines — that squeezed a 500×643 portrait to a third of the column while Obsidian drew the
+/// same file at its natural size. Never enlarged: a picture smaller than the column is shown at its
+/// own size, because upscaling a raster only interpolates it.
+fn image_display_scale(
+    natural_width: f32,
+    natural_height: f32,
+    max_width: f32,
+    max_height: f32,
+) -> f32 {
+    (max_width / natural_width.max(1.0))
+        .min(max_height / natural_height.max(1.0))
+        .min(1.0)
+        .clamp(0.01, 1.0)
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn render_editor_block(
     block: &VisualBlock,
@@ -621,6 +715,13 @@ pub(super) fn render_editor_block(
     editor_font_family: &str,
     code_font_family: &str,
     reading_mode: bool,
+    // The document is being read as **source**: every Markdown marker is visible everywhere, so the
+    // projection never replaced an image with its source and there is nothing for the image row to
+    // add. Read by the image branch alone (iteration 97, item 7).
+    show_source: bool,
+    // The reader pinned this row's source strip with the `</>` control (iteration 97, item 7b).
+    // The caller resolves it, because the pin lives on the window and a row must not borrow one.
+    source_pinned: bool,
     show_line_numbers: bool,
     line_number_gutter_width: f32,
     outer_number_line: Option<Arc<ShapedLine>>,
@@ -668,9 +769,40 @@ pub(super) fn render_editor_block(
     let hanging_prefix_byte = prepared.hanging_prefix_byte;
     let font_scale = (editor_font_size / 16.0).clamp(0.75, 1.75) * ui_zoom;
     let mut text_layout = None;
+    // The source line, read once. Two callers below need it: the indentation guides (source-column
+    // geometry) and the image row, which re-derives its own picture from the line when the caret
+    // has replaced the projected image with the source text.
+    let source_line = source
+        .get(block.source.start.0..block.source.end.0)
+        .unwrap_or("");
     let standalone_image = prepared.image.clone();
-    let inline_preview = standalone_image.as_ref().and_then(|image| {
-        let target = source.get(image.target.start.0..image.target.end.0)?;
+    // What this row must draw as a picture, in either of the two states a row can be in
+    // (iteration 97, item 7a). The projection answers "there is an image here" with a
+    // `VisualRun::Image` — but only while the line is collapsed: a caret on the line reveals the
+    // markers, and the run becomes ordinary text. The picture must survive that, so the target is
+    // re-derived from the source line through the projection's own rule. `show_source` is excluded
+    // because a document read as source has no pictures at all, by definition.
+    let image_subject = match standalone_image.as_ref() {
+        Some(image) => Some(ImageSubject {
+            target: image.target.start.0..image.target.end.0,
+            label: image.label.clone(),
+            content_key: image.content_key,
+        }),
+        None if !show_source && prepared.caret_here => {
+            inkvault_core::display_map::lone_embedded_image(source_line).map(|lone| ImageSubject {
+                target: block.source.start.0 + lone.target.start
+                    ..block.source.start.0 + lone.target.end,
+                label: lone.label,
+                content_key: lone.content_key,
+            })
+        }
+        None => None,
+    };
+    // The row draws its own source line (through the ordinary text path) and the picture goes
+    // **under** it. Nothing else in the renderer needs to know which of the two states it is in.
+    let revealed_image = standalone_image.is_none() && image_subject.is_some();
+    let inline_preview = image_subject.as_ref().and_then(|image| {
+        let target = source.get(image.target.clone())?;
         // A remote target is only resolvable once this note has said yes to the network. `None` is
         // the honest answer before that: the row paints its `IMAGE · …` label, exactly as it does
         // for a target that names nothing.
@@ -702,14 +834,203 @@ pub(super) fn render_editor_block(
     // levels from the Markdown source line so hidden markers/replacements cannot invent guides.
     // The guide itself is clipped to the first shaped row below, so a soft-wrapped continuation
     // does not look like another source-level indent (matching Obsidian's source hierarchy cue).
-    let source_line = source
-        .get(block.source.start.0..block.source.end.0)
-        .unwrap_or("");
     let indent_guides = if is_code {
         0
     } else {
         editor_block::indent_guide_count(source_line)
     };
+    let image_indent = editor_block::indent_guide_step(indent_space_advance) * indent_guides as f32;
+    // The picture this row draws, or `None` when there is nothing to draw (a target that names no
+    // decodable image, or a note that has not allowed the network yet).
+    //
+    // A closure rather than a value because a row is built in **two** shapes — as the whole row when
+    // the line is collapsed, and under the source line when it is revealed — and a `Div` cannot be
+    // cloned. Everything it captures is `Copy`, or cloned inside the element it is put into.
+    let picture = |with_controls: bool| -> Option<gpui::Div> {
+        let subject = image_subject.as_ref()?;
+        let preview = inline_preview.clone()?;
+        Some(match preview {
+            InlineImageState::Ready {
+                image,
+                width,
+                height,
+            } => {
+                let natural_width = width.max(1) as f32;
+                let natural_height = height.max(1) as f32;
+                let max_width = (readable_width - image_indent).max(32.0);
+                // The height ceiling is a number of **text lines**, not a pixel constant
+                // (iteration 97, item 3b). It was `420.0 * ui_zoom`, which is 14 lines: a portrait
+                // was therefore squeezed to a third of the column while Obsidian drew the same file
+                // at its natural size, and the reader saw a postage stamp. Lines rather than pixels
+                // because the ceiling has to follow the reader's zoom *and* typography — a reader on
+                // 22 px text wants a taller picture for the same reason they want taller rows.
+                //
+                // 24 lines is a little over one screenful of text: enough that a 500x643 portrait
+                // draws at its natural size in a normal column, and small enough that a 4000 px tall
+                // scan still arrives as a picture rather than as a wall.
+                let max_height = editor_block::line_height_px_for_mode(
+                    inkvault_core::display_map::TextStyleId::Body,
+                    reading_mode,
+                ) * font_scale
+                    * IMAGE_MAX_HEIGHT_LINES;
+                let image_scale =
+                    image_display_scale(natural_width, natural_height, max_width, max_height);
+                let display_width = (natural_width * image_scale).max(1.0);
+                let display_height = (natural_height * image_scale).max(1.0);
+                let render_image = image.clone();
+                let group = SharedString::from(format!("image-controls-{}-{index}", document_id.0));
+                let controls = with_controls.then(|| {
+                    let control_weak = gpui::WeakEntity::clone(weak);
+                    let expand_image = image.clone();
+                    let expand_label = subject.label.clone();
+                    let source_label = SharedString::from(tr("Show source"));
+                    div()
+                        .absolute()
+                        .top(rems(6.0 / 16.0))
+                        .right(rems(6.0 / 16.0))
+                        .flex()
+                        .items_center()
+                        .gap_1()
+                        .p(rems(2.0 / 16.0))
+                        .rounded_md()
+                        .bg(IMAGE_CONTROL_SCRIM)
+                        .group_hover(group.clone(), |style| style.bg(IMAGE_CONTROL_SCRIM_HOVER))
+                        // The pill is a control, not a hole in the text: a press on it must not
+                        // move the caret into the image line, which is what the editor body would
+                        // otherwise do with every press inside a row.
+                        .on_mouse_down(MouseButton::Left, |_, _, app| app.stop_propagation())
+                        .child(
+                            div()
+                                .id(SharedString::from(format!(
+                                    "image-expand-{}-{index}",
+                                    document_id.0
+                                )))
+                                .size(rems(20.0 / 16.0))
+                                .rounded_sm()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .cursor_pointer()
+                                .hover(|style| style.bg(BG_HOVER))
+                                .tooltip(|_, app| {
+                                    app.new(|_| ControlTooltip {
+                                        text: SharedString::from(tr("Open image fullscreen")),
+                                    })
+                                    .into()
+                                })
+                                .on_click(move |_, _, app| {
+                                    app.stop_propagation();
+                                    let _ = control_weak.update(app, |this, cx| {
+                                        this.open_image_viewer(
+                                            expand_image.clone(),
+                                            width,
+                                            height,
+                                            expand_label.clone(),
+                                            cx,
+                                        );
+                                    });
+                                })
+                                .child(icons::icon(icons::FOCUS_EXPAND, 13.0, IMAGE_CONTROL_GLYPH)),
+                        )
+                        .child(
+                            div()
+                                .id(SharedString::from(format!(
+                                    "image-source-{}-{index}",
+                                    document_id.0
+                                )))
+                                .size(rems(20.0 / 16.0))
+                                .rounded_sm()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .cursor_pointer()
+                                .hover(|style| style.bg(BG_HOVER))
+                                .tooltip(move |_, app| {
+                                    app.new(|_| ControlTooltip {
+                                        text: source_label.clone(),
+                                    })
+                                    .into()
+                                })
+                                .on_click({
+                                    let control_weak = gpui::WeakEntity::clone(weak);
+                                    move |_, _, app| {
+                                        app.stop_propagation();
+                                        let _ = control_weak.update(app, |this, cx| {
+                                            this.toggle_image_source_pin(document_id, index, cx);
+                                        });
+                                    }
+                                })
+                                .child(icons::icon(icons::CODE, 13.0, IMAGE_CONTROL_GLYPH)),
+                        )
+                });
+                div()
+                    .w_full()
+                    .min_h(px(display_height))
+                    .pl(px(image_indent))
+                    .flex()
+                    .items_start()
+                    .cursor(CursorStyle::IBeam)
+                    .child(
+                        div()
+                            .relative()
+                            .flex_none()
+                            .group(group)
+                            .w(px(display_width))
+                            .h(px(display_height))
+                            .child(
+                                canvas(
+                                    |_, _, _| (),
+                                    move |bounds, _, window, _| {
+                                        let _ = window.paint_image(
+                                            bounds,
+                                            Default::default(),
+                                            render_image.clone(),
+                                            0,
+                                            false,
+                                        );
+                                    },
+                                )
+                                .w(px(display_width))
+                                .h(px(display_height)),
+                            )
+                            .when_some(controls, |picture_box, controls| {
+                                picture_box.child(controls)
+                            }),
+                    )
+            }
+            InlineImageState::Pending => div()
+                .w_full()
+                .pl(px(image_indent))
+                .font_family(text_font_family.to_owned())
+                .text_size(px(
+                    editor_block::font_px_for_mode(style, reading_mode) * font_scale
+                ))
+                .line_height(px(editor_block::line_height_px_for_mode(
+                    style,
+                    reading_mode,
+                ) * font_scale))
+                .text_color(TEXT_MUTED)
+                .cursor(CursorStyle::IBeam)
+                .child(subject.label.clone()),
+            InlineImageState::Failed => div()
+                .w_full()
+                .pl(px(image_indent))
+                .font_family(text_font_family.to_owned())
+                .text_size(px(
+                    editor_block::font_px_for_mode(style, reading_mode) * font_scale
+                ))
+                .line_height(px(editor_block::line_height_px_for_mode(
+                    style,
+                    reading_mode,
+                ) * font_scale))
+                .text_color(TEXT_MUTED)
+                .cursor(CursorStyle::IBeam)
+                .child(tr("IMAGE · preview unavailable")),
+        })
+    };
+    // The collapsed row's picture. Taken by the image branch below rather than rebuilt there: a row
+    // is built once, and `Div` has no `Clone`.
+    let mut collapsed_picture = (!revealed_image).then(|| picture(true)).flatten();
     let inner = if let Some(table) = block.table_row.as_ref() {
         if table.kind == MarkdownTableRowKind::Separator {
             // The Markdown delimiter row is structural syntax. Keep it represented by a compact
@@ -1176,77 +1497,21 @@ pub(super) fn render_editor_block(
             );
         }
         row
-    } else if let (Some(image_meta), Some(preview)) = (standalone_image.as_ref(), inline_preview) {
-        let indent = editor_block::indent_guide_step(indent_space_advance) * indent_guides as f32;
-        match preview {
-            InlineImageState::Ready {
-                image,
-                width,
-                height,
-            } => {
-                let natural_width = width.max(1) as f32;
-                let natural_height = height.max(1) as f32;
-                let max_width = (readable_width - indent).max(32.0);
-                let max_height = 420.0 * ui_zoom;
-                let image_scale = (max_width / natural_width)
-                    .min(max_height / natural_height)
-                    .min(1.0)
-                    .clamp(0.01, 1.0);
-                let display_width = (natural_width * image_scale).max(1.0);
-                let display_height = (natural_height * image_scale).max(1.0);
-                let render_image = image.clone();
-                div()
-                    .relative()
-                    .w_full()
-                    .min_h(px(display_height))
-                    .pl(px(indent))
-                    .cursor(CursorStyle::IBeam)
-                    .child(
-                        canvas(
-                            |_, _, _| (),
-                            move |bounds, _, window, _| {
-                                let _ = window.paint_image(
-                                    bounds,
-                                    Default::default(),
-                                    render_image.clone(),
-                                    0,
-                                    false,
-                                );
-                            },
-                        )
-                        .w(px(display_width))
-                        .h(px(display_height)),
-                    )
-            }
-            InlineImageState::Pending => div()
-                .w_full()
-                .pl(px(indent))
-                .font_family(text_font_family.to_owned())
-                .text_size(px(
-                    editor_block::font_px_for_mode(style, reading_mode) * font_scale
-                ))
-                .line_height(px(editor_block::line_height_px_for_mode(
-                    style,
-                    reading_mode,
-                ) * font_scale))
-                .text_color(TEXT_MUTED)
-                .cursor(CursorStyle::IBeam)
-                .child(image_meta.label.clone()),
-            InlineImageState::Failed => div()
-                .w_full()
-                .pl(px(indent))
-                .font_family(text_font_family.to_owned())
-                .text_size(px(
-                    editor_block::font_px_for_mode(style, reading_mode) * font_scale
-                ))
-                .line_height(px(editor_block::line_height_px_for_mode(
-                    style,
-                    reading_mode,
-                ) * font_scale))
-                .text_color(TEXT_MUTED)
-                .cursor(CursorStyle::IBeam)
-                .child(tr("IMAGE · preview unavailable")),
+    } else if let Some(picture) = collapsed_picture.take() {
+        // The collapsed image row: the picture, and — when the reader pinned it — the raw source
+        // line above it (iteration 97, item 7b). The strip is drawn here rather than by the text
+        // machinery because the projection replaced the line with the picture: there is no text row
+        // to hang it on, so it is a plain quotation of the source line.
+        let mut row = div().w_full().flex().flex_col();
+        if source_pinned {
+            row = row.child(image_source_strip(
+                source_line,
+                code_font_family,
+                font_scale,
+                image_indent,
+            ));
         }
+        row.child(picture)
     } else if is_hidden_only {
         let row_height = px(if reading_mode {
             EDITOR_HIDDEN_LINE_HEIGHT * ui_zoom
@@ -1584,6 +1849,19 @@ pub(super) fn render_editor_block(
             row
         }
     };
+    // Item 7a: the caret on an image's line reveals the source **above** the picture instead of
+    // replacing it. The row already draws the source — that is what a revealed line is — so the
+    // picture is appended under it and the text path above is untouched.
+    //
+    // In flow, not as an overlay: rows are painted in document order inside one virtualised list, so
+    // an absolutely positioned strip would be painted *before* the rows below it and their glyphs
+    // would cover it; and the list's height arithmetic is captured at prepaint, so a row that paints
+    // outside its own box desynchronises the scrollbar. The consequence is that entering the line
+    // grows the row by one text line instead of overlaying — stated in the report (worklog, D4).
+    let picture_below = if revealed_image { picture(false) } else { None };
+    let inner = inner.when_some(picture_below, |row, picture| {
+        div().w_full().flex().flex_col().child(row).child(picture)
+    });
 
     let heading_top = if reading_mode {
         match style {
@@ -1731,4 +2009,54 @@ pub(super) fn render_editor_block(
     }
 
     (row, text_layout)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The reader's portrait, measured from the real file: 500×643. At the readable column of a
+    /// normal window (83 `ch` of the default body font, ~700 px) and the iteration-97 ceiling of 24
+    /// body lines, the height term must no longer bind — the picture is drawn at its own size.
+    ///
+    /// The numbers here are the *old* ceiling and the new one, so a regression that restores the
+    /// fixed 420 px is caught by the second assertion rather than by a screenshot.
+    #[test]
+    fn a_portrait_is_no_longer_squeezed_by_the_height_ceiling() {
+        let max_width = 700.0;
+        let line_height = editor_block::line_height_px_for_mode(
+            inkvault_core::display_map::TextStyleId::Body,
+            false,
+        );
+        let ceiling = line_height * IMAGE_MAX_HEIGHT_LINES;
+        assert_eq!(
+            image_display_scale(500.0, 643.0, max_width, ceiling),
+            1.0,
+            "a 500x643 portrait must draw at its natural size"
+        );
+        assert_eq!(
+            image_display_scale(500.0, 643.0, max_width, 420.0),
+            420.0 / 643.0,
+            "the old fixed ceiling is what made it a postage stamp"
+        );
+    }
+
+    /// The two terms still do their jobs: a picture wider than the column is scaled to the column,
+    /// and one taller than the ceiling is scaled to the ceiling — and neither is ever enlarged.
+    #[test]
+    fn the_column_caps_the_width_and_the_ceiling_caps_the_height() {
+        assert_eq!(
+            image_display_scale(1600.0, 400.0, 700.0, 696.0),
+            700.0 / 1600.0
+        );
+        assert_eq!(
+            image_display_scale(200.0, 4000.0, 700.0, 696.0),
+            696.0 / 4000.0
+        );
+        assert_eq!(image_display_scale(32.0, 32.0, 700.0, 696.0), 1.0);
+        // A degenerate natural size cannot divide by zero, and a degenerate column still yields a
+        // positive scale rather than an invisible picture.
+        assert!(image_display_scale(0.0, 0.0, 700.0, 696.0) > 0.0);
+        assert!(image_display_scale(100.0, 100.0, 0.0, 0.0) > 0.0);
+    }
 }

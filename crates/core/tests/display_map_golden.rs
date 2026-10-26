@@ -930,3 +930,152 @@ fn an_escaped_star_cannot_close_emphasis() {
         map.blocks[0].runs
     );
 }
+
+/// The note's annotation, not its prose (iteration 97, item 1).
+///
+/// Three things have to hold at once for the block to be an annotation rather than text that happens
+/// to start with three hyphens: the delimiters are **not** a thematic rule, nothing inside is Markdown
+/// (so `# comment` keeps its `#` and `**x**` keeps its asterisks), and the whole block carries the
+/// frontmatter style so the app can set it in the code font.
+#[test]
+fn a_leading_frontmatter_block_is_an_annotation_and_not_markdown() {
+    let source =
+        "---\nname: iterative-development\n# not a heading\nnote: **not strong**\n---\nbody\n";
+    let map = build_display_map(source, Revision(70), 99);
+
+    for index in 0..5 {
+        assert_eq!(
+            map.blocks[index].block_style,
+            TextStyleId::Frontmatter,
+            "block {index} is part of the annotation: {:?}",
+            map.blocks[index].runs
+        );
+        assert!(
+            map.blocks[index].runs.iter().all(|run| matches!(
+                run,
+                VisualRun::Text {
+                    style: TextStyleId::Frontmatter,
+                    ..
+                }
+            )),
+            "block {index} holds one raw run: {:?}",
+            map.blocks[index].runs
+        );
+    }
+    // The raw text survives byte for byte, which is what keeps the annotation editable.
+    assert_eq!(map.blocks[2].visible_text(), "# not a heading");
+    assert_eq!(map.blocks[3].visible_text(), "note: **not strong**");
+    // The note's own text is untouched by the classification.
+    assert_eq!(map.blocks[5].block_style, TextStyleId::Body);
+    assert_eq!(map.blocks[5].visible_text(), "body");
+}
+
+/// A `---` that does not open the file is a CommonMark thematic break, and stays one.
+#[test]
+fn a_thematic_break_is_not_a_frontmatter_block() {
+    let source = "text\n\n---\n\nname: x\n";
+    let map = build_display_map(source, Revision(71), 99);
+    let rule = map
+        .blocks
+        .iter()
+        .find(|block| block.visible_text() == "---")
+        .expect("the rule keeps its characters");
+    assert_ne!(rule.block_style, TextStyleId::Frontmatter);
+    let name = map
+        .blocks
+        .iter()
+        .find(|block| block.visible_text() == "name: x")
+        .expect("the line after the rule is ordinary text");
+    assert_eq!(name.block_style, TextStyleId::Body);
+}
+
+/// The caret inside the annotation must not turn it back into Markdown, and must not hide it either.
+#[test]
+fn revealing_a_frontmatter_line_keeps_the_annotation_style() {
+    let source = "---\nname: x\n---\nbody\n";
+    let map = build_display_map(source, Revision(72), 1);
+    assert_eq!(map.blocks[1].block_style, TextStyleId::Frontmatter);
+    assert_eq!(map.blocks[1].visible_text(), "name: x");
+    assert_eq!(map.blocks[0].visible_text(), "---");
+    assert_eq!(map.blocks[2].visible_text(), "---");
+}
+
+/// Reading mode keeps one row per line and never folds the annotation into the paragraph below it.
+#[test]
+fn reading_mode_keeps_the_frontmatter_as_its_own_block() {
+    let source = "---\nname: x\n---\nthe body continues\n";
+    let map = build_reading_display_map(source, Revision(73));
+    // Four source lines plus the editable empty last line the projection always keeps.
+    assert_eq!(map.blocks.len(), 5);
+    assert_eq!(map.blocks[0].visible_text(), "---");
+    assert_eq!(map.blocks[1].block_style, TextStyleId::Frontmatter);
+    assert_eq!(map.blocks[3].visible_text(), "the body continues");
+}
+
+/// The row renderer's question, asked of the projection's own rule: **is this line one picture?**
+///
+/// The projection answers that with a `VisualRun::Image` only while the line is collapsed. A caret
+/// on the line turns the run into source text, and the renderer still has to draw the picture under
+/// that text (iteration 97, item 7a) — so the answer has to be derivable from the line itself, and
+/// it has to be the *same* answer the projection gives.
+#[test]
+fn a_line_that_is_one_embedded_image_is_named_with_its_target() {
+    let line = "![portrait](media/portrait.png)";
+    let image = inkvault_core::display_map::lone_embedded_image(line)
+        .expect("a lone embed is a picture row");
+    assert_eq!(&line[image.target.clone()], "media/portrait.png");
+    assert_eq!(image.label, "IMAGE · portrait");
+    // Surrounding whitespace is the projection's own allowance, not a second rule.
+    let padded = "   ![a](b.png)  ";
+    let image = inkvault_core::display_map::lone_embedded_image(padded)
+        .expect("padding does not stop a line being one picture");
+    assert_eq!(&padded[image.target.clone()], "b.png");
+}
+
+/// Everything that is *not* one picture, which is what keeps a sentence with an inline image from
+/// becoming a picture block: prose beside the embed, a second embed, a plain link, plain text.
+#[test]
+fn a_picture_inside_a_sentence_is_not_a_picture_row() {
+    for line in [
+        "text ![](a.png) text",
+        "![](a.png) ![](b.png)",
+        "[a link](a.png)",
+        "just text",
+        "",
+    ] {
+        assert!(
+            inkvault_core::display_map::lone_embedded_image(line).is_none(),
+            "{line:?} must not be a picture row"
+        );
+    }
+}
+
+/// A picture row whose caret is on it: the projection answers with the source text and no image
+/// run, and the line still names the same target. This is the state the renderer has to survive —
+/// it is the reader's "clicking the image hid it" report, expressed as data.
+#[test]
+fn the_same_line_names_the_same_target_whether_or_not_the_caret_is_on_it() {
+    let source = "![a](b.png)\n";
+    let collapsed = build_display_map(source, Revision(74), 99);
+    let revealed = build_display_map(source, Revision(75), 0);
+    let run_target = collapsed.blocks[0]
+        .runs
+        .iter()
+        .find_map(|run| match run {
+            VisualRun::Image { target, .. } => Some(target.clone()),
+            _ => None,
+        })
+        .expect("the collapsed line carries an image run");
+    assert!(
+        !revealed.blocks[0]
+            .runs
+            .iter()
+            .any(|run| matches!(run, VisualRun::Image { .. })),
+        "a caret on the line replaces the image run with source text"
+    );
+    let line = &source[collapsed.blocks[0].source.start.0..collapsed.blocks[0].source.end.0];
+    let lone = inkvault_core::display_map::lone_embedded_image(line)
+        .expect("the revealed line still names its target");
+    assert_eq!(lone.target.start, run_target.start.0);
+    assert_eq!(lone.target.end, run_target.end.0);
+}

@@ -117,6 +117,36 @@ pub fn rewrite_targets(source: &str, replacements: &[(std::ops::Range<usize>, St
     out
 }
 
+/// The directory a localised image is written into, chosen so the link written back into the note can
+/// always resolve.
+///
+/// The vault's own `media/` is the convention, and it is what the reader sees for a note that lives
+/// inside the vault. But the *note* is what the link is written into, and `relative_link` refuses two
+/// paths that share no directory — which is exactly what an external note looks like: its original
+/// folder is outside the vault root, and the vault's `media/` is not on any path from it. Localising
+/// such a note used to fetch every image, write every file, and then fail the *link* step for all of
+/// them, so the note kept its `https://` targets and the reader saw "nothing was saved" while the
+/// files sat in the vault's media folder (iteration 97, item 3c).
+///
+/// So the folder follows the note: the vault's `media/` when the note is inside the vault, and a
+/// `media/` beside the note when it is not. Both answers are one `media/x.jpg` away from the note.
+#[must_use]
+pub fn media_directory_for(vault_root: &Path, note_dir: &Path) -> PathBuf {
+    let inside = note_dir
+        .canonicalize()
+        .unwrap_or_else(|_| note_dir.to_path_buf())
+        .starts_with(
+            vault_root
+                .canonicalize()
+                .unwrap_or_else(|_| vault_root.to_path_buf()),
+        );
+    if inside {
+        vault_root.join(MEDIA_DIRECTORY)
+    } else {
+        note_dir.join(MEDIA_DIRECTORY)
+    }
+}
+
 /// A link from `note_dir` to `file`, as a POSIX-style path relative to the note.
 ///
 /// Obsidian resolves a relative image link against the note, so a vault-level `media/` folder is
@@ -434,6 +464,34 @@ mod tests {
         assert_ne!(
             media_file_name("https://a/x.png", "png"),
             media_file_name("https://b/x.png", "png")
+        );
+    }
+
+    #[test]
+    fn the_media_folder_is_one_the_note_can_reach() {
+        // A note inside the vault keeps the vault-level convention.
+        assert_eq!(
+            media_directory_for(Path::new("/v"), Path::new("/v/notes")),
+            PathBuf::from("/v/media")
+        );
+        // A note outside the vault — the external-file case — gets a folder beside itself, because
+        // the vault's `media/` shares no directory with it and the link would not resolve.
+        let external_note = Path::new("/elsewhere/1212");
+        let external_media = media_directory_for(Path::new("/v"), external_note);
+        assert_eq!(external_media, PathBuf::from("/elsewhere/1212/media"));
+        // The proof that the choice is the right one: both links resolve, and both are what the
+        // rewrite writes into the note.
+        assert_eq!(
+            relative_link(
+                Path::new("/v/notes"),
+                &media_directory_for(Path::new("/v"), Path::new("/v/notes")).join("a.jpg")
+            )
+            .as_deref(),
+            Some("../media/a.jpg")
+        );
+        assert_eq!(
+            relative_link(external_note, &external_media.join("a.jpg")).as_deref(),
+            Some("media/a.jpg")
         );
     }
 }

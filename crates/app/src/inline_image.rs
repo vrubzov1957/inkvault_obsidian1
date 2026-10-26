@@ -234,6 +234,9 @@ pub struct InlineImageResult {
 pub struct DecodedInlineImage {
     pub width: u32,
     pub height: u32,
+    /// **BGRA**, four bytes per pixel — see [`decode_image_bytes`]. The buffer is carried in an
+    /// `image::RgbaImage` when it becomes a texture because that is the frame type gpui accepts; the
+    /// channel order inside it is the one the renderer samples.
     pub pixels: Vec<u8>,
 }
 
@@ -576,7 +579,21 @@ fn decode_image_bytes(bytes: &[u8]) -> Result<DecodedInlineImage, String> {
     let width = decoded.width();
     let height = decoded.height();
     validate_dimensions(width, height)?;
-    let pixels = decoded.to_rgba8().into_raw();
+    // **BGRA, not RGBA.** gpui's `RenderImage` is documented as "in BGRA format" and `as_bytes`
+    // hands the frame's raw buffer straight to the sprite atlas, which samples it as `bgra8unorm`.
+    // Feeding it RGBA does not fail — it swaps red and blue, which is why every photograph in the
+    // editor had blue skin and a beige wall read as cyan (iteration 97, item 3a). The swap happens
+    // here, once, at the single point where bytes become a texture: a second swap at paint time
+    // would be a second answer to the same question, and the minimap's own atlas is built from its
+    // own bytes.
+    let mut pixels = decoded.to_rgba8().into_raw();
+    // The decode always answers a whole number of four-byte pixels, so the remainder is empty by
+    // construction; it is discarded rather than asserted because a partial pixel cannot be a colour
+    // and the decoder is the one place that guarantee comes from.
+    let (whole_pixels, _) = pixels.as_chunks_mut::<4>();
+    for pixel in whole_pixels {
+        pixel.swap(0, 2);
+    }
     if pixels.len() > MAX_DECODED_IMAGE_BYTES {
         return Err("decoded image exceeds the preview memory limit".into());
     }
@@ -681,6 +698,31 @@ fn decode_base64(input: &str) -> Result<Vec<u8>, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// **BGRA, not RGBA** (iteration 97, item 3a). gpui's `RenderImage` is documented as "in BGRA
+    /// format" and the sprite atlas samples the buffer as `bgra8unorm`, so a frame handed over as
+    /// RGBA does not fail — it swaps red and blue, which is why every photograph in the editor had
+    /// blue skin and a beige wall read as cyan. The test decodes a one-pixel image of a **known**
+    /// colour and reads the bytes back: pure red must arrive as `[0, 0, 255, 255]`.
+    ///
+    /// A known-answer probe rather than an assertion about the swap's shape, because the shape is
+    /// exactly what a future refactor may change: what may not change is that the bytes leaving this
+    /// function are in the order the atlas samples.
+    #[test]
+    fn a_decoded_frame_is_bgra_because_that_is_what_the_sprite_atlas_samples() {
+        use image::{ExtendedColorType, ImageEncoder};
+        let mut encoded = Vec::new();
+        image::codecs::png::PngEncoder::new(&mut encoded)
+            .write_image(&[255, 0, 0, 255], 1, 1, ExtendedColorType::Rgba8)
+            .expect("encode a 1x1 red png");
+        let decoded = decode_image_bytes(&encoded).expect("decode");
+        assert_eq!((decoded.width, decoded.height), (1, 1));
+        assert_eq!(
+            decoded.pixels,
+            vec![0, 0, 255, 255],
+            "red arrived as blue: the frame is RGBA and the atlas reads BGRA"
+        );
+    }
 
     #[test]
     fn the_image_fetch_asks_curl_for_https_and_http_in_grammar_curl_accepts() {

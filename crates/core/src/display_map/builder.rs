@@ -5,7 +5,9 @@ use super::{
 };
 use crate::{
     Revision, SourceOffset,
-    markdown::{LineStyle, classify_line, projection::markdown_list_prefix},
+    markdown::{
+        FrontmatterPart, LineStyle, classify_line, frontmatter, projection::markdown_list_prefix,
+    },
 };
 use std::sync::Arc;
 
@@ -23,6 +25,8 @@ struct SourceLine<'a> {
     code_block: Option<(usize, CodeBlockPart)>,
     code_line_number: Option<usize>,
     code_language: Option<String>,
+    /// Which part of a leading frontmatter block this line is, if any (iteration 97, item 1).
+    frontmatter: Option<FrontmatterPart>,
 }
 
 #[derive(Clone, Debug)]
@@ -253,6 +257,26 @@ pub fn build_reading_display_map(source: &str, revision: Revision) -> DisplayMap
             continue;
         }
 
+        // The frontmatter is its own block, one row per line, and Reading mode must not fold it into
+        // the paragraph below it: `name: x` and the body's first line are not one sentence.
+        if line.frontmatter.is_some() {
+            blocks.push(build_visual_block(
+                line_index,
+                line,
+                None,
+                VisualBlockContext {
+                    reveal_line: usize::MAX,
+                    reveal_cursor: None,
+                    active_code_group: None,
+                    active_table_group: None,
+                    show_source: false,
+                },
+            ));
+            line_index += 1;
+            strip_leading_from_hard_break = false;
+            continue;
+        }
+
         // Fenced code keeps exact physical rows. Soft/hard Markdown break rules do not apply
         // inside code blocks, and preserving per-row blocks keeps syntax highlighting/code chrome
         // identical between editing and Reading mode.
@@ -377,8 +401,10 @@ fn build_visual_block(
         || table_info.is_some_and(|info| active_table_group == Some(info.group));
     let code_block = line.code_block.map(|(_, part)| part);
     let code_language = line.code_language.clone();
-    let list_prefix = code_block
-        .is_none()
+    let is_frontmatter = line.frontmatter.is_some();
+    // A frontmatter body is YAML, not Markdown: `- name: x` is a mapping entry rather than a list
+    // item, so no list prefix is resolved and no hanging indent is offered.
+    let list_prefix = (code_block.is_none() && !is_frontmatter)
         .then(|| markdown_list_prefix(line.raw))
         .flatten();
     let list_content_start = list_prefix
@@ -389,7 +415,9 @@ fn build_visual_block(
             SourceOffset(line.start + range.start)..SourceOffset(line.start + range.end)
         })
     });
-    let block_style = if code_block.is_some() {
+    let block_style = if is_frontmatter {
+        TextStyleId::Frontmatter
+    } else if code_block.is_some() {
         TextStyleId::Code
     } else {
         line_text_style(line.raw)
@@ -397,39 +425,53 @@ fn build_visual_block(
     // A rendered table row is projected from its cells rather than from its source, because the row
     // *draws* the cells and the pipes between them are chrome. The cells and the runs are therefore
     // resolved together, and the `match` below covers only the rows that are not a rendered table.
-    let (table_row, runs) =
-        if let Some(info) = table_info.filter(|_| !raw_reveal && code_block.is_none()) {
-            let projection = project_table_row(line, info);
-            (Some(projection.row), projection.runs)
+    let (table_row, runs) = if is_frontmatter {
+        // One raw run, whatever the reveal state: the annotation is not Markdown, so `**x**` must not
+        // lose its asterisks, `# note` must not become a heading, and `---` must not become a rule.
+        // It is still ordinary text for the caret, the selection and the clipboard — the block is a
+        // *classification*, not a rendering trick.
+        let runs = if line.raw.is_empty() {
+            Vec::new()
         } else {
-            let runs = match line.code_block {
-                Some((group, CodeBlockPart::OpeningFence | CodeBlockPart::ClosingFence)) => {
-                    if show_source || active_code_group == Some(group) {
-                        vec![VisualRun::Text {
-                            source: SourceOffset(line.start)..SourceOffset(line.end),
-                            text: line.raw.to_owned(),
-                            style: TextStyleId::Code,
-                        }]
-                    } else {
-                        vec![VisualRun::Hidden {
-                            source: SourceOffset(line.start)..SourceOffset(line.end),
-                        }]
-                    }
-                }
-                Some((_, CodeBlockPart::Body)) => vec![VisualRun::Text {
-                    source: SourceOffset(line.start)..SourceOffset(line.end),
-                    text: line.raw.to_owned(),
-                    style: TextStyleId::Code,
-                }],
-                None if raw_reveal => project_line_revealed(
-                    line.raw,
-                    line.start,
-                    if show_source { None } else { reveal_cursor },
-                ),
-                None => project_line(line.raw, line.start),
-            };
-            (None, runs)
+            vec![VisualRun::Text {
+                source: SourceOffset(line.start)..SourceOffset(line.end),
+                text: line.raw.to_owned(),
+                style: TextStyleId::Frontmatter,
+            }]
         };
+        (None, runs)
+    } else if let Some(info) = table_info.filter(|_| !raw_reveal && code_block.is_none()) {
+        let projection = project_table_row(line, info);
+        (Some(projection.row), projection.runs)
+    } else {
+        let runs = match line.code_block {
+            Some((group, CodeBlockPart::OpeningFence | CodeBlockPart::ClosingFence)) => {
+                if show_source || active_code_group == Some(group) {
+                    vec![VisualRun::Text {
+                        source: SourceOffset(line.start)..SourceOffset(line.end),
+                        text: line.raw.to_owned(),
+                        style: TextStyleId::Code,
+                    }]
+                } else {
+                    vec![VisualRun::Hidden {
+                        source: SourceOffset(line.start)..SourceOffset(line.end),
+                    }]
+                }
+            }
+            Some((_, CodeBlockPart::Body)) => vec![VisualRun::Text {
+                source: SourceOffset(line.start)..SourceOffset(line.end),
+                text: line.raw.to_owned(),
+                style: TextStyleId::Code,
+            }],
+            None if raw_reveal => project_line_revealed(
+                line.raw,
+                line.start,
+                if show_source { None } else { reveal_cursor },
+            ),
+            None => project_line(line.raw, line.start),
+        };
+        (None, runs)
+    };
     VisualBlock {
         source: SourceOffset(line.start)..SourceOffset(line.end),
         line_index,
@@ -453,7 +495,12 @@ fn classify_markdown_tables(lines: &[SourceLine<'_>]) -> Vec<Option<TableLineInf
     while line_index + 1 < lines.len() {
         let header = &lines[line_index];
         let separator = &lines[line_index + 1];
-        if header.code_block.is_some() || separator.code_block.is_some() {
+        // A `| a | b |` pair inside frontmatter is YAML, and the row below it is not a separator.
+        if header.code_block.is_some()
+            || separator.code_block.is_some()
+            || header.frontmatter.is_some()
+            || separator.frontmatter.is_some()
+        {
             line_index += 1;
             continue;
         }
@@ -492,6 +539,7 @@ fn classify_markdown_tables(lines: &[SourceLine<'_>]) -> Vec<Option<TableLineInf
         let mut next = line_index + 2;
         while next < lines.len()
             && lines[next].code_block.is_none()
+            && lines[next].frontmatter.is_none()
             && !lines[next].raw.trim().is_empty()
             && split_table_cells(lines[next].raw).is_some()
         {
@@ -1044,6 +1092,7 @@ fn source_lines(source: &str) -> Vec<SourceLine<'_>> {
             code_block: None,
             code_line_number: None,
             code_language: None,
+            frontmatter: None,
         });
         byte += raw_with_newline.len();
     }
@@ -1055,15 +1104,42 @@ fn source_lines(source: &str) -> Vec<SourceLine<'_>> {
             code_block: None,
             code_line_number: None,
             code_language: None,
+            frontmatter: None,
         });
     }
+    classify_frontmatter(&mut lines, source);
     lines
+}
+
+/// Mark the lines of the note's leading YAML frontmatter block.
+///
+/// The rule is [`frontmatter::block_line_count`], which is also what the spelling pass uses, so
+/// "which lines are metadata" cannot be answered two ways. This runs before the fence classifier
+/// because a ```` ``` ```` inside a frontmatter body is YAML content, not the start of a code block.
+fn classify_frontmatter(lines: &mut [SourceLine<'_>], source: &str) {
+    let Some(count) = frontmatter::block_line_count(source) else {
+        return;
+    };
+    for (index, line) in lines.iter_mut().take(count).enumerate() {
+        line.frontmatter = Some(if index == 0 {
+            FrontmatterPart::OpeningDelimiter
+        } else if index + 1 == count {
+            FrontmatterPart::ClosingDelimiter
+        } else {
+            FrontmatterPart::Body
+        });
+    }
 }
 
 fn classify_fenced_code(lines: &mut [SourceLine<'_>]) {
     let mut open: Option<(usize, FenceMarker, Option<String>, usize)> = None;
     let mut next_group = 0usize;
     for line in lines {
+        // A frontmatter body is YAML: a fence marker inside it is a string, and letting one open a
+        // code block would paint the rest of the annotation as code.
+        if line.frontmatter.is_some() {
+            continue;
+        }
         let marker = fence_marker(line.raw);
         match open.clone() {
             None => {
@@ -1424,6 +1500,54 @@ fn project_wikilink(
     }
     push_marker_or_hidden(out, text, close, end, base, reveal_markers);
     Some(end)
+}
+
+/// One embedded image that is the whole of a source line.
+///
+/// The row renderer needs this for the one state the projection cannot express in its runs: a line
+/// whose caret is on it. The projection answers that state with the **source text** (so the line can
+/// be edited), and the renderer has to draw the picture underneath that text — which means it needs
+/// the target, the label and the content key, none of which are in the runs any more.
+///
+/// The rule is the projection's own, taken from it rather than restated: a line *is* an image when
+/// projecting it with no reveal produces exactly one [`VisualRun::Image`] and nothing but whitespace
+/// beside it. An image inside a paragraph is therefore not one, which is what keeps `text ![](x) text`
+/// from turning into a picture block (iteration 97, item 7).
+#[must_use]
+pub fn lone_embedded_image(line: &str) -> Option<LoneEmbeddedImage> {
+    let mut found = None;
+    for run in project_line(line, 0) {
+        match run {
+            VisualRun::Image {
+                target,
+                label,
+                content_key,
+                ..
+            } => {
+                if found.is_some() {
+                    return None;
+                }
+                found = Some(LoneEmbeddedImage {
+                    target: target.start.0..target.end.0,
+                    label,
+                    content_key,
+                });
+            }
+            VisualRun::Text { text, .. } if text.trim().is_empty() => {}
+            _ => return None,
+        }
+    }
+    found
+}
+
+/// See [`lone_embedded_image`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LoneEmbeddedImage {
+    /// The bytes of the target inside the source line, trimmed of surrounding whitespace.
+    pub target: std::ops::Range<usize>,
+    /// The label the projection would draw for the collapsed image (`IMAGE · alt`).
+    pub label: String,
+    pub content_key: Option<EmbeddedImageContentKey>,
 }
 
 fn embedded_image_content_key(target: &str) -> Option<EmbeddedImageContentKey> {

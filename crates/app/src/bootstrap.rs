@@ -61,6 +61,30 @@ const SETTINGS_WINDOW_HEIGHT: f32 = 620.0;
 const MAX_WINDOW_WIDTH_FRACTION: f32 = 0.88;
 const MAX_WINDOW_HEIGHT_FRACTION: f32 = 0.78;
 
+/// Whether a remembered fullscreen state is restored when the main window opens.
+///
+/// **Off, and deliberately a constant rather than a removal** (iteration 97, item 6). The state is
+/// still written by [`persist_main_window_state`] and still read by [`main_window_options`]; only the
+/// *decision to act on it* is gated here, so turning the behaviour back on is this one line.
+///
+/// Why it is off: a second window opened while the main window is in native fullscreen joins that
+/// fullscreen space and comes up fullscreen-sized itself — the reader's "второй экран открывается, а у
+/// нас фуллскрин сразу". A window that is always opened windowed cannot put a second window into that
+/// space, which is the whole of the fix. The restore bounds are unaffected: a window that was
+/// fullscreen still remembers the rectangle it would restore to, because
+/// `WindowBounds::Fullscreen(bounds)` carries it.
+const RESTORE_FULLSCREEN: bool = false;
+
+/// Whether a remembered fullscreen state becomes a fullscreen window.
+///
+/// Split from the `if` above so the gate is testable without an `App`: clippy refuses an `assert!`
+/// over a constant (`assertions_on_constants`), so a test that wrote `assert!(!RESTORE_FULLSCREEN)`
+/// could not exist, and an assertion the build cannot run is a comment. The function is the one
+/// place the decision is made, and the test asserts the *decision*, not the constant.
+fn remembered_bounds_are_fullscreen(state_fullscreen: bool) -> bool {
+    state_fullscreen && RESTORE_FULLSCREEN
+}
+
 type WarmTreeCache = VecDeque<(PathBuf, inkvault_core::vault::VaultTreeSnapshot)>;
 
 static WARM_TREE_CACHE: OnceLock<Mutex<WarmTreeCache>> = OnceLock::new();
@@ -222,7 +246,7 @@ fn main_window_options(
             point(px(state.x), px(state.y)),
             size(px(state.width), px(state.height)),
         );
-        if state.fullscreen {
+        if remembered_bounds_are_fullscreen(state.fullscreen) {
             WindowBounds::Fullscreen(bounds)
         } else {
             WindowBounds::Windowed(bounds)
@@ -772,4 +796,24 @@ fn open_landing_with_error_role(
                 .with_busy_vault(refused_vault)
         })
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A remembered fullscreen state is **not** restored (iteration 97, item 6).
+    ///
+    /// The mechanism is kept rather than deleted: the state is still written by
+    /// `persist_main_window_state` and still read by `main_window_options`, and the only thing that
+    /// changed is the decision to act on it. The test asserts the decision function, not the
+    /// constant — clippy refuses an `assert!` over a constant, and an assertion the build cannot
+    /// run is a comment.
+    #[test]
+    fn a_remembered_fullscreen_state_is_not_restored() {
+        assert!(
+            !remembered_bounds_are_fullscreen(true),
+            "a window opened while the main window is in native fullscreen joins that fullscreen space"
+        );
+    }
 }

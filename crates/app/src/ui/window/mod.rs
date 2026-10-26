@@ -290,6 +290,13 @@ const FLAT_TWO_LINE_PREVIEW_SCALE: f32 = 0.85;
 
 const INLINE_TITLE_FONT_SCALE: f32 = 1.10;
 const INLINE_TITLE_ROW_HEIGHT: f32 = 32.0;
+/// The tallest an embedded image may be drawn, in editor text lines.
+///
+/// A ceiling in *lines* rather than in pixels so it follows the reader's zoom and typography: the
+/// picture should be as tall relative to the text as the text is to itself. 24 lines is a little
+/// over one screenful — enough for a 500x643 portrait to draw at its natural size in a normal
+/// column, small enough that a 4000 px scan still arrives as a picture (iteration 97, item 3b).
+const IMAGE_MAX_HEIGHT_LINES: f32 = 24.0;
 /// Vertical padding the inline title reserves under its single text line. Kept as a constant so the
 /// rename scroll can reason about the same row box the renderer builds.
 const INLINE_TITLE_BOTTOM_PADDING: f32 = 4.0;
@@ -2546,6 +2553,19 @@ pub struct WorkspaceWindow {
     /// moved since; otherwise a stale tail would snap the scrollbar thumb to the track end while
     /// the document still has scrollable distance left.
     editor_pointer_rows_offset: Rc<RefCell<Option<ListOffset>>>,
+    /// The picture whose fullscreen viewer is open, if any (iteration 97, item 7c).
+    ///
+    /// The decoded frame itself, not the target string. The row only offers the expand control once
+    /// the picture is in hand, so the viewer can never open on something it would then have to
+    /// fetch, decode and possibly fail to show — and a scroll that carries the row out of the
+    /// virtualised window cannot close a viewer the reader opened on purpose.
+    image_viewer: Option<overlays::ImageViewer>,
+    /// The image row whose source strip the `</>` control pinned (iteration 97, item 7b).
+    ///
+    /// Keyed by document and **block** index and dropped when the document changes, which is the
+    /// lifetime every other piece of per-document view state here has: a pin is a statement about
+    /// one line of one note, not a mode.
+    image_source_pin: Option<(DocumentId, usize)>,
     /// The number of columns the editor's rows were **actually wrapped at** in the last frame that
     /// laid the editor out, published by the row builder itself (iteration 81, item 1).
     ///
@@ -3208,6 +3228,8 @@ impl WorkspaceWindow {
             editor_block_layouts: Rc::new(RefCell::new(Vec::new())),
             editor_pointer_rows: Rc::new(RefCell::new(Vec::new())),
             editor_pointer_rows_offset: Rc::new(RefCell::new(None)),
+            image_viewer: None,
+            image_source_pin: None,
             editor_wrap_columns: Rc::new(Cell::new(0)),
             editor_list_wrap_columns: 0,
             editor_list_remeasured_for_width: false,
@@ -5913,6 +5935,17 @@ impl WorkspaceWindow {
 
     fn on_key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         self.reset_caret_blink();
+        if self.image_viewer.is_some() {
+            // The lightbox is the topmost surface while it is open, so it takes the keyboard before
+            // anything under it: `Escape` closes it, and every other key stops here. A keystroke
+            // while a picture fills the window is aimed at the picture, and the one outcome that
+            // must not happen is an edit to a line the reader cannot see.
+            if event.keystroke.key == "escape" {
+                self.close_image_viewer(cx);
+            }
+            cx.stop_propagation();
+            return;
+        }
         if self.pending_git_rename.is_some() {
             if event.keystroke.key == "escape" {
                 self.pending_git_rename = None;
@@ -6914,6 +6947,13 @@ impl WorkspaceWindow {
     fn begin_rename_on(&mut self, file_id: FileId, surface: RenameSurface) {
         self.search.mode = SearchMode::None;
         self.search.input_focused = false;
+        // The rename lane is a surface that takes the keyboard, and this is where it takes it. The
+        // filter fields are a *bool* rather than a focus handle, so nothing about them is released
+        // by `window.focus(..)`; a field left focused keeps receiving every keystroke the rename
+        // lane believes it is getting. The reader's report was exactly that: after using the
+        // sidebar's name filter, clicking the virtual filename put the caret in the name while the
+        // typing still went to the filter (iteration 97, item 4).
+        self.release_filter_fields();
         self.context_menu = None;
         self.vault.selected_node = Some(file_id);
         let Some(node) = self.vault.tree.node(file_id).cloned() else {
@@ -6983,6 +7023,17 @@ impl WorkspaceWindow {
                 return;
             }
             "enter" => {
+                // On the virtual filename, `Enter` means "done renaming, take me back to the note",
+                // which is what `Tab` has always meant there — and the caret lands at the *start*
+                // of the note, not wherever it happened to be (iteration 97, item 5). `commit_rename`
+                // already knows how to do both; all that was missing was the flag. On the tree and
+                // the flat list `Enter` stays a plain commit: the reader is still in the sidebar and
+                // did not ask to be moved into the editor.
+                if let Some(edit) = self.rename_edit.as_mut()
+                    && edit.surface == RenameSurface::Header
+                {
+                    edit.focus_editor_after_commit = true;
+                }
                 self.commit_rename();
                 return;
             }
@@ -19426,7 +19477,7 @@ impl WorkspaceWindow {
                         .flex_none()
                         .text_size(ui_text_px(&self.app.settings, 10.0))
                         .text_color(TEXT_MUTED.with_alpha(0.62))
-                        .child("git available"),
+                        .child(tr("git available")),
                 )
             })
     }
@@ -25197,6 +25248,10 @@ impl Render for EditorSurface {
         let code_font_family = workspace.app.settings.code_font_family.clone();
         let show_line_numbers = workspace.effective_line_numbers();
         let reading_mode = workspace.app.settings.reading_mode;
+        let show_source = workspace.app.settings.show_markdown_source;
+        // Read once, like the settings above: the row closure runs per visible block, and the pin is
+        // one `Option` the whole frame shares. A row compares it against its own index.
+        let image_source_pin = workspace.image_source_pin;
         let ui_zoom = workspace.app.settings.ui_zoom;
         let line_number_gutter_width = if show_line_numbers {
             // `source_line_count` is an O(1) upper bound for the outer ordinal's digit count.
@@ -25488,6 +25543,8 @@ impl Render for EditorSurface {
                 &editor_font_family,
                 &code_font_family,
                 reading_mode,
+                show_source,
+                image_source_pin == Some((document_id, index)),
                 show_line_numbers,
                 line_number_gutter_width,
                 outer_number_line,
@@ -26035,6 +26092,9 @@ impl Render for WorkspaceWindow {
             let settings_overlay = self.render_settings_overlay(cx);
             let external_close_prompt = self.render_external_close_prompt(cx);
             let git_rename_prompt = self.render_git_rename_prompt(cx);
+            // Last in the stack: the fullscreen viewer is opened *on* a picture the reader is
+            // already looking at, so it is above every surface that picture was painted in.
+            let image_viewer = self.render_image_viewer(window, cx);
 
             Some(
                 div()
@@ -26105,7 +26165,8 @@ impl Render for WorkspaceWindow {
                     .child(spelling_popup)
                     .child(settings_overlay)
                     .child(external_close_prompt)
-                    .child(git_rename_prompt),
+                    .child(git_rename_prompt)
+                    .child(image_viewer),
             )
         };
         let plugin_command_picker = self.render_plugin_command_picker(cx);

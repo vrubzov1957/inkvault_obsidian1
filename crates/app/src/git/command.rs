@@ -760,18 +760,23 @@ pub struct CommitOutcome {
 }
 
 impl CommitOutcome {
-    /// The sentence the reader sees, or `None` when there is nothing to say.
+    /// What the reader should be told, or `None` when there is nothing to say.
     ///
     /// A tick that committed nothing produces no notice at all: the timer fired on its own, and a
     /// message about work the reader never asked for is noise. That is the reader's "не создавать
     /// коммит, если изменений нет", stated where the notice is built.
+    ///
+    /// The *fact* leaves here; the sentence is the window's (iteration 97, item 2). This function
+    /// used to return `"Committed all Git changes"`, which is interface text in a module that has
+    /// none and therefore the one place the Russian catalog could not reach — the timed auto-commit
+    /// toast stayed English in a Russian interface. The two outcomes stay distinguishable, which was
+    /// the original reason for returning a sentence rather than a boolean: `media_via_lfs` travels.
     #[must_use]
-    pub fn notice(self) -> Option<String> {
-        match (self.committed, self.media_via_lfs) {
-            (true, true) => Some("Committed, media via Git LFS".into()),
-            (true, false) => Some("Committed all Git changes".into()),
-            (false, _) => None,
-        }
+    pub fn notice(self) -> Option<super::worker::GitNotice> {
+        self.committed
+            .then_some(super::worker::GitNotice::AutoCommit {
+                media_via_lfs: self.media_via_lfs,
+            })
     }
 }
 
@@ -1432,8 +1437,45 @@ pub fn read_historical_file(root: &Path, path: &str, oid: &str) -> Result<String
 #[cfg(test)]
 mod tests {
     use super::super::test_support::{assert_git_ok, git_available, init_repo, temp_repo};
+    use super::super::worker::GitNotice;
     use super::*;
     use std::fs;
+
+    /// The auto-commit notice is **typed**, not a sentence (iteration 97, item 2a).
+    ///
+    /// The command used to answer `Some("Committed all Git changes".to_owned())` — interface text in
+    /// a module that has no interface — so the timed commit's toast was the one string in the app
+    /// that `tr()` never saw and a Russian window said it in English. The value now names what
+    /// happened; the window turns that into a sentence in the reader's language.
+    #[test]
+    fn a_commit_notice_names_what_happened_instead_of_saying_it() {
+        let committed = CommitOutcome {
+            committed: true,
+            media_via_lfs: false,
+        };
+        assert_eq!(
+            committed.notice(),
+            Some(GitNotice::AutoCommit {
+                media_via_lfs: false
+            })
+        );
+        let lfs = CommitOutcome {
+            committed: true,
+            media_via_lfs: true,
+        };
+        assert_eq!(
+            lfs.notice(),
+            Some(GitNotice::AutoCommit {
+                media_via_lfs: true
+            })
+        );
+        // A tick that committed nothing says nothing: the timer fired on its own.
+        let nothing = CommitOutcome {
+            committed: false,
+            media_via_lfs: false,
+        };
+        assert_eq!(nothing.notice(), None);
+    }
 
     #[test]
     fn parses_workspace_status_with_staged_unstaged_and_rename() {

@@ -244,3 +244,15 @@ Changes to the architectural rules in the implementation handbook require an ADR
 - [ADR-0188](0188-iteration-96-a-const-table-holds-message-ids.md) —
   iteration 96: a `const` table holds message ids and a label is translated where it is drawn, arm by
   arm; the palette's search surface carries both languages so neither query loses a command.
+- [ADR-0189](0189-iteration-97-a-leading-delimiter-block-is-an-annotation.md) —
+  iteration 97: a `---` block that opens the document is an annotation, and the rule is derived once
+  in `markdown/frontmatter.rs` so the paint and the spelling exclusion cannot disagree.
+- [ADR-0190](0190-iteration-97-an-image-row-keeps-its-picture.md) — iteration 97: an image row keeps
+  its picture when its source is shown, the strip is drawn in flow above it, and the `⤢` / `</>`
+  controls live on the picture's own scrim.
+- [ADR-0191](0191-iteration-97-the-frame-handed-to-gpui-is-bgra.md) — iteration 97: the frame handed
+  to gpui is BGRA, swapped once at decode, because `RenderImage` is documented BGRA and the atlas
+  samples `bgra8unorm`.
+- [ADR-0192](0192-iteration-97-a-worker-answers-with-what-happened.md) — iteration 97: a worker
+  answers with what happened (`GitNotice`) and the window puts it into words, so the auto-commit
+  toast is translated like every other notice.
