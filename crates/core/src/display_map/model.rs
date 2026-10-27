@@ -53,6 +53,13 @@ pub enum TextStyleId {
     /// id is what lets the app answer all three in one place instead of re-deriving "is this the
     /// first block" from the text.
     Frontmatter,
+    /// A LaTeX formula's content, between its `$…$` / `$$…$$` delimiters (iteration 98, item 8).
+    ///
+    /// Its own id rather than `Code`: a formula is drawn in the code font — it is machine text, not
+    /// prose — but it is not a code span, and the `$` markers are hidden the way every other
+    /// construct's markers are. Sharing `Code` would also make the editor's "is this whole row code"
+    /// logic claim a formula row.
+    Math,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]

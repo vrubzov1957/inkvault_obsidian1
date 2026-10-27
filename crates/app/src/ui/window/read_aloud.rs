@@ -742,6 +742,7 @@ impl WorkspaceWindow {
             .filter(|value| *value == b'\n')
             .count();
         self.editor.pending_scroll_source_line = Some(line);
+        self.editor.pending_scroll_offset_px = None;
         if !self.read_aloud.follow {
             return;
         }
@@ -1548,7 +1549,18 @@ impl WorkspaceWindow {
             item,
             cx,
             |color| icons::icon(icons::TTS_SPEAKER, RAIL_ICON_SIZE, color),
-            |this, _, _, cx| this.toggle_read_aloud_panel(cx),
+            |this, _, window, cx| {
+                // A live plan makes this icon the way **back to it**, not a switch over whatever note
+                // is on screen (iteration 98, item 9). It behaves exactly like the status-bar speaker:
+                // it brings the spoken tab forward, opens the player (even out of its minimised
+                // state) and puts the caret at the position being read. With no plan there is nothing
+                // to go back to, so the click is the plain opener it always was.
+                if this.read_aloud_session_active() {
+                    this.follow_read_aloud_position(window, cx);
+                } else {
+                    this.toggle_read_aloud_panel(cx);
+                }
+            },
         )
     }
 

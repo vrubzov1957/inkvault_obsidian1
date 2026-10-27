@@ -18,30 +18,6 @@ pub(super) fn editor_pointer_row_for_point(
         .cloned()
 }
 
-/// The extra height the editor context menu needs for its spelling block.
-///
-/// The block is present whenever the menu was opened over a word the last pass **flagged**, and it is
-/// made of up to `CONTEXT_MENU_SPELLING_ROWS` corrections plus one "Add to dictionary" row. Both
-/// numbers are known before the menu is painted, because the corrections were resolved when it opened
-/// and the flagged-ness is what put the block there at all. There is therefore no placeholder case to
-/// reserve room for, and the estimate is the height rather than a guess at it.
-///
-/// The "Add to dictionary" row is counted **even when there is no correction to offer**. That is the
-/// whole point of it: a word the platform flags but cannot correct is exactly the word a reader wants
-/// to claim, and a menu that grew that row a frame after it opened would jump under the pointer. The
-/// reader asked for the height to be final on the first paint; it is.
-///
-/// A free function rather than an inline `match` so the menu's geometry stays one screenful.
-pub(super) fn spelling_block_height(menu: &ContextMenuState) -> f32 {
-    let Some(spelling) = menu.spelling.as_ref() else {
-        return 0.0;
-    };
-    let rows = spelling.suggestions.len().min(CONTEXT_MENU_SPELLING_ROWS);
-    // +1 is the "Add to dictionary" row, which the block carries whether or not it has a correction
-    // above it.
-    (rows as f32 + 1.0) * CONTEXT_MENU_ROW_HEIGHT + CONTEXT_MENU_SEPARATOR_HEIGHT
-}
-
 /// The source offset under `point`, resolved from the rows painted during prepaint.
 ///
 /// The editor's right-click path cannot ask the selection where the pointer is, because a
@@ -71,6 +47,32 @@ pub(super) fn editor_offset_for_pointer(
 /// is answered by the **nearest** cell rather than by nothing. That is what a text editor does with
 /// a click past the end of a line, and it is the only answer that keeps a click on a column divider
 /// inside the column the reader aimed at.
+/// Whether `offset` lands inside something a **click** would open (iteration 98, item 2).
+///
+/// The pointer and the click have to answer one question, not two, or the hand appears where nothing
+/// happens and fails to appear where something does. Both therefore ask
+/// [`openable_link_at`](inkvault_core::links::openable_link_at) — and this function asks it of the
+/// **block's own slice of the source**, not of the whole note, because it runs on every mouse move.
+/// A wikilink cannot span two blocks, so a block-scoped scan finds exactly the links a document-wide
+/// one would.
+///
+/// A run-style test (`is this byte inside a `Link`-styled run`) is **not** equivalent and was the
+/// defect: a pointer on the first glyph of a collapsed wikilink maps to the byte *before* the name —
+/// the hidden `[[` — so the styled-run test answered "no link" on the one pixel where the reader is
+/// most likely to aim.
+pub(super) fn offset_is_link(block: &VisualBlock, source: &str, offset: SourceOffset) -> bool {
+    let start = block.source.start.0.min(source.len());
+    let end = block.source.end.0.min(source.len());
+    if start >= end || offset.0 < start || offset.0 > end {
+        return false;
+    }
+    let text = &source[start..end];
+    let local = SourceOffset(offset.0 - start);
+    // The two questions `open_link_at` asks, in its order: a vault link, then a URL. A hand that
+    // omitted the URL would refuse to appear over a link the click does follow.
+    openable_link_at(text, local).is_some() || external_link_at(text, local).is_some()
+}
+
 pub(super) fn source_offset_for_pointer_row(
     block: &VisualBlock,
     row: &EditorPointerRowLayout,
@@ -300,7 +302,11 @@ pub(super) fn editor_body_layout_local_byte(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use inkvault_core::display_map::{TextStyleId, VisualRun};
+    use inkvault_core::{
+        Revision,
+        display_map::{TextStyleId, VisualRun, build_display_map, visible_byte_to_source},
+        links::openable_link_at,
+    };
 
     const PROXY_SOURCE_LEN: usize = "**Proxy**".len();
 
@@ -460,6 +466,56 @@ mod tests {
         assert_eq!(
             pointer_source_offset(&block, 5, 2, 0, PointerEdge::Within),
             SourceOffset(4)
+        );
+    }
+
+    /// The hand and the click must name the same link, and both must survive the collapsed form
+    /// (iteration 98, item 2).
+    ///
+    /// The two paths reach the same bytes two ways: the pointer maps a *painted* byte through the
+    /// projection, the click scans the source with `internal_link_at`. A collapsed wikilink hides its
+    /// folder prefix, so the painted byte is not the first byte of the construct — which is exactly
+    /// the case this has to cover.
+    #[test]
+    fn a_collapsed_wikilink_is_a_link_for_the_pointer_and_for_the_click() {
+        let source = "See [[folder/Note]] now.\n";
+        let map = build_display_map(source, Revision(1), 99);
+        let block = &map.blocks[0];
+        assert_eq!(block.visible_text(), "See Note now.");
+        let visible = block
+            .visible_text()
+            .find("Note")
+            .expect("the name is drawn");
+        let offset = visible_byte_to_source(block, visible);
+        // The first *painted* byte of the name maps to the byte **before** it — the hidden `[[` —
+        // because `visible_byte_to_source` answers with the end of the run the byte sits at. That is
+        // the case the old run-style test got wrong: it asked "is this byte in a `Link`-styled run",
+        // the byte was in the hidden prefix, and the hand never appeared on the pixel the reader aims
+        // at first. Both answers must therefore be "a link".
+        assert_eq!(
+            offset.0, 4,
+            "the first painted byte maps to the hidden `[[`"
+        );
+        assert!(
+            offset_is_link(block, source, offset),
+            "the pointer gets no hand on the first glyph of the name"
+        );
+        assert!(
+            offset_is_link(block, source, SourceOffset(13)),
+            "the pointer gets no hand in the middle of the name"
+        );
+        let link = openable_link_at(source, offset).expect("the click finds no link");
+        assert_eq!(link.target, "folder/Note");
+    }
+
+    /// A picture is not a link: `![[…]]` draws a file, so it gets no hand (iteration 98, item 2).
+    #[test]
+    fn an_embedded_picture_is_not_a_link() {
+        let source = "![[media/picture.png]]\n";
+        let map = build_display_map(source, Revision(1), 99);
+        assert!(
+            !offset_is_link(&map.blocks[0], source, SourceOffset(0)),
+            "an embed must not offer a navigation it cannot make"
         );
     }
 }

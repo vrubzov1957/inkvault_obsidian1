@@ -50,7 +50,7 @@ impl WorkspaceWindow {
             to,
             baseline: self.vault.tree.clone(),
         });
-        self.show_notice("Renaming and committing to Git…");
+        self.show_notice(tr("Renaming and committing to Git…"));
     }
 
     pub(super) fn step_git_history_preview(&mut self, down: bool, cx: &mut Context<Self>) -> bool {
@@ -134,6 +134,7 @@ impl WorkspaceWindow {
             self.mouse_selection_anchor = None;
             self.editor.pending_scroll_source_line = source_line;
             self.editor.pending_scroll_line = None;
+            self.editor.pending_scroll_offset_px = None;
         }
         self.git.preview_source_line_anchor = None;
         changed
@@ -327,7 +328,7 @@ impl WorkspaceWindow {
         {
             self.git.operation_generation = generation;
             self.git.operation_in_flight = true;
-            self.show_notice("Committing staged Git changes…");
+            self.show_notice(tr("Committing staged Git changes…"));
         }
         cx.notify();
     }
@@ -385,7 +386,7 @@ impl WorkspaceWindow {
         {
             self.git.operation_generation = generation;
             self.git.operation_in_flight = true;
-            self.show_notice("Reverting Git change…");
+            self.show_notice(tr("Reverting Git change…"));
         }
         cx.notify();
     }
@@ -759,6 +760,7 @@ impl WorkspaceWindow {
                         self.editor_list_document = None;
                         self.editor.pending_scroll_source_line = source_line_anchor;
                         self.editor.pending_scroll_line = None;
+                        self.editor.pending_scroll_offset_px = None;
                         if restore_now {
                             self.git.preview_source_line_anchor = source_line_anchor;
                             self.git.restore_after_preview = None;
@@ -1007,7 +1009,7 @@ impl WorkspaceWindow {
             self.git.operation_generation = generation;
             self.git.operation_in_flight = true;
             self.git.pending_commit = None;
-            self.show_notice("Committing active note…");
+            self.show_notice(tr("Committing active note…"));
         } else {
             self.git.pending_commit = None;
             self.show_notice(tr("Git worker is busy; try commit again"));
@@ -1059,7 +1061,7 @@ impl WorkspaceWindow {
             return;
         }
         self.git.pending_commit = Some(pending);
-        self.show_notice("Saving the active note before Git commit…");
+        self.show_notice(tr("Saving the active note before Git commit…"));
         if !self.editor.save_in_flight.contains_key(&document_id)
             && !self.queue_save(document_id, SaveIntent::Explicit, None)
         {
@@ -1239,6 +1241,7 @@ impl WorkspaceWindow {
                 self.editor_list_document = None;
                 self.editor.pending_scroll_source_line = source_line_anchor;
                 self.editor.pending_scroll_line = None;
+                self.editor.pending_scroll_offset_px = None;
                 self.sync_reveal_to_active_cursor();
                 self.git.last_status_signature = None;
                 self.git.active_status = None;

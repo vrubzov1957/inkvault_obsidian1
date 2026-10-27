@@ -1374,6 +1374,16 @@ fn project_inline(
             cursor = consumed;
             continue;
         }
+        // A comment comes before everything else so `%% **bold** %%` is one hidden remark rather
+        // than a comment that starts and then a bold run inside it (iteration 98, item 8).
+        if let Some(consumed) = project_comment(text, base, cursor, reveal, &mut out) {
+            cursor = consumed;
+            continue;
+        }
+        if let Some(consumed) = project_math(text, base, cursor, reveal, &mut out) {
+            cursor = consumed;
+            continue;
+        }
         if let Some(consumed) =
             project_highlight(text, base, cursor, default_style, reveal, &mut out)
         {
@@ -1495,8 +1505,41 @@ fn project_wikilink(
         let alias_start = separator + 1;
         let alias_end = alias_start + alias.len();
         push_text(out, text, alias_start, alias_end, base, TextStyleId::Link);
-    } else {
+    } else if reveal_markers {
         push_text(out, text, content_start, close, base, TextStyleId::Link);
+    } else {
+        // A collapsed wikilink reads as the **name**, the way Obsidian draws it (iteration 98,
+        // item 2): a folder prefix and a `.md` suffix are addressing, not prose, so they are hidden
+        // alongside the `[[ ]]` that wrapped them. The name keeps its own source range, so the
+        // caret can still be placed on it and the prefix is revealed by touching any part of the
+        // link exactly as the brackets are.
+        let prefix_len = content.rfind('/').map_or(0, |slash| slash + 1);
+        let name = &content[prefix_len..];
+        let name_len = name.strip_suffix(".md").map_or(name.len(), str::len);
+        if prefix_len == 0 && name_len == content.len() {
+            push_text(out, text, content_start, close, base, TextStyleId::Link);
+        } else {
+            let display_start = content_start + prefix_len;
+            let display_end = display_start + name_len;
+            if prefix_len > 0 {
+                out.push(VisualRun::Hidden {
+                    source: SourceOffset(base + content_start)..SourceOffset(base + display_start),
+                });
+            }
+            push_text(
+                out,
+                text,
+                display_start,
+                display_end,
+                base,
+                TextStyleId::Link,
+            );
+            if display_end < close {
+                out.push(VisualRun::Hidden {
+                    source: SourceOffset(base + display_end)..SourceOffset(base + close),
+                });
+            }
+        }
     }
     push_marker_or_hidden(out, text, close, end, base, reveal_markers);
     Some(end)
@@ -1694,6 +1737,81 @@ fn project_highlight(
     Some(end)
 }
 
+/// `%%…%%` is Obsidian's comment: invisible in the note, kept in the file (iteration 98, item 8).
+///
+/// The whole construct — delimiters and body — is hidden while the caret is away and shown while the
+/// caret touches it, so the reader can edit a remark but never has to read past one. Obsidian does
+/// the same in reading mode and dims it in live preview; hiding it outright is the cheaper, honest
+/// reading of the same rule and needs no second colour.
+fn project_comment(
+    text: &str,
+    base: usize,
+    cursor: usize,
+    reveal: RevealMode,
+    out: &mut Vec<VisualRun>,
+) -> Option<usize> {
+    if !text[cursor..].starts_with("%%") || is_escaped(text, cursor) {
+        return None;
+    }
+    let content_start = cursor + 2;
+    let close = content_start + text[content_start..].find("%%")?;
+    let end = close + 2;
+    let reveal_markers = reveal.reveals(base + cursor, base + end);
+    if reveal_markers {
+        push_marker_or_hidden(out, text, cursor, content_start, base, true);
+        push_text(out, text, content_start, close, base, TextStyleId::Dim);
+        push_marker_or_hidden(out, text, close, end, base, true);
+    } else {
+        out.push(VisualRun::Hidden {
+            source: SourceOffset(base + cursor)..SourceOffset(base + end),
+        });
+    }
+    Some(end)
+}
+
+/// LaTeX math delimiters — the cheap half of Obsidian's formula support (iteration 98, item 8).
+///
+/// The `$…$` (and `$$…$$`) markers behave exactly like `==…==`: hidden while the caret is away,
+/// shown while it touches the construct, and the content between them carries [`TextStyleId::Math`].
+/// Typesetting the formula is the **expensive** half and is deliberately not done here — it needs a
+/// math engine in the paint path — so this is the structural step that makes a formula read as one
+/// run in the code font instead of a run of dollar signs.
+///
+/// A `$` only opens when the content does not begin or end with whitespace, which is what keeps
+/// `costs $5 and $6 total` from becoming one long formula: the first candidate's close has a space
+/// before it, and a space next to a delimiter means "not math".
+fn project_math(
+    text: &str,
+    base: usize,
+    cursor: usize,
+    reveal: RevealMode,
+    out: &mut Vec<VisualRun>,
+) -> Option<usize> {
+    if !text[cursor..].starts_with('$') || is_escaped(text, cursor) {
+        return None;
+    }
+    let (open_len, marker) = if text[cursor..].starts_with("$$") {
+        (2usize, "$$")
+    } else {
+        (1usize, "$")
+    };
+    let content_start = cursor + open_len;
+    let close = content_start + text[content_start..].find(marker)?;
+    let content = &text[content_start..close];
+    if content.is_empty()
+        || content.starts_with(char::is_whitespace)
+        || content.ends_with(char::is_whitespace)
+    {
+        return None;
+    }
+    let end = close + marker.len();
+    let reveal_markers = reveal.reveals(base + cursor, base + end);
+    push_marker_or_hidden(out, text, cursor, content_start, base, reveal_markers);
+    push_text(out, text, content_start, close, base, TextStyleId::Math);
+    push_marker_or_hidden(out, text, close, end, base, reveal_markers);
+    Some(end)
+}
+
 fn project_delimited(
     text: &str,
     base: usize,
@@ -1836,14 +1954,16 @@ fn project_escape(
 fn next_special(text: &str, cursor: usize) -> Option<usize> {
     // The backslash is special (iteration 91, item 10): a plain-text run that swallowed one would
     // never reach `project_escape`, so `\*` would render as a backslash and then start emphasis.
-    ["![[", "[[", "![", "[", "==", "**", "~~", "`", "*", "\\"]
-        .into_iter()
-        .filter_map(|needle| {
-            text[cursor..]
-                .find(needle)
-                .map(|relative| cursor + relative)
-        })
-        .min()
+    [
+        "![[", "[[", "![", "[", "==", "%%", "$", "**", "~~", "`", "*", "\\",
+    ]
+    .into_iter()
+    .filter_map(|needle| {
+        text[cursor..]
+            .find(needle)
+            .map(|relative| cursor + relative)
+    })
+    .min()
 }
 
 /// Returns the inline Markdown construct ranges whose projection changes for `cursor`.
@@ -1894,6 +2014,23 @@ fn construct_end_at(text: &str, cursor: usize) -> Option<usize> {
     // invalidate the projection exactly as crossing an emphasis marker does.
     if let Some(escaped) = escaped_character(text, cursor) {
         return Some(cursor + 1 + escaped.len_utf8());
+    }
+    if text[cursor..].starts_with("%%") {
+        let content_start = cursor + 2;
+        return text[content_start..]
+            .find("%%")
+            .map(|relative| content_start + relative + 2);
+    }
+    if text[cursor..].starts_with('$') {
+        let (open, marker) = if text[cursor..].starts_with("$$") {
+            (2usize, "$$")
+        } else {
+            (1usize, "$")
+        };
+        let content_start = cursor + open;
+        return text[content_start..]
+            .find(marker)
+            .map(|relative| content_start + relative + marker.len());
     }
     if text[cursor..].starts_with("![[") || text[cursor..].starts_with("[[") {
         let open = if text[cursor..].starts_with("![[") {

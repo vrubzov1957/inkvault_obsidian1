@@ -81,7 +81,10 @@ use crate::{
         },
         sidebar::{FLAT_TWO_LINE_ROW_HEIGHT, SIDEBAR_TOOLBAR_HEIGHT, TREE_ROW_HEIGHT},
         status_bar::save_label,
-        tab_bar::tab_label,
+        tab_bar::{
+            TabMarker, TabRowBounds, tab_drop_target_index, tab_gap_for_point, tab_gap_marker,
+            tab_label, tab_row_bounds_capture,
+        },
     },
 };
 use async_channel::{Receiver, Sender};
@@ -113,7 +116,7 @@ use inkvault_core::{
         prepare_external_workspace, remove_external_entry_if_safe, reobserve_external_existence,
         save_external_session,
     },
-    links::{LinkResolution, external_link_at, internal_link_at, resolve_wikilink},
+    links::{LinkResolution, external_link_at, openable_link_at, resolve_wikilink},
     markdown::{OutlineHeading, active_outline_index, source_line_index_at},
     quick_open::{PathItem, PathItemKind},
     save::{
@@ -1063,8 +1066,17 @@ struct TabDragState {
     tab_id: TabId,
     origin: Point<Pixels>,
     dragging: bool,
-    /// The tab the pointer is over while dragging, which is the one gap the insertion line names.
-    hover: Option<TabId>,
+    /// The gap the pointer last named, as an insertion index in `0..=N`.
+    ///
+    /// **This is the gesture's answer, and the release commits exactly it.** Recomputing at release
+    /// would ask a second question of state that may have moved on — the row record is rebuilt every
+    /// frame — and the reader's report was precisely a line that showed the right gap while the drop
+    /// did nothing: the line came from one answer and the move from another. One number, computed
+    /// when the pointer moves, used for both.
+    gap: Option<usize>,
+    /// The one row that draws `gap`, and on which side. Derived when `gap` is set, so the line and
+    /// the move cannot disagree, and no gap can be drawn twice (iteration 98, item 4).
+    marker: Option<TabMarker>,
 }
 
 /// The sidebar's name filter and the right pane's heading filter.
@@ -2493,6 +2505,13 @@ pub struct WorkspaceWindow {
     activity_rail_drag: Option<ActivityRailDragState>,
     /// The tab strip's own reorder gesture (iteration 73, item 8).
     tab_drag: Option<TabDragState>,
+    /// Where the strip's tabs were painted this frame, and where the vertical list's were.
+    ///
+    /// Two records rather than one: the surfaces are different lists of the same tabs, and a row of
+    /// one is not a row of the other. Filled during prepaint, cleared at the start of each surface's
+    /// render, read by the drag's move and drop handlers.
+    tab_strip_rows: Rc<RefCell<Vec<TabRowBounds>>>,
+    vertical_tab_rows: Rc<RefCell<Vec<TabRowBounds>>>,
     /// Which Git changes row the pointer is over (iteration 73, item 9). The row's `+`, `−` and
     /// revert controls are drawn only while it is hovered, so the panel reads as a list of files
     /// rather than as a wall of buttons.
@@ -3211,6 +3230,8 @@ impl WorkspaceWindow {
             tree_drag: None,
             activity_rail_drag: None,
             tab_drag: None,
+            tab_strip_rows: Rc::new(RefCell::new(Vec::new())),
+            vertical_tab_rows: Rc::new(RefCell::new(Vec::new())),
             git_hovered_row: None,
             git_changes_revealed_path: None,
             editor_surface,
@@ -4633,6 +4654,7 @@ impl WorkspaceWindow {
         if active {
             self.editor.pending_scroll_source_line = top_source_line;
             self.editor.pending_scroll_line = None;
+            self.editor.pending_scroll_offset_px = None;
             self.editor_list_document = None;
             self.mouse_selection_anchor = None;
             self.ime_document = None;
@@ -5492,6 +5514,7 @@ impl WorkspaceWindow {
         };
         let top_line = top.item_ix;
         let top_source_line = self.editor.source_line_for_block_index(top_line);
+        let top_offset_px = rounded_scroll_offset_px(top.offset_in_item);
         self.editor.top_visible_line = top_line;
         self.editor.scrolled_from_top = top_line > 0 || f32::from(top.offset_in_item).abs() > 0.5;
         if self.vault.session.upsert_file_view_state(
@@ -5499,6 +5522,7 @@ impl WorkspaceWindow {
             document.editor.cursor_offset().0,
             editor_selection_anchor_offset(document),
             top_source_line,
+            top_offset_px,
         ) {
             self.schedule_session_write();
         }
@@ -5542,6 +5566,7 @@ impl WorkspaceWindow {
         self.last_live_view_state_capture = Some(Instant::now());
 
         let top_source_line = self.editor.source_line_for_block_index(top_line);
+        let top_offset_px = rounded_scroll_offset_px(top.offset_in_item);
         let Some(document) = self.vault.documents.get(&document_id) else {
             return visual_state_changed;
         };
@@ -5550,6 +5575,7 @@ impl WorkspaceWindow {
             document.editor.cursor_offset().0,
             editor_selection_anchor_offset(document),
             top_source_line,
+            top_offset_px,
         );
         if session_changed {
             self.schedule_session_write();
@@ -5565,6 +5591,7 @@ impl WorkspaceWindow {
             self.editor.scrolled_from_top = false;
             self.editor.pending_scroll_line = None;
             self.editor.pending_scroll_source_line = None;
+            self.editor.pending_scroll_offset_px = None;
             return;
         };
         let Some(document) = self.vault.documents.get_mut(&document_id) else {
@@ -5575,15 +5602,16 @@ impl WorkspaceWindow {
             .session
             .file_view_state(&document.relative_path)
             .cloned();
-        let (cursor_offset, selection_anchor_offset, top_line) = state
+        let (cursor_offset, selection_anchor_offset, top_line, top_offset_px) = state
             .map(|state| {
                 (
                     state.cursor_offset,
                     state.selection_anchor_offset,
                     state.top_line,
+                    state.top_offset_px,
                 )
             })
-            .unwrap_or((document.editor.cursor_offset().0, None, 0));
+            .unwrap_or((document.editor.cursor_offset().0, None, 0, 0));
         let source = document.editor.source();
         let cursor_offset = clamp_char_boundary(&source, cursor_offset.min(source.len()));
         let selection_anchor_offset = selection_anchor_offset
@@ -5606,6 +5634,12 @@ impl WorkspaceWindow {
         self.editor.scrolled_from_top = top_line > 0;
         self.editor.pending_scroll_source_line = Some(top_line);
         self.editor.pending_scroll_line = None;
+        self.editor.pending_scroll_offset_px = None;
+        // The saved sub-block offset is applied only when it is meaningful: a zero offset is the
+        // block's own top, which is what the source line already names.
+        if top_offset_px > 0 {
+            self.editor.pending_scroll_offset_px = Some(top_offset_px as f32);
+        }
         self.editor.invalidate_projection();
     }
 
@@ -7249,6 +7283,7 @@ impl WorkspaceWindow {
         self.editor.reveal_line = 0;
         self.editor.pending_scroll_source_line = Some(0);
         self.editor.pending_scroll_line = None;
+        self.editor.pending_scroll_offset_px = None;
         self.editor.invalidate_projection();
         self.reset_caret_blink();
     }
@@ -7352,7 +7387,7 @@ impl WorkspaceWindow {
                 checking: true,
                 focus_editor_after_commit: edit.focus_editor_after_commit,
             });
-            self.show_notice("Checking Git history before rename…");
+            self.show_notice(tr("Checking Git history before rename…"));
             return true;
         }
 
@@ -7428,8 +7463,8 @@ impl WorkspaceWindow {
             return;
         }
 
-        self.show_notice("Saving affected notes before file operation…");
-        self.show_notice("Saving affected notes before file operation…");
+        self.show_notice(tr("Saving affected notes before file operation…"));
+        self.show_notice(tr("Saving affected notes before file operation…"));
         let to_queue = waiting_for_save
             .iter()
             .copied()
@@ -7748,6 +7783,102 @@ impl WorkspaceWindow {
             cx.reveal_path(&self.vault.root.resolve(&node.relative_path));
         }
         self.context_menu = None;
+    }
+
+    /// Insert a file-tree node into the open note, at the caret (iteration 98, item 2).
+    ///
+    /// An **image** becomes an Obsidian embed on a line of its own (`![[…]]`), because the picture
+    /// only renders when the embed is the whole visible line
+    /// ([`inkvault_core::display_map::lone_embedded_image`]); putting it there means the pattern the
+    /// renderer already recognises is exactly the pattern the gesture writes. Every **other** file
+    /// becomes a wikilink `[[…]]` with the `.md` suffix dropped, the way Obsidian writes it.
+    ///
+    /// The path is written **relative to the note**, which is the form `resolve_wikilink` resolves
+    /// first — a sibling is just its name, and a file elsewhere in the vault is reached by climbing
+    /// out and back in (`../media/x.png`), so the link keeps working if the note is moved with its
+    /// folder.
+    fn insert_tree_node_into_active_note(
+        &mut self,
+        file_id: FileId,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.editor_is_read_only() {
+            self.show_read_only_edit_notice();
+            cx.notify();
+            return false;
+        }
+        let Some(document_id) = self.vault.active_document else {
+            return false;
+        };
+        let Some(note_path) = self
+            .vault
+            .documents
+            .get(&document_id)
+            .map(|document| document.relative_path.clone())
+        else {
+            return false;
+        };
+        let Some(node) = self.vault.tree.node(file_id) else {
+            return false;
+        };
+        let target_path = node.relative_path.clone();
+        let is_image = matches!(node.kind, VaultNodeKind::Image(_));
+        let note_native = self.vault.root.resolve(&note_path);
+        let note_dir = note_native
+            .parent()
+            .map_or_else(|| PathBuf::from("."), |parent| parent.to_path_buf());
+        let target_native = self.vault.root.resolve(&target_path);
+        let Some(link) = crate::image_media::relative_link(&note_dir, &target_native) else {
+            self.show_notice(tr("That file cannot be linked from this note"));
+            cx.notify();
+            return false;
+        };
+        let text = if is_image {
+            let line_start = self
+                .vault
+                .documents
+                .get(&document_id)
+                .is_some_and(|document| {
+                    let source = document.editor.source();
+                    let at = editor_current_selection_range(&document.editor).start;
+                    at == 0 || source.as_bytes().get(at.saturating_sub(1)) == Some(&b'\n')
+                });
+            // One embed, alone on its line: a newline before it only when the caret was not already
+            // at the start of a line, and always one after, so the picture is followed by a fresh
+            // paragraph instead of swallowing the next sentence.
+            let lead = if line_start { "" } else { "\n" };
+            format!("{lead}![[{link}]]\n")
+        } else {
+            let target = link.strip_suffix(".md").unwrap_or(&link);
+            format!("[[{target}]]")
+        };
+        let outcome = self
+            .vault
+            .documents
+            .get_mut(&document_id)
+            .and_then(|document| {
+                let outcome = document.editor.insert(&text).ok()?;
+                document.mark_edited();
+                Some(outcome)
+            });
+        let Some(outcome) = outcome else {
+            return false;
+        };
+        self.context_menu = None;
+        self.platform_edit_applied(document_id, &outcome, cx);
+        true
+    }
+
+    /// Copy a file-tree node's vault-relative path to the clipboard (iteration 98, item 3).
+    fn copy_tree_relative_path(&mut self, file_id: FileId, cx: &mut Context<Self>) -> bool {
+        let Some(node) = self.vault.tree.node(file_id) else {
+            return false;
+        };
+        cx.write_to_clipboard(ClipboardItem::new_string(node.relative_path.0.to_string()));
+        self.context_menu = None;
+        self.show_notice(tr("Copied relative path"));
+        cx.notify();
+        true
     }
 
     fn on_rename_selected(
@@ -9635,6 +9766,7 @@ impl WorkspaceWindow {
         self.editor.reveal_line = line;
         self.editor.pending_scroll_source_line = Some(line);
         self.editor.pending_scroll_line = None;
+        self.editor.pending_scroll_offset_px = None;
         self.editor.invalidate_projection();
         self.reset_caret_blink();
         // A jump is an **announcement**, not a state of the bar (iteration 81, item 6).
@@ -10106,6 +10238,7 @@ impl WorkspaceWindow {
         self.editor.pending_centred_scroll_offset = Some(offset);
         self.editor.pending_scroll_line = None;
         self.editor.pending_scroll_source_line = None;
+        self.editor.pending_scroll_offset_px = None;
     }
 
     /// Whether the block holding `source_line` is inside the editor viewport, whole.
@@ -10142,7 +10275,9 @@ impl WorkspaceWindow {
         };
         let destination = self.vault.documents.get(&document_id).and_then(|document| {
             let source = document.editor.source();
-            if let Some(link) = internal_link_at(&source, offset) {
+            // The same question the pointer's hand asks (`offset_is_link`), so the affordance and the
+            // click cannot disagree — in particular an `![[picture]]` embed is neither (iteration 98).
+            if let Some(link) = openable_link_at(&source, offset) {
                 return Some(LinkDestination::Vault(
                     document.relative_path.clone(),
                     link.target,
@@ -10170,21 +10305,34 @@ impl WorkspaceWindow {
                         true
                     }
                     LinkResolution::Ambiguous(matches) => {
-                        self.show_notice(format!(
-                            "Link is ambiguous: {target} ({} matching notes)",
-                            matches.len()
+                        self.show_notice(tr_args(
+                            "Link is ambiguous: {target} ({count} matching notes)",
+                            &[("target", &target), ("count", &matches.len().to_string())],
                         ));
                         cx.notify();
                         true
                     }
                     LinkResolution::Missing => {
-                        self.show_notice(format!("Link target not found: {target}"));
+                        self.show_notice(tr_args(
+                            "Link target not found: {target}",
+                            &[("target", &target)],
+                        ));
                         cx.notify();
                         true
                     }
                 }
             }
         }
+    }
+
+    /// Remember which block the pointer found a link in. Returns whether the cursor has to change, so
+    /// a move that changes nothing costs no repaint.
+    fn set_pointer_over_link(&mut self, block: Option<usize>) -> bool {
+        if self.editor.pointer_over_link_block == block {
+            return false;
+        }
+        self.editor.pointer_over_link_block = block;
+        true
     }
 
     fn on_open_link(&mut self, _: &OpenLink, _: &mut Window, cx: &mut Context<Self>) {
@@ -10288,6 +10436,7 @@ impl WorkspaceWindow {
         self.editor_list_revision = None;
         self.editor.pending_scroll_source_line = Some(top_source_line);
         self.editor.pending_scroll_line = None;
+        self.editor.pending_scroll_offset_px = None;
         self.persist_app_settings();
         self.show_notice(format!("Editor font {} pt", font_size.round() as u32));
         cx.notify();
@@ -10305,6 +10454,7 @@ impl WorkspaceWindow {
         self.editor_list_document = None;
         self.editor.pending_scroll_source_line = Some(top_source_line);
         self.editor.pending_scroll_line = None;
+        self.editor.pending_scroll_offset_px = None;
         self.persist_app_settings();
         self.show_notice(if self.app.settings.reading_mode {
             tr("Reading mode enabled")
@@ -10323,6 +10473,7 @@ impl WorkspaceWindow {
         self.editor_list_revision = None;
         self.editor.pending_scroll_source_line = Some(top_source_line);
         self.editor.pending_scroll_line = None;
+        self.editor.pending_scroll_offset_px = None;
         self.persist_app_settings();
         self.show_notice(if self.app.settings.show_markdown_source {
             tr("Markdown source markers always visible")
@@ -10361,6 +10512,7 @@ impl WorkspaceWindow {
         self.editor_list_document = None;
         self.editor_list_revision = None;
         self.editor.pending_scroll_line = Some(top_line);
+        self.editor.pending_scroll_offset_px = None;
         self.persist_app_settings();
         self.show_notice(if self.app.settings.limit_editor_width {
             tr("Editor width limited to 83 columns")
@@ -12114,7 +12266,7 @@ impl WorkspaceWindow {
                             pending.waiting_for_save.contains(&document_id)
                         }));
                 if managed_retry && self.queue_managed_mirror_flush(document_id) {
-                    self.show_notice("Refreshing the Temporary mirror before continuing…");
+                    self.show_notice(tr("Refreshing the Temporary mirror before continuing…"));
                 } else {
                     if self
                         .pending_external_remove_after_save
@@ -12329,7 +12481,7 @@ impl WorkspaceWindow {
         let settings = self.app.settings.clone();
         let diagnostics = self.app.diagnostics;
         let retry_path = path.clone();
-        self.show_notice("Opening vault…");
+        self.show_notice(tr("Opening vault…"));
         let task = gpui::background_executor()
             .spawn(async move { bootstrap::prepare_workspace(path, false) });
         cx.spawn(async move |this, cx| match task.await {
@@ -16791,7 +16943,7 @@ impl WorkspaceWindow {
                 cx.listener(|this, event: &MouseDownEvent, _, cx| {
                     if event.click_count >= 2 {
                         this.spawn_create_with_parent(false, None);
-                        this.show_notice("Creating note…");
+                        this.show_notice(tr("Creating note…"));
                         cx.notify();
                     }
                 }),
@@ -17499,7 +17651,8 @@ impl WorkspaceWindow {
             tab_id,
             origin,
             dragging: false,
-            hover: None,
+            gap: None,
+            marker: None,
         });
     }
 
@@ -17522,65 +17675,98 @@ impl WorkspaceWindow {
         }
     }
 
-    /// Whether the insertion line is painted against `tab_id`'s leading edge.
+    /// The one row that draws the insertion line for the current gap, and on which side.
     ///
-    /// The line means "the dragged tab lands immediately before this one", and the drop below is
-    /// computed with exactly that meaning, so the two cannot disagree. Exactly **one** tab carries it
-    /// — the one the pointer is over — because a line at every gap is not a promise of anything; it
-    /// is a ruler. The dragged tab itself never carries a line.
-    fn tab_insertion_before(&self, tab_id: TabId) -> bool {
-        self.tab_drag
-            .as_ref()
-            .is_some_and(|drag| drag.dragging && drag.hover == Some(tab_id))
+    /// Read from the drag state rather than recomputed: the line and the drop are two views of one
+    /// answer, so a row may not re-derive it from geometry that has moved on. Exactly **one** row
+    /// carries the line, because [`tab_gap_marker`] answers with one.
+    fn tab_insertion(&self, tab_id: TabId) -> Option<bool> {
+        let drag = self.tab_drag.as_ref()?;
+        if !drag.dragging {
+            return None;
+        }
+        let marker = drag.marker?;
+        (marker.tab_id == tab_id).then_some(marker.after)
     }
 
-    /// Remember which tab the pointer is over, so the insertion line has one place to be.
-    ///
-    /// Only tracked while a drag is in progress: an ordinary hover has no line to draw, and leaving
-    /// the field set would make the next drag open with a line already painted at a gap the pointer
-    /// has not been near. Returns whether the line has to move, so a plain hover costs no repaint.
-    /// The tab the drag pointer is over. A leave only clears the tab it belongs to: hover events
-    /// arrive in no guaranteed order across a row boundary, and an unconditional clear would race
-    /// the next tab's enter -- the insertion line would vanish for a frame instead of moving.
-    pub(super) fn set_tab_drag_hover(&mut self, tab_id: TabId, hovered: bool) -> bool {
+    /// Remember the gap the pointer named, and the one row that paints it.
+    fn set_tab_drag_gap(
+        &mut self,
+        gap: Option<usize>,
+        marker: Option<TabMarker>,
+        cx: &mut Context<Self>,
+    ) {
         let Some(drag) = self.tab_drag.as_mut() else {
+            return;
+        };
+        if !drag.dragging || (drag.gap == gap && drag.marker == marker) {
+            return;
+        }
+        drag.gap = gap;
+        drag.marker = marker;
+        cx.notify();
+    }
+
+    /// The rows one surface painted this frame.
+    fn tab_rows(&self, vertical: bool) -> Rc<RefCell<Vec<TabRowBounds>>> {
+        if vertical {
+            self.vertical_tab_rows.clone()
+        } else {
+            self.tab_strip_rows.clone()
+        }
+    }
+
+    /// Promote a press to a drag once it has travelled far enough, and name the gap the pointer is
+    /// over.
+    ///
+    /// Both halves in one call, because the surface that sees the move is deeper than the window
+    /// handler that used to promote the candidate: promoting there would leave the first move of
+    /// every drag without a line. The gap and its marker are computed **now** and stored, because the
+    /// release commits this answer and not a second one (iteration 98, item 4).
+    fn update_tab_drag_at(
+        &mut self,
+        event: &MouseMoveEvent,
+        vertical: bool,
+        cx: &mut Context<Self>,
+    ) {
+        self.update_tab_drag(event, cx);
+        if !self.tab_drag.as_ref().is_some_and(|drag| drag.dragging) {
+            return;
+        }
+        let rows = self.tab_rows(vertical);
+        let rows = rows.borrow();
+        let gap = tab_gap_for_point(&rows, event.position, vertical);
+        let marker = gap.and_then(|gap| tab_gap_marker(&rows, gap));
+        self.set_tab_drag_gap(gap, marker, cx);
+    }
+
+    /// Commit the gap the line has been showing.
+    ///
+    /// No pointer is consulted and no geometry is re-read: the release answers the question the line
+    /// already answered, which is why a drag cannot end with the line on one gap and the tab on
+    /// another. It is called by the row, by the surface and — for a release that lands outside both —
+    /// by the window, and the first of them wins.
+    ///
+    /// A gap that is the tab's own place still returns `true`, so the release is swallowed and cannot
+    /// also activate the tab under the pointer.
+    fn finish_tab_drag(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some(drag) = self.tab_drag.take() else {
             return false;
         };
         if !drag.dragging {
             return false;
         }
-        let next = if hovered {
-            Some(tab_id)
-        } else {
-            drag.hover.filter(|current| *current == tab_id)
-        };
-        if drag.hover == next {
+        let Some(gap) = drag.gap else {
             return false;
+        };
+        let Some(from) = self.vault.tab_index(drag.tab_id) else {
+            return false;
+        };
+        let to_index = tab_drop_target_index(from, gap);
+        if from == to_index {
+            return true;
         }
-        drag.hover = next;
-        true
-    }
-
-    /// Finish a tab-strip gesture over `target`. Returns true only when a reorder was performed, so
-    /// the caller can swallow the release and keep the click from also activating the target tab.
-    fn finish_tab_drag(&mut self, target: TabId, cx: &mut Context<Self>) -> bool {
-        let Some(drag) = self.tab_drag.take() else {
-            return false;
-        };
-        if !drag.dragging || drag.tab_id == target {
-            return false;
-        }
-        let (Some(from), Some(to)) = (
-            self.vault.tab_index(drag.tab_id),
-            self.vault.tab_index(target),
-        ) else {
-            return false;
-        };
-        // `move_tab` removes the source first, so a source to the *left* of the target has to aim one
-        // slot lower to land immediately before it — which is what the insertion line promised.
-        let to_index = if from < to { to - 1 } else { to };
-        let moved = self.vault.move_tab(drag.tab_id, to_index);
-        if moved {
+        if self.vault.move_tab(drag.tab_id, to_index) {
             // A reorder is a session change like any other: the strip's order is remembered.
             self.mark_session_dirty();
             cx.notify();
@@ -17588,30 +17774,6 @@ impl WorkspaceWindow {
         true
     }
 
-    /// The sidebar: the panel only.
-    ///
-    /// The mode rail used to be the left column of this widget, which made every mode unreachable
-    /// while the sidebar was hidden and gave the sidebar a top edge that did not meet the top command
-    /// bar. The rail now lives in the bottom bar (`render_activity_rail`), so this is purely the
-    /// panel — its file surface, its callout, its action toolbar — plus the resize band on its right
-    /// edge.
-    /// The sidebar's always-visible name filter, with the create-note control at its right end.
-    ///
-    /// The field itself is `render_filter_field`, shared with the right pane's heading filter: the
-    /// two surfaces are the same control over two different lists. This is the sidebar's call — its
-    /// target, and the one thing only the sidebar has, a trailing action.
-    ///
-    /// The action is **composed here rather than passed in** (iteration 87, item 1). The field is the
-    /// control; what sits beside it belongs to the surface that paints it, and the right pane's
-    /// heading filter and the Read Aloud proxy row have nothing to put there. A `trailing:
-    /// Option<AnyElement>` parameter would have been the same code with an extra argument every
-    /// other caller has to write `None` for.
-    ///
-    /// The field is the flexible child and the button is `flex_none`, so narrowing the panel shortens
-    /// the field and never the button: a create control squeezed to nothing is the one row the reader
-    /// would have to go looking for elsewhere. The bottom toolbar keeps its own copy under its own
-    /// id — this row is only painted while the filter row is on, and the toolbar is what the reader
-    /// has when it is off.
     fn render_sidebar_filter(&self, cx: &mut Context<Self>) -> gpui::Stateful<gpui::Div> {
         self.render_filter_field(FilterTarget::Sidebar, cx).child(
             div()
@@ -18385,6 +18547,9 @@ impl WorkspaceWindow {
     /// The rows are painted from `self.vault.tabs` directly rather than from a `RightPaneContent`
     /// payload, for the same reason: a snapshot would be a second thing to keep in step.
     fn render_vertical_tabs(&mut self, cx: &mut Context<Self>) -> gpui::Div {
+        // This frame's rows, for the drag gesture below. Cleared before anything can return early, so
+        // a list that stops painting cannot leave a stale row behind.
+        self.vertical_tab_rows.borrow_mut().clear();
         if self.vault.tabs.is_empty() {
             return right_pane::message_body(
                 right_pane::empty_message(RightPaneMode::Tabs),
@@ -18404,6 +18569,21 @@ impl WorkspaceWindow {
             .flex()
             .flex_col()
             .overflow_y_scroll()
+            // The gesture reads the pointer, not a hover flag: `on_hover` is not delivered while a
+            // button is held, which is the state a drag is in (iteration 98, item 4).
+            .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, _, cx| {
+                this.update_tab_drag_at(event, true, cx);
+            }))
+            // A release in the padding below the last row is still a release: the drop is decided
+            // from the pointer, so it lands in the gap the line already promised.
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    if this.finish_tab_drag(cx) {
+                        cx.stop_propagation();
+                    }
+                }),
+            )
             // The list stands on the sidebar's own ground (iteration 88, item 2): it is a
             // sidebar list, and its active row is the same selected-row highlight every other
             // sidebar paints. The strip's editor-ground contract is about the strip; a list in
@@ -18428,10 +18608,12 @@ impl WorkspaceWindow {
                 continue;
             }
             shown += 1;
-            // The reorder line is the strip's, drawn on the row's leading edge. A 1 px accent bar
-            // inside the row rather than a border, because gpui 0.2.2's `Styled` has no per-side
-            // border colour and a `border_t_1` would recolour the row's other edges too.
-            let insertion = self.tab_insertion_before(tab_id);
+            // The drop gap, in the orientation of the surface it is drawn on: a **horizontal** line,
+            // because this list stacks its rows and the gap between two of them is horizontal
+            // (iteration 98, item 4). It is a 1 px accent bar inside the row rather than a border,
+            // because gpui 0.2.2's `Styled` has no per-side border colour and a `border_t_1` would
+            // recolour the row's other edges too.
+            let insertion = self.tab_insertion(tab_id);
             let row = div()
                 .id(SharedString::from(format!("vertical-tab-{}", tab_id.0)))
                 .h(row_height)
@@ -18469,22 +18651,30 @@ impl WorkspaceWindow {
                     )
                 })
                 .when(!active, |row| row.hover(|style| style.bg(BG_HOVER)))
-                .when(insertion, |row| {
+                .when_some(insertion, |row, after| {
+                    // A **horizontal** line, because this list stacks its rows: the gap between two of
+                    // them is horizontal, and a vertical bar would read like a text caret inside the
+                    // row. It sits on the row's top edge when the tab lands before this one and on its
+                    // bottom edge when it lands after — which is what makes the gap *after the last
+                    // row* a place the reader can aim at (iteration 98, item 4).
                     row.child(
                         div()
                             .absolute()
                             .left(px(0.0))
-                            .top(px(0.0))
-                            .bottom(px(0.0))
-                            .w(px(1.0))
+                            .right(px(0.0))
+                            .when(!after, |line| line.top(px(0.0)))
+                            .when(after, |line| line.bottom(px(0.0)))
+                            .h(px(1.0))
                             .bg(ACCENT),
                     )
                 })
-                .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
-                    if this.set_tab_drag_hover(tab_id, *hovered) {
-                        cx.notify();
-                    }
-                }))
+                // Where this row was painted, for the drag gesture: the list scrolls and its rows are
+                // only known after layout, so the drop is computed from this record.
+                .child(tab_row_bounds_capture(
+                    self.vertical_tab_rows.clone(),
+                    tab_id,
+                    self.vault.tab_index(tab_id).unwrap_or_default(),
+                ))
                 .on_click(cx.listener(move |this, _, _, cx| {
                     if this.rename_edit.is_some() && !this.commit_rename() {
                         cx.notify();
@@ -18505,8 +18695,8 @@ impl WorkspaceWindow {
                 )
                 .on_mouse_up(
                     MouseButton::Left,
-                    cx.listener(move |this, _, _, cx| {
-                        if this.finish_tab_drag(tab_id, cx) {
+                    cx.listener(|this, _, _, cx| {
+                        if this.finish_tab_drag(cx) {
                             cx.stop_propagation();
                         }
                     }),
@@ -18846,6 +19036,7 @@ impl WorkspaceWindow {
         self.editor.reveal_line = line;
         self.editor.pending_scroll_source_line = Some(line);
         self.editor.pending_scroll_line = None;
+        self.editor.pending_scroll_offset_px = None;
         self.editor.invalidate_projection();
         self.reset_caret_blink();
         // The click was a navigation request, so the keyboard belongs to the editor afterwards —
@@ -18981,7 +19172,7 @@ impl WorkspaceWindow {
             })
             .on_click(cx.listener(|this, _, _, cx| this.toggle_sidebar_follow_active(cx)))
             .child(icons::icon(
-                icons::FOCUS_EXPAND,
+                icons::FOLLOW_ACTIVE,
                 15.0,
                 if enabled { ACCENT } else { ICON_MUTED },
             ))
@@ -19385,7 +19576,7 @@ impl WorkspaceWindow {
             })
             .on_click(cx.listener(|this, _, _, cx| {
                 this.spawn_create(false);
-                this.show_notice("Creating note…");
+                this.show_notice(tr("Creating note…"));
                 cx.notify();
             }))
             .child(icons::icon(icons::EDIT, 16.0, ICON_MUTED))
@@ -19415,7 +19606,7 @@ impl WorkspaceWindow {
             })
             .on_click(cx.listener(|this, _, _, cx| {
                 this.spawn_create(true);
-                this.show_notice("Creating folder…");
+                this.show_notice(tr("Creating folder…"));
                 cx.notify();
             }))
             .child(icons::icon(icons::FOLDER_PLUS, 16.0, ICON_MUTED))
@@ -20639,11 +20830,29 @@ impl WorkspaceWindow {
         // read-only with nothing locked -- so a locked tab must not borrow the read-only wash, and
         // the wash must not be gated on a tab's lock. The top bar is the surface that carries
         // read-only, and it carries it on its own.
+        // This frame's rows, for the drag gesture below.
+        self.tab_strip_rows.borrow_mut().clear();
         let mut tabs = div()
+            .id("tab-strip")
             .h_full()
             .flex_1()
             .min_w(rems(0.0 / 16.0))
             .overflow_hidden()
+            // The gesture reads the pointer, not a hover flag: `on_hover` is not delivered while a
+            // button is held, which is the state a drag is in — so the line used to freeze while the
+            // drop still reordered (iteration 98, item 4).
+            .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, _, cx| {
+                this.update_tab_drag_at(event, false, cx);
+            }))
+            // A release past the last tab is still a release, and lands in the gap the line promised.
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    if this.finish_tab_drag(cx) {
+                        cx.stop_propagation();
+                    }
+                }),
+            )
             // The strip stands on the inactive tab's ground (iteration 91, item 2). Iteration 88 put
             // the *editor's* ground here so the active tab continued into the note, which made every
             // inactive tab a darker chip on a lighter shelf. The reader asked for the Zed arrangement
@@ -20750,26 +20959,28 @@ impl WorkspaceWindow {
                         // would repaint the tab's own right border accent too. An absolute child also
                         // costs no layout, so the strip does not shuffle while the pointer moves.
                         .relative()
-                        .when(self.tab_insertion_before(tab_id), |row| {
+                        .when_some(self.tab_insertion(tab_id), |row, after| {
+                            // The line sits on the leading edge when the tab lands before this one and
+                            // on the trailing edge when it lands after — which is what makes the gap
+                            // past the last tab a place the reader can aim at (iteration 98, item 4).
                             row.child(
                                 div()
                                     .absolute()
-                                    .left(px(0.0))
+                                    .when(!after, |line| line.left(px(0.0)))
+                                    .when(after, |line| line.right(px(0.0)))
                                     .top(px(0.0))
                                     .bottom(px(0.0))
                                     .w(px(1.0))
                                     .bg(ACCENT),
                             )
                         })
-                        // Which gap the line is on. Hover rather than a computed index: the strip's
-                        // tabs are flex-sized, so their x ranges are only known after layout, and the
-                        // drop below already keys off the tab under the pointer — the line and the
-                        // drop therefore cannot disagree about where the tab goes.
-                        .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
-                            if this.set_tab_drag_hover(tab_id, *hovered) {
-                                cx.notify();
-                            }
-                        }))
+                        // Where this tab was painted, for the drag gesture: the strip's tabs are
+                        // flex-sized, so their boxes exist only after layout.
+                        .child(tab_row_bounds_capture(
+                            self.tab_strip_rows.clone(),
+                            tab_id,
+                            self.vault.tab_index(tab_id).unwrap_or_default(),
+                        ))
                         .text_size(ui_text_px(&self.app.settings, 12.5))
                         .text_color(if active { TEXT } else { TEXT_MUTED })
                         // The ground says *where the tab is* and the stripe says *which tab it is*
@@ -20844,12 +21055,13 @@ impl WorkspaceWindow {
                                 this.begin_tab_drag_candidate(tab_id, event.position);
                             }),
                         )
-                        // The drop. A completed reorder swallows the release so the label's own click
-                        // cannot also activate the tab the drag happened to end on.
+                        // The drop, decided from the pointer against the recorded rows. A completed
+                        // reorder swallows the release so the label's own click cannot also activate
+                        // the tab the drag happened to end on.
                         .on_mouse_up(
                             MouseButton::Left,
-                            cx.listener(move |this, _, _, cx| {
-                                if this.finish_tab_drag(tab_id, cx) {
+                            cx.listener(|this, _, _, cx| {
+                                if this.finish_tab_drag(cx) {
                                     cx.stop_propagation();
                                 }
                             }),
@@ -21419,6 +21631,7 @@ impl WorkspaceWindow {
                 document.editor.cursor_offset().0,
                 editor_selection_anchor_offset(document),
                 0,
+                0,
             )
         {
             self.schedule_session_write();
@@ -21571,6 +21784,9 @@ impl WorkspaceWindow {
                 self.sync_editor_top_anchor();
             }
         } else if let Some(source_line) = self.editor.pending_scroll_source_line.take() {
+            // The sub-block offset the viewport was left at (iteration 98, item 1). It is read once,
+            // here, because this is the one scroll that carries it; every other request clears it.
+            let offset_in_item = px(self.editor.pending_scroll_offset_px.take().unwrap_or(0.0));
             let item_count = self.editor_list.item_count();
             if item_count == 0 {
                 self.editor.top_visible_line = 0;
@@ -21584,12 +21800,13 @@ impl WorkspaceWindow {
                     .min(item_count - 1);
                 self.editor_list.scroll_to(ListOffset {
                     item_ix,
-                    offset_in_item: px(0.0),
+                    offset_in_item,
                 });
                 self.editor.top_visible_line = item_ix;
                 self.editor.scrolled_from_top = source_line > 0;
             }
         } else if let Some(line) = self.editor.pending_scroll_line.take() {
+            self.editor.pending_scroll_offset_px = None;
             let item_count = self.editor_list.item_count();
             if item_count == 0 {
                 self.editor.top_visible_line = 0;
@@ -23099,7 +23316,7 @@ impl WorkspaceWindow {
                         this.vault_switcher_input_focused = false;
                         this.begin_open_vault(window, cx);
                     }))
-                    .child("Открыть локальную папку"),
+                    .child(tr("Open folder as Vault")),
             )
             .child(
                 div()
@@ -23116,7 +23333,7 @@ impl WorkspaceWindow {
                     .on_click(
                         cx.listener(|this, _, window, cx| this.open_vault_manager(window, cx)),
                     )
-                    .child("Управление Хранилищем"),
+                    .child(tr("Open vault manager")),
             );
 
         // Own dismissal with an explicit backdrop rather than `on_mouse_down_out`. With GPUI's
@@ -23389,7 +23606,7 @@ impl WorkspaceWindow {
                                 .items_center()
                                 .text_size(ui_text_px(&self.app.settings, 11.0))
                                 .text_color(TEXT_MUTED)
-                                .child("Loading installed fonts in the background…"),
+                                .child(tr("Loading installed fonts in the background…")),
                         )
                     }),
             )
@@ -23572,7 +23789,7 @@ impl WorkspaceWindow {
                                         this.show_notice(tr("Language switching is not connected yet"));
                                         cx.notify();
                                     }))
-                                    .child("System")
+                                    .child(tr("System"))
                                     .child("⌄"),
                             ),
                     )
@@ -25165,6 +25382,9 @@ impl Render for EditorSurface {
         };
         let map_for_list = map.clone();
         let source_for_list = source.clone();
+        // Which block the pointer last found a link in, snapshotted for the list's prepaint, where
+        // the workspace is already borrowed (iteration 98, item 2).
+        let pointer_over_link_block = workspace.editor.pointer_over_link_block;
         let block_count = map.blocks.len();
         let caret_visible =
             workspace.caret_visible && caret.is_some() && workspace.rename_edit.is_none();
@@ -25565,6 +25785,13 @@ impl Render for EditorSurface {
                 &inline_image_cache,
                 &inline_image_context,
                 &row_viewport_scene,
+                // The hand, decided per block: this row carries it only when the pointer is over a
+                // link inside *this* block (iteration 98, item 2).
+                if pointer_over_link_block == Some(index) {
+                    CursorStyle::PointingHand
+                } else {
+                    CursorStyle::IBeam
+                },
                 &row_workspace_weak,
                 window,
             );
@@ -25738,12 +25965,18 @@ impl Render for EditorSurface {
         let list_wrap_columns = workspace.editor_list_wrap_columns;
         let shaped_viewport_width = viewport_width;
         let reflow_weak = workspace_weak.clone();
+        // The document's own text, for the pointer's link question (iteration 98, item 2). The rows
+        // take their own clone; this one belongs to the hover handler.
+        let hover_source = source.clone();
         let mut editor_scroll_surface = div()
             .id("editor-scroll-surface")
             .relative()
             .flex_1()
             .min_w(rems(0.0 / 16.0))
             .h_full()
+            // The empty margin below the last row. Over the text itself each row sets its own cursor,
+            // and gpui answers with the innermost hovered element's — which is why the hand is decided
+            // per row and not here (iteration 98, item 2).
             .cursor(CursorStyle::IBeam)
             .on_scroll_wheel(move |event: &ScrollWheelEvent, _, app| {
                 let delta = event.delta.pixel_delta(px(MINIMAP_WHEEL_LINE_PX));
@@ -25821,6 +26054,25 @@ impl Render for EditorSurface {
             )
             .on_mouse_move(move |event: &MouseMoveEvent, _window, app| {
                 if event.pressed_button != Some(MouseButton::Left) {
+                    // Nothing is being dragged, so the pointer is only reporting what it is over. A
+                    // link is something a click opens, and the cursor says so before the click —
+                    // which is the one affordance a painted note cannot get from an element
+                    // (iteration 98, item 2). The answer comes from the *projection* of the row under
+                    // the pointer, not from a scan of the note, so a move costs one block's runs.
+                    let over_link = editor_pointer_row_for_point(
+                        &move_rows.borrow(),
+                        event.position,
+                    )
+                    .and_then(|row| {
+                        let block = move_map.blocks.get(row.block_index)?;
+                        let offset = source_offset_for_pointer_row(block, &row, event.position);
+                        offset_is_link(block, &hover_source, offset).then_some(row.block_index)
+                    });
+                    let _ = move_weak.update(app, |workspace, cx| {
+                        if workspace.set_pointer_over_link(over_link) {
+                            cx.notify();
+                        }
+                    });
                     return;
                 }
                 // A drag-selection resolves against the closest painted row, not only against the row
@@ -26219,6 +26471,10 @@ impl Render for WorkspaceWindow {
                     // consume successful sibling drops before this bubbled root handler runs.
                     this.tree_drag = None;
                     this.activity_rail_drag = None;
+                    // A tab drag released outside both tab surfaces still commits the gap the line
+                    // has been showing: the line is the gesture's answer, and it is one answer for
+                    // both the drawing and the move (iteration 98, item 4).
+                    this.finish_tab_drag(cx);
                     this.end_search_input_drag();
                     for target in FilterTarget::ALL {
                         this.end_filter_drag(target);

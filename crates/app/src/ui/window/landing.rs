@@ -899,7 +899,7 @@ impl Render for LandingWindow {
                                             .on_click(cx.listener(|this, _, _, cx| {
                                                 this.show_language_mock(cx)
                                             }))
-                                            .child("System")
+                                            .child(tr("System"))
                                             .child("⌄"),
                                     ),
                             ),

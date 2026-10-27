@@ -611,6 +611,7 @@ impl SettingsWindow {
                 if reading_changed {
                     workspace.editor.pending_scroll_source_line = Some(top_source_line);
                     workspace.editor.pending_scroll_line = None;
+                    workspace.editor.pending_scroll_offset_px = None;
                 } else {
                     // The list is rebuilt below (`editor_list_document = None`), which drops its scroll
                     // offset, so *every* non-reading-mode setting change has to re-arm the top block
@@ -620,6 +621,7 @@ impl SettingsWindow {
                     // spell checking off scrolled the reader to the start of the file.
                     workspace.editor.pending_scroll_line = Some(top_line);
                     workspace.editor.pending_scroll_source_line = None;
+                    workspace.editor.pending_scroll_offset_px = None;
                 }
                 workspace.reset_minimap_for_navigation();
                 workspace.mark_session_dirty();
@@ -1860,7 +1862,7 @@ impl SettingsWindow {
                                 .items_center()
                                 .text_size(ui_text_px(&self.settings, 11.0))
                                 .text_color(TEXT_MUTED)
-                                .child("Loading installed fonts in the background…"),
+                                .child(tr("Loading installed fonts in the background…")),
                         )
                     }),
             )
@@ -2137,7 +2139,7 @@ impl SettingsWindow {
                     div()
                         .text_size(ui_text_px(&self.settings, 11.0))
                         .text_color(TEXT_MUTED)
-                        .child("Initializing…"),
+                        .child(tr("Initializing…")),
                 ),
             );
         }

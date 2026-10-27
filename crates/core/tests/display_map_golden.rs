@@ -7,6 +7,61 @@ use inkvault_core::{
 };
 
 #[test]
+fn a_collapsed_wikilink_reads_as_its_name() {
+    let map = build_display_map("See [[folder/Untitled 50.md]] now.\n", Revision(1), 99);
+    assert_eq!(map.blocks[0].visible_text(), "See Untitled 50 now.");
+    assert!(map.blocks[0].runs.iter().any(|run| matches!(
+        run,
+        VisualRun::Text {
+            style: TextStyleId::Link,
+            text,
+            ..
+        } if text == "Untitled 50"
+    )));
+    // The prefix and the extension are hidden, not deleted: the link's bytes stay addressable, so a
+    // click on the name still lands on the link and `Cmd`+click can navigate to it.
+    assert!(
+        map.blocks[0]
+            .runs
+            .iter()
+            .any(|run| matches!(run, VisualRun::Hidden { .. }))
+    );
+}
+
+#[test]
+fn an_active_line_still_shows_the_whole_wikilink_path() {
+    let map = build_display_map("[[folder/Untitled 50]]\n", Revision(1), 0);
+    assert_eq!(map.blocks[0].visible_text(), "[[folder/Untitled 50]]");
+}
+
+#[test]
+fn a_comment_is_hidden_until_the_caret_touches_it() {
+    let collapsed = build_display_map("a %%hidden%% b\n", Revision(1), 99);
+    assert_eq!(collapsed.blocks[0].visible_text(), "a  b");
+    let active = build_display_map("a %%hidden%% b\n", Revision(1), 0);
+    assert_eq!(active.blocks[0].visible_text(), "a %%hidden%% b");
+}
+
+#[test]
+fn a_formula_hides_its_dollars_and_styles_its_body() {
+    let map = build_display_map("energy $E = mc^2$ here\n", Revision(1), 99);
+    assert_eq!(map.blocks[0].visible_text(), "energy E = mc^2 here");
+    assert!(map.blocks[0].runs.iter().any(|run| matches!(
+        run,
+        VisualRun::Text {
+            style: TextStyleId::Math,
+            ..
+        }
+    )));
+}
+
+#[test]
+fn a_dollar_sign_that_is_not_math_stays_text() {
+    let map = build_display_map("costs $5 and $6 total\n", Revision(1), 99);
+    assert_eq!(map.blocks[0].visible_text(), "costs $5 and $6 total");
+}
+
+#[test]
 fn hides_heading_and_strong_delimiters_off_active_line() {
     let map = build_display_map("# Title\nThis is **bold**.\n", Revision(1), 99);
     assert_eq!(map.blocks[0].visible_text(), "Title");

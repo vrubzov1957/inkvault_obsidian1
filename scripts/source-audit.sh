@@ -990,7 +990,7 @@ check "known vault list is deduplicated without forgetting older vaults" bash -c
 check "successful workspace startup remembers vault" grep_q 'app\.settings\.remember_vault\(init\.root\.native\.clone\(\)\)' crates/app/src/ui/window
 check "vault manager launches from footer gear/name workflow" bash -c 'gq -q "vault-switcher-trigger" crates/app/src/ui/window && gq -q "vault-manager-open" crates/app/src/ui/window && gq -q "open_vault_manager" crates/app/src/bootstrap.rs'
 check "vault switcher lists persisted recent vaults" grep_q 'self\.app\.settings\.recent_vaults\.iter\(\)\.cloned\(\)' crates/app/src/ui/window
-check "vault switch manager action has required Russian label" grep_q 'Управление Хранилищем' crates/app/src/ui/window
+check "vault switch manager action has required Russian label" bash -c 'gq -q "tr(\"Open vault manager\")" crates/app/src/ui/window && gq -q "Открыть менеджер хранилищ" crates/app/assets/locales'
 check "landing manager has recent-vault pane" grep_q 'landing-recent-vault-' crates/app/src/ui/window
 check "landing manager exposes create/open/sync/language shell" bash -c 'gq -q "landing-create-vault" crates/app/src/ui/window && gq -q "landing-open-vault" crates/app/src/ui/window && gq -q "landing-sync" crates/app/src/ui/window && gq -q "landing-language" crates/app/src/ui/window'
 check "landing replaces its own root after successful vault preparation" grep_q 'source_window\.update\(cx, move \|_, window, app\|' crates/app/src/ui/window
@@ -1813,7 +1813,7 @@ check "Iteration 21 correction removes obsolete compact preview dead code" bash 
 # running, so a widening is obeyed by the frame that first sees it. The invariant is the same one the
 # original guard stated: the gutter is drawn outside the column and never added to it.
 check "line-number chrome never expands the authoritative readable editor width" bash -c 'gq -q "when_some(column_widths.cap, |content, cap| content.max_w(px(cap)))" crates/app/src/ui/window && gq -q "struct EditorColumnWidths" crates/app/src/ui/window && gq -q "resolved: readable_width," crates/app/src/ui/window && gq -q "code_local_gutter" crates/app/src/ui/window && ! gq -q "max_w(px(readable_width + line_number_gutter_width" crates/app/src/ui/window'
-check "plugin rail opens a host-owned command picker for multi-command transforms" bash -c 'gq -q "struct PluginCommandPicker" crates/app/src/ui/window && gq -q "open_plugin_command_picker_or_run" crates/app/src/ui/window && gq -q "plugin-command-picker" crates/app/src/ui/window && gq -q "Choose a transform mode" crates/app/src/ui/window'
+check "plugin rail opens a host-owned command picker for multi-command transforms" bash -c 'gq -q "struct PluginCommandPicker" crates/app/src/ui/window && gq -q "open_plugin_command_picker_or_run" crates/app/src/ui/window && gq -q "plugin-command-picker" crates/app/src/ui/window && gq -q "Choose a command. The note changes only after you review and press Apply." crates/app/src/ui/window'
 check "plugin execution worker warms enabled components and reuses one WASI linker" bash -c 'gq -q "pub fn preload_component" crates/plugin-runtime/src/lib.rs && gq -q "linker: Linker<HostState>" crates/plugin-runtime/src/lib.rs && gq -q "plugin component warm-up finished" crates/app/src/plugins/worker.rs && gq -q "plugin_worker.warm_component" crates/app/src/ui/window'
 check "editor font metrics are cached inside the isolated editor surface" bash -c 'gq -q "struct EditorFontMetricsCache" crates/app/src/ui/window && gq -q "struct EditorSurface" crates/app/src/ui/window && gq -q "fn editor_text_metrics" crates/app/src/ui/window && gq -q "self.editor_text_metrics(workspace, window, document_code_like)" crates/app/src/ui/window && ! gq -q "self.editor_text_metrics(window)" crates/app/src/ui/window'
 check "editor ListState scroll invalidates a child entity instead of WorkspaceWindow" bash -c 'gq -q "editor_surface: Entity<EditorSurface>" crates/app/src/ui/window && gq -q "cx.observe(&workspace, |_, _, cx| cx.notify())" crates/app/src/ui/window && gq -A320 "impl Render for EditorSurface" crates/app/src/ui/window | grep -q "let editor_list = list(workspace.editor_list.clone()" && gq -A90 "fn render_editor(&mut self" crates/app/src/ui/window | grep -q "child(editor_surface)" && ! gq -A90 "fn render_editor(&mut self" crates/app/src/ui/window | grep -q "let editor_list = list"'
@@ -2060,7 +2060,9 @@ check "Iteration 24 architecture amendment and research are bundled" bash -c 'gq
 
 # Iteration 25: rename identity repair, bounded menu placement, PT defaults/presets, system window
 # state, per-document languages, vault-owned presentation state and manual tree ordering.
-check "Iteration 25 document menu clamps to the live window viewport" bash -c 'gq -A70 "fn render_context_menu" crates/app/src/ui/window | grep -q "window.viewport_size()" && gq -A70 "fn render_context_menu" crates/app/src/ui/window | grep -q "desired_left.clamp(edge, max_left)" && gq -A70 "fn render_context_menu" crates/app/src/ui/window | grep -q "max_top"'
+# Iteration 98 replaced the hand-written clamp with a measured anchor, which keeps the same promise
+# without a height constant: the panel is measured and capped against the live viewport.
+check "Iteration 25 document menu clamps to the live window viewport" bash -c 'gq -A70 "fn render_context_menu" crates/app/src/ui/window | grep -q "window.viewport_size()" && gq -A70 "fn render_context_menu" crates/app/src/ui/window | grep -q "anchored()" && gq -A70 "fn render_context_menu" crates/app/src/ui/window | grep -q "max_h(px(tallest))"'
 check "Iteration 25 system window database restores native fullscreen before main-window creation" bash -c 'gq -q "struct MainWindowState" crates/core/src/session.rs && gq -q "system-state.sqlite" crates/core/src/session.rs && gq -q "WindowBounds::Fullscreen" crates/app/src/bootstrap.rs && gq -q "on_window_should_close" crates/app/src/bootstrap.rs && gq -q "persist_main_window_state" crates/app/src/bootstrap.rs'
 check "Iteration 25 external language metadata survives opaque mirror extensions and drives projection" bash -c 'gq -q "pub enum DocumentLanguage" crates/core/src/external_workspace.rs && gq -q "pub language: DocumentLanguage" crates/core/src/external_workspace.rs && gq -q "pub documents: Vec<VaultDocumentMetadata>" crates/core/src/vault/metadata.rs && gq -q "sync_external_document_languages(&mut init, &prepared.session)" crates/app/src/bootstrap.rs && test "$(grep -c "sync_external_document_languages(&mut init, &prepared.session)" crates/app/src/bootstrap.rs)" -eq 2 && gq -q "projection_for_language" crates/app/src/models/editor_view_state.rs crates/app/src/ui/window && gq -q "build_plain_display_map" crates/core/src/display_map/builder.rs && gq -q "whole_document_code_uses_code_font_and_syntax_without_fenced_chrome" crates/app/src/ui/editor_block.rs'
 check "Iteration 25 vault presentation is resolved before cold-open and in-window replacement" bash -c 'gq -q "pub struct VaultPresentationSettings" crates/core/src/vault/metadata.rs && gq -A40 "fn resolve_workspace_presentation" crates/app/src/bootstrap.rs | grep -q "presentation.apply_to_app_settings" && gq -A22 "fn open_workspace" crates/app/src/bootstrap.rs | grep -q "resolve_workspace_presentation" && gq -A22 "fn open_workspace" crates/app/src/bootstrap.rs | grep -q "theme::commit_selection" && gq -A80 "fn spawn_workspace_switch" crates/app/src/ui/window | grep -q "resolve_workspace_presentation" && gq -A80 "fn spawn_workspace_switch" crates/app/src/ui/window | grep -q "theme::commit_selection" && gq -q "fn persist_vault_presentation" crates/app/src/ui/window && gq -A45 "fn persist_vault_presentation" crates/app/src/ui/window | grep -q "editor_focus_path"'
@@ -2085,7 +2087,7 @@ PY2'
 check "Iteration 26 virtual filename title is bold across editing states" bash -c 'gq -q "fn inline_title_styled_text" crates/app/src/ui/window && gq -A55 "fn inline_title_styled_text" crates/app/src/ui/window | grep -q "FontWeight::BOLD" && test "$(count_lines "inline_title_styled_text" crates/app/src/ui/window)" -ge 4'
 check "Iteration 26 empty tab strip and tree surfaces own double-click creation" bash -c 'gq -q "tab-strip-empty-area" crates/app/src/ui/window && gq -q "file-tree-empty-surface" crates/app/src/ui/window && gq -q "fn open_empty_tab" crates/app/src/models/vault_model.rs crates/app/src/ui/window && test "$(count_lines "click_count >= 2" crates/app/src/ui/window)" -ge 2'
 check "Iteration 26 tree empty-surface renderer keeps GPUI stateful return type" grep -r -Fq 'fn render_tree(&mut self, cx: &mut Context<Self>) -> gpui::Stateful<gpui::Div>' crates/app/src/ui/window
-check "Iteration 26 document menu is anchored below its topbar trigger" bash -c 'gq -A80 "fn render_context_menu" crates/app/src/ui/window | grep -q "NORMAL_TOPBAR_HEIGHT + EDITOR_TOOLBAR_CONTROL_GAP" && gq -A80 "fn render_context_menu" crates/app/src/ui/window | grep -q "desired_left.clamp(edge, max_left)"'
+check "Iteration 26 document menu is anchored below its topbar trigger" bash -c 'gq -A80 "fn render_context_menu" crates/app/src/ui/window | grep -q "NORMAL_TOPBAR_HEIGHT + EDITOR_TOOLBAR_CONTROL_GAP" && gq -A80 "fn render_context_menu" crates/app/src/ui/window | grep -q "anchor(Corner::TopRight)"'
 check "Iteration 26 minimap viewport highlight keeps stable source-unit extent during selection repaint" bash -c 'python3 -S - <<"PY2"
 from pathlib import Path
 s=__import__("window_source").text()
@@ -2592,7 +2594,10 @@ start=s.index("fn render_tree")
 row=s[start:s.index("\n    fn ", start)]
 assert "on_mouse_down" in row or "on_click" in row
 PY2'
-check "Iteration 40 vault switcher is compact, path-free, searchable and uses the folder triangle" bash -c 'gq -q "icons::TRIANGLE_RIGHT" crates/app/src/ui/window && gq -q "vault-switcher-search" crates/app/src/ui/window && gq -q "Открыть локальную папку" crates/app/src/ui/window && gq -q "Управление Хранилищем" crates/app/src/ui/window && gq -q "file_name()" crates/app/src/ui/window && gq -q "vault-switcher-system-temporary" crates/app/src/ui/window'
+# The two switcher actions are message ids (iteration 98, item 6): the source names them, the catalog
+# holds the Russian. Pinning the Russian in the Rust source is what let the popup speak Russian in
+# every language, so the guard now asks the two files the two questions they own.
+check "Iteration 40 vault switcher is compact, path-free, searchable and uses the folder triangle" bash -c 'gq -q "icons::TRIANGLE_RIGHT" crates/app/src/ui/window && gq -q "vault-switcher-search" crates/app/src/ui/window && gq -q "tr(\"Open folder as Vault\")" crates/app/src/ui/window && gq -q "tr(\"Open vault manager\")" crates/app/src/ui/window && gq -q "file_name()" crates/app/src/ui/window && gq -q "vault-switcher-system-temporary" crates/app/src/ui/window'
 check "Iteration 40 architecture decision and report are bundled" bash -c 'test -f docs/adr/0031-iteration-40-stable-scroll-index-health-and-system-language-input.md && gq -q "ADR-0031" docs/adr/README.md && gq -q "35.18. Iteration 40" docs/architecture/inkvault-implementation-foundation-handbook-v1.md && test -f docs/iteration_reports/inkvault-iteration-40-report.md'
 
 # Iteration 41: explicit search semantics, coherent editor geometry, foreground-light paste,
@@ -3245,9 +3250,15 @@ assert (
 assert (
     arm.index("CONTEXT_MENU_ADD_TO_DICTIONARY_ID") < arm.index("context-cut")
 ), "the add row sits with the corrections, above Cut/Copy/Paste"
-assert (
-    "(rows as f32 + 1.0) * CONTEXT_MENU_ROW_HEIGHT + CONTEXT_MENU_SEPARATOR_HEIGHT" in source
-), "the height counts the add row from the first paint"
+# The height is no longer *computed* anywhere: the panel is measured by the anchored element of gpui
+# (iteration 98, item 3), so the add row is in the measurement because it is in the panel. What the
+# guard keeps is the rule that nothing reserves room for a row that is not drawn yet — a hand-written
+# height per arm is exactly what went stale when the tree menu grew two rows.
+menu_start = source.index("fn render_context_menu(")
+menu_end = source.index("\n    pub(super) fn ", menu_start)
+assert "estimated_height" not in source[menu_start:menu_end], (
+    "the menu must not estimate its own height: a constant beside a row count goes stale"
+)
 # Right-click must not move the caret, so the offset comes from the painted rows and is carried on
 # the menu rather than read back from the selection. `request_context_menu_spelling` only *has* the
 # parameter, so asserting on its body would be satisfied by the signature alone -- the call site is
@@ -4628,11 +4639,17 @@ assert "unwrap_or_default()" in request, "a word the pass could not answer for d
 clear = body("clear_spellcheck_pass")
 assert "self.spellcheck_ranges = Arc::from([]);" in clear
 assert "self.spellcheck_suggestions.clear();" in clear
-# The geometry is the answer rather than a guess at it: the pending allowance is gone.
-height = body("spelling_block_height")
-assert "39.0" not in height, "the pending allowance is gone"
-assert "(rows as f32 + 1.0) * CONTEXT_MENU_ROW_HEIGHT + CONTEXT_MENU_SEPARATOR_HEIGHT" in height, (
-    "the block is its suggestion rows plus the dictionary row plus the separator, from the menu own constants"
+# The geometry is the answer rather than a guess at it — and since iteration 98 there is no geometry
+# to guess: the panel is measured by the anchored element of gpui, so its height is whatever its rows draw.
+# The pending allowance (39.0) cannot come back because there is no allowance at all, and neither can
+# a per-arm estimate, which is what cut the last row of the tree menu off the window.
+assert "fn spelling_block_height" not in source, (
+    "the menu measures its panel instead of estimating a block height"
+)
+menu_start = source.index("fn render_context_menu(")
+menu_end = source.index("\n    pub(super) fn ", menu_start)
+assert "estimated_height" not in source[menu_start:menu_end], (
+    "no arm may carry a hand-written height again"
 )
 # A rebase moves the ranges and cannot invalidate a cache keyed by the word.
 assert "spellcheck_suggestions" not in body("rebase_spellcheck_cache_after_edit")
@@ -6140,7 +6157,7 @@ flat = re.sub(r"\s+", " ", chunk)
 
 # The list is rebuilt unconditionally, so every non-reading-mode change has to re-arm the top block.
 assert "workspace.editor_list_document = None;" in flat
-assert "if reading_changed { workspace.editor.pending_scroll_source_line = Some(top_source_line); workspace.editor.pending_scroll_line = None; } else {" in flat, (
+assert "if reading_changed { workspace.editor.pending_scroll_source_line = Some(top_source_line); workspace.editor.pending_scroll_line = None; workspace.editor.pending_scroll_offset_px = None; } else {" in flat, (
     "the reading-mode branch must stay the source-line anchor"
 )
 assert "workspace.editor.pending_scroll_line = Some(top_line); workspace.editor.pending_scroll_source_line = None;" in flat, (
@@ -7877,7 +7894,11 @@ assert "item_base(\"context-tab-reveal\")" in arm
 assert "\"Reveal in File Manager\"" in arm, "one reveal verb, one label"
 assert "this.reveal_in_file_manager(file_id, cx);" in arm, "the same helper the file list uses"
 assert "tab_file.is_none()" in arm, "the row stays visible and dims when there is no file"
-assert "ContextMenuTarget::Tab(_) => 220.0 * zoom," in s, "the menu is the compact tab menu the strip paints"
+# The tab menu is the compact strip menu, not the document menu with a different anchor. It used to be
+# recognised by its height constant; iteration 98 removed the estimates, so the guard asks the arm
+# itself what it carries.
+for absent in ("Profile: Standard", "Reading mode", "Show source"):
+    assert absent not in arm, "the tab menu is the compact strip menu: " + absent
 PY66F'
 
 check "Iteration 66 the outline follows the caret on by default and moves only an off-screen row" bash -c '
@@ -7931,10 +7952,10 @@ from pathlib import Path
 s = __import__("window_source").text()
 # Positive: every Git progress message is an announcement on the notice channel.
 for call in (
-    "show_notice(\"Committing active note…\")",
-    "show_notice(\"Committing staged Git changes…\")",
-    "show_notice(\"Renaming and committing to Git…\")",
-    "show_notice(\"Checking Git history before rename…\")",
+    "show_notice(tr(\"Committing active note…\"))",
+    "show_notice(tr(\"Committing staged Git changes…\"))",
+    "show_notice(tr(\"Renaming and committing to Git…\"))",
+    "show_notice(tr(\"Checking Git history before rename…\"))",
     "show_notice(if staged {",
 ):
     assert call in s, call
@@ -10092,9 +10113,9 @@ for operation in (
     "request_close_tab(tab_id, cx)",
     "toggle_tab_lock(tab_id, cx)",
     "begin_tab_drag_candidate(tab_id, event.position)",
-    "finish_tab_drag(tab_id, cx)",
-    "tab_insertion_before(tab_id)",
-    "set_tab_drag_hover(tab_id, *hovered)",
+    "finish_tab_drag(cx)",
+    "tab_insertion(tab_id)",
+    "update_tab_drag_at(event, true, cx)",
     "ContextMenuTarget::Tab(tab_id)",
     "vertical_tab_ground(active)",
     "self.tab_display_label(file_id)",
@@ -11166,7 +11187,15 @@ project = fn_body(builder, "project_escape")
 assert "push_marker_or_hidden(out, text, cursor, cursor + 1, base, reveal_backslash);" in project, (
     "the backslash is hidden, not deleted, so the caret can bring it back"
 )
-assert "\"\\\\\"]" in builder, "next_special must stop at a backslash or a run swallows it"
+next_special = fn_body(builder, "next_special")
+# The needle is built rather than typed: this whole guard is one single-quoted shell string, and the
+# character Rust spells a backslash with is the one that would close it early (the iteration-77
+# failure mode). The slice is the function *body*, so the array entry has to be there -- a needle
+# searched in the whole file would be satisfied by any other function that mentioned one.
+backslash_entry = chr(34) + chr(92) + chr(92) + chr(34)
+assert backslash_entry in next_special, (
+    "next_special must stop at a backslash or a run swallows it"
+)
 assert "if marker != \"`\" && !delimiter_hugs_its_text(text, content_start, false) {" in builder, (
     "the backtick keeps the old rule: a spaced code span is still a code span"
 )
@@ -12194,6 +12223,517 @@ assert "- Status:" in report or "**Status:" in report, "the report does not stat
 for number in range(189, 193):
     assert "ADR-0%d" % number in report, number
 PY97K'
+
+# --- Iteration 98 -----------------------------------------------------------
+#
+# Nine reports, five decision records. The guards below pin the *rules* those reports produced rather
+# than the pixels: a viewport that remembers its offset inside a block, a wikilink that reads as its
+# name, two rows that reach from the tree into the note, a drop gap drawn in the orientation of the
+# surface it is on, a hint bounded by the catalog, a comment and a formula, a crosshair, a speaker
+# that goes back to its plan, and a label that is a message id. Each of them fails on the
+# pre-iteration-98 code, which is what makes it a guard rather than a description.
+check "Iteration 98 the viewport remembers how far into its top block it was" bash -c 'python3 -S - <<"PY98A"
+from pathlib import Path
+import re
+
+session = Path("crates/core/src/session.rs").read_text()
+state = Path("crates/app/src/models/editor_view_state.rs").read_text()
+scroll = Path("crates/app/src/ui/window/editor_scroll.rs").read_text()
+window = Path("crates/app/src/ui/window/mod.rs").read_text()
+
+# The saved place is the line **and** the offset inside it, and a session written by an older build
+# still deserializes: the reader must not lose their tabs to a field that did not exist yesterday.
+assert "#[serde(default)]\n    pub top_offset_px: u32," in session, (
+    "the saved offset must be serde-defaulted or an older session stops loading"
+)
+# The offset is part of the record identity. A viewport that scrolled 40 px inside one wrapped block
+# has moved, and recording only the line would report "nothing changed" and lose the place.
+assert "&& state.top_offset_px == top_offset_px" in session, (
+    "a scroll inside one block would not be recorded"
+)
+assert "pub pending_scroll_offset_px: Option<f32>," in state, (
+    "the offset must ride beside the source line, not inside it"
+)
+
+# One conversion, and it refuses a pixel that is not a place in a document.
+start = scroll.index("pub(super) fn rounded_scroll_offset_px(")
+rounded = scroll[start : scroll.index("\n}", start)]
+assert "!value.is_finite() || value <= 0.0" in rounded, (
+    "a negative or non-finite offset must round to the block top, not be recorded"
+)
+assert "return 0;" in rounded
+
+# The restore applies the saved offset, and only when it means something.
+assert "self.editor.pending_scroll_offset_px = Some(top_offset_px as f32);" in window, (
+    "the restore no longer hands the offset to the scroll"
+)
+assert "if top_offset_px > 0 {" in window, (
+    "a zero offset is the block top the source line already names"
+)
+# The consumer reads it once, and the scroll it belongs to is the one that carries it.
+assert (
+    "let offset_in_item = px(self.editor.pending_scroll_offset_px.take().unwrap_or(0.0));"
+    in window
+), "the consuming frame must take the offset, not read a stale one"
+carried = False
+for match in re.finditer(r"scroll_to\(ListOffset \{", window):
+    block = window[match.start() : match.start() + 260]
+    if "offset_in_item," in block:
+        carried = True
+assert carried, "the offset is taken but never handed to scroll_to"
+
+# Every other scroll request clears it, so a stale offset can never move a scroll it does not belong
+# to. This is the invariant, checked over the whole crate rather than at the sites someone remembered.
+unpaired = []
+for path in sorted(Path("crates/app/src").rglob("*.rs")):
+    lines = path.read_text().splitlines()
+    for index, line in enumerate(lines):
+        if re.search(r"pending_scroll_(source_line|line) = ", line):
+            near = lines[max(0, index - 2) : index + 3]
+            if not any("pending_scroll_offset_px" in other for other in near):
+                unpaired.append(str(path) + ":" + str(index + 1))
+assert not unpaired, (
+    "these scroll anchors leave a stale sub-block offset behind: " + ", ".join(unpaired)
+)
+PY98A'
+
+check "Iteration 98 a collapsed wikilink reads as its name" bash -c 'python3 -S - <<"PY98B"
+from pathlib import Path
+
+q = chr(39)
+builder = Path("crates/core/src/display_map/builder.rs").read_text()
+start = builder.index("fn project_wikilink(")
+wikilink = builder[start : builder.index("\nfn ", start)]
+
+# Three states, not two: the markers revealed (the caret is on the link), the alias, and the name.
+assert "} else if reveal_markers {" in wikilink, (
+    "the revealed state must be a branch of its own, not the fallback"
+)
+assert "content.rfind(" + q + "/" + q + ")" in wikilink, (
+    "the folder prefix is what makes a collapsed link read as addressing rather than prose"
+)
+assert "name.strip_suffix(\".md\")" in wikilink, "the extension is addressing too"
+assert "VisualRun::Hidden {" in wikilink, (
+    "the prefix and the suffix are hidden, not deleted, so the link keeps its bytes"
+)
+
+# A link the note can reach two ways resolves both ways, and the note-relative form wins.
+links = Path("crates/core/src/links.rs").read_text()
+start = links.index("pub fn resolve_wikilink(")
+resolve = links[start : links.index("\n    let mut matches", start)]
+assert "relative_markdown_path(current, normalized)" in resolve
+assert "normalized.contains(" + q + "/" + q + ")" in resolve, (
+    "only a path that names a folder is tried from the vault root"
+)
+assert "part == \"..\"" in resolve, "a relative path is not a root path"
+
+golden = Path("crates/core/tests/display_map_golden.rs").read_text()
+for test in (
+    "a_collapsed_wikilink_reads_as_its_name",
+    "an_active_line_still_shows_the_whole_wikilink_path",
+):
+    assert test in golden, test
+PY98B'
+
+check "Iteration 98 the tree menu inserts into the note and copies the path" bash -c 'python3 -S - <<"PY98C"
+from pathlib import Path
+
+overlays = Path("crates/app/src/ui/window/overlays.rs").read_text()
+window = Path("crates/app/src/ui/window/mod.rs").read_text()
+
+# Two rows, both translated, both withheld for a folder: a folder is neither insertable nor a target.
+assert "item_base(\"context-insert-into-note\")" in overlays
+assert "item_base(\"context-copy-relative-path\")" in overlays
+assert ".child(tr(\"Insert into current file\"))" in overlays
+assert ".child(tr(\"Copy relative path\"))" in overlays
+assert "!matches!(node.kind, VaultNodeKind::Folder)" in overlays, (
+    "a folder has no path to insert and no path worth copying"
+)
+
+start = window.index("fn insert_tree_node_into_active_note(")
+insert = window[start : window.index("\n    /// Copy a file-tree node", start)]
+assert "crate::image_media::relative_link(&note_dir, &target_native)" in insert, (
+    "the link must be resolved against the note, or it breaks when the note moves"
+)
+# An image is an embed **alone on its line**, which is the shape the row renderer recognises; a link
+# to a file is a plain wikilink with the extension dropped, the way Obsidian writes one.
+assert "if is_image {" in insert
+assert "![[{link}]]" in insert
+assert "let lead = if line_start {" in insert, "an image on its own line needs no extra blank line"
+assert "link.strip_suffix(\".md\").unwrap_or(&link)" in insert
+assert "format!(\"[[{target}]]\")" in insert
+assert "document.editor.insert(&text)" in insert, "the insert lands at the caret"
+assert "self.platform_edit_applied(document_id, &outcome, cx);" in insert, (
+    "an insert that skips the edit pipeline has no undo and no save"
+)
+
+start = window.index("fn copy_tree_relative_path(")
+copy = window[start : window.index("\n    fn on_rename_selected", start)]
+assert "ClipboardItem::new_string(node.relative_path.0.to_string())" in copy
+PY98C'
+
+check "Iteration 98 a link shows a hand before the click" bash -c 'python3 -S - <<"PY98L"
+from pathlib import Path
+
+window = Path("crates/app/src/ui/window/mod.rs").read_text()
+state = Path("crates/app/src/models/editor_view_state.rs").read_text()
+pointer = Path("crates/app/src/ui/window/editor_pointer.rs").read_text()
+links = Path("crates/core/src/links.rs").read_text()
+
+assert "pub pointer_over_link_block: Option<usize>," in state, (
+    "the surface has nothing to read a cursor from"
+)
+
+start = pointer.index("pub(super) fn offset_is_link(")
+opens = pointer[start : pointer.index("\npub(super) fn source_offset_for_pointer_row(", start)]
+# The **click** and the **hand** ask one question, not two: the same `openable_link_at` the click path
+# uses, asked of the block slice so it costs one block per move instead of the whole note.
+assert "openable_link_at(text, local)" in opens
+assert "external_link_at(text, local)" in opens, (
+    "a URL is a link the click follows, so the hand must appear over one"
+)
+assert "block.source.start.0" in opens and "block.source.end.0" in opens, (
+    "the scan must be scoped to the block, not to the document"
+)
+assert "internal_link_at" not in opens, "the pointer path must not rescan the note"
+# The defect this replaces: a run-style test said "not a link" for the byte before the name, which is
+# where the first glyph of a collapsed wikilink maps — so the hand never appeared on that pixel.
+assert "TextStyleId::Link" not in opens, (
+    "a styled-run test cannot answer for a hidden prefix"
+)
+
+start = window.index("fn set_pointer_over_link(")
+setter = window[start : window.index("\n    fn ", start)]
+assert "self.editor.pointer_over_link_block == block" in setter, (
+    "a move that changes nothing must not repaint the window"
+)
+assert "self.editor.pointer_over_link_block = block;" in setter
+
+# The cursor is decided **per row**: gpui answers with the innermost hovered element, and every text
+# row sets its own IBeam, so a surface-level cursor would never win.
+assert "offset_is_link(block, &hover_source, offset)" in window
+assert "if pointer_over_link_block == Some(index) {" in window
+assert "CursorStyle::PointingHand" in window
+assert "workspace.set_pointer_over_link(over_link)" in window
+render = Path("crates/app/src/ui/window/editor_render.rs").read_text()
+assert "text_cursor: CursorStyle," in render
+assert ".cursor(text_cursor)" in render, "the row must carry the cursor, not the surface"
+
+# The click asks the same function, so an embed (a picture) is not followed by either.
+assert "openable_link_at(&source, offset)" in window
+assert "pub fn openable_link_at(" in links
+assert "starts_with(" + chr(34) + "![[" + chr(34) + ")" in links
+
+for test in (
+    "a_collapsed_wikilink_is_a_link_for_the_pointer_and_for_the_click",
+    "an_embedded_picture_is_not_a_link",
+):
+    assert test in pointer, test
+PY98L'
+
+check "Iteration 98 the tab drop is a gap the pointer names, in either orientation" bash -c 'python3 -S - <<"PY98D"
+from pathlib import Path
+
+text = __import__("window_source").text()
+tabs = Path("crates/app/src/ui/tab_bar.rs").read_text()
+
+
+def body(name):
+    start = text.index("fn " + name + "(")
+    return text[start : text.index("\n    fn ", start)]
+
+
+def block(chunk, marker):
+    start = chunk.index(marker)
+    rest = chunk[start:]
+    return rest[: rest.index(".bg(ACCENT)")]
+
+
+# The list stacks its rows, so the gap between two of them is horizontal. The line sits on the top
+# edge when the tab lands **before** the row and on the bottom edge when it lands **after** — the
+# second half is what makes the gap past the last row a place the reader can aim at.
+vertical = block(body("render_vertical_tabs"), ".when_some(insertion, |row, after| {")
+assert ".h(px(1.0))" in vertical, "the vertical list must draw a horizontal line"
+assert ".right(px(0.0))" in vertical, "and it must span the row"
+assert ".when(!after, |line| line.top(px(0.0)))" in vertical, "before means the top edge"
+assert ".when(after, |line| line.bottom(px(0.0)))" in vertical, "after means the bottom edge"
+assert ".w(px(1.0))" not in vertical, "a 1 px wide bar is the strip idiom, not this one"
+
+# The strip keeps its own orientation, and the same before/after rule along x.
+strip = block(body("render_tabbar"), ".when_some(self.tab_insertion(tab_id), |row, after| {")
+assert ".w(px(1.0))" in strip, "the strip still draws a vertical line between two tabs"
+assert ".when(!after, |line| line.left(px(0.0)))" in strip
+assert ".when(after, |line| line.right(px(0.0)))" in strip
+assert ".h(px(1.0))" not in strip
+
+# The gesture is decided from the pointer against the rows each surface painted. A hover flag cannot
+# do it: `on_hover` is not delivered while a button is held, which is the state a drag is in — the
+# reader saw a drop that reordered with no line to promise it.
+assert "fn update_tab_drag_at(" in text, "the drag must be promoted and placed in one call"
+assert "this.update_tab_drag_at(event, true, cx)" in text
+assert "this.update_tab_drag_at(event, false, cx)" in text
+
+# The line and the move are two views of **one** answer, computed when the pointer moves and stored on
+# the drag. The release commits that answer and consults no geometry — which is what killed the
+# "the line showed the right gap and the drop did nothing" report: the commit used to re-read a row
+# record that is rebuilt every frame.
+assert "fn finish_tab_drag(" in text, "the release commits the stored gap"
+assert text.count("this.finish_tab_drag(cx)") >= 3, (
+    "the row, the surface and the window all end the same gesture"
+)
+assert "fn tab_drop_at(" not in text, "the release must not re-read the rows"
+assert "set_tab_drag_hover" not in text, "hover must not target the drop"
+
+# The geometry: every gap reachable, one marker per gap, the index taken from the model rather than
+# the slice.
+assert "pub fn tab_gap_for_point(" in tabs
+assert "pub fn tab_gap_marker(" in tabs
+assert "pub fn tab_drop_target_index(" in tabs
+assert "pub index: usize," in tabs, (
+    "the vertical list is filtered, so a row must carry its own index in the vault list"
+)
+for test in (
+    "every_gap_of_a_column_is_reachable_including_both_ends",
+    "a_strip_decides_by_the_pointer_x",
+    "every_gap_is_painted_once_and_only_by_the_row_it_precedes",
+    "a_filtered_list_still_marks_and_drops_at_the_model_index",
+    "the_drop_index_accounts_for_the_removal",
+):
+    assert test in tabs, test
+
+# One order, two surfaces. Both loops read the vault list and there is one drop path, so a reorder
+# made in either surface is what the other draws on the next frame — there is nothing to invalidate
+# because nothing else holds a copy. A second order, or a second drop path, breaks that silently.
+for name in ("render_vertical_tabs", "render_tabbar"):
+    assert "for tab in self.vault.tabs.clone()" in body(name), (
+        name + " draws its own order instead of the vault list"
+    )
+window = Path("crates/app/src/ui/window/mod.rs").read_text()
+assert window.count("self.vault.move_tab(") == 1, (
+    "a second reorder path can disagree with the surface the reader dragged in"
+)
+model = Path("crates/app/src/models/vault_model.rs").read_text()
+assert "fn move_tab_in(" in model, "the move is not the one pure function both surfaces reach"
+assert "fn a_reorder_moves_the_one_list_both_tab_surfaces_draw()" in model
+PY98D'
+
+check "Iteration 98 the launch hint is one line in every catalog" bash -c 'python3 -S - <<"PY98E"
+from pathlib import Path
+import json
+
+hint = "Choose a command. The note changes only after you review and press Apply."
+plugins = Path("crates/app/src/ui/window/plugins.rs").read_text()
+call = "tr(\"" + hint + "\")"
+assert call in plugins, "the hint is not drawn through the catalog"
+
+# The bound is a promise, not a hope: the div cannot wrap, so the length is what decides whether the
+# command cards below keep their room.
+start = plugins.index(call)
+before = plugins[start - 400 : start]
+assert ".whitespace_nowrap()" in before, "a nowrap div cannot grow the column it is in"
+assert ".overflow_hidden()" in before
+
+assert len(hint) <= 80, "the source sentence is " + str(len(hint)) + " characters"
+for path in sorted(Path("crates/app/assets/locales").glob("*.json")):
+    catalog = json.loads(path.read_text())
+    assert hint in catalog, path.name + " does not translate the hint"
+    text = catalog[hint]
+    assert len(text) <= 80, path.name + " draws a " + str(len(text)) + " character hint: " + text
+    assert "\n" not in text, path.name + " hint carries a line break"
+
+i18n = Path("crates/app/src/i18n/mod.rs").read_text()
+assert "fn the_plugin_launch_hint_fits_one_line_in_every_catalog()" in i18n, (
+    "a catalog added later is not checked by this guard"
+)
+PY98E'
+
+check "Iteration 98 a comment is hidden and a formula keeps its markers hidden" bash -c 'python3 -S - <<"PY98F"
+from pathlib import Path
+
+builder = Path("crates/core/src/display_map/builder.rs").read_text()
+assert "fn project_comment(" in builder
+assert "fn project_math(" in builder
+
+start = builder.index("fn project_comment(")
+comment = builder[start : builder.index("\nfn project_math(", start)]
+assert "starts_with(\"%%\")" in comment
+assert "VisualRun::Hidden {" in comment, "a remark is invisible until the caret touches it"
+
+start = builder.index("fn project_math(")
+math = builder[start : builder.index("\nfn project_delimited(", start)]
+assert "starts_with(\"$$\")" in math, "block math keeps its own delimiter"
+assert "content.starts_with(char::is_whitespace)" in math, (
+    "a dollar with a space beside it is currency, not a formula"
+)
+assert "TextStyleId::Math" in math
+
+model = Path("crates/core/src/display_map/model.rs").read_text()
+assert "\n    Math,\n" in model, "a formula is its own style, not a code span"
+
+# The scanner has to stop at both openers, or a run swallows them and neither projection is reached.
+special = builder[builder.index("fn next_special(") :]
+special = special[: special.index("\n}")]
+for needle in ("\"%%\"", "\"$\""):
+    assert needle in special, "next_special never stops at " + needle
+
+# The caret needs the whole construct, or a click inside a formula lands on half of it.
+end = builder[builder.index("fn construct_end_at(") :]
+end = end[: end.index("\n}")]
+assert "starts_with(\"%%\")" in end
+assert "starts_with(\"$$\")" in end
+
+golden = Path("crates/core/tests/display_map_golden.rs").read_text()
+for test in (
+    "a_comment_is_hidden_until_the_caret_touches_it",
+    "a_formula_hides_its_dollars_and_styles_its_body",
+    "a_dollar_sign_that_is_not_math_stays_text",
+):
+    assert test in golden, test
+PY98F'
+
+check "Iteration 98 the follow control is a crosshair" bash -c 'python3 -S - <<"PY98G"
+from pathlib import Path
+
+svg = Path("crates/app/assets/icons/follow-active.svg").read_text()
+assert "<svg" in svg and "viewBox=\"0 0 24 24\"" in svg
+assert svg.count("<circle") >= 2, "a crosshair is a ring and a centre dot"
+assert svg.count("<path") >= 4, "and four ticks, one per direction"
+assert svg != Path("crates/app/assets/icons/focus-expand.svg").read_text(), (
+    "a second name for the expand glyph is the defect, not the fix"
+)
+
+icons = Path("crates/app/src/ui/icons.rs").read_text()
+assert "pub const FOLLOW_ACTIVE: &str = \"icons/follow-active.svg\";" in icons
+assert "\n    FOLLOW_ACTIVE,\n" in icons, "an icon outside the whitelist is not served"
+
+assets = Path("crates/app/src/assets.rs").read_text()
+assert "\"icons/follow-active.svg\" =>" in assets
+
+window = Path("crates/app/src/ui/window/mod.rs").read_text()
+start = window.index("fn sidebar_follow_button(")
+button = window[start : window.index("\n    fn ", start)]
+assert "icons::FOLLOW_ACTIVE," in button, "the control still borrows the wrong glyph"
+assert "icons::FOCUS_EXPAND," not in button
+PY98G'
+
+check "Iteration 98 the speaker goes back to the plan it is reading" bash -c 'python3 -S - <<"PY98H"
+from pathlib import Path
+
+read_aloud = Path("crates/app/src/ui/window/read_aloud.rs").read_text()
+start = read_aloud.index("fn rail_read_aloud_button(")
+rail = read_aloud[start : read_aloud.index("\n    fn ", start)]
+assert "this.read_aloud_session_active()" in rail, (
+    "with a live plan the icon is a way back, not a switch over the note on screen"
+)
+assert "this.follow_read_aloud_position(window, cx)" in rail
+assert "this.toggle_read_aloud_panel(cx)" in rail, "with no plan there is nothing to go back to"
+
+# The way back shows the player even when it was minimised: the open flag is the whole of that state.
+start = read_aloud.index("fn follow_read_aloud_position(")
+follow = read_aloud[start : read_aloud.index("\n    fn ", start)]
+assert "self.read_aloud_panel_open = true;" in follow, "a minimised player stays minimised"
+assert "self.reveal_spoken_document()" in follow
+PY98H'
+
+check "Iteration 98 no label is a bare literal and the notice debt cannot grow" bash -c 'python3 -S - <<"PY98I"
+from pathlib import Path
+import re
+
+# Two literals stay literals on purpose: a product name and a protocol acronym are not translated.
+ALLOWED = {"InkVault", "PROXY"}
+bad = []
+for path in sorted(Path("crates/app/src").rglob("*.rs")):
+    text = path.read_text()
+    for match in re.finditer(r"\.child\(\"([^\"\\\\]*)\"\)", text):
+        literal = match.group(1)
+        if literal in ALLOWED or not any(character.isalpha() for character in literal):
+            continue
+        bad.append(str(path) + ": " + literal)
+    for _ in re.finditer(r"show_notice\(\"", text):
+        bad.append(str(path) + ": a notice that never reaches the catalog")
+assert not bad, "these labels are drawn in English in every language: " + ", ".join(bad[:10])
+
+# What is left, and why it is not a label: a notice built with `format!` carries a value, so it needs
+# a translated *template* and a placeholder contract rather than a wrapper. There are thirty-four of
+# them (iteration 98 report, "not done"), and the number is a ceiling rather than a count: adding a
+# new one fails here, translating one only lowers it. A ratchet, because a claim that the interface
+# is translated would be false while they exist, and a guard that quietly allowed more would make the
+# claim weaker every iteration.
+FORMAT_NOTICES = 34
+count = sum(
+    path.read_text().count("show_notice(format!")
+    for path in Path("crates/app/src").rglob("*.rs")
+)
+assert count <= FORMAT_NOTICES, (
+    str(count) + " notices are built with format! and never reach the catalog, up from "
+    + str(FORMAT_NOTICES)
+)
+PY98I'
+
+check "Iteration 98 the context menu is measured, not estimated" bash -c 'python3 -S - <<"PY98M"
+from pathlib import Path
+
+overlays = Path("crates/app/src/ui/window/overlays.rs").read_text()
+start = overlays.index("fn render_context_menu(")
+menu = overlays[start : overlays.index("\n    pub(super) fn ", start)]
+
+# The panel is placed by the anchored element of gpui: it measures the panel during prepaint and keeps
+# it inside the window, flipping it above the pointer when there is no room below.
+assert "anchored()" in menu
+assert ".position(menu.position)" in menu
+assert "anchor(Corner::TopRight)" in menu, (
+    "the document menu hangs from the top bar by its right edge, under the button that opened it"
+)
+assert ".child(anchor_position.child(panel))" in menu, (
+    "the panel must be the anchored child, or nothing measures it"
+)
+panel_start = menu.index("let mut panel = div()")
+assert ".absolute()" not in menu[panel_start : panel_start + 300], (
+    "an absolute panel positions itself and ignores the anchor"
+)
+
+# The reader photographed a menu whose last row was cut off. The cause was a height written per arm:
+# the tree menu grew two rows in this iteration and the constant did not, so the panel was clamped as
+# if it were shorter than it is. A measurement cannot go stale; a number beside a row count can.
+assert "estimated_height" not in menu, (
+    "the menu must not carry a hand-written height; the tooltip overlay has its own and is not this"
+)
+
+# The one case an anchor cannot fix: a panel taller than the window. It is capped so the last row stays
+# reachable by scrolling rather than painted outside the frame.
+assert ".max_h(px(tallest))" in menu
+PY98M'
+
+check "Iteration 98 the decision records, worklog and report are bundled" bash -c 'python3 -S - <<"PY98J"
+from pathlib import Path
+
+
+def read(rel):
+    return Path(rel).read_text(encoding="utf-8")
+
+
+adrs = [
+    "0193-iteration-98-the-viewport-remembers-its-top-offset.md",
+    "0194-iteration-98-a-collapsed-wikilink-reads-as-its-name.md",
+    "0195-iteration-98-the-vertical-tab-strip-drops-on-a-line.md",
+    "0196-iteration-98-a-comment-is-hidden-and-a-formula-keeps-its-markers-hidden.md",
+    "0197-iteration-98-the-launch-hint-is-bounded-by-the-catalog.md",
+    "0198-iteration-98-the-context-menu-is-measured-not-estimated.md",
+]
+index = read("docs/adr/README.md")
+for name in adrs:
+    text = read("docs/adr/" + name)
+    assert "- Status: Accepted" in text, name
+    assert "- Date: 2026-10-27" in text, name
+    assert name in index, name + " is not indexed"
+    assert "## Decision" in text and "## Consequences" in text, name
+assert "## Iteration 98 " in read("CHANGELOG.md"), "the changelog does not carry the iteration"
+assert Path("docs/working/inkvault-iteration-98-worklog.md").is_file(), "the worklog is missing"
+report = read("docs/iteration_reports/inkvault-iteration-98-report.md")
+assert "- Status:" in report or "**Status:" in report, "the report does not state a verdict"
+for number in range(193, 199):
+    assert "ADR-0%d" % number in report, number
+PY98J'
 
 # --- Worker: report and stop -------------------------------------------------
 #

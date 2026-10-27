@@ -863,6 +863,14 @@ pub struct FileCursorScrollState {
     #[serde(default)]
     pub selection_anchor_offset: Option<usize>,
     pub top_line: usize,
+    /// How far into `top_line`'s block the viewport's top edge sat, in rounded logical pixels.
+    ///
+    /// `top_line` alone names a whole block, and a block can wrap into several painted rows, so
+    /// restoring without this value lands at the block's own top — a little *above* the place the
+    /// reader left, which is the iteration-98 report. It is an integer rather than `f32` so the
+    /// struct keeps `Eq` (the session is compared, and `f32` is not `Eq`).
+    #[serde(default)]
+    pub top_offset_px: u32,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -935,11 +943,13 @@ impl VaultSession {
         cursor_offset: usize,
         selection_anchor_offset: Option<usize>,
         top_line: usize,
+        top_offset_px: u32,
     ) -> bool {
         if self.file_view_state(&path).is_some_and(|state| {
             state.cursor_offset == cursor_offset
                 && state.selection_anchor_offset == selection_anchor_offset
                 && state.top_line == top_line
+                && state.top_offset_px == top_offset_px
         }) {
             return false;
         }
@@ -952,6 +962,7 @@ impl VaultSession {
                 cursor_offset,
                 selection_anchor_offset,
                 top_line,
+                top_offset_px,
             });
         if self.per_file_cursor_and_scroll_lru.len() > RECENT_FILE_VIEW_LIMIT {
             let extra = self.per_file_cursor_and_scroll_lru.len() - RECENT_FILE_VIEW_LIMIT;
@@ -1210,13 +1221,17 @@ mod tests {
     #[test]
     fn view_state_is_changed_only_when_values_change_and_is_bounded() {
         let mut session = VaultSession::default();
-        assert!(session.upsert_file_view_state(path("note.md"), 3, None, 1));
-        assert!(!session.upsert_file_view_state(path("note.md"), 3, None, 1));
-        assert!(session.upsert_file_view_state(path("note.md"), 4, None, 1));
-        assert!(session.upsert_file_view_state(path("note.md"), 4, Some(1), 1));
+        assert!(session.upsert_file_view_state(path("note.md"), 3, None, 1, 0));
+        assert!(!session.upsert_file_view_state(path("note.md"), 3, None, 1, 0));
+        assert!(session.upsert_file_view_state(path("note.md"), 4, None, 1, 0));
+        assert!(session.upsert_file_view_state(path("note.md"), 4, Some(1), 1, 0));
+        // The sub-block offset is part of the identity: a viewport that moved inside the same block
+        // has moved, and recording only the line would lose the reader's exact place.
+        assert!(session.upsert_file_view_state(path("note.md"), 4, Some(1), 1, 12));
+        assert!(!session.upsert_file_view_state(path("note.md"), 4, Some(1), 1, 12));
 
         for index in 0..(RECENT_FILE_VIEW_LIMIT + 10) {
-            session.upsert_file_view_state(path(&format!("{index}.md")), index, None, index);
+            session.upsert_file_view_state(path(&format!("{index}.md")), index, None, index, 0);
         }
         assert_eq!(
             session.per_file_cursor_and_scroll_lru.len(),
@@ -1890,6 +1905,7 @@ mod tests {
                 cursor_offset: 7,
                 selection_anchor_offset: None,
                 top_line: 2,
+                top_offset_px: 0,
             }],
             sidebar_tree_top_path: Some(path("docs/older.md")),
             sidebar_flat_top_path: Some(path("docs/a.md")),

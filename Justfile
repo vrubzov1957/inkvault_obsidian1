@@ -111,6 +111,9 @@ spelling-data-check:
 spelling-bench:
     {{cargo}} run -p inkvault-core --release --locked --example bench_spelling
 
+check-compile:
+    {{cargo}} check --workspace --all-targets --locked
+
 check:
     just audit-source
     just fmt-check

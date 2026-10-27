@@ -70,6 +70,14 @@ pub const TTS_SPEAKER: &str = "icons/tts-speaker.svg";
 pub const TTS_DOWNLOAD: &str = "icons/tts-download.svg";
 pub const READ_ALOUD_MINIMIZE: &str = "icons/read-aloud-minimize.svg";
 pub const FOCUS_EXPAND: &str = "icons/focus-expand.svg";
+/// The sidebar's "follow the active file" control: a **crosshair** (a ring, a centre dot and four
+/// ticks).
+///
+/// It used to borrow [`FOCUS_EXPAND`], whose two arrows point away from each other — the shape of
+/// "make this bigger", which is the image row's fullscreen control beside it. A follow control is
+/// about *locating* something, not enlarging it, so it gets the target shape every map and list uses
+/// for "bring the selection into view" (iteration 98, item 7).
+pub const FOLLOW_ACTIVE: &str = "icons/follow-active.svg";
 /// The image row's "show the source" control: `</>` — the shape every editor uses for "this is
 /// code". It sits beside [`FOCUS_EXPAND`] on an image row and toggles the raw `![alt](target)` line
 /// above the picture, which is why it must not be mistaken for the expand control: two chevrons
@@ -154,6 +162,7 @@ pub const ALL: &[&str] = &[
     TTS_DOWNLOAD,
     READ_ALOUD_MINIMIZE,
     FOCUS_EXPAND,
+    FOLLOW_ACTIVE,
     CODE,
     MORE,
     CHECK,

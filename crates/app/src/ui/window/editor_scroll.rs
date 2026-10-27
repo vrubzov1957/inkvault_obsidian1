@@ -553,6 +553,20 @@ pub(super) fn stable_offset_within_block(
     px(stable_block_height(line_height, span) * fraction)
 }
 
+/// The sub-block scroll offset of a viewport's top edge, as whole logical pixels for the session.
+///
+/// A negative or non-finite offset is not a place in a document; it is a list that has not been laid
+/// out, and it is recorded as `0` so a restore falls back to the block's own top rather than to a
+/// number that would push the view the wrong way.
+#[must_use]
+pub(super) fn rounded_scroll_offset_px(offset: Pixels) -> u32 {
+    let value = f32::from(offset);
+    if !value.is_finite() || value <= 0.0 {
+        return 0;
+    }
+    value.round().clamp(0.0, u32::MAX as f32) as u32
+}
+
 pub(super) fn center_fixed_row_list_item(list: &ListState, index: usize, row_height: f32) {
     let viewport_height = f32::from(list.viewport_bounds().size.height).max(row_height.max(1.0));
     let visible_rows = (viewport_height / row_height.max(1.0)).floor().max(1.0) as usize;

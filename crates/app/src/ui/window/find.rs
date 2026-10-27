@@ -827,6 +827,7 @@ impl WorkspaceWindow {
         // centred on is a row of the shaped line, and the line alone cannot name it.
         self.editor.pending_centred_scroll_offset = Some(offset);
         self.editor.pending_scroll_line = None;
+        self.editor.pending_scroll_offset_px = None;
     }
 
     pub(super) fn on_find_in_file(

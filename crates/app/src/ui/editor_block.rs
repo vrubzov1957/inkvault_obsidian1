@@ -219,7 +219,7 @@ pub fn selection_covers_block(
 #[must_use]
 pub fn color(style: TextStyleId) -> Rgba {
     match style {
-        TextStyleId::Code => crate::ui::shell::CODE.into(),
+        TextStyleId::Code | TextStyleId::Math => crate::ui::shell::CODE.into(),
         TextStyleId::Link => MARKDOWN_LINK.into(),
         TextStyleId::Heading1
         | TextStyleId::Heading2

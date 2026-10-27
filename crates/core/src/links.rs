@@ -44,6 +44,20 @@ pub fn internal_link_at(source: &str, offset: SourceOffset) -> Option<InternalLi
     })
 }
 
+/// Return the internal link a **click** would follow at `offset`, if there is one.
+///
+/// [`internal_link_at`] answers "is this offset inside a wikilink or a Markdown link", which includes
+/// an **embed**: `![[picture.png]]` is a link in the file's syntax but not a thing a click can go to —
+/// it draws a file, and following it would end in "target not found" for a picture. Both the pointer's
+/// hand and `open_link_at` ask *this*, so the affordance and the action cannot disagree about what a
+/// link is (iteration 98, item 2).
+#[must_use]
+pub fn openable_link_at(source: &str, offset: SourceOffset) -> Option<InternalLink> {
+    let link = internal_link_at(source, offset)?;
+    let start = link.source_range.start.0.min(source.len());
+    (!source[start..].starts_with("![[")).then_some(link)
+}
+
 /// Return an absolute URL in a Markdown link containing `offset`, if there is one.
 ///
 /// The complement of [`internal_link_at`]: same link forms, but only the destinations that name a
@@ -142,6 +156,32 @@ pub fn resolve_wikilink(
         return LinkResolution::Resolved(node.id);
     }
 
+    // Then as an explicit path from the **vault root**, which is the other way Obsidian accepts a
+    // path: `[[a/b/Note]]` names `a/b/Note.md` whether or not the note sits beside it. Only a
+    // multi-segment target is tried here: a bare name has no folder to walk, and letting the root
+    // answer for it would let a root-level `Note.md` shadow the global stem match below, which is
+    // the behaviour bare names have always had. A leading `/` is already the root form the branch
+    // above understands, and a `..` segment is a relative path by definition, so both are left to it.
+    if normalized.contains('/')
+        && !normalized.starts_with('/')
+        && !normalized.split('/').any(|part| part == "..")
+    {
+        let mut path = camino::Utf8PathBuf::new();
+        for part in normalized.split('/').filter(|part| !part.is_empty()) {
+            path.push(part);
+        }
+        if path.extension().is_none() {
+            path.set_extension("md");
+        }
+        if let Some(node) = tree
+            .nodes
+            .iter()
+            .find(|n| matches!(n.kind, VaultNodeKind::Markdown) && n.relative_path.0 == path)
+        {
+            return LinkResolution::Resolved(node.id);
+        }
+    }
+
     let mut matches = tree
         .nodes
         .iter()
@@ -203,4 +243,78 @@ fn relative_markdown_path(
         path.set_extension("md");
     }
     Some(path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::vault::{VaultNode, VaultNodeFlags};
+    use std::sync::Arc;
+
+    fn node(id: u64, path: &str) -> VaultNode {
+        VaultNode {
+            id: FileId(id),
+            parent: None,
+            name: path.rsplit('/').next().unwrap_or(path).to_owned(),
+            relative_path: VaultRelativePath(path.into()),
+            kind: VaultNodeKind::Markdown,
+            flags: VaultNodeFlags::None,
+            created: None,
+            modified: None,
+            size: 0,
+        }
+    }
+
+    fn tree(paths: &[&str]) -> VaultTreeSnapshot {
+        VaultTreeSnapshot {
+            version: 0,
+            nodes: paths
+                .iter()
+                .enumerate()
+                .map(|(index, path)| node(index as u64 + 1, path))
+                .collect::<Vec<_>>()
+                .into(),
+            root_children: Arc::from(Vec::<FileId>::new()),
+            unsupported: Arc::from(Vec::new()),
+        }
+    }
+
+    /// A wikilink resolves both ways Obsidian accepts a path (iteration 98, item 2 follow-up):
+    /// relative to the note, and from the vault root. The note-relative form must win when both
+    /// could match, so a sibling is never shadowed by a same-stem file elsewhere.
+    #[test]
+    fn a_wikilink_resolves_from_the_note_and_from_the_vault_root() {
+        let tree = tree(&["a/b/Note.md", "c/d.md", "d.md"]);
+        let current = VaultRelativePath("c/x.md".into());
+        assert_eq!(
+            resolve_wikilink(&tree, &current, "a/b/Note"),
+            LinkResolution::Resolved(FileId(1)),
+            "a root-relative path names the file from anywhere"
+        );
+        assert_eq!(
+            resolve_wikilink(&tree, &current, "../a/b/Note"),
+            LinkResolution::Resolved(FileId(1)),
+            "a note-relative path still works"
+        );
+        assert_eq!(
+            resolve_wikilink(&tree, &current, "Note"),
+            LinkResolution::Resolved(FileId(1)),
+            "a bare name still resolves globally"
+        );
+        assert_eq!(
+            resolve_wikilink(&tree, &current, "d"),
+            LinkResolution::Resolved(FileId(2)),
+            "a sibling wins over a same-stem file at the root"
+        );
+        // A bare name is answered by the note's folder and then by the global stem match — never by
+        // the vault-root branch, which exists for a path that names a folder. From `a/b/` neither
+        // `c/d.md` nor `d.md` is a sibling, so the honest answer is "which one?" rather than a
+        // silent preference for the file at the root.
+        let elsewhere = VaultRelativePath("a/b/x.md".into());
+        assert_eq!(
+            resolve_wikilink(&tree, &elsewhere, "d"),
+            LinkResolution::Ambiguous(vec![FileId(2), FileId(3)]),
+            "a bare name never becomes a root path, so both stems are still offered"
+        );
+    }
 }

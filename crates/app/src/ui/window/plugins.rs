@@ -258,7 +258,7 @@ impl WorkspaceWindow {
         let source = invocation.source.clone();
         let edits = plan.edits.clone();
         self.plugin_preview_build_in_flight = Some(request_id);
-        self.show_notice("Preparing complete transform preview…");
+        self.show_notice(tr("Preparing complete transform preview…"));
         cx.notify();
         cx.spawn(async move |this, cx| {
             let task = gpui::background_executor().spawn(async move {
@@ -565,11 +565,24 @@ impl WorkspaceWindow {
                                         )
                                     })
                                     .child(
+                                        // One line, always (iteration 98, item 5). The hint used to be
+                                        // a 92-character English sentence, and the running head, the two
+                                        // command cards and this line are laid out in one column whose
+                                        // height is then taken out of the scrollable list below — so a
+                                        // wrapped hint pushed the last card out of reach and the reader
+                                        // had to scroll to find a button. The sentence is now short
+                                        // enough to fit any locale on one line (the i18n audit refuses a
+                                        // longer translation), and `whitespace_nowrap` makes that a
+                                        // promise rather than a hope: the line cannot wrap whatever the
+                                        // text system reports.
                                         div()
+                                            .min_w(rems(0.0 / 16.0))
+                                            .overflow_hidden()
+                                            .whitespace_nowrap()
                                             .text_size(ui_text_px(&self.app.settings, 10.0))
                                             .text_color(TEXT_MUTED)
                                             .child(
-                                                tr("Choose a transform mode. The note stays unchanged until you review the diff and press Apply."),
+                                                tr("Choose a command. The note changes only after you review and press Apply."),
                                             ),
                                     ),
                             )
@@ -853,7 +866,7 @@ impl WorkspaceWindow {
                                             .min_w(rems(0.0 / 16.0))
                                             .text_size(ui_text_px(&self.app.settings, 10.0))
                                             .text_color(TEXT_MUTED)
-                                            .child("BEFORE"),
+                                            .child(tr("BEFORE")),
                                     )
                                     .child(
                                         div()
@@ -862,7 +875,7 @@ impl WorkspaceWindow {
                                             .pl_3()
                                             .text_size(ui_text_px(&self.app.settings, 10.0))
                                             .text_color(TEXT_MUTED)
-                                            .child("AFTER"),
+                                            .child(tr("AFTER")),
                                     ),
                             )
                             .child(

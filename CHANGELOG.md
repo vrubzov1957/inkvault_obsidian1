@@ -1,5 +1,84 @@
 # Changelog
 
+## Iteration 98 — the editor keeps its exact place, the file tree can insert and copy a path, vertical tabs drop on a line, the plugin hint fits one line, the follow glyph is a crosshair, and the status-bar speaker opens the spoken tab — 2026-10-27
+
+- **Switching back to a tab lands where it was left, not a little above it.** The saved viewport was
+  a **source line**, and a line names a whole block — so a wrapped paragraph was restored at its own
+  top and the reader's caret sat below the fold. `FileCursorScrollState` now records the sub-block
+  offset (`top_offset_px`, serde-defaulted so an older session still loads), the restore applies it,
+  and **every other** scroll request clears it, so a stale offset can never move a scroll it does not
+  belong to. A source guard checks that pairing across the whole crate rather than at the sites
+  someone remembered. (ADR-0193)
+- **The file tree can insert a file into the note at the caret.** Two rows join the tree's context
+  menu: **Insert into current file** and **Copy relative path**. An image becomes `![[…]]` **alone on
+  its line** — the one shape the row renderer draws as a picture — with a newline before it only when
+  the caret was not already at a line start, and one after so the picture does not swallow the next
+  sentence. Any other file becomes `[[relative/path]]` with the `.md` dropped. The path is written
+  **relative to the note**, so the link survives the note being moved with its folder. Both rows are
+  withheld for a folder, which is neither insertable nor a link target. (ADR-0194)
+- **A link answers the pointer and the click the same way.** `Cmd`+click on an internal link did
+  nothing and hovering one showed no hand, for two separate reasons. The hand asked the *projection*
+  ("is this byte in a `Link`-styled run") and a pointer on the first glyph of a collapsed wikilink maps
+  to the byte *before* the name — the hidden `[[` — so it said "no link" on the one pixel a reader aims
+  at first; and the cursor was set on the surface, where gpui never consults it because every editor
+  row sets its own. Both the hand and the click now call one predicate, `openable_link_at`, over the
+  block's own slice of the source, and the cursor is passed down to the row. An `![[picture]]` embed is
+  neither: a picture is not something a click can go to. (ADR-0194)
+- **A tab drop is one gap, stored once and committed once.** Three reports built this one: the last
+  position was unreachable, a downward drag reordered with the line frozen, and — the report that named
+  the architecture — moving right painted **two lines one or two pixels apart**. The drop had been a
+  *(tab, side)* pair, and an interior gap has two such names for one position, drawn on different
+  rows; and the commit re-derived its answer at release from a row record rebuilt every frame, so the
+  line and the move could disagree. The gesture's answer is now one number — the gap, `0..=N` —
+  computed when the pointer moves and **stored** on the drag: the line reads the stored marker, the
+  release commits the stored gap, and neither re-derives anything. A release commits from anywhere
+  (the row, the surface, or the window), so ending the drag outside the strip no longer silently
+  cancels. (ADR-0195)
+- **The context menu is measured, not estimated.** Its placement clamped a click position against a
+  hand-written height **per menu arm** — and the tree arm's constant was 332 px while this iteration's
+  two new rows took the menu to ~400, so the panel was clamped as if it were shorter than it is and its
+  last row was cut off by the window edge (the reader's screenshot). The panel is now a child of
+  gpui's `anchored()` element, which measures it and opens it upward when there is no room below; the
+  estimates, `spelling_block_height` and `CONTEXT_MENU_SEPARATOR_HEIGHT` are deleted rather than
+  corrected, and a panel taller than the window is capped and scrolls. (ADR-0198)
+- **A collapsed wikilink reads as the note's name.** `[[folder/Untitled 50.md]]` was drawn as
+  `folder/Untitled 50.md`; the folder prefix and the extension are addressing, not prose, so they are
+  hidden alongside the brackets and revealed together with them when the caret touches the link. The
+  link keeps its source bytes, so `Cmd`+click still navigates and the history still returns. Resolution
+  also accepts the other form Obsidian writes — a path from the **vault root** — while a bare name
+  keeps the global stem rule it always had. (ADR-0194)
+- **Vertical tabs reorder like horizontal ones.** Dragging a vertical tab used to paint a 1 px
+  *vertical* bar on the row's leading edge, which reads like a text caret inside the row. The gap
+  between two stacked rows is horizontal, so the line is horizontal and spans the row; the strip keeps
+  its own vertical line, and a guard asserts both orientations so neither can be "fixed" into the
+  other. (ADR-0195)
+- **The Markdown-cleanup hint fits one line.** The launch hint was a 92-character English sentence and
+  a 109-character Russian one, and the panel lays the hint out in a column whose height is then taken
+  out of the scrollable command list — so a wrapped hint pushed the last card out of reach. The
+  sentence is now `Choose a command. The note changes only after you review and press Apply.`
+  (74 characters), the div is `whitespace_nowrap`, and a test refuses a catalog whose translation
+  exceeds 80 characters in **any** language. (ADR-0197)
+- **Comments and formulas are structural, not literal.** `%%…%%` is Obsidian's comment: invisible in
+  the note, kept in the file, shown while the caret touches it. `$…$` and `$$…$$` hide their dollars
+  and style the body with a new `TextStyleId::Math` (the code font, drawn as code on the minimap);
+  a `$` with a space beside it stays currency, which is what keeps `costs $5 and $6 total` a sentence.
+  Typesetting the formula is the expensive half and is deliberately **not** done — the report lists
+  what is still missing. (ADR-0196)
+- **The "follow the active file" control is a crosshair.** It borrowed `focus-expand.svg`, whose two
+  arrows point away from each other — the shape of "make this bigger", which is the image row's
+  fullscreen control beside it. A follow control is about *locating* something, so it gets the target
+  shape: a ring, a centre dot and four ticks.
+- **The status-bar speaker opens the tab that is speaking.** With a live plan the rail icon now does
+  what the status-bar speaker does — brings the spoken tab forward, opens the player out of its
+  minimised state and puts the caret at the position being read — instead of toggling a panel over
+  whatever note happens to be on screen. With no plan it is the plain opener it always was.
+- **The last untranslated labels are message ids.** `Cut`, `Move…`, `BEFORE`/`AFTER`, the activity
+  rail's `System` heading, and thirteen progress notices (`Committing active note…`,
+  `Opening vault…`, …) went straight to the screen; the vault switcher's two actions were Russian
+  literals shown in **every** language. All of them now go through `tr(…)` with a `ru.json` entry
+  (667 → 690 ids), and a source guard refuses a `show_notice("…")` literal or a `.child("Word")` that
+  never reaches the catalog. Two literals stay literal on purpose: `InkVault` and `PROXY`.
+
 ## Iteration 97 — the annotation at the top of a note is an annotation, the pictures are the right colour and the right size, and an image row keeps its picture — 2026-10-26
 
 - **A `---` block that opens a note is drawn as an annotation, not as prose.** YAML frontmatter was

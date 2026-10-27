@@ -423,4 +423,37 @@ mod tests {
         set_language(Language::En);
         assert_eq!(language(), Language::En);
     }
+
+    /// The plugin launch hint has to fit on one line (iteration 98, item 5).
+    ///
+    /// The panel that draws it lays the hint out in a column whose height is then taken out of the
+    /// scrollable command list below, so a hint that wraps pushes the last command card out of reach
+    /// and the reader has to scroll to find a button — which is the report. The renderer also draws
+    /// it `whitespace_nowrap`, so the length is a promise rather than a hope. The bound is checked in
+    /// **every** catalog, not only in English, because the sentence the reader sees is the translated
+    /// one.
+    #[test]
+    fn the_plugin_launch_hint_fits_one_line_in_every_catalog() {
+        const HINT: &str =
+            "Choose a command. The note changes only after you review and press Apply.";
+        assert!(
+            HINT.chars().count() <= 80,
+            "the source sentence is {} characters",
+            HINT.chars().count()
+        );
+        for language in Language::ALL.iter().copied() {
+            let text = tr_in(language, HINT);
+            assert!(
+                text.chars().count() <= 80,
+                "{} draws a {}-character hint: {text}",
+                language.code(),
+                text.chars().count()
+            );
+            assert!(
+                !text.contains('\n'),
+                "{} hint carries a line break",
+                language.code()
+            );
+        }
+    }
 }

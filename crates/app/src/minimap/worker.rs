@@ -465,7 +465,7 @@ fn text_columns(text: &str) -> usize {
 
 fn kind_for_style(style: TextStyleId) -> MinimapInkKind {
     match style {
-        TextStyleId::Code => MinimapInkKind::Code,
+        TextStyleId::Code | TextStyleId::Math => MinimapInkKind::Code,
         TextStyleId::Link | TextStyleId::Heading2 | TextStyleId::Heading3 => MinimapInkKind::Link,
         TextStyleId::Strong | TextStyleId::Emphasis | TextStyleId::Strike => MinimapInkKind::Accent,
         TextStyleId::Quote | TextStyleId::Dim | TextStyleId::Frontmatter => MinimapInkKind::Muted,

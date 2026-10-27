@@ -6,7 +6,7 @@
 
 use super::*;
 use crate::i18n::tr;
-use gpui::RenderImage;
+use gpui::{Corner, RenderImage, anchored, point};
 
 /// The element id of one profile row in the document menu. Static per profile, so the id is a
 /// constant the tests and the guards can name rather than a formatted string.
@@ -100,14 +100,10 @@ pub(super) const CONTEXT_MENU_SPELLING_ROWS: usize = 3;
 
 /// The height of one context-menu row, in logical pixels.
 ///
-/// Named so the menu's height estimate and the rows it draws cannot drift apart:
-/// [`spelling_block_height`] counts rows in this unit and `item_base` draws one row in it. Two
-/// literals that happened to agree is exactly how the Editor arm's base estimate and its rows would
-/// silently stop agreeing.
+/// `item_base` draws every row in this unit, and the panel is measured rather than estimated
+/// (iteration 98, item 3): the menu used to carry a hand-written height per arm, and a constant
+/// beside a row count is exactly what went stale when the tree menu grew two rows.
 pub(super) const CONTEXT_MENU_ROW_HEIGHT: f32 = 30.0;
-
-/// The separator the spelling block closes with: one pixel of rule plus `my_1()` on each side.
-pub(super) const CONTEXT_MENU_SEPARATOR_HEIGHT: f32 = 9.0;
 
 /// Stable element ids for the suggestion rows, indexed by row.
 ///
@@ -648,7 +644,9 @@ impl WorkspaceWindow {
             if let Some(active) = self.external_close_prompt.as_mut() {
                 active.waiting = true;
             }
-            self.show_notice("Waiting for the current Temporary mirror write before discarding…");
+            self.show_notice(tr(
+                "Waiting for the current Temporary mirror write before discarding…",
+            ));
             cx.notify();
             return;
         }
@@ -683,7 +681,6 @@ impl WorkspaceWindow {
 
         let mut panel = div()
             .id("context-menu")
-            .absolute()
             .w(rems(232.0 / 16.0))
             .p_1()
             .rounded_md()
@@ -692,46 +689,32 @@ impl WorkspaceWindow {
             .border_1()
             .border_color(BORDER)
             .shadow_lg();
-        // Context-menu click positions are window-local. Clamp the popup against the drawable
-        // viewport instead of anchoring the document menu to a fixed right offset; the latter
-        // pushed most of the menu outside narrow/restored windows.
-        let viewport = window.viewport_size();
+        // The panel is placed by gpui's own **anchored** element, which measures it during prepaint and
+        // keeps it inside the window — flipping it above the pointer when there is no room below, the
+        // way a native menu does (iteration 98, item 3).
+        //
+        // It used to be placed by a `clamp` against a **height estimate written per menu arm**, and
+        // that constant is the defect the reader photographed: the tree menu gained two rows in this
+        // same iteration and the estimate did not, so the panel was clamped as if it were 68 px
+        // shorter than it is and its last row was cut off by the window edge. A measured answer
+        // cannot go stale; a number next to a row count can, and did.
         let zoom = self.app.settings.ui_zoom;
-        let edge = 8.0 * zoom;
-        let menu_width = 232.0 * zoom;
-        let estimated_height = match &menu.target {
-            ContextMenuTarget::Editor => (142.0 + spelling_block_height(&menu)) * zoom,
-            // Reading mode, Show source, Read-only, separator, Find, separator, the three profile
-            // rows, separator, Settings, and — while a profile is active — Exit profile: eight 30px
-            // rows plus three 9px separators and the panel's 8px padding. The estimate only has to
-            // keep the menu inside the viewport, so it is the row count that matters, not the exact
-            // pixels.
-            ContextMenuTarget::Document => 340.0 * zoom,
-            ContextMenuTarget::Tree(_, _) => 332.0 * zoom,
-            ContextMenuTarget::SidebarSort(_) => 276.0 * zoom,
-            // Label picker, separator, Reveal, separator, Lock, separator, Close / Close to the
-            // Right / Close Others: a 32px swatch row, five 30px rows, three 9px separators and the
-            // panel's 8px padding. The two Move rows are gone (iteration 73, item 8 — reordering is a
-            // drag now), which is what took this from 316 to 220.
-            ContextMenuTarget::Tab(_) => 220.0 * zoom,
+        let anchor_position = match &menu.target {
+            // The document ellipsis lives inside the fixed top command bar, so its menu hangs from the
+            // bar's bottom edge — with its *right* edge under the button, because the button is at the
+            // end of the bar and a left-anchored menu would run off the window.
+            ContextMenuTarget::Document => anchored().anchor(Corner::TopRight).position(point(
+                menu.position.x + px(30.0 * zoom),
+                px((NORMAL_TOPBAR_HEIGHT + EDITOR_TOOLBAR_CONTROL_GAP) * zoom),
+            )),
+            _ => anchored().position(menu.position),
         };
-        let desired_left = if matches!(&menu.target, ContextMenuTarget::Document) {
-            f32::from(menu.position.x) - menu_width + 30.0 * zoom
-        } else {
-            f32::from(menu.position.x)
-        };
-        let max_left = (f32::from(viewport.width) - menu_width - edge).max(edge);
-        let left = desired_left.clamp(edge, max_left);
-        let max_top = (f32::from(viewport.height) - estimated_height - edge).max(edge);
-        let desired_top = if matches!(&menu.target, ContextMenuTarget::Document) {
-            // The document ellipsis lives inside the fixed top command bar. Anchor its menu below
-            // that bar so the first menu row never covers the button that opened it.
-            (NORMAL_TOPBAR_HEIGHT + EDITOR_TOOLBAR_CONTROL_GAP) * zoom
-        } else {
-            f32::from(menu.position.y)
-        };
-        let top = desired_top.clamp(edge, max_top);
-        panel = panel.left(px(left)).top(px(top));
+        // The one case an anchor cannot fix: a panel taller than the window. Capping it at the viewport
+        // keeps the last row reachable by scrolling instead of painting it outside the frame, which is
+        // what the reader photographed — no placement rule can put a too-tall panel inside a too-short
+        // window.
+        let tallest = (f32::from(window.viewport_size().height) - 16.0 * zoom).max(120.0 * zoom);
+        panel = panel.max_h(px(tallest)).overflow_y_scroll();
 
         // Shared by the Document arm and the Tab arm: a row whose leading slot either holds a check
         // glyph or stays empty, so the labels line up whether or not the row is the checked one.
@@ -813,13 +796,15 @@ impl WorkspaceWindow {
                         .child(div().h(rems(1.0 / 16.0)).my_1().bg(BORDER));
                 }
                 panel = panel
-                    .child(item_base("context-cut").child("Cut").on_click(cx.listener(
-                        |this, _, _, cx| {
-                            this.context_menu = None;
-                            this.cut_editor_selection(cx);
-                            cx.notify();
-                        },
-                    )))
+                    .child(
+                        item_base("context-cut")
+                            .child(tr("Cut"))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.context_menu = None;
+                                this.cut_editor_selection(cx);
+                                cx.notify();
+                            })),
+                    )
                     .child(
                         item_base("context-copy")
                             .child(tr("Copy"))
@@ -967,7 +952,7 @@ impl WorkspaceWindow {
                         item_base("context-document-exit-profile")
                             .gap_2()
                             .child(div().w(rems(1.0)).flex_none())
-                            .child("Exit profile → Standard")
+                            .child(tr("Exit profile"))
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.context_menu = None;
                                 let _ = this.exit_profile(cx);
@@ -1313,6 +1298,36 @@ impl WorkspaceWindow {
                         )
                         .child(div().h(rems(1.0 / 16.0)).my_1().bg(BORDER));
                 }
+                // The two rows a reader asks for while looking at a file and thinking about the note
+                // they are writing (iteration 98, items 2 and 3): drop the file into the caret, or take
+                // its path away. They sit together above the create/rename group because they are the
+                // same kind of act — reaching from the tree into the note — and they are withheld for a
+                // folder, which is neither insertable nor a link target.
+                let is_file = self
+                    .vault
+                    .tree
+                    .node(file_id)
+                    .is_some_and(|node| !matches!(node.kind, VaultNodeKind::Folder));
+                if is_file {
+                    panel = panel
+                        .child(
+                            item_base("context-insert-into-note")
+                                .child(tr("Insert into current file"))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.insert_tree_node_into_active_note(file_id, cx);
+                                    cx.notify();
+                                })),
+                        )
+                        .child(
+                            item_base("context-copy-relative-path")
+                                .child(tr("Copy relative path"))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.copy_tree_relative_path(file_id, cx);
+                                    cx.notify();
+                                })),
+                        )
+                        .child(div().h(rems(1.0 / 16.0)).my_1().bg(BORDER));
+                }
                 panel = panel.child(
                     item_base("context-new-note")
                         .child(tr("New Note"))
@@ -1320,7 +1335,7 @@ impl WorkspaceWindow {
                             this.context_menu = None;
                             this.vault.selected_node = Some(file_id);
                             this.spawn_create_with_parent(false, note_parent.clone());
-                            this.show_notice("Creating note…");
+                            this.show_notice(tr("Creating note…"));
                             cx.notify();
                         })),
                 );
@@ -1331,49 +1346,48 @@ impl WorkspaceWindow {
                 // status cross, which runs the export-or-discard transaction. New Note stays, because
                 // a new unsourced mirror is deliberately allowed there.
                 if self.external_workspace.is_none() {
-                    panel = panel
-                        .child(
-                            item_base("context-new-folder")
-                                .child(tr("New Folder"))
-                                .on_click(cx.listener(move |this, _, _, cx| {
+                    panel =
+                        panel
+                            .child(
+                                item_base("context-new-folder")
+                                    .child(tr("New Folder"))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.context_menu = None;
+                                        this.vault.selected_node = Some(file_id);
+                                        this.spawn_create_with_parent(true, folder_parent.clone());
+                                        this.show_notice(tr("Creating folder…"));
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(div().h(rems(1.0 / 16.0)).my_1().bg(BORDER))
+                            .child(item_base("context-rename").child(tr("Rename")).on_click(
+                                cx.listener(move |this, _, window, cx| {
                                     this.context_menu = None;
-                                    this.vault.selected_node = Some(file_id);
-                                    this.spawn_create_with_parent(true, folder_parent.clone());
-                                    this.show_notice("Creating folder…");
+                                    let surface = match view {
+                                        SidebarFileView::Tree => RenameSurface::Tree,
+                                        SidebarFileView::Flat => RenameSurface::Flat,
+                                    };
+                                    this.begin_rename_on(file_id, surface);
+                                    window.focus(&this.focus_handle);
                                     cx.notify();
-                                })),
-                        )
-                        .child(div().h(rems(1.0 / 16.0)).my_1().bg(BORDER))
-                        .child(item_base("context-rename").child(tr("Rename")).on_click(
-                            cx.listener(move |this, _, window, cx| {
-                                this.context_menu = None;
-                                let surface = match view {
-                                    SidebarFileView::Tree => RenameSurface::Tree,
-                                    SidebarFileView::Flat => RenameSurface::Flat,
-                                };
-                                this.begin_rename_on(file_id, surface);
-                                window.focus(&this.focus_handle);
-                                cx.notify();
-                            }),
-                        ))
-                        .child(
-                            item_base("context-move")
-                                .child("Move…")
-                                .on_click(cx.listener(move |this, _, _, cx| {
+                                }),
+                            ))
+                            .child(item_base("context-move").child(tr("Move…")).on_click(
+                                cx.listener(move |this, _, _, cx| {
                                     this.context_menu = None;
                                     this.begin_move(file_id, cx);
                                     cx.notify();
-                                })),
-                        )
-                        .child(
-                            item_base("context-trash")
-                                .child(tr("Move to Trash"))
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.context_menu = None;
-                                    this.begin_trash(file_id);
-                                    cx.notify();
-                                })),
-                        );
+                                }),
+                            ))
+                            .child(
+                                item_base("context-trash")
+                                    .child(tr("Move to Trash"))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.context_menu = None;
+                                        this.begin_trash(file_id);
+                                        cx.notify();
+                                    })),
+                            );
                 }
                 panel = panel
                     .child(div().h(rems(1.0 / 16.0)).my_1().bg(BORDER))
@@ -1416,7 +1430,9 @@ impl WorkspaceWindow {
                     .on_mouse_down(MouseButton::Left, close_left)
                     .on_mouse_down(MouseButton::Right, close_right),
             )
-            .child(panel)
+            // The panel is the anchored element's child, so gpui measures it and decides the side —
+            // below the pointer when it fits, above it when it does not, and never outside the window.
+            .child(anchor_position.child(panel))
     }
 
     pub(super) fn render_external_close_prompt(
@@ -1514,7 +1530,7 @@ impl WorkspaceWindow {
                                     div()
                                         .text_size(ui_text_px(&self.app.settings, 11.0))
                                         .text_color(TEXT_MUTED)
-                                        .child("Finishing the local mirror/save operation…"),
+                                        .child(tr("Finishing the local mirror/save operation…")),
                                 )
                             }),
                     )

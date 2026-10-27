@@ -76,6 +76,14 @@ pub struct EditorViewState {
     /// Physical source-line anchor used when switching between editing and Reading mode, where
     /// several source lines can collapse into one visual paragraph block.
     pub pending_scroll_source_line: Option<usize>,
+    /// How far into the anchored block the viewport's top edge sat, in logical pixels.
+    ///
+    /// Carried beside [`Self::pending_scroll_source_line`] because a source line names a whole
+    /// block, and a block that wraps is several painted rows tall: without this the restore lands at
+    /// the block's own top, a little above the reader's place (iteration 98, item 1). It is cleared
+    /// by every other scroll request, so a stale offset can never move a scroll it does not belong
+    /// to.
+    pub pending_scroll_offset_px: Option<f32>,
     /// The content the viewport's top edge was over when the last edit landed.
     ///
     /// Armed by `platform_edit_applied` from the projection that is still on screen, and consumed by
@@ -120,6 +128,13 @@ pub struct EditorViewState {
     pub pending_caret_reveal_until: Option<Instant>,
     pub top_visible_line: usize,
     pub scrolled_from_top: bool,
+    /// The block the pointer is over, when it is over something a click would open.
+    ///
+    /// The editor's text is painted, not built out of divs, but each **block** is a div with its own
+    /// cursor — and in gpui the innermost hovered element's cursor wins, so the decision has to reach
+    /// the row rather than the surface above it (iteration 98, item 2). The pointer answers the
+    /// question once per move, from the block under it, and only a **change** repaints.
+    pub pointer_over_link_block: Option<usize>,
     source_snapshot: Option<SourceSnapshotCache>,
     document_stats: Option<DocumentStatsCache>,
     outline: Option<OutlineCache>,

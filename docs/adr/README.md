@@ -256,3 +256,20 @@ Changes to the architectural rules in the implementation handbook require an ADR
 - [ADR-0192](0192-iteration-97-a-worker-answers-with-what-happened.md) — iteration 97: a worker
   answers with what happened (`GitNotice`) and the window puts it into words, so the auto-commit
   toast is translated like every other notice.
+- [ADR-0193](0193-iteration-98-the-viewport-remembers-its-top-offset.md) — iteration 98: the saved
+  viewport records how far into its top block it was, so switching back to a tab lands on the exact
+  pixel instead of a little above it.
+- [ADR-0194](0194-iteration-98-a-collapsed-wikilink-reads-as-its-name.md) — iteration 98: a collapsed
+  wikilink reads as the note's name (folder prefix and `.md` hidden), and resolves from the note *or*
+  from the vault root.
+- [ADR-0195](0195-iteration-98-the-vertical-tab-strip-drops-on-a-line.md) — iteration 98: a tab drop is
+  a **gap** the pointer names from the rows each surface painted, in the orientation of that surface —
+  so every gap is reachable, including the one after the last tab.
+- [ADR-0196](0196-iteration-98-a-comment-is-hidden-and-a-formula-keeps-its-markers-hidden.md) —
+  iteration 98: `%%comment%%` is hidden until touched and `$…$` hides its dollars and styles its body;
+  typesetting, block math, callouts, tags and block ids are recorded as not done.
+- [ADR-0197](0197-iteration-98-the-launch-hint-is-bounded-by-the-catalog.md) — iteration 98: the
+  Markdown-cleanup hint fits one line and is ≤ 80 characters in every catalog, checked by a test.
+- [ADR-0198](0198-iteration-98-the-context-menu-is-measured-not-estimated.md) — iteration 98: the
+  context menu is measured by `anchored()` instead of clamped against a hand-written height per arm,
+  which is what cut its last row off the window when the tree menu grew two rows.

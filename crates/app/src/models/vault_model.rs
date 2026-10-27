@@ -423,17 +423,16 @@ impl VaultModel {
     ///
     /// A locked tab *may* be reordered: the lock is about closing and about which file the tab
     /// shows, not about where the strip puts it. Reordering changes neither.
+    ///
+    /// There is **one** order. The horizontal strip and the vertical list are two drawings of
+    /// `self.tabs`, and both reorder gestures end in [`finish_tab_drag`] on the window, so a tab
+    /// dragged in either surface is what the other paints on the next frame — nothing has to be
+    /// invalidated, because nothing else holds a copy. The move itself is the free function below so
+    /// that "one list" is a thing a test can state rather than a thing a reader has to believe.
+    ///
+    /// [`finish_tab_drag`]: crate::ui::window::WorkspaceWindow
     pub fn move_tab(&mut self, tab_id: TabId, to_index: usize) -> bool {
-        let Some(from_index) = self.tab_index(tab_id) else {
-            return false;
-        };
-        let to_index = to_index.min(self.tabs.len().saturating_sub(1));
-        if from_index == to_index {
-            return false;
-        }
-        let tab = self.tabs.remove(from_index);
-        self.tabs.insert(to_index, tab);
-        true
+        move_tab_in(&mut self.tabs, tab_id, to_index)
     }
 
     /// The tabs "Close Others" would close: every tab but `keep`, skipping locked ones.
@@ -764,6 +763,27 @@ fn tab_color_in(tabs: &[NavigationTab], tab_id: TabId) -> Option<TreeLabelColor>
         .and_then(|tab| tab.color)
 }
 
+/// Move one tab to `to_index` inside the list the strip and the list both draw.
+///
+/// Free for the same reason [`tab_color_in`] is, and for one more: the *only* thing that makes the
+/// two tab surfaces agree is that there is one `Vec`. A test that reorders this list and reads the
+/// order back is a statement about that, and it cannot be written against a `VaultModel` without
+/// building a vault.
+///
+/// `to_index` is clamped, so a drop past the last row lands at the end rather than being refused.
+fn move_tab_in(tabs: &mut Vec<NavigationTab>, tab_id: TabId, to_index: usize) -> bool {
+    let Some(from_index) = tabs.iter().position(|tab| tab.id == tab_id) else {
+        return false;
+    };
+    let to_index = to_index.min(tabs.len().saturating_sub(1));
+    if from_index == to_index {
+        return false;
+    }
+    let tab = tabs.remove(from_index);
+    tabs.insert(to_index, tab);
+    true
+}
+
 /// Set or clear one tab's colour label. Returns whether the label actually changed.
 ///
 /// A click on the swatch a tab already wears is not a change, so it must not dirty the session — the
@@ -982,5 +1002,40 @@ mod tests {
             Some(TreeLabelColor::Red)
         ));
         assert_eq!(tab_color_in(&tabs, TabId(99)), None);
+    }
+
+    fn order(tabs: &[NavigationTab]) -> Vec<TabId> {
+        tabs.iter().map(|tab| tab.id).collect()
+    }
+
+    /// The two tab surfaces are two drawings of one list (iteration 98, item 4).
+    ///
+    /// The horizontal strip and the vertical list each build their rows from `self.vault.tabs`, and
+    /// both drag gestures end in the same drop handler, so this is the whole of "a reorder in one
+    /// surface shows in the other": there is nothing else to invalidate. The test reorders the list
+    /// and reads the order back, which is exactly what each surface does on the next frame.
+    #[test]
+    fn a_reorder_moves_the_one_list_both_tab_surfaces_draw() {
+        let mut tabs = vec![
+            tab(1, Some(1), false),
+            tab(2, Some(2), false),
+            tab(3, Some(3), true),
+        ];
+        // Dragged right: the strip aims one slot lower because the source is removed first, which is
+        // the arithmetic `finish_tab_drag` does before it calls this.
+        assert!(move_tab_in(&mut tabs, TabId(1), 1));
+        assert_eq!(order(&tabs), vec![TabId(2), TabId(1), TabId(3)]);
+        // Dragged left: the index is already the destination.
+        assert!(move_tab_in(&mut tabs, TabId(3), 0));
+        assert_eq!(order(&tabs), vec![TabId(3), TabId(2), TabId(1)]);
+        // A locked tab moves like any other: the lock is about closing, not about the order.
+        assert!(move_tab_in(&mut tabs, TabId(3), 2));
+        assert_eq!(order(&tabs), vec![TabId(2), TabId(1), TabId(3)]);
+        // A drop past the end lands at the end; a drop on the tab's own slot changes nothing.
+        assert!(move_tab_in(&mut tabs, TabId(2), 99));
+        assert_eq!(order(&tabs), vec![TabId(1), TabId(3), TabId(2)]);
+        assert!(!move_tab_in(&mut tabs, TabId(2), 2));
+        assert!(!move_tab_in(&mut tabs, TabId(99), 0));
+        assert_eq!(order(&tabs), vec![TabId(1), TabId(3), TabId(2)]);
     }
 }

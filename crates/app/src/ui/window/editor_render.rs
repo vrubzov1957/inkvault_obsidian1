@@ -745,6 +745,10 @@ pub(super) fn render_editor_block(
     inline_image_cache: &Rc<RefCell<InlineImageCache>>,
     inline_image_context: &InlineImageContext,
     viewport_scene: &crate::ui::editor_viewport_paint::ViewportScene,
+    // The cursor every text row of **this** block carries: `IBeam`, or `PointingHand` when the
+    // pointer is over a link in it (iteration 98, item 2). A row is the hitbox gpui answers a cursor
+    // from — the innermost hovered element wins — so the decision cannot live on the surface above.
+    text_cursor: CursorStyle,
     weak: &gpui::WeakEntity<WorkspaceWindow>,
     window: &mut Window,
 ) -> (gpui::Stateful<gpui::Div>, Option<PendingEditorBlockLayout>) {
@@ -972,7 +976,7 @@ pub(super) fn render_editor_block(
                     .pl(px(image_indent))
                     .flex()
                     .items_start()
-                    .cursor(CursorStyle::IBeam)
+                    .cursor(text_cursor)
                     .child(
                         div()
                             .relative()
@@ -1013,7 +1017,7 @@ pub(super) fn render_editor_block(
                     reading_mode,
                 ) * font_scale))
                 .text_color(TEXT_MUTED)
-                .cursor(CursorStyle::IBeam)
+                .cursor(text_cursor)
                 .child(subject.label.clone()),
             InlineImageState::Failed => {
                 // No auto-revealed source here either (the iteration-97 amendment): the row shows
@@ -1036,7 +1040,7 @@ pub(super) fn render_editor_block(
                         reading_mode,
                     ) * font_scale))
                     .text_color(TEXT_MUTED)
-                    .cursor(CursorStyle::IBeam)
+                    .cursor(text_cursor)
                     .child(tr("IMAGE · preview unavailable"))
                     .child(
                         div()
@@ -1082,7 +1086,7 @@ pub(super) fn render_editor_block(
                 .w_full()
                 .h(px(1.0 * ui_zoom))
                 .bg(BORDER)
-                .cursor(CursorStyle::IBeam)
+                .cursor(text_cursor)
         } else {
             let is_header = table.kind == MarkdownTableRowKind::Header;
             let mut row = div()
@@ -1111,7 +1115,7 @@ pub(super) fn render_editor_block(
                     reading_mode,
                 ) * font_scale))
                 .text_color(TEXT)
-                .cursor(CursorStyle::IBeam);
+                .cursor(text_cursor);
             if is_header {
                 row = row.border_t_1().bg(BG_SELECTED.with_alpha(0.35));
             }
@@ -1356,7 +1360,7 @@ pub(super) fn render_editor_block(
             .line_height(line_height)
             .text_color(CODE)
             .whitespace_normal()
-            .cursor(CursorStyle::IBeam);
+            .cursor(text_cursor);
         if let Some(line) = cached_line {
             let (text, layout) = editor_shaped_line_canvas(line, line_height);
             let (behind, front) = decoration_layers(&layout, 0, &prepared.paint);
@@ -1609,11 +1613,7 @@ pub(super) fn render_editor_block(
                 false,
             ) * font_scale
         });
-        let mut blank = div()
-            .relative()
-            .w_full()
-            .h(row_height)
-            .cursor(CursorStyle::IBeam);
+        let mut blank = div().relative().w_full().h(row_height).cursor(text_cursor);
         // The fake space: an empty line inside a selection is painted as if it held one space, which
         // is what every other editor does and what makes a dragged selection read as one band rather
         // than as a hole (iteration 93, item 8). Nothing is painted while nothing is selected, so an
@@ -1675,7 +1675,7 @@ pub(super) fn render_editor_block(
                     reading_mode,
                 ) * font_scale))
                 .text_color(editor_block::color(style))
-                .cursor(CursorStyle::IBeam);
+                .cursor(text_cursor);
             // The decorations follow the same rule as the find outlines: both halves are painted
             // from the row's one range set, and each layer clamps to its own byte space. A marker
             // half whose selection was dropped is a list item that cannot be selected from its
@@ -1751,7 +1751,7 @@ pub(super) fn render_editor_block(
                 ))
                 .line_height(line_height)
                 .text_color(editor_block::color(style))
-                .cursor(CursorStyle::IBeam)
+                .cursor(text_cursor)
                 .whitespace_normal();
             if let Some(line) = cached_line {
                 let (text, bounds) = crate::ui::editor_viewport_paint::line_placeholder(

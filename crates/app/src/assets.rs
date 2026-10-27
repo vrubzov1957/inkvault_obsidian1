@@ -158,6 +158,7 @@ impl AssetSource for Assets {
             "icons/tts-follow.svg" => Some(include_bytes!("../assets/icons/tts-follow.svg")),
             "icons/tts-record.svg" => Some(include_bytes!("../assets/icons/tts-record.svg")),
             "icons/focus-expand.svg" => Some(include_bytes!("../assets/icons/focus-expand.svg")),
+            "icons/follow-active.svg" => Some(include_bytes!("../assets/icons/follow-active.svg")),
             "icons/find-replace-toggle.svg" => {
                 Some(include_bytes!("../assets/icons/find-replace-toggle.svg"))
             }
