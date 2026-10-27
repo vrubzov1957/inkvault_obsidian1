@@ -6,9 +6,14 @@ use inkvault_core::{
     session::{SessionTab, TreeSortMode, VaultSession},
     vault::{
         TreeLabelColor, VaultDecorations, VaultInstanceLock, VaultNodeKind, VaultTreeSnapshot,
+        storage::VaultStorage,
     },
 };
-use std::collections::{HashMap, HashSet};
+use inkvault_search_index::EncryptedSearchDatabase;
+use std::{
+    collections::{HashMap, HashSet},
+    sync::{Arc, Mutex},
+};
 
 const NAVIGATION_HISTORY_LIMIT: usize = 100;
 
@@ -38,6 +43,11 @@ pub struct NavigationTab {
 
 pub struct VaultModel {
     pub root: VaultRoot,
+    /// The only user-data I/O boundary used by the editor-facing application layer.
+    pub storage: Arc<dyn VaultStorage>,
+    /// Encrypted derived state (search index, session, metadata and decorations) shares this
+    /// SQLCipher database. It is absent for ordinary folder vaults.
+    pub private_state: Option<Arc<Mutex<EncryptedSearchDatabase>>>,
     pub tree: VaultTreeSnapshot,
     pub _instance_lock: VaultInstanceLock,
     pub session: VaultSession,
@@ -63,6 +73,8 @@ impl VaultModel {
         lock: VaultInstanceLock,
         session: VaultSession,
         decorations: VaultDecorations,
+        storage: Arc<dyn VaultStorage>,
+        private_state: Option<Arc<Mutex<EncryptedSearchDatabase>>>,
     ) -> Self {
         let items = path_items(&tree);
         let expanded = session
@@ -73,6 +85,8 @@ impl VaultModel {
         let (tabs, active_tab, next_tab_id) = restore_tabs(&tree, &session);
         let mut model = Self {
             root,
+            storage,
+            private_state,
             tree,
             _instance_lock: lock,
             tree_sort: session.tree_sort,

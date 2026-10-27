@@ -5,6 +5,7 @@ pub mod model;
 pub mod operations;
 pub mod reconcile;
 pub mod scan;
+pub mod storage;
 pub mod watcher;
 
 pub use decorations::{
@@ -12,8 +13,8 @@ pub use decorations::{
     save_vault_decorations,
 };
 pub use lock::{
-    VaultInstanceLock, VaultOwner, cache_dir_for_vault, read_owner_in, vault_key,
-    vault_owner_if_busy,
+    VaultInstanceLock, VaultOwner, cache_dir_for_vault, encrypted_cache_dir_for_vault,
+    read_owner_in, vault_key, vault_owner_if_busy,
 };
 pub use metadata::{
     NetworkImagePolicy, VaultDocumentMetadata, VaultMetadata, VaultPresentationSettings,
@@ -27,7 +28,8 @@ pub use operations::{
     create_folder, create_note, move_to, move_to_trash, rename, validate_rename_stem,
 };
 pub use reconcile::{
-    full_reconcile, full_reconcile_after_rename, reconcile_snapshot_after_known_rename,
+    diff_vault_snapshots, full_reconcile, full_reconcile_after_rename,
+    reconcile_snapshot_after_known_rename,
 };
 pub use scan::scan_vault;
 pub use watcher::{VaultWatcher, WatcherHint};

@@ -1,6 +1,9 @@
 use super::model::VaultNodeKind;
 use super::{ImageKind, UnsupportedEntry, VaultNode, VaultNodeFlags, VaultTreeSnapshot};
-use crate::{CoreResult, FileId, VaultRelativePath, VaultRoot};
+use crate::{
+    CoreResult, FileId, VaultRelativePath, VaultRoot,
+    vault::storage::{StorageLocation, UnsupportedReason},
+};
 use camino::Utf8PathBuf;
 use std::{
     collections::HashMap,
@@ -52,13 +55,17 @@ pub(crate) fn scan_vault_preserving_ids(
             Ok(value) => value,
             Err(error) => {
                 unsupported.push(UnsupportedEntry {
-                    native_path: dir.clone(),
+                    location: StorageLocation::PlainNative(dir.clone()),
                     display_name: dir
                         .file_name()
                         .and_then(|name| name.to_str())
                         .unwrap_or("<directory>")
                         .to_owned(),
-                    reason: error.to_string(),
+                    reason: if error.kind() == std::io::ErrorKind::NotFound {
+                        UnsupportedReason::InvalidPath
+                    } else {
+                        UnsupportedReason::UnsupportedFileType
+                    },
                 });
                 continue;
             }
@@ -75,9 +82,9 @@ pub(crate) fn scan_vault_preserving_ids(
             let name_os = entry.file_name();
             let Some(name) = name_os.to_str() else {
                 unsupported.push(UnsupportedEntry {
-                    native_path: path,
+                    location: StorageLocation::PlainNative(path),
                     display_name: name_os.to_string_lossy().into_owned(),
-                    reason: "non-UTF8 path is outside the MVP path contract".into(),
+                    reason: UnsupportedReason::NonUtf8Path,
                 });
                 continue;
             };
@@ -85,9 +92,9 @@ pub(crate) fn scan_vault_preserving_ids(
                 Ok(value) => value,
                 Err(error) => {
                     unsupported.push(UnsupportedEntry {
-                        native_path: path,
+                        location: StorageLocation::PlainNative(path),
                         display_name: name.to_owned(),
-                        reason: error.to_string(),
+                        reason: UnsupportedReason::UnsupportedFileType,
                     });
                     continue;
                 }
@@ -95,9 +102,9 @@ pub(crate) fn scan_vault_preserving_ids(
             if file_type.is_symlink() {
                 if name.to_ascii_lowercase().ends_with(".md") {
                     unsupported.push(UnsupportedEntry {
-                        native_path: path,
+                        location: StorageLocation::PlainNative(path),
                         display_name: name.to_owned(),
-                        reason: "symlinked Markdown note is unsupported in MVP".into(),
+                        reason: UnsupportedReason::Symlink,
                     });
                 }
                 continue;
@@ -192,9 +199,9 @@ fn relative_or_unsupported(
         Ok(value) => value,
         Err(_) => {
             unsupported.push(UnsupportedEntry {
-                native_path: path.to_path_buf(),
+                location: StorageLocation::PlainNative(path.to_path_buf()),
                 display_name: path.to_string_lossy().into_owned(),
-                reason: "entry resolved outside vault".into(),
+                reason: UnsupportedReason::InvalidPath,
             });
             return None;
         }
@@ -203,9 +210,9 @@ fn relative_or_unsupported(
         Ok(value) => value,
         Err(non_utf8) => {
             unsupported.push(UnsupportedEntry {
-                native_path: path.to_path_buf(),
+                location: StorageLocation::PlainNative(path.to_path_buf()),
                 display_name: non_utf8.to_string_lossy().into_owned(),
-                reason: "non-UTF8 path is outside the MVP path contract".into(),
+                reason: UnsupportedReason::NonUtf8Path,
             });
             return None;
         }

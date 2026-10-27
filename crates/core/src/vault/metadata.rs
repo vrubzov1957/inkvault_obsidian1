@@ -211,6 +211,26 @@ pub struct VaultMetadata {
 }
 
 impl VaultMetadata {
+    /// Construct in-memory metadata for a Cryptomator vault without writing into the container.
+    /// The caller persists the serialized value in SQLCipher private state, never as `vault.json`.
+    #[must_use]
+    pub fn empty_for_encrypted(vault_id: String, app_version: &str) -> Self {
+        let created_unix_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis();
+        Self {
+            schema: VAULT_METADATA_SCHEMA,
+            vault_id,
+            created_unix_ms,
+            last_opened_with: app_version.to_owned(),
+            presentation: None,
+            manual_tree_order: Vec::new(),
+            manual_flat_file_order: Vec::new(),
+            documents: Vec::new(),
+        }
+    }
+
     #[must_use]
     pub fn document_language(&self, path: &VaultRelativePath) -> Option<&DocumentLanguage> {
         self.documents

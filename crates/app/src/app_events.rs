@@ -3,7 +3,7 @@ use inkvault_core::{
     document::DecodedText,
     external_workspace::{ExternalEntry, ExternalWorkspaceSession},
     save::ContentFingerprint,
-    vault::{VaultDelta, VaultTreeSnapshot},
+    vault::{VaultDelta, VaultTreeSnapshot, storage::StorageVersion},
 };
 use std::path::PathBuf;
 
@@ -26,13 +26,14 @@ pub enum AppEvent {
     NoteLoaded {
         file_id: FileId,
         relative_path: VaultRelativePath,
-        native_path: PathBuf,
+        native_path: Option<PathBuf>,
         decoded: DecodedText,
         fingerprint: ContentFingerprint,
+        storage_version: StorageVersion,
     },
     NoteLoadFailed {
         file_id: FileId,
-        path: PathBuf,
+        relative_path: VaultRelativePath,
         message: String,
     },
     ItemCreated {
@@ -59,11 +60,13 @@ pub enum AppEvent {
         document_id: DocumentId,
         decoded: DecodedText,
         fingerprint: ContentFingerprint,
+        storage_version: StorageVersion,
     },
     DiskReloaded {
         document_id: DocumentId,
         decoded: DecodedText,
         fingerprint: ContentFingerprint,
+        storage_version: StorageVersion,
     },
     IndexProgress {
         indexed: usize,

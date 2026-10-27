@@ -1,4 +1,21 @@
+## Unreleased — iteration 99 continuation
+
+- Routed encrypted image display and search previews through the storage-neutral `VaultStorage` contract; encrypted editor documents do not receive fabricated native plaintext paths.
+- Added logical-path relative links, storage-backed Save Copy, encrypted unsupported-entry reporting, and capability gates for native-only actions.
+- Corrected Cryptomator scrypt log2(N) validation and fail-closed handling for `OXCRYPT_FAST_KDF`.
+- Strengthened SQLCipher-only search cache checks and redacted encrypted search queries and logical paths from diagnostics.
+- Added provider/SQLCipher regression tests and a static encrypted-vault audit. Provider release gate and cross-platform verification remain open.
+
 # Changelog
+
+## Iteration 99 — storage boundary and encrypted-vault safety foundation — 2026-10-27
+
+- **Vault I/O now has a storage boundary.** Added `VaultStorage`, typed storage versions/errors, a plain-folder adapter, and a generic Cryptomator policy adapter with bounded object sizes, path validation, serialized mutations, and version-based conflict checks. The app retains the selected adapter on its workspace model and uses it for cold initial scans.
+- **Cryptomator containers fail closed.** Bootstrap detects `vault.cryptomator`, `masterkey.cryptomator`, and `d/` before plain metadata initialization. A candidate encrypted vault is never initialized as a plain folder, preventing plaintext `vault.json`/decoration writes into the container.
+- **Create/open workflow primitives are in core.** Added passphrase confirmation/minimum-length validation, private staging directories, a final-name reservation, a create/read/delete self-check, and path locking before the unlock provider is called. The concrete Format 8 provider is not yet included, so these workflows are not advertised as a shipped feature.
+- **Encrypted cache handling is fail-closed.** Added the specified HKDF-SHA-256 cache-key derivation, a path-plus-`jti` cache namespace, and an opaque `app_private_state` table wrapper for encrypted session state. `SearchDatabase::open_encrypted` verifies SQLCipher is actually linked before schema access and never silently falls back to plaintext SQLite. The current workspace still needs the approved SQLCipher dependency/lockfile update before this path can succeed.
+- **Safe export and regression contracts.** Added staged exact-byte export for plain folders and tests for path traversal, case collisions, symlinks, conflict handling, size limits, cache identity, passphrase policy, and encrypted-open failure behavior.
+- **Release status remains partial.** The exact `oxcrypt-core` source is not yet vendored/pinned, the concrete engine and editor/session/search integration are outstanding, and Rust checks could not run because Cargo/rustc/Just are absent from this environment. See ADR-0199 and `docs/iteration_reports/inkvault-iteration-99-report.md`.
 
 ## Iteration 98 — the editor keeps its exact place, the file tree can insert and copy a path, vertical tabs drop on a line, the plugin hint fits one line, the follow glyph is a crosshair, and the status-bar speaker opens the spoken tab — 2026-10-27
 

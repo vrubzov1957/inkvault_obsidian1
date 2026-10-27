@@ -20,7 +20,7 @@ gpui = "=0.2.2"
 floem-editor-core = "=0.2.0"
 tree-sitter = "=0.26.13"
 tree-sitter-md = { version = "=0.5.3", features = ["parser"] }
-rusqlite = { version = "=0.40.2", features = ["bundled"] }
+rusqlite = { version = "=0.41.0", features = ["bundled-sqlcipher-vendored-openssl"] }
 notify-debouncer-full = "=0.7.0"
 atomic-write-file = "=0.3.1"
 nucleo = "=0.5.0"
@@ -33,6 +33,15 @@ tracing-appender = "0.2"
 async-channel = "2"
 camino = { version = "1", features = ["serde1"] }
 blake3 = "1"
+hkdf = "=0.12.4"
+sha2 = "=0.10.9"
+# Cryptomator Format 8 provider. Exact pin; the adapter is isolated behind core::vault::storage.
+oxcrypt-core = { version = "=0.3.0", default-features = false }
+jsonwebtoken = "=10.2.0"
+base64 = "=0.22.1"
+uuid = { version = "=1.26.0", features = ["v4"] }
+unicode-normalization = "=0.1.25"
+zeroize = "=1.9.0"
 directories = "6"
 fs2 = "0.4"
 trash = "5"

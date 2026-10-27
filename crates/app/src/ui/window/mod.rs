@@ -16,7 +16,7 @@ use crate::{
     inline_image::{
         InlineImageCache, InlineImageContext, InlineImageOwner, InlineImageRequest,
         InlineImageSource, InlineImageState, InlineImageWorker, preview_image_state,
-        resolve_image_target,
+        resolve_image_source,
     },
     minimap::{MinimapRequest, MinimapSnapshot, MinimapWorker},
     models::{
@@ -107,7 +107,7 @@ use inkvault_core::{
     },
     document::{
         CoordinateMapper, Document, EditOutcome, EditorAdapter, SourceTextEdit, encode_utf8,
-        load_note_file,
+        load_note_from_storage,
     },
     external_workspace::{
         DocumentLanguage, ExternalEntry, ExternalFileStatus, ExternalWorkspaceSession,
@@ -121,7 +121,8 @@ use inkvault_core::{
     quick_open::{PathItem, PathItemKind},
     save::{
         ConflictObservation, ConflictToken, ContentFingerprint, SaveBase, SaveFailure, SaveIntent,
-        SaveRequest, SaveResult, SaveState, SaveWorker, worker::write_copy_atomic,
+        SaveRequest, SaveResult, SaveState, SaveWorker, StorageSaveContext,
+        worker::write_copy_atomic,
     },
     session::{
         AppSettings, DEFAULT_CODE_FONT_FAMILY, DEFAULT_EDITOR_FONT_FAMILY,
@@ -142,6 +143,7 @@ use inkvault_core::{
         VaultPresentationSettings, VaultTreeSnapshot, VaultWatcher, create_folder, create_note,
         full_reconcile, full_reconcile_after_rename, move_to, move_to_trash,
         reconcile_snapshot_after_known_rename, rename, save_metadata, save_vault_decorations,
+        storage::{StorageVersion, VaultStorageKind},
         validate_rename_stem,
     },
 };
@@ -160,6 +162,7 @@ use std::{
     thread,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
+use zeroize::Zeroizing;
 
 const EVENT_PUMP: Duration = Duration::from_millis(32);
 const AUTOSAVE_DELAY: Duration = Duration::from_millis(500);
@@ -2910,6 +2913,7 @@ impl WorkspaceWindow {
         cx: &mut Context<Self>,
     ) -> Self {
         let external_workspace = init.external_session.clone();
+        let supports_git = init.storage.capabilities().supports_git;
         let initial_relative_path = init.initial_relative_path.clone();
         let warm_tree_reconcile = init.warm_tree_reconcile;
         // The proxy field's initial text. Read here rather than in the struct literal below, which
@@ -2945,12 +2949,13 @@ impl WorkspaceWindow {
         });
         start_watcher_service(
             init.root.clone(),
+            init.storage.clone(),
             init.tree.clone(),
             warm_tree_reconcile,
             events_tx.clone(),
         );
         start_initial_index(
-            init.root.clone(),
+            init.storage.clone(),
             init.tree.clone(),
             external_index_names,
             init.index_writer.clone(),
@@ -3071,9 +3076,18 @@ impl WorkspaceWindow {
         let mut git = GitUiState::default();
         let repo_generation = git.next_generation();
         git.repo_generation = repo_generation;
-        let _ = git_worker.requests.try_send(GitRequest::ProbeRepo {
-            generation: repo_generation,
-        });
+        if supports_git {
+            let _ = git_worker.requests.try_send(GitRequest::ProbeRepo {
+                generation: repo_generation,
+            });
+        } else {
+            // Never probe the encrypted container root as if it were a plaintext working tree.
+            // The UI consumes the ordinary Unavailable state and leaves all Git actions disabled.
+            git.repo_state = GitRepoState::Unavailable(
+                tr("Git operations are disabled for protected vaults").into(),
+            );
+            git.error = Some(tr("Git operations are disabled for protected vaults").into());
+        }
         let loose_search = app.settings.loose_search;
         let mut search = SearchState::default();
         search.loose_search = loose_search;
@@ -3106,6 +3120,12 @@ impl WorkspaceWindow {
         // Read once, here: the user dictionary is a file, and every later change goes through
         // [`Self::refresh_spelling_dictionary`] rather than through a second read.
         let spelling_claimed_words = crate::spelling::claimed_words();
+        let spelling_worker = match init.encrypted_cache_key.as_ref() {
+            Some(key) => {
+                SpellingWorker::spawn_encrypted(init.index_path.clone(), Zeroizing::new(**key))
+            }
+            None => SpellingWorker::spawn(init.index_path.clone()),
+        };
         let mut workspace = Self {
             vault: VaultModel::new(
                 init.root,
@@ -3113,6 +3133,8 @@ impl WorkspaceWindow {
                 init.lock,
                 init.session,
                 init.decorations,
+                init.storage,
+                init.private_state,
             ),
             vault_metadata: init.metadata,
             app,
@@ -3135,7 +3157,7 @@ impl WorkspaceWindow {
             spellcheck_suggestions: HashMap::new(),
             spellcheck_last_error: None,
             spelling: SpellingState::new(),
-            spelling_worker: SpellingWorker::spawn(init.index_path),
+            spelling_worker,
             spelling_exclusions: None,
             save_worker: SaveWorker::spawn(64),
             git_worker,
@@ -4047,6 +4069,7 @@ impl WorkspaceWindow {
                 native_path,
                 decoded,
                 fingerprint,
+                storage_version,
             } => {
                 if self.vault.file_to_document.contains_key(&file_id) {
                     self.vault.loading_files.remove(&file_id);
@@ -4058,6 +4081,7 @@ impl WorkspaceWindow {
                     native_path,
                     decoded,
                     fingerprint,
+                    storage_version,
                 );
                 let document_id = document.id;
                 self.vault.attach_document(document);
@@ -4068,11 +4092,11 @@ impl WorkspaceWindow {
             }
             AppEvent::NoteLoadFailed {
                 file_id,
-                path,
+                relative_path,
                 message,
             } => {
                 self.vault.loading_files.remove(&file_id);
-                self.show_notice(format!("Failed to open {}: {message}", path.display()))
+                self.show_notice(format!("Failed to open {}: {message}", relative_path.0))
             }
             AppEvent::OperationFailed { message } => {
                 self.expected_self_rename = None;
@@ -4256,13 +4280,32 @@ impl WorkspaceWindow {
                 document_id,
                 decoded,
                 fingerprint,
+                storage_version,
             } => {
                 let unchanged = self
                     .vault
                     .documents
                     .get(&document_id)
-                    .is_some_and(|document| document.disk.base_fingerprint == Some(fingerprint));
+                    .is_some_and(|document| {
+                        document.disk.base_fingerprint == Some(fingerprint)
+                            && document.backing.storage_version() == storage_version
+                    });
                 if unchanged {
+                    return;
+                }
+                // Cryptomator may re-encrypt identical plaintext (for example after a compatible
+                // client rewrites the object). Refresh the ciphertext token without rebuilding the
+                // editor buffer or its undo history when the decrypted bytes are unchanged.
+                let same_content = self
+                    .vault
+                    .documents
+                    .get(&document_id)
+                    .is_some_and(|document| document.disk.base_fingerprint == Some(fingerprint));
+                if same_content {
+                    if let Some(document) = self.vault.documents.get_mut(&document_id) {
+                        document.backing.set_storage_version(storage_version);
+                        document.disk.conflict_storage_version = None;
+                    }
                     return;
                 }
                 let dirty = self
@@ -4279,26 +4322,39 @@ impl WorkspaceWindow {
                     });
                 if dirty {
                     if let Some(document) = self.vault.documents.get_mut(&document_id) {
+                        document.disk.conflict_storage_version = Some(storage_version);
                         document.disk.save_state = SaveState::Conflict {
                             local_revision: document.editor.revision(),
                             observed_disk: ConflictObservation {
                                 fingerprint: Some(fingerprint),
-                                path: document.native_path.clone(),
+                                path: document.backing.native_path().map(Path::to_path_buf),
+                                storage_version: Some(storage_version),
                                 message: tr("File changed outside InkVault").into(),
                             },
                         };
                     }
                 } else if self.vault.documents.contains_key(&document_id) {
-                    self.reload_document_preserving_view(document_id, decoded, fingerprint);
+                    self.reload_document_preserving_view(
+                        document_id,
+                        decoded,
+                        fingerprint,
+                        storage_version,
+                    );
                 }
             }
             AppEvent::DiskReloaded {
                 document_id,
                 decoded,
                 fingerprint,
+                storage_version,
             } => {
                 if self.vault.documents.contains_key(&document_id) {
-                    self.reload_document_preserving_view(document_id, decoded, fingerprint);
+                    self.reload_document_preserving_view(
+                        document_id,
+                        decoded,
+                        fingerprint,
+                        storage_version,
+                    );
                     self.show_notice(tr("Reloaded disk version"));
                 }
                 self.close_pending_tabs_for_document(document_id);
@@ -4575,14 +4631,15 @@ impl WorkspaceWindow {
         document_id: DocumentId,
         relative_path: VaultRelativePath,
     ) {
-        let path = self.vault.root.resolve(&relative_path);
+        let storage = self.vault.storage.clone();
         let tx = self.events_tx.clone();
         thread::spawn(move || {
-            if let Ok(loaded) = load_note_file(&path) {
+            if let Ok(loaded) = load_note_from_storage(storage.as_ref(), &relative_path) {
                 let _ = tx.send_blocking(AppEvent::ExternalObserved {
                     document_id,
                     decoded: loaded.decoded,
                     fingerprint: loaded.fingerprint,
+                    storage_version: loaded.storage_version,
                 });
             }
         });
@@ -4618,6 +4675,7 @@ impl WorkspaceWindow {
         document_id: DocumentId,
         decoded: inkvault_core::document::DecodedText,
         fingerprint: ContentFingerprint,
+        storage_version: StorageVersion,
     ) {
         let active = self.vault.active_document == Some(document_id);
         let top_source_line = active.then(|| self.current_editor_top_source_line(document_id));
@@ -4636,7 +4694,7 @@ impl WorkspaceWindow {
             )
         });
         if let Some(document) = self.vault.documents.get_mut(&document_id) {
-            document.reload_from_decoded(decoded, fingerprint);
+            document.reload_from_decoded(decoded, fingerprint, storage_version);
             if let Some((start, end)) = safe_selection {
                 let _ = document.editor.select(start, end);
             } else {
@@ -4787,7 +4845,11 @@ impl WorkspaceWindow {
                         && let Some(document) = self.vault.documents.get_mut(&document_id)
                     {
                         document.relative_path = to.clone();
-                        document.native_path = self.vault.root.resolve(to);
+                        if self.vault.storage.capabilities().can_reveal_path {
+                            document
+                                .backing
+                                .set_native_path(self.vault.root.resolve(to));
+                        }
                     }
                 }
                 VaultDelta::Created(_) | VaultDelta::UnsupportedChanged => {}
@@ -4848,10 +4910,11 @@ impl WorkspaceWindow {
             return;
         }
 
-        let root = self.vault.root.clone();
+        let storage = self.vault.storage.clone();
         let index_writer = self.index_writer.clone();
         let events = self.events_tx.clone();
         let diagnostics = self.app.diagnostics || render_telemetry::enabled();
+        let redact_sensitive = storage.kind() == VaultStorageKind::CryptomatorV8;
         let external_index_names = self.external_workspace.as_ref().map(|session| {
             session
                 .entries
@@ -4884,16 +4947,19 @@ impl WorkspaceWindow {
                     .commands
                     .send_blocking(IndexCommand::DeleteByPath(path.0.to_string()))
                 {
-                    tracing::warn!(
-                        target: "inkvault::search",
-                        path = %path.0,
-                        %error,
-                        "could not queue search index delete"
-                    );
+                    if redact_sensitive {
+                        tracing::warn!(target: "inkvault::search", backend = "encrypted", "could not queue search index delete");
+                    } else {
+                        tracing::warn!(
+                            target: "inkvault::search",
+                            path = %path.0,
+                            %error,
+                            "could not queue search index delete"
+                        );
+                    }
                 }
             }
             for relative_path in upserts {
-                let native_path = root.resolve(&relative_path);
                 // Reconcile notifications can arrive while another process is still completing
                 // a newly-created file. A one-shot read loses that note until another watcher
                 // event happens, which is not guaranteed after coalescing. Retry a few bounded
@@ -4901,18 +4967,22 @@ impl WorkspaceWindow {
                 let loaded = {
                     let mut attempt = 0u32;
                     loop {
-                        match load_note_file(&native_path) {
+                        match load_note_from_storage(storage.as_ref(), &relative_path) {
                             Ok(loaded) => break Some(loaded),
                             Err(error) => {
                                 attempt += 1;
                                 if attempt >= 4 {
-                                    tracing::warn!(
-                                        target: "inkvault::search",
-                                        path = %native_path.display(),
-                                        attempts = attempt,
-                                        %error,
-                                        "incremental search indexing skipped unreadable note after retry"
-                                    );
+                                    if redact_sensitive {
+                                        tracing::warn!(target: "inkvault::search", backend = "encrypted", attempts = attempt, "incremental search indexing skipped unreadable note after retry");
+                                    } else {
+                                        tracing::warn!(
+                                            target: "inkvault::search",
+                                            relative_path = %relative_path.0,
+                                            attempts = attempt,
+                                            %error,
+                                            "incremental search indexing skipped unreadable note after retry"
+                                        );
+                                    }
                                     break None;
                                 }
                                 thread::sleep(Duration::from_millis(40 * (1u64 << (attempt - 1))));
@@ -4932,7 +5002,7 @@ impl WorkspaceWindow {
                         if let Some(name) = names.get(&relative_path) {
                             name.clone()
                         } else {
-                            if diagnostics {
+                            if diagnostics && !redact_sensitive {
                                 tracing::debug!(
                                     target: "inkvault::search",
                                     path = %relative_path.0,
@@ -4961,13 +5031,17 @@ impl WorkspaceWindow {
                     content_hash: Some(loaded.fingerprint.blake3.to_vec()),
                 };
                 if let Err(error) = index_writer.upsert_latest(index_document) {
-                    tracing::warn!(
-                        target: "inkvault::search",
-                        path = %relative_path.0,
-                        %error,
-                        "could not queue incremental search index upsert"
-                    );
-                } else if diagnostics {
+                    if redact_sensitive {
+                        tracing::warn!(target: "inkvault::search", backend = "encrypted", "could not queue incremental search index upsert");
+                    } else {
+                        tracing::warn!(
+                            target: "inkvault::search",
+                            path = %relative_path.0,
+                            %error,
+                            "could not queue incremental search index upsert"
+                        );
+                    }
+                } else if diagnostics && !redact_sensitive {
                     tracing::debug!(
                         target: "inkvault::search",
                         path = %relative_path.0,
@@ -5072,7 +5146,8 @@ impl WorkspaceWindow {
                 size_bytes: *size_bytes,
             })
             .collect::<Vec<_>>();
-        let root = self.vault.root.clone();
+        let storage = self.vault.storage.clone();
+        let redact_sensitive = storage.kind() == VaultStorageKind::CryptomatorV8;
         let index_writer = self.index_writer.clone();
         let events = self.events_tx.clone();
         let diagnostics = self.app.diagnostics || render_telemetry::enabled();
@@ -5108,18 +5183,30 @@ impl WorkspaceWindow {
                     }
                 };
                 if diagnostics {
-                    eprintln!(
-                        "[search-telemetry] health-audit expected={} files={} fts={} missing={} outdated={} stale={} missing_sample={:?} outdated_sample={:?} stale_sample={:?}",
-                        expected_count,
-                        first.indexed_documents,
-                        first.indexed_fts_documents,
-                        first.missing_paths.len(),
-                        first.outdated_paths.len(),
-                        first.stale_paths.len(),
-                        first.missing_paths.iter().take(6).collect::<Vec<_>>(),
-                        first.outdated_paths.iter().take(6).collect::<Vec<_>>(),
-                        first.stale_paths.iter().take(6).collect::<Vec<_>>()
-                    );
+                    if redact_sensitive {
+                        eprintln!(
+                            "[search-telemetry] encrypted health-audit expected={} files={} fts={} missing={} outdated={} stale={}",
+                            expected_count,
+                            first.indexed_documents,
+                            first.indexed_fts_documents,
+                            first.missing_paths.len(),
+                            first.outdated_paths.len(),
+                            first.stale_paths.len()
+                        );
+                    } else {
+                        eprintln!(
+                            "[search-telemetry] health-audit expected={} files={} fts={} missing={} outdated={} stale={} missing_sample={:?} outdated_sample={:?} stale_sample={:?}",
+                            expected_count,
+                            first.indexed_documents,
+                            first.indexed_fts_documents,
+                            first.missing_paths.len(),
+                            first.outdated_paths.len(),
+                            first.stale_paths.len(),
+                            first.missing_paths.iter().take(6).collect::<Vec<_>>(),
+                            first.outdated_paths.iter().take(6).collect::<Vec<_>>(),
+                            first.stale_paths.iter().take(6).collect::<Vec<_>>()
+                        );
+                    }
                 }
 
                 let missing_before = first.missing_paths.len();
@@ -5139,12 +5226,16 @@ impl WorkspaceWindow {
                         Ok(()) => removed += 1,
                         Err(error) => {
                             failed += 1;
-                            tracing::warn!(
-                                target: "inkvault::search",
-                                %path,
-                                %error,
-                                "search index health repair could not queue stale path delete"
-                            );
+                            if redact_sensitive {
+                                tracing::warn!(target: "inkvault::search", backend = "encrypted", "search index health repair could not queue stale path delete");
+                            } else {
+                                tracing::warn!(
+                                    target: "inkvault::search",
+                                    %path,
+                                    %error,
+                                    "search index health repair could not queue stale path delete"
+                                );
+                            }
                         }
                     }
                 }
@@ -5160,23 +5251,26 @@ impl WorkspaceWindow {
                         continue;
                     };
                     let relative_path = VaultRelativePath(path.as_str().into());
-                    let native_path = root.resolve(&relative_path);
                     let loaded = {
                         let mut attempt = 0u32;
                         loop {
-                            match load_note_file(&native_path) {
+                            match load_note_from_storage(storage.as_ref(), &relative_path) {
                                 Ok(loaded) => break Some(loaded),
                                 Err(error) => {
                                     attempt += 1;
                                     if attempt >= 4 {
                                         failed += 1;
-                                        tracing::warn!(
-                                            target: "inkvault::search",
-                                            path = %native_path.display(),
-                                            attempts = attempt,
-                                            %error,
-                                            "search index health repair skipped unreadable note"
-                                        );
+                                        if redact_sensitive {
+                                            tracing::warn!(target: "inkvault::search", backend = "encrypted", attempts = attempt, "search index health repair skipped unreadable note");
+                                        } else {
+                                            tracing::warn!(
+                                                target: "inkvault::search",
+                                                relative_path = %relative_path.0,
+                                                attempts = attempt,
+                                                %error,
+                                                "search index health repair skipped unreadable note"
+                                            );
+                                        }
                                         break None;
                                     }
                                     thread::sleep(Duration::from_millis(
@@ -5209,12 +5303,16 @@ impl WorkspaceWindow {
                         Ok(()) => repaired += 1,
                         Err(error) => {
                             failed += 1;
-                            tracing::warn!(
-                                target: "inkvault::search",
-                                %path,
-                                %error,
-                                "search index health repair could not queue note upsert"
-                            );
+                            if redact_sensitive {
+                                tracing::warn!(target: "inkvault::search", backend = "encrypted", "search index health repair could not queue note upsert");
+                            } else {
+                                tracing::warn!(
+                                    target: "inkvault::search",
+                                    %path,
+                                    %error,
+                                    "search index health repair could not queue note upsert"
+                                );
+                            }
                         }
                     }
                 }
@@ -5291,24 +5389,26 @@ impl WorkspaceWindow {
             self.vault.loading_files.remove(&file_id);
             return;
         }
-        let path = self.vault.root.resolve(&node.relative_path);
         let relative_path = node.relative_path;
+        let storage = self.vault.storage.clone();
+        let native_path = (storage.kind() == VaultStorageKind::PlainFolder)
+            .then(|| self.vault.root.resolve(&relative_path));
         let tx = self.events_tx.clone();
         thread::spawn(move || {
-            let result = (|| {
-                let loaded = load_note_file(&path).map_err(|e| e.to_string())?;
-                Ok(AppEvent::NoteLoaded {
+            let result = load_note_from_storage(storage.as_ref(), &relative_path).map(|loaded| {
+                AppEvent::NoteLoaded {
                     file_id,
-                    relative_path,
-                    native_path: path.clone(),
+                    relative_path: relative_path.clone(),
+                    native_path,
                     decoded: loaded.decoded,
                     fingerprint: loaded.fingerprint,
-                })
-            })();
-            let event = result.unwrap_or_else(|message| AppEvent::NoteLoadFailed {
+                    storage_version: loaded.storage_version,
+                }
+            });
+            let event = result.unwrap_or_else(|error| AppEvent::NoteLoadFailed {
                 file_id,
-                path,
-                message,
+                relative_path,
+                message: error.to_string(),
             });
             let _ = tx.send_blocking(event);
         });
@@ -5707,7 +5807,13 @@ impl WorkspaceWindow {
             VaultNodeKind::Folder => {}
             VaultNodeKind::Markdown => self.begin_rename_on(file_id, RenameSurface::Tree),
             VaultNodeKind::Image(_) => {
-                cx.open_with_system(&self.vault.root.resolve(&node.relative_path))
+                if self.vault.storage.capabilities().can_open_external {
+                    cx.open_with_system(&self.vault.root.resolve(&node.relative_path));
+                } else {
+                    // The normal image tab reads bytes through VaultStorage; never hand the
+                    // ciphertext container path to the OS as if it were a plaintext image.
+                    self.navigate_to_file(file_id, NavigationDisposition::CurrentTab);
+                }
             }
         }
         cx.notify();
@@ -7535,7 +7641,12 @@ impl WorkspaceWindow {
     }
 
     fn spawn_file_operation(&mut self, kind: FileOperationKind) {
+        let capabilities = self.vault.storage.capabilities();
         if let FileOperationKind::GitRename { from, to } = &kind {
+            if !capabilities.supports_git {
+                self.show_notice(tr("Git operations are disabled for protected vaults"));
+                return;
+            }
             self.arm_pending_rename_preview(from, to);
             self.dispatch_git_rename_operation(from.clone(), to.clone());
             return;
@@ -7556,7 +7667,9 @@ impl WorkspaceWindow {
             });
             self.arm_pending_rename_preview(from, &to);
         }
+        let supports_git = capabilities.supports_git;
         let root = self.vault.root.clone();
+        let storage = self.vault.storage.clone();
         let baseline = self.vault.tree.clone();
         let tx = self.events_tx.clone();
         self.show_notice(kind.progress_message());
@@ -7567,20 +7680,27 @@ impl WorkspaceWindow {
                 note,
             } => {
                 let result = (|| {
-                    let target =
-                        rename(&root, &from, &new_stem).map_err(|error| error.to_string())?;
-                    let to = root
-                        .relative_utf8(&target)
+                    let node = baseline
+                        .by_path(&from)
+                        .ok_or_else(|| "The item no longer exists".to_owned())?;
+                    let is_file = !matches!(&node.kind, VaultNodeKind::Folder);
+                    validate_rename_stem(&new_stem, is_file).map_err(|error| error.to_string())?;
+                    let to = rename_target_relative_path(&from, &new_stem, is_file);
+                    storage
+                        .rename_or_move(&from, &to)
                         .map_err(|error| error.to_string())?;
-                    let (tree, deltas) = full_reconcile_after_rename(&root, &baseline, &from, &to)
+                    let scanned = storage
+                        .scan(Some(&baseline))
                         .map_err(|error| error.to_string())?;
+                    let (tree, deltas) =
+                        inkvault_core::vault::reconcile_snapshot_after_known_rename(
+                            &baseline, scanned, &from, &to,
+                        );
                     Ok::<_, String>((tree, deltas, to))
                 })();
                 match result {
                     Ok((tree, deltas, to)) => {
                         let _ = tx.send_blocking(AppEvent::VaultReconciled { tree, deltas });
-                        // The caveat travels with the success, so the reader cannot read one without
-                        // the other: "Renamed to X" alone would imply the history came along.
                         let message = match note {
                             Some(reason) => format!(
                                 "Renamed to {} without Git history: {reason}",
@@ -7602,23 +7722,40 @@ impl WorkspaceWindow {
             }
             FileOperationKind::Move { from, destination } => {
                 let result = (|| {
-                    let target = move_to(&root, &from, destination.as_ref())
+                    let name = from.file_name();
+                    let to = match destination.as_ref() {
+                        Some(parent) if !parent.0.as_str().is_empty() => {
+                            VaultRelativePath(format!("{}/{}", parent.0, name).into())
+                        }
+                        _ => VaultRelativePath(name.into()),
+                    };
+                    if to == from {
+                        return Err("The item is already in that folder".to_owned());
+                    }
+                    if to.0.as_str().starts_with(&format!("{}/", from.0)) {
+                        return Err("A folder cannot be moved inside itself".to_owned());
+                    }
+                    storage
+                        .rename_or_move(&from, &to)
                         .map_err(|error| error.to_string())?;
-                    let to = root
-                        .relative_utf8(&target)
+                    let scanned = storage
+                        .scan(Some(&baseline))
                         .map_err(|error| error.to_string())?;
-                    let (tree, deltas) = full_reconcile_after_rename(&root, &baseline, &from, &to)
-                        .map_err(|error| error.to_string())?;
+                    let (tree, deltas) =
+                        inkvault_core::vault::reconcile_snapshot_after_known_rename(
+                            &baseline, scanned, &from, &to,
+                        );
                     Ok::<_, String>((tree, deltas, to))
                 })();
                 match result {
                     Ok((tree, deltas, to)) => {
                         let _ = tx.send_blocking(AppEvent::VaultReconciled { tree, deltas });
+                        let parent =
+                            to.0.parent()
+                                .map(|path| path.to_string())
+                                .unwrap_or_else(|| "/".to_owned());
                         let _ = tx.send_blocking(AppEvent::OperationSucceeded {
-                            message: format!(
-                                "Moved to {}",
-                                to.0.parent().unwrap_or(to.0.as_path())
-                            ),
+                            message: format!("Moved to {parent}"),
                         });
                     }
                     Err(message) => {
@@ -7633,20 +7770,21 @@ impl WorkspaceWindow {
                 affected_files,
                 history,
             } => {
-                // A vault with a repository deletes into its own trash (iteration 82, item 81.12):
-                // one commit for the gesture, and the file is still there to be restored. Without a
-                // repository the operating system's Trash is the only recoverable place, and
-                // inventing a hidden folder in a plain directory of Markdown would be a delete the
-                // reader cannot find.
-                let outcome = if history {
+                let use_git_history = history && supports_git;
+                let outcome = if use_git_history {
                     let originals = trash_members(&root.native, from.0.as_str());
-                    trash_paths_with_commit(&root.native, &originals, now_unix_ms()).map(|_| ())
+                    trash_paths_with_commit(&root.native, &originals, now_unix_ms())
+                        .map(|_| ())
+                        .map_err(|error| error.to_string())
                 } else {
-                    move_to_trash(&root, &from).map_err(|error| error.to_string())
+                    storage
+                        .move_to_trash(&from)
+                        .map(|_| ())
+                        .map_err(|error| error.to_string())
                 };
                 match outcome {
                     Ok(()) => {
-                        let message = if history {
+                        let message = if use_git_history {
                             format!("Moved {} to the InkVault trash", from.file_name())
                         } else {
                             format!("Moved {} to Trash", from.file_name())
@@ -7655,16 +7793,16 @@ impl WorkspaceWindow {
                             file_ids: affected_files,
                             message,
                         });
-                        if history {
-                            // A folder's files are gone from disk one by one; the directory itself
-                            // is only emptied, so it is removed here rather than by `git mv`.
+                        if use_git_history {
                             remove_empty_directories(
                                 &root.native,
                                 &root.native.join(from.0.as_str()),
                             );
                         }
-                        match full_reconcile(&root, &baseline) {
-                            Ok((tree, deltas)) => {
+                        match storage.scan(Some(&baseline)) {
+                            Ok(tree) => {
+                                let deltas =
+                                    inkvault_core::vault::diff_vault_snapshots(&baseline, &tree);
                                 let _ =
                                     tx.send_blocking(AppEvent::VaultReconciled { tree, deltas });
                             }
@@ -7688,6 +7826,13 @@ impl WorkspaceWindow {
     }
 
     fn begin_move(&mut self, file_id: FileId, cx: &mut Context<Self>) {
+        if self.vault.storage.kind() == VaultStorageKind::CryptomatorV8 {
+            // The system file picker sees encrypted ciphertext names, not logical folder names.
+            // Refuse the native picker rather than translating its paths into bogus vault paths.
+            self.show_notice(tr("Moving items in protected vaults needs the in-app folder picker, which is not available yet"));
+            cx.notify();
+            return;
+        }
         let receiver = cx.prompt_for_paths(move_prompt_options());
         cx.spawn(async move |this, cx| {
             if let Ok(Ok(Some(paths))) = receiver.await
@@ -7772,6 +7917,14 @@ impl WorkspaceWindow {
         let Some(node) = self.vault.tree.node(file_id) else {
             return;
         };
+        if !self.vault.storage.capabilities().can_reveal_path && self.external_workspace.is_none() {
+            self.show_notice(tr(
+                "Reveal in File Manager is unavailable for protected vaults",
+            ));
+            self.context_menu = None;
+            cx.notify();
+            return;
+        }
         if let Some(original_path) = self
             .external_workspace
             .as_ref()
@@ -7823,12 +7976,9 @@ impl WorkspaceWindow {
         };
         let target_path = node.relative_path.clone();
         let is_image = matches!(node.kind, VaultNodeKind::Image(_));
-        let note_native = self.vault.root.resolve(&note_path);
-        let note_dir = note_native
-            .parent()
-            .map_or_else(|| PathBuf::from("."), |parent| parent.to_path_buf());
-        let target_native = self.vault.root.resolve(&target_path);
-        let Some(link) = crate::image_media::relative_link(&note_dir, &target_native) else {
+        let Some(link) =
+            crate::image_media::relative_vault_link(note_path.0.as_str(), target_path.0.as_str())
+        else {
             self.show_notice(tr("That file cannot be linked from this note"));
             cx.notify();
             return false;
@@ -9926,6 +10076,7 @@ impl WorkspaceWindow {
         self.search_worker.interrupt.interrupt();
         self.search.generation.0 = self.search.generation.0.wrapping_add(1);
         let search_diagnostics = self.app.diagnostics || render_telemetry::enabled();
+        let redact_search = self.vault.storage.kind() == VaultStorageKind::CryptomatorV8;
         if search_diagnostics {
             let vault_markdown_files = self
                 .vault
@@ -9934,27 +10085,50 @@ impl WorkspaceWindow {
                 .iter()
                 .filter(|node| matches!(&node.kind, VaultNodeKind::Markdown))
                 .count();
-            tracing::debug!(
-                target: "inkvault::search",
-                generation = self.search.generation.0,
-                query = %self.search.query,
-                scope = ?scope,
-                forced_raw,
-                options = ?options,
-                vault_markdown_files,
-                indexing = ?self.search.indexing,
-                "search UI dispatch"
-            );
-            eprintln!(
-                "[search-telemetry] dispatch generation={} query={:?} scope={:?} raw={} options={:?} vault_markdown_files={} indexing={:?}",
-                self.search.generation.0,
-                self.search.query,
-                scope,
-                forced_raw,
-                options,
-                vault_markdown_files,
-                self.search.indexing
-            );
+            if redact_search {
+                tracing::debug!(
+                    target: "inkvault::search",
+                    backend = "encrypted",
+                    generation = self.search.generation.0,
+                    has_scope = scope.is_some(),
+                    forced_raw,
+                    options = ?options,
+                    vault_markdown_files,
+                    indexing = ?self.search.indexing,
+                    "search UI dispatch"
+                );
+                eprintln!(
+                    "[search-telemetry] encrypted dispatch generation={} has_scope={} raw={} options={:?} vault_markdown_files={} indexing={:?}",
+                    self.search.generation.0,
+                    scope.is_some(),
+                    forced_raw,
+                    options,
+                    vault_markdown_files,
+                    self.search.indexing
+                );
+            } else {
+                tracing::debug!(
+                    target: "inkvault::search",
+                    generation = self.search.generation.0,
+                    query = %self.search.query,
+                    scope = ?scope,
+                    forced_raw,
+                    options = ?options,
+                    vault_markdown_files,
+                    indexing = ?self.search.indexing,
+                    "search UI dispatch"
+                );
+                eprintln!(
+                    "[search-telemetry] dispatch generation={} query={:?} scope={:?} raw={} options={:?} vault_markdown_files={} indexing={:?}",
+                    self.search.generation.0,
+                    self.search.query,
+                    scope,
+                    forced_raw,
+                    options,
+                    vault_markdown_files,
+                    self.search.indexing
+                );
+            }
         }
         let request = SearchRequest {
             generation: self.search.generation,
@@ -12033,16 +12207,16 @@ impl WorkspaceWindow {
             document.disk.line_ending,
             document.disk.had_utf8_bom,
         );
-        let expected_base = forced_base.unwrap_or_else(|| {
-            document
-                .disk
-                .base_fingerprint
-                .map_or(SaveBase::Missing, SaveBase::Existing)
-        });
+        let expected_base = forced_base
+            .unwrap_or_else(|| SaveBase::StorageExisting(document.backing.storage_version()));
         let request = SaveRequest {
             document_id,
             file_id: document.file_id,
-            target_path: document.native_path.clone(),
+            target_path: document.backing.native_path().map(Path::to_path_buf),
+            storage_context: Some(StorageSaveContext {
+                storage: self.vault.storage.clone(),
+                relative_path: document.relative_path.clone(),
+            }),
             snapshot_revision: revision,
             raw_bytes: Arc::from(raw),
             expected_base,
@@ -12072,6 +12246,7 @@ impl WorkspaceWindow {
                 document_id,
                 revision,
                 fingerprint,
+                storage_version,
             } => {
                 self.editor.save_in_flight.remove(&document_id);
                 if let Some(relative_path) = self
@@ -12103,6 +12278,10 @@ impl WorkspaceWindow {
                     committed_relative_path = Some(document.relative_path.clone());
                     committed_source = Some(document.editor.source());
                     document.disk.base_fingerprint = Some(fingerprint);
+                    if let Some(storage_version) = storage_version {
+                        document.backing.set_storage_version(storage_version);
+                    }
+                    document.disk.conflict_storage_version = None;
                     document.last_saved_revision = revision;
                     if document.editor.revision() == revision {
                         document.disk.save_state = SaveState::Clean;
@@ -12227,6 +12406,7 @@ impl WorkspaceWindow {
                 document_id,
                 revision: _,
                 observed,
+                observed_storage_version,
             } => {
                 self.editor.save_in_flight.remove(&document_id);
                 if let Some(relative_path) = self
@@ -12252,10 +12432,12 @@ impl WorkspaceWindow {
                         local_revision: document.editor.revision(),
                         observed_disk: ConflictObservation {
                             fingerprint: observed,
-                            path: document.native_path.clone(),
+                            path: document.backing.native_path().map(Path::to_path_buf),
+                            storage_version: observed_storage_version,
                             message: tr("File changed on disk during save").into(),
                         },
                     };
+                    document.disk.conflict_storage_version = observed_storage_version;
                 }
 
                 let managed_retry = self.external_workspace.is_some()
@@ -12936,7 +13118,21 @@ impl WorkspaceWindow {
         if let Some(presentation) = self.vault_metadata.presentation.as_mut() {
             presentation.normalize();
         }
-        if let Err(error) = save_metadata(&self.vault.root.native, &self.vault_metadata) {
+        let result = if let Some(private_state) = self.vault.private_state.clone() {
+            serde_json::to_vec(&self.vault_metadata)
+                .map_err(|_| "metadata serialization failed".to_owned())
+                .and_then(|bytes| {
+                    private_state
+                        .lock()
+                        .map_err(|_| "private state lock poisoned".to_owned())?
+                        .put_private_state("vault", "metadata", &bytes)
+                        .map_err(|_| "encrypted metadata write failed".to_owned())
+                })
+        } else {
+            save_metadata(&self.vault.root.native, &self.vault_metadata)
+                .map_err(|error| error.to_string())
+        };
+        if let Err(error) = result {
             tracing::warn!(%error, "failed to persist vault metadata");
             self.show_notice(format!("Vault metadata persistence failed: {error}"));
         }
@@ -15212,19 +15408,30 @@ impl WorkspaceWindow {
             .map(|parent| parent.relative_path.clone())
     }
 
+    fn inline_image_source_for_vault_path(
+        &self,
+        relative_path: &VaultRelativePath,
+    ) -> InlineImageSource {
+        if self.vault.storage.kind() == VaultStorageKind::CryptomatorV8 {
+            InlineImageSource::Vault {
+                storage: self.vault.storage.clone(),
+                path: relative_path.clone(),
+                namespace: blake3::hash(self.vault.root.native.to_string_lossy().as_bytes())
+                    .to_hex()
+                    .to_string(),
+            }
+        } else {
+            InlineImageSource::File(self.vault.root.resolve(relative_path))
+        }
+    }
+
     fn spawn_create_with_parent(&self, folder: bool, parent: Option<VaultRelativePath>) {
-        // A nested create (the sidebar context menu always names a parent) renames the new item
-        // immediately; a root create (Cmd+N, a toolbar button) does not. Decided here because the
-        // parent is the only thing that distinguishes the two, and it is moved into the worker below.
         let begin_rename = parent.is_some();
         let tx = self.events_tx.clone();
         let root = self.vault.root.clone();
+        let storage = self.vault.storage.clone();
         let baseline = self.vault.tree.clone();
         let external_session = self.external_workspace.clone();
-        // The name the new item is born with, resolved on this thread (iteration 96, item 1): the
-        // worker must not read the language itself, because the reader can switch it while a create is
-        // in flight and the file on disk would then disagree with the frame that asked for it. The
-        // core holds no translatable string, so this is the only place the word can come from.
         let note_stem = tr("Untitled").to_owned();
         let folder_stem = tr("New Folder").to_owned();
         thread::spawn(move || {
@@ -15233,46 +15440,53 @@ impl WorkspaceWindow {
             } else {
                 note_stem.as_str()
             };
-            let result: Result<(std::path::PathBuf, Option<ExternalEntry>), String> =
+            let result: Result<(VaultRelativePath, Option<ExternalEntry>), String> =
                 if let Some(session) = external_session {
                     if folder {
                         create_folder(&root, parent.as_ref(), stem)
-                            .map(|path| (path, None))
+                            .and_then(|path| root.relative_utf8(&path).map_err(Into::into))
+                            .map(|relative| (relative, None))
                             .map_err(|error| error.to_string())
                     } else {
                         create_unsourced_mirror_entry(&root.native, &session, parent.as_ref(), stem)
-                            .map(|entry| {
-                                let path = root.resolve(&entry.cache_relative_path);
-                                (path, Some(entry))
-                            })
+                            .map(|entry| (entry.cache_relative_path.clone(), Some(entry)))
                             .map_err(|error| error.to_string())
                     }
                 } else if folder {
-                    create_folder(&root, parent.as_ref(), stem)
-                        .map(|path| (path, None))
-                        .map_err(|error| error.to_string())
+                    inkvault_core::vault::storage::create_folder_in_storage(
+                        storage.as_ref(),
+                        parent.as_ref(),
+                        stem,
+                    )
+                    .map(|relative| (relative, None))
+                    .map_err(|error| error.to_string())
                 } else {
-                    create_note(&root, parent.as_ref(), stem)
-                        .map(|path| (path, None))
-                        .map_err(|error| error.to_string())
+                    inkvault_core::vault::storage::create_note_in_storage(
+                        storage.as_ref(),
+                        parent.as_ref(),
+                        stem,
+                    )
+                    .map(|relative| (relative, None))
+                    .map_err(|error| error.to_string())
                 };
 
             match result {
-                Ok((path, created_external_entry)) => {
+                Ok((relative_path, created_external_entry)) => {
                     let display_name = if created_external_entry.is_some() {
                         stem.to_owned()
                     } else {
-                        path.file_name()
-                            .and_then(|n| n.to_str())
-                            .unwrap_or("item")
-                            .to_owned()
+                        relative_path.file_name().to_owned()
                     };
-                    match (root.relative_utf8(&path), full_reconcile(&root, &baseline)) {
-                        (Ok(relative_path), Ok((tree, deltas))) => {
-                            // Register managed-mirror metadata before reconciliation. The
-                            // reconciliation handler immediately schedules search indexing and
-                            // needs the display-name map to already contain this newly-created
-                            // entry; the old ordering silently skipped the file from the index.
+                    let reconcile = storage
+                        .scan(Some(&baseline))
+                        .map(|tree| {
+                            let deltas =
+                                inkvault_core::vault::diff_vault_snapshots(&baseline, &tree);
+                            (tree, deltas)
+                        })
+                        .map_err(|error| error.to_string());
+                    match reconcile {
+                        Ok((tree, deltas)) => {
                             if let Some(entry) = created_external_entry {
                                 let _ = tx.send_blocking(AppEvent::ExternalWorkspaceEntryCreated {
                                     entry,
@@ -15286,11 +15500,11 @@ impl WorkspaceWindow {
                                 begin_rename,
                             });
                         }
-                        (Err(error), _) | (_, Err(error)) => {
+                        Err(error) => {
                             let _ = tx.send_blocking(AppEvent::OperationFailed {
                                 message: tr_args(
                                     "Created {name}, but refresh failed: {error}",
-                                    &[("name", &display_name), ("error", &error.to_string())],
+                                    &[("name", &display_name), ("error", &error)],
                                 ),
                             });
                         }
@@ -15312,18 +15526,28 @@ impl WorkspaceWindow {
                 .documents
                 .get(&id)
                 .and_then(|document| match &document.disk.save_state {
-                    SaveState::Conflict { observed_disk, .. } => Some(
-                        observed_disk
-                            .fingerprint
-                            .map_or(SaveBase::Missing, |observed| SaveBase::ConflictConfirmed {
-                                observed,
-                            }),
-                    ),
+                    SaveState::Conflict { observed_disk, .. } => {
+                        Some(observed_disk.storage_version.map_or_else(
+                            || {
+                                observed_disk
+                                    .fingerprint
+                                    .map_or(SaveBase::Missing, |observed| {
+                                        SaveBase::ConflictConfirmed { observed }
+                                    })
+                            },
+                            |observed| SaveBase::StorageConflictConfirmed { observed },
+                        ))
+                    }
                     _ => None,
                 });
         if let Some(base) = base {
             let intent = match base {
                 SaveBase::ConflictConfirmed { observed } => SaveIntent::ConflictKeepMine {
+                    confirmed_against: ConflictToken {
+                        observed: StorageVersion::Plain(observed),
+                    },
+                },
+                SaveBase::StorageConflictConfirmed { observed } => SaveIntent::ConflictKeepMine {
                     confirmed_against: ConflictToken { observed },
                 },
                 _ => SaveIntent::Explicit,
@@ -15344,22 +15568,26 @@ impl WorkspaceWindow {
         let Some(document) = self.vault.documents.get(&id) else {
             return;
         };
-        let path = document.native_path.clone();
+        let relative_path = document.relative_path.clone();
+        let storage = self.vault.storage.clone();
         let tx = self.events_tx.clone();
-        thread::spawn(move || match load_note_file(&path) {
-            Ok(loaded) => {
-                let _ = tx.send_blocking(AppEvent::DiskReloaded {
-                    document_id: id,
-                    decoded: loaded.decoded,
-                    fingerprint: loaded.fingerprint,
-                });
-            }
-            Err(error) => {
-                let _ = tx.send_blocking(AppEvent::OperationFailed {
-                    message: error.to_string(),
-                });
-            }
-        });
+        thread::spawn(
+            move || match load_note_from_storage(storage.as_ref(), &relative_path) {
+                Ok(loaded) => {
+                    let _ = tx.send_blocking(AppEvent::DiskReloaded {
+                        document_id: id,
+                        decoded: loaded.decoded,
+                        fingerprint: loaded.fingerprint,
+                        storage_version: loaded.storage_version,
+                    });
+                }
+                Err(error) => {
+                    let _ = tx.send_blocking(AppEvent::OperationFailed {
+                        message: error.to_string(),
+                    });
+                }
+            },
+        );
     }
 
     fn on_reload_disk(&mut self, _: &ReloadDisk, _: &mut Window, _: &mut Context<Self>) {
@@ -15383,17 +15611,46 @@ impl WorkspaceWindow {
             document.disk.line_ending,
             document.disk.had_utf8_bom,
         );
+        let encrypted = self.vault.storage.kind() == VaultStorageKind::CryptomatorV8;
+        let root = self.vault.root.clone();
+        let storage = self.vault.storage.clone();
+        let baseline = self.vault.tree.clone();
         let tx = self.events_tx.clone();
         cx.spawn(async move |_, _cx| {
             if let Ok(Ok(Some(path))) = receiver.await {
                 thread::spawn(move || {
-                    let event = match write_copy_atomic(&path, &raw) {
-                        Ok(()) => AppEvent::OperationSucceeded {
-                            message: format!("Saved copy to {}", path.display()),
-                        },
-                        Err(message) => AppEvent::OperationFailed { message },
-                    };
-                    let _ = tx.send_blocking(event);
+                    if encrypted {
+                        let result = (|| {
+                            let relative = root.relative_utf8(&path).map_err(|_| {
+                                "Save Copy destination must remain inside the protected vault".to_owned()
+                            })?;
+                            storage.create_file(&relative, &raw).map_err(|error| {
+                                format!("Could not create encrypted copy: {error}")
+                            })?;
+                            let tree = storage.scan(Some(&baseline)).map_err(|_| {
+                                "Encrypted copy was saved, but the vault tree could not be refreshed".to_owned()
+                            })?;
+                            Ok::<_, String>((relative, tree))
+                        })();
+                        match result {
+                            Ok((relative, tree)) => {
+                                let deltas = inkvault_core::vault::diff_vault_snapshots(&baseline, &tree);
+                                let _ = tx.send_blocking(AppEvent::VaultReconciled { tree, deltas });
+                                let _ = tx.send_blocking(AppEvent::OperationSucceeded {
+                                    message: format!("Saved encrypted copy as {}", relative.file_name()),
+                                });
+                            }
+                            Err(message) => { let _ = tx.send_blocking(AppEvent::OperationFailed { message }); }
+                        }
+                    } else {
+                        let event = match write_copy_atomic(&path, &raw) {
+                            Ok(()) => AppEvent::OperationSucceeded {
+                                message: format!("Saved copy to {}", path.display()),
+                            },
+                            Err(message) => AppEvent::OperationFailed { message },
+                        };
+                        let _ = tx.send_blocking(event);
+                    }
                 });
             }
         })
@@ -15535,11 +15792,23 @@ impl WorkspaceWindow {
                 return changed;
             }
             let cache_dir = self.vault._instance_lock.cache_dir.clone();
+            let private_state = self.vault.private_state.clone();
             let snapshot = self.vault.session.clone();
             self.session_dirty_since = None;
             self.session_write_thread = Some(thread::spawn(move || {
-                let result =
-                    save_vault_session(&cache_dir, &snapshot).map_err(|error| error.to_string());
+                let result = if let Some(private_state) = private_state {
+                    serde_json::to_vec(&snapshot)
+                        .map_err(|_| "session serialization failed".to_owned())
+                        .and_then(|bytes| {
+                            private_state
+                                .lock()
+                                .map_err(|_| "private state lock poisoned".to_owned())?
+                                .put_private_state("session", "vault", &bytes)
+                                .map_err(|_| "encrypted session write failed".to_owned())
+                        })
+                } else {
+                    save_vault_session(&cache_dir, &snapshot).map_err(|error| error.to_string())
+                };
                 (snapshot, result)
             }));
         }
@@ -15609,11 +15878,23 @@ impl WorkspaceWindow {
                 return changed;
             }
             let root = self.vault.root.native.clone();
+            let private_state = self.vault.private_state.clone();
             let snapshot = self.vault.decorations.clone();
             self.decorations_dirty_since = None;
             self.decorations_write_thread = Some(thread::spawn(move || {
-                let result =
-                    save_vault_decorations(&root, &snapshot).map_err(|error| error.to_string());
+                let result = if let Some(private_state) = private_state {
+                    serde_json::to_vec(&snapshot)
+                        .map_err(|_| "decorations serialization failed".to_owned())
+                        .and_then(|bytes| {
+                            private_state
+                                .lock()
+                                .map_err(|_| "private state lock poisoned".to_owned())?
+                                .put_private_state("vault", "decorations", &bytes)
+                                .map_err(|_| "encrypted decorations write failed".to_owned())
+                        })
+                } else {
+                    save_vault_decorations(&root, &snapshot).map_err(|error| error.to_string())
+                };
                 (snapshot, result)
             }));
         }
@@ -16038,14 +16319,14 @@ impl WorkspaceWindow {
                 .borrow_mut()
                 .retain(|path, _| live.contains(path));
         }
-        let root = self.vault.root.clone();
+        let storage = self.vault.storage.clone();
         let read = cx.background_spawn(async move {
             missing
                 .into_iter()
                 .map(|(path, modified)| {
-                    let preview = std::fs::read_to_string(root.resolve(&path))
+                    let preview = load_note_from_storage(storage.as_ref(), &path)
                         .ok()
-                        .map(|body| SharedString::from(flat_row_preview(&body)));
+                        .map(|loaded| SharedString::from(flat_row_preview(&loaded.decoded.text)));
                     (path, modified, preview)
                 })
                 .collect::<Vec<_>>()
@@ -16287,13 +16568,18 @@ impl WorkspaceWindow {
     fn managed_mirror_forced_base(&self, document_id: DocumentId) -> Option<SaveBase> {
         let document = self.vault.documents.get(&document_id)?;
         match &document.disk.save_state {
-            SaveState::Conflict { observed_disk, .. } => Some(
-                observed_disk
-                    .fingerprint
-                    .map_or(SaveBase::Missing, |observed| SaveBase::ConflictConfirmed {
-                        observed,
-                    }),
-            ),
+            SaveState::Conflict { observed_disk, .. } => {
+                Some(observed_disk.storage_version.map_or_else(
+                    || {
+                        observed_disk
+                            .fingerprint
+                            .map_or(SaveBase::Missing, |observed| SaveBase::ConflictConfirmed {
+                                observed,
+                            })
+                    },
+                    |observed| SaveBase::StorageConflictConfirmed { observed },
+                ))
+            }
             SaveState::Missing { .. } => Some(SaveBase::Missing),
             SaveState::Clean
             | SaveState::Dirty { .. }
@@ -21965,8 +22251,7 @@ impl WorkspaceWindow {
         if !matches!(&node.kind, VaultNodeKind::Image(_)) {
             return None;
         }
-        let path = self.vault.root.resolve(&node.relative_path);
-        let source = InlineImageSource::File(path);
+        let source = self.inline_image_source_for_vault_path(&node.relative_path);
         let key = source.cache_key(None);
         // One tested borrow guard for the whole cache decision; the inline spelling this
         // replaced re-borrowed the cell it still held and aborted the app (§11 correction).
@@ -25361,11 +25646,20 @@ impl Render for EditorSurface {
         // Resolved once for the whole frame: every row of this note resolves its targets against the
         // same directory and the same answer, so asking per row would be the same two answers many
         // times over.
+        let encrypted = workspace.vault.storage.kind() == VaultStorageKind::CryptomatorV8;
         let inline_image_context = InlineImageContext {
             note_dir: document
-                .native_path
-                .parent()
-                .map(std::path::Path::to_path_buf),
+                .backing
+                .native_path()
+                .and_then(Path::parent)
+                .map(Path::to_path_buf),
+            vault_storage: encrypted.then(|| workspace.vault.storage.clone()),
+            vault_note_path: encrypted.then(|| document.relative_path.clone()),
+            vault_namespace: encrypted.then(|| {
+                blake3::hash(workspace.vault.root.native.to_string_lossy().as_bytes())
+                    .to_hex()
+                    .to_string()
+            }),
             network_images: workspace.image_network_policy(document_id),
         };
         let (minimap_viewport_start, minimap_viewport_rows) = if minimap_visible {

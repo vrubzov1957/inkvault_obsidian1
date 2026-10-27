@@ -147,6 +147,41 @@ pub fn media_directory_for(vault_root: &Path, note_dir: &Path) -> PathBuf {
     }
 }
 
+/// Resolve a link between two paths already expressed in the vault's logical namespace.
+/// Unlike `relative_link`, this does not require a native root path and is therefore suitable for
+/// encrypted containers whose contents have no corresponding plaintext OS paths.
+#[must_use]
+pub fn relative_vault_link(note_path: &str, target_path: &str) -> Option<String> {
+    fn components(path: &str) -> Option<Vec<&str>> {
+        if path.is_empty() || path.starts_with('/') || path.contains('\\') || path.contains('\0') {
+            return None;
+        }
+        let parts = path.split('/').collect::<Vec<_>>();
+        if parts
+            .iter()
+            .any(|part| part.is_empty() || *part == "." || *part == ".." || part.contains(':'))
+        {
+            return None;
+        }
+        Some(parts)
+    }
+    let mut from = components(note_path)?;
+    from.pop(); // the note file is not a directory
+    let to = components(target_path)?;
+    let shared = from
+        .iter()
+        .zip(to.iter())
+        .take_while(|(a, b)| a == b)
+        .count();
+    let mut segments = Vec::new();
+    segments.extend(std::iter::repeat_n("..", from.len().saturating_sub(shared)));
+    segments.extend(to[shared..].iter().copied());
+    if segments.is_empty() {
+        return None;
+    }
+    Some(segments.join("/"))
+}
+
 /// A link from `note_dir` to `file`, as a POSIX-style path relative to the note.
 ///
 /// Obsidian resolves a relative image link against the note, so a vault-level `media/` folder is
@@ -492,6 +527,31 @@ mod tests {
         assert_eq!(
             relative_link(external_note, &external_media.join("a.jpg")).as_deref(),
             Some("media/a.jpg")
+        );
+    }
+
+    #[test]
+    fn logical_vault_links_do_not_need_native_paths() {
+        assert_eq!(
+            relative_vault_link("note.md", "media/x.png").as_deref(),
+            Some("media/x.png")
+        );
+        assert_eq!(
+            relative_vault_link("notes/note.md", "notes/media/x.png").as_deref(),
+            Some("media/x.png")
+        );
+        assert_eq!(
+            relative_vault_link("notes/note.md", "media/x.png").as_deref(),
+            Some("../media/x.png")
+        );
+        assert_eq!(
+            relative_vault_link("notes/daily/note.md", "media/x.png").as_deref(),
+            Some("../../media/x.png")
+        );
+        assert_eq!(relative_vault_link("notes/note.md", "../outside.png"), None);
+        assert_eq!(
+            relative_vault_link("notes/note.md", "/tmp/outside.png"),
+            None
         );
     }
 }

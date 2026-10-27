@@ -7,6 +7,7 @@ use std::{
     path::PathBuf,
     thread,
 };
+use zeroize::Zeroizing;
 
 #[derive(Clone)]
 pub struct IndexWriter {
@@ -15,11 +16,30 @@ pub struct IndexWriter {
 
 impl IndexWriter {
     pub fn spawn(path: PathBuf, capacity: usize) -> IndexResult<Self> {
+        Self::spawn_inner(path, capacity, None, false)
+    }
+
+    /// Start a writer against a SQLCipher database. The key is moved into the worker and zeroized
+    /// when its connection is dropped; this path never falls back to plain SQLite.
+    pub fn spawn_encrypted(
+        path: PathBuf,
+        capacity: usize,
+        key: Zeroizing<[u8; 32]>,
+    ) -> IndexResult<Self> {
+        Self::spawn_inner(path, capacity, Some(key), true)
+    }
+
+    fn spawn_inner(
+        path: PathBuf,
+        capacity: usize,
+        key: Option<Zeroizing<[u8; 32]>>,
+        redact_sensitive: bool,
+    ) -> IndexResult<Self> {
         let (tx, rx) = async_channel::bounded::<IndexCommand>(capacity.max(1));
         let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel(1);
         thread::Builder::new()
             .name("inkvault-index-writer".into())
-            .spawn(move || writer_loop(path, rx, ready_tx))
+            .spawn(move || writer_loop(path, rx, ready_tx, key, redact_sensitive))
             .map_err(|e| crate::SearchError::WorkerInit(e.to_string()))?;
         ready_rx
             .recv()
@@ -73,8 +93,13 @@ fn writer_loop(
     path: PathBuf,
     rx: Receiver<IndexCommand>,
     ready: std::sync::mpsc::SyncSender<IndexResult<()>>,
+    key: Option<Zeroizing<[u8; 32]>>,
+    redact_sensitive: bool,
 ) {
-    let database = match SearchDatabase::open(&path) {
+    let database = match key.as_ref().map_or_else(
+        || SearchDatabase::open(&path),
+        |key| SearchDatabase::open_encrypted(&path, &**key),
+    ) {
         Ok(db) => {
             let _ = ready.send(Ok(()));
             db
@@ -106,7 +131,11 @@ fn writer_loop(
                 IndexCommand::DeleteByPath(path) => {
                     latest_upserts.remove(&path);
                     if let Err(error) = database.delete_by_path(&path) {
-                        tracing::error!(%error, %path, "search index delete failed");
+                        if redact_sensitive {
+                            tracing::error!(backend = "encrypted", "search index delete failed");
+                        } else {
+                            tracing::error!(%error, %path, "search index delete failed");
+                        }
                     }
                 }
                 IndexCommand::Rename {
@@ -123,7 +152,11 @@ fn writer_loop(
                             title.as_deref().unwrap_or(&new_name),
                         )
                     {
-                        tracing::error!(%error, %old_path, %new_path, "search index rename failed");
+                        if redact_sensitive {
+                            tracing::error!(backend = "encrypted", "search index rename failed");
+                        } else {
+                            tracing::error!(%error, %old_path, %new_path, "search index rename failed");
+                        }
                     }
                 }
                 IndexCommand::Flush(ack) => flush_acks.push(ack),
@@ -136,7 +169,11 @@ fn writer_loop(
         }
         for (_, doc) in latest_upserts {
             if let Err(error) = database.upsert(&doc) {
-                tracing::error!(%error, path = %doc.relative_path, "search index upsert failed");
+                if redact_sensitive {
+                    tracing::error!(backend = "encrypted", "search index upsert failed");
+                } else {
+                    tracing::error!(%error, path = %doc.relative_path, "search index upsert failed");
+                }
             }
         }
         for (expected_documents, reply) in audit_requests {

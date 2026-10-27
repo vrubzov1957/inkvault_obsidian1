@@ -22,13 +22,16 @@ fn document() -> Document {
     Document::from_decoded(
         FileId(1),
         VaultRelativePath("note.md".into()),
-        std::path::PathBuf::from("note.md"),
+        Some(std::path::PathBuf::from("note.md")),
         DecodedText {
             text: SOURCE.into(),
             line_ending: LineEnding::Lf,
             had_utf8_bom: false,
         },
         ContentFingerprint::from_bytes(SOURCE.as_bytes()),
+        inkvault_core::vault::storage::StorageVersion::Plain(ContentFingerprint::from_bytes(
+            SOURCE.as_bytes(),
+        )),
     )
 }
 

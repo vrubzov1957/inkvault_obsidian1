@@ -23,6 +23,7 @@ use inkvault_core::{
 };
 use inkvault_search_index::TermFrequencyReader;
 use std::{ops::Range, path::PathBuf, thread};
+use zeroize::Zeroizing;
 
 /// How many commands may be queued before the foreground starts dropping them (handbook §9.2).
 pub const COMMAND_CAPACITY: usize = 8;
@@ -121,11 +122,21 @@ impl SpellingWorker {
     /// answers "no evidence" rather than failing (handbook §8.3).
     #[must_use]
     pub fn spawn(db_path: PathBuf) -> Self {
+        Self::spawn_inner(db_path, None)
+    }
+
+    /// Start spelling against a SQLCipher index. The worker never attempts an ordinary SQLite
+    /// connection for an encrypted vault.
+    pub fn spawn_encrypted(db_path: PathBuf, key: Zeroizing<[u8; 32]>) -> Self {
+        Self::spawn_inner(db_path, Some(key))
+    }
+
+    fn spawn_inner(db_path: PathBuf, key: Option<Zeroizing<[u8; 32]>>) -> Self {
         let (command_tx, command_rx) = async_channel::bounded(COMMAND_CAPACITY);
         let (event_tx, event_rx) = async_channel::bounded(EVENT_CAPACITY);
         thread::Builder::new()
             .name("inkvault-spelling".into())
-            .spawn(move || worker_loop(command_rx, event_tx, db_path))
+            .spawn(move || worker_loop(command_rx, event_tx, db_path, key))
             .expect("failed to start the spelling worker");
         Self {
             commands: command_tx,
@@ -241,6 +252,7 @@ fn worker_loop(
     rx: async_channel::Receiver<SpellingCommand>,
     tx: async_channel::Sender<SpellingEvent>,
     db_path: PathBuf,
+    key: Option<Zeroizing<[u8; 32]>>,
 ) {
     // The dictionary load is the one long operation here, and it happens once. A failure is
     // terminal: `core` refuses to retry an irreversible condition (handbook §20.3), so the worker
@@ -299,7 +311,10 @@ fn worker_loop(
         if reopen {
             // A failure here is the documented rebuild state, not an error: the reader answers zero
             // for everything, which the engine reads as "no evidence" (handbook §8.3).
-            vocab = match TermFrequencyReader::open(&vocab_path) {
+            vocab = match key.as_ref().map_or_else(
+                || TermFrequencyReader::open(&vocab_path),
+                |key| TermFrequencyReader::open_encrypted(&vocab_path, &**key),
+            ) {
                 Ok(reader) => Some(VocabFrequency(reader)),
                 Err(error) => {
                     tracing::debug!(%error, "spelling frequencies unavailable; continuing without");

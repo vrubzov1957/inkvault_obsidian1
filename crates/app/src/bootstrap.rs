@@ -19,15 +19,16 @@ use inkvault_core::{
     },
     vault::{
         VaultDecorations, VaultInstanceLock, VaultMetadata, VaultPresentationSettings,
-        ensure_metadata, load_vault_decorations, save_metadata, scan_vault,
+        ensure_metadata, load_vault_decorations, save_metadata,
     },
 };
-use inkvault_search_index::{IndexWriter, SearchWorker};
+use inkvault_search_index::{EncryptedSearchDatabase, IndexWriter, SearchWorker};
 use std::{
     collections::VecDeque,
     path::{Path, PathBuf},
-    sync::{Mutex, OnceLock},
+    sync::{Arc, Mutex, OnceLock},
 };
+use zeroize::Zeroizing;
 
 const WARM_TREE_CACHE_LIMIT: usize = 4;
 
@@ -278,6 +279,9 @@ fn persist_main_window_state(window: &Window) {
 
 pub struct WorkspaceInit {
     pub root: VaultRoot,
+    pub storage: Arc<dyn inkvault_core::vault::storage::VaultStorage>,
+    pub private_state: Option<Arc<Mutex<EncryptedSearchDatabase>>>,
+    pub encrypted_cache_key: Option<Zeroizing<[u8; 32]>>,
     pub tree: inkvault_core::vault::VaultTreeSnapshot,
     pub lock: VaultInstanceLock,
     pub session: inkvault_core::session::VaultSession,
@@ -585,6 +589,140 @@ pub(crate) fn prepare_workspace(path: PathBuf, clear_cache: bool) -> Result<Work
     prepare_workspace_internal(path, clear_cache)
 }
 
+/// Prepare a Cryptomator Format 8 workspace. The passphrase is consumed in a zeroizing buffer;
+/// the authenticated provider is opened only after the canonical-path lock has been acquired.
+/// Plain folders continue through the exact existing bootstrap path.
+pub fn prepare_workspace_with_passphrase(
+    path: PathBuf,
+    clear_cache: bool,
+    passphrase: Zeroizing<String>,
+) -> Result<WorkspaceInit, String> {
+    let root = VaultRoot::open(&path).map_err(|error| error.to_string())?;
+    match inkvault_core::vault::storage::detect_vault_format(&root.native) {
+        Ok(inkvault_core::vault::storage::DetectedVaultFormat::PlainFolder) => {
+            drop(passphrase);
+            prepare_workspace_internal(path, clear_cache)
+        }
+        Ok(inkvault_core::vault::storage::DetectedVaultFormat::CryptomatorV8Candidate) => {
+            prepare_encrypted_workspace(root, clear_cache, passphrase)
+        }
+        Err(inkvault_core::vault::storage::StorageError::CorruptContainer) => {
+            Err("The selected .inkvault container is incomplete or damaged. InkVault did not modify it.".into())
+        }
+        Err(_) => Err("The selected vault directory could not be safely inspected.".into()),
+    }
+}
+
+fn prepare_encrypted_workspace(
+    requested_root: VaultRoot,
+    clear_cache: bool,
+    passphrase: Zeroizing<String>,
+) -> Result<WorkspaceInit, String> {
+    use inkvault_core::vault::storage::{
+        OxcryptFormat8Factory, derive_cache_key_for_engine, open_encrypted_vault,
+    };
+
+    let mut opened = open_encrypted_vault(&OxcryptFormat8Factory, &requested_root.native, passphrase)
+        .map_err(|error| match error {
+            inkvault_core::vault::storage::StorageError::AuthenticationFailed => "Could not unlock this vault. The password may be incorrect or the vault may be damaged.".to_owned(),
+            inkvault_core::vault::storage::StorageError::LockBusy => "This vault is already open in another InkVault window.".to_owned(),
+            inkvault_core::vault::storage::StorageError::UnsupportedKdfParameters => "This vault uses unsupported password-derivation parameters.".to_owned(),
+            inkvault_core::vault::storage::StorageError::UnsupportedFormat => "This Cryptomator vault format or cipher suite is not supported.".to_owned(),
+            other => format!("Could not safely open encrypted vault: {other}"),
+        })?;
+    let root = VaultRoot::open(&opened.root)
+        .map_err(|_| "The encrypted vault root is invalid.".to_owned())?;
+    if let Some(endpoint) = crate::activation::endpoint()
+        && let Err(error) = opened.lock.publish_owner(&endpoint.owner())
+    {
+        tracing::warn!(%error, "could not publish this process as the encrypted vault owner");
+    }
+    let jti = opened.storage.engine().vault_jti().to_owned();
+    let cache_key = derive_cache_key_for_engine(opened.storage.engine(), &opened.root)
+        .map_err(|_| "The encrypted search cache could not be initialized.".to_owned())?;
+    let cache_dir = inkvault_core::vault::encrypted_cache_dir_for_vault(&opened.root, &jti);
+    std::fs::create_dir_all(&cache_dir)
+        .map_err(|_| "The encrypted cache location could not be created.".to_owned())?;
+    if clear_cache {
+        for name in ["index.sqlite", "index.sqlite-wal", "index.sqlite-shm"] {
+            let file = cache_dir.join(name);
+            if file.exists() {
+                std::fs::remove_file(&file)
+                    .map_err(|_| "The derived encrypted cache could not be cleared.".to_owned())?;
+            }
+        }
+    }
+    let index_path = cache_dir.join("index.sqlite");
+    let private_db = EncryptedSearchDatabase::open(&index_path, &cache_key).map_err(|_| {
+        "SQLCipher is unavailable or the encrypted cache could not be opened.".to_owned()
+    })?;
+
+    let metadata = match private_db
+        .get_private_state("vault", "metadata")
+        .map_err(|_| "Encrypted vault metadata could not be read.".to_owned())?
+    {
+        Some(bytes) => serde_json::from_slice::<VaultMetadata>(&bytes).map_err(|_| {
+            "Encrypted vault metadata is corrupt; the source vault was left unchanged.".to_owned()
+        })?,
+        None => {
+            let vault_id = blake3::hash(format!("{}:{}", jti, opened.root.display()).as_bytes())
+                .to_hex()
+                .to_string();
+            let metadata = VaultMetadata::empty_for_encrypted(vault_id, env!("CARGO_PKG_VERSION"));
+            let bytes = serde_json::to_vec(&metadata)
+                .map_err(|_| "Encrypted vault metadata could not be serialized.".to_owned())?;
+            private_db
+                .put_private_state("vault", "metadata", &bytes)
+                .map_err(|_| "Encrypted vault metadata could not be saved.".to_owned())?;
+            metadata
+        }
+    };
+    let session = match private_db
+        .get_private_state("session", "vault")
+        .map_err(|_| "Encrypted session state could not be read.".to_owned())?
+    {
+        Some(bytes) => serde_json::from_slice::<inkvault_core::session::VaultSession>(&bytes)
+            .map_err(|_| "Encrypted session state is corrupt.".to_owned())?,
+        None => inkvault_core::session::VaultSession::default(),
+    };
+    let decorations = match private_db
+        .get_private_state("vault", "decorations")
+        .map_err(|_| "Encrypted decorations could not be read.".to_owned())?
+    {
+        Some(bytes) => serde_json::from_slice::<VaultDecorations>(&bytes)
+            .map_err(|_| "Encrypted decorations are corrupt.".to_owned())?,
+        None => VaultDecorations::default(),
+    };
+
+    let storage: Arc<dyn inkvault_core::vault::storage::VaultStorage> = Arc::new(opened.storage);
+    let tree = storage
+        .scan(None)
+        .map_err(|_| "The encrypted vault tree could not be read.".to_owned())?;
+    let index_writer =
+        IndexWriter::spawn_encrypted(index_path.clone(), 4096, Zeroizing::new(*cache_key))
+            .map_err(|_| "The encrypted index writer could not be started.".to_owned())?;
+    let search_worker =
+        SearchWorker::spawn_encrypted(index_path.clone(), 32, Zeroizing::new(*cache_key))
+            .map_err(|_| "The encrypted search worker could not be started.".to_owned())?;
+    Ok(WorkspaceInit {
+        root,
+        storage,
+        private_state: Some(Arc::new(Mutex::new(private_db))),
+        encrypted_cache_key: Some(cache_key),
+        tree,
+        lock: opened.lock,
+        session,
+        decorations,
+        metadata,
+        index_writer,
+        index_path,
+        search_worker,
+        external_session: None,
+        initial_relative_path: None,
+        warm_tree_reconcile: false,
+    })
+}
+
 fn prepare_workspace_internal(path: PathBuf, clear_cache: bool) -> Result<WorkspaceInit, String> {
     let path = if !path.is_dir()
         && external_workspace_root()
@@ -597,6 +735,19 @@ fn prepare_workspace_internal(path: PathBuf, clear_cache: bool) -> Result<Worksp
         path
     };
     let root = VaultRoot::open(&path).map_err(|e| e.to_string())?;
+    match inkvault_core::vault::storage::detect_vault_format(&root.native) {
+        Ok(inkvault_core::vault::storage::DetectedVaultFormat::PlainFolder) => {}
+        Ok(inkvault_core::vault::storage::DetectedVaultFormat::CryptomatorV8Candidate) => {
+            // Never let the legacy plain-folder bootstrap write vault.json or decorations into a
+            // Cryptomator container. The encrypted adapter is introduced behind the storage
+            // boundary; until the pinned engine is available, fail closed without touching data.
+            return Err("A Cryptomator Format 8 vault was detected. This build refuses to open it as a plain folder, so no plaintext InkVault metadata will be written into the encrypted container.".into());
+        }
+        Err(inkvault_core::vault::storage::StorageError::CorruptContainer) => {
+            return Err("The selected .inkvault container is incomplete or damaged. InkVault did not modify it.".into());
+        }
+        Err(_) => return Err("The selected vault directory could not be safely inspected.".into()),
+    }
     let managed_external = is_external_workspace_root(&root.native);
     // The lock precedes every write this path makes (iteration 95, item 1): `ensure_metadata` writes
     // `vault.json`, and a process that is about to be refused must not have written it first.
@@ -666,12 +817,21 @@ fn prepare_workspace_from_locked_root(
             }
         }
     }
+    let storage: Arc<dyn inkvault_core::vault::storage::VaultStorage> = Arc::new(
+        inkvault_core::vault::storage::PlainFolderStorage::open(root.clone()),
+    );
     let (tree, warm_tree_reconcile) = if clear_cache {
-        (scan_vault(&root, 1).map_err(|e| e.to_string())?, false)
+        (
+            storage.scan(None).map_err(|error| error.to_string())?,
+            false,
+        )
     } else if let Some(tree) = take_warm_tree(&root.native) {
         (tree, true)
     } else {
-        (scan_vault(&root, 1).map_err(|e| e.to_string())?, false)
+        (
+            storage.scan(None).map_err(|error| error.to_string())?,
+            false,
+        )
     };
     let session = load_vault_session(&lock.cache_dir);
     let decorations = load_vault_decorations(&root.native);
@@ -680,6 +840,9 @@ fn prepare_workspace_from_locked_root(
     let search_worker = SearchWorker::spawn(index_path.clone(), 32).map_err(|e| e.to_string())?;
     Ok(WorkspaceInit {
         root,
+        storage,
+        private_state: None,
+        encrypted_cache_key: None,
         tree,
         lock,
         session,
@@ -747,7 +910,20 @@ pub(crate) fn resolve_workspace_presentation(init: &mut WorkspaceInit, settings:
             ..VaultPresentationSettings::default()
         };
         init.metadata.presentation = Some(presentation);
-        if let Err(error) = save_metadata(&init.root.native, &init.metadata) {
+        let persisted = if let Some(private_state) = &init.private_state {
+            serde_json::to_vec(&init.metadata)
+                .map_err(|_| "metadata serialization failed".to_owned())
+                .and_then(|bytes| {
+                    private_state
+                        .lock()
+                        .map_err(|_| "private state lock poisoned".to_owned())?
+                        .put_private_state("vault", "metadata", &bytes)
+                        .map_err(|_| "encrypted metadata write failed".to_owned())
+                })
+        } else {
+            save_metadata(&init.root.native, &init.metadata).map_err(|error| error.to_string())
+        };
+        if let Err(error) = persisted {
             tracing::warn!(%error, "failed to initialize vault presentation metadata");
         }
     }

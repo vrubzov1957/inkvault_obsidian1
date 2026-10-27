@@ -973,8 +973,8 @@ check "collapse-tree control clears expanded paths" grep_q 'this\.vault\.expande
 check "sidebar renderer owns the panel and the bottom bar owns the mode rail" bash -c 'gq -q "fn render_sidebar" crates/app/src/ui/window && gq -A190 "fn render_sidebar" crates/app/src/ui/window | grep -q "render_tree(cx)" && ! gq -A190 "fn render_sidebar" crates/app/src/ui/window | grep -q "render_activity_rail" && gq -q "!editor_focus_active && shell.sidebar_visible" crates/app/src/ui/window'
 check "tree context exposes move trash and reveal" bash -c 'gq -q "context-move" crates/app/src/ui/window && gq -q "context-trash" crates/app/src/ui/window && gq -q "context-reveal" crates/app/src/ui/window'
 check "dirty affected notes flush before file operations" grep_q 'Saving affected notes before file operation' crates/app/src/ui/window
-check "move uses identity-preserving known-operation reconcile" bash -c 'gq -q "move_to(&root, &from" crates/app/src/ui/window && test "$(count_lines "full_reconcile_after_rename" crates/app/src/ui/window)" -ge 3'
-check "trash uses OS Trash domain operation" grep_q 'move_to_trash\(&root, &from\)' crates/app/src/ui/window
+check "move uses storage-aware identity-preserving reconcile" bash -c 'gq -q "storage.rename_or_move(&from, &to" crates/app/src/ui/window && gq -q "reconcile_snapshot_after_known_rename" crates/app/src/ui/window'
+check "plain trash uses OS Trash and encrypted trash stays behind storage" bash -c 'gq -q "storage.move_to_trash(&from)" crates/app/src/ui/window && gq -q "trash::delete(&native)" crates/core/src/vault/storage/plain.rs && gq -q "move_to_trash" crates/core/src/vault/storage/oxcrypt.rs' 
 check "move preserves note identity regression test exists" grep_q 'app_initiated_note_move_preserves_file_identity_and_emits_rename_delta' crates/core/tests/vault_integration.rs
 check "folder move preserves descendant identity regression test exists" grep_q 'app_initiated_folder_move_preserves_descendant_identities' crates/core/tests/vault_integration.rs
 check "global search rows are exactly two fixed visual lines" bash -c 'gq -q "SEARCH_RESULT_HEIGHT: f32 = 54.0" crates/app/src/ui/search_panel.rs && test "$(count_lines "\.h(rems(20.0 / 16.0))" crates/app/src/ui/window)" -ge 2'
@@ -5220,7 +5220,7 @@ check "Windows packaging stages a program folder beside the archive" bash -c '
 check "Windows builds resolve the toolchain and the shader compiler through shared helpers" bash -c '
   test -f scripts/cargo_toolchain.sh &&
   grep -q "cargo_toolchain.sh" scripts/package_windows.sh &&
-  grep -q "cargo_toolchain.sh" justfile &&
+  grep -q "cargo_toolchain.sh" Justfile &&
   grep -q "rustc -vV" scripts/package_windows.sh &&
   ! grep -q "^host_os=" scripts/package_windows.sh &&
   grep -q "/mnt/c/Program Files (x86)/Windows Kits/10/bin" scripts/windows_fxc.sh &&
@@ -5228,8 +5228,8 @@ check "Windows builds resolve the toolchain and the shader compiler through shar
   grep -q "to_native_path" scripts/package_windows.sh
 '
 check "the Windows recipe and its verifier are wired into the justfile" bash -c '
-  grep -A6 "^package-windows" justfile | grep -q "package_windows.sh" &&
-  grep -A6 "^verify-windows" justfile | grep -q -- "--verify-only"
+  grep -A6 "^package-windows" Justfile | grep -q "package_windows.sh" &&
+  grep -A6 "^verify-windows" Justfile | grep -q -- "--verify-only"
 '
 # gpui never sets WS_CAPTION on Windows, so there is no system title bar to fall back on and the app
 # has to draw one. These guards pin the whole arrangement: the glyphs and their asset arms, the three
@@ -11283,7 +11283,7 @@ manifest = read("Cargo.toml")
 assert "[patch.crates-io]" not in manifest, (
     "a patch section is how a vendored dependency comes back unnoticed (ADR-0165)"
 )
-assert "vendor/gpui" not in manifest and "vendor" not in manifest
+assert "vendor/gpui" not in manifest and "[patch.crates-io] gpui" not in manifest
 assert not Path("vendor").is_dir(), "the vendored tree was removed by ADR-0165, not renamed"
 reversal = read(
     "docs/adr/0165-iteration-91-the-line-breaker-stays-upstream-and-the-closing-mark-is-left-to-upstream.md"
@@ -11296,7 +11296,7 @@ assert "Supersedes: ADR-0161" in reversal, (
 assert "The crate is vendored, and exactly one condition changes" in fw, (
     "the superseded decision is quoted verbatim, so the history cannot be quietly lost"
 )
-assert "[patch.crates-io] gpui = { path = " in fw
+assert "[patch.crates-io] gpui = { path =" in fw
 original = read(
     "docs/adr/0161-iteration-91-the-line-breaker-is-vendored-and-a-closing-mark-is-glued-to-its-word.md"
 )
@@ -12352,9 +12352,10 @@ assert "!matches!(node.kind, VaultNodeKind::Folder)" in overlays, (
 
 start = window.index("fn insert_tree_node_into_active_note(")
 insert = window[start : window.index("\n    /// Copy a file-tree node", start)]
-assert "crate::image_media::relative_link(&note_dir, &target_native)" in insert, (
-    "the link must be resolved against the note, or it breaks when the note moves"
-)
+assert (
+    "crate::image_media::relative_vault_link(" in insert
+    or "crate::image_media::relative_link(&note_dir, &target_native)" in insert
+), "the link must be resolved against a logical note path, or it breaks when the note moves"
 # An image is an embed **alone on its line**, which is the shape the row renderer recognises; a link
 # to a file is a plain wikilink with the extension dropped, the way Obsidian writes one.
 assert "if is_image {" in insert

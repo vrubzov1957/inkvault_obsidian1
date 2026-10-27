@@ -43,7 +43,21 @@ pub struct VaultInstanceLock {
 
 impl VaultInstanceLock {
     pub fn acquire(root: &VaultRoot) -> CoreResult<Self> {
-        let cache_dir = cache_dir_for_vault(&root.native)?;
+        Self::acquire_path(&root.native)
+    }
+
+    /// Acquire the same path-identity lock for a container before password derivation or any
+    /// state-dependent read. Unlike `VaultRoot`, this entry point does not imply that the directory
+    /// is a plaintext folder and is therefore suitable for encrypted vault bootstrap.
+    pub fn acquire_path(path: impl AsRef<Path>) -> CoreResult<Self> {
+        let path = path.as_ref();
+        let canonical = path
+            .canonicalize()
+            .map_err(|error| crate::errors::io_error(path, error))?;
+        if !canonical.is_dir() {
+            return Err(CoreError::NotDirectory(canonical));
+        }
+        let cache_dir = cache_dir_for_vault(&canonical)?;
         fs::create_dir_all(&cache_dir).map_err(|e| crate::errors::io_error(&cache_dir, e))?;
         let lock_path = cache_dir.join("vault.lock");
         let file = OpenOptions::new()
@@ -134,6 +148,23 @@ pub fn cache_dir_for_vault(root: &Path) -> CoreResult<PathBuf> {
     Ok(dirs.cache_dir().join("vaults").join(vault_key(root)))
 }
 
+/// Path-and-vault-identity namespace for disposable encrypted cache data. This is deliberately
+/// separate from the container lock directory: replacing a vault at the same path must not make
+/// the new `jti` share old cache state, while two copies with the same `jti` must not share caches.
+pub fn encrypted_cache_dir_for_vault(path: &Path, jti: &str) -> CoreResult<PathBuf> {
+    if jti.is_empty() || jti.len() > 128 || jti.contains('\0') {
+        return Err(CoreError::Metadata(
+            "invalid encrypted vault identity".into(),
+        ));
+    }
+    let canonical = path
+        .canonicalize()
+        .map_err(|error| crate::errors::io_error(path, error))?;
+    let lock_namespace = cache_dir_for_vault(&canonical)?;
+    let identity = blake3::hash(jti.as_bytes()).to_hex().to_string();
+    Ok(lock_namespace.join("encrypted").join(&identity[..24]))
+}
+
 #[must_use]
 pub fn vault_key(root: &Path) -> String {
     let bytes = native_path_bytes(root);
@@ -167,6 +198,17 @@ mod tests {
     /// The two-process rule, proved in one process: an exclusive lock held through one handle is
     /// exactly what a second process's `try_lock_exclusive` sees, and the probe reports the owner the
     /// holder published.
+    #[test]
+    fn encrypted_cache_identity_is_separate_for_copied_vaults_and_new_jti() {
+        let first = tempdir().expect("first vault");
+        let second = tempdir().expect("second vault");
+        let first_a = encrypted_cache_dir_for_vault(first.path(), "jti-a").expect("cache A");
+        let first_b = encrypted_cache_dir_for_vault(first.path(), "jti-b").expect("cache B");
+        let second_a = encrypted_cache_dir_for_vault(second.path(), "jti-a").expect("copied cache");
+        assert_ne!(first_a, first_b);
+        assert_ne!(first_a, second_a);
+    }
+
     #[test]
     fn a_held_vault_is_busy_and_names_its_owner() {
         let dir = tempdir().expect("tempdir");

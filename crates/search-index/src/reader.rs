@@ -8,6 +8,7 @@ use crate::{
 use async_channel::{Receiver, Sender};
 use rusqlite::InterruptHandle;
 use std::{path::PathBuf, sync::Arc, thread};
+use zeroize::Zeroizing;
 
 pub struct SearchWorker {
     pub requests: Sender<SearchRequest>,
@@ -17,11 +18,36 @@ pub struct SearchWorker {
 
 impl SearchWorker {
     pub fn spawn(path: PathBuf, capacity: usize) -> SearchResult<Self> {
+        Self::spawn_inner(path, capacity, None, false)
+    }
+
+    /// Start a read worker against SQLCipher. Both the reader and its correction-index helper use
+    /// the same derived key and fail closed if SQLCipher is unavailable.
+    pub fn spawn_encrypted(
+        path: PathBuf,
+        capacity: usize,
+        key: Zeroizing<[u8; 32]>,
+    ) -> SearchResult<Self> {
+        Self::spawn_inner(path, capacity, Some(key), true)
+    }
+
+    fn spawn_inner(
+        path: PathBuf,
+        capacity: usize,
+        key: Option<Zeroizing<[u8; 32]>>,
+        redact_sensitive: bool,
+    ) -> SearchResult<Self> {
         if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent).map_err(|source| SearchError::Io {
-                path: parent.to_path_buf(),
-                source,
-            })?;
+            if let Err(source) = std::fs::create_dir_all(parent) {
+                return Err(if redact_sensitive {
+                    SearchError::EncryptedCacheUnavailable
+                } else {
+                    SearchError::Io {
+                        path: parent.to_path_buf(),
+                        source,
+                    }
+                });
+            }
         }
         let (request_tx, request_rx) = async_channel::bounded::<SearchRequest>(capacity.max(1));
         let (result_tx, result_rx) = async_channel::bounded::<SearchWorkerResult>(capacity.max(1));
@@ -29,7 +55,10 @@ impl SearchWorker {
         thread::Builder::new()
             .name("inkvault-search-reader".into())
             .spawn(move || {
-                let database = match SearchDatabase::open(&path) {
+                let database = match key.as_ref().map_or_else(
+                    || SearchDatabase::open(&path),
+                    |key| SearchDatabase::open_encrypted(&path, &**key),
+                ) {
                     Ok(database) => database,
                     Err(error) => {
                         let _ = ready_tx.send(Err(error));
@@ -40,7 +69,7 @@ impl SearchWorker {
                 if ready_tx.send(Ok(interrupt)).is_err() {
                     return;
                 }
-                worker_loop(database, path, request_rx, result_tx);
+                worker_loop(database, path, request_rx, result_tx, key, redact_sensitive);
             })
             .map_err(|error| SearchError::WorkerInit(error.to_string()))?;
         let interrupt = ready_rx
@@ -63,17 +92,23 @@ fn worker_loop(
     path: PathBuf,
     rx: Receiver<SearchRequest>,
     tx: Sender<SearchWorkerResult>,
+    key: Option<Zeroizing<[u8; 32]>>,
+    redact_sensitive: bool,
 ) {
     let (refresh_tx, refresh_rx) = std::sync::mpsc::sync_channel::<()>(1);
     let (snapshot_tx, snapshot_rx) =
         std::sync::mpsc::channel::<Result<CorrectionSnapshot, String>>();
     let builder_path = path.clone();
+    let builder_key = key.as_ref().map(|key| Zeroizing::new(**key));
     let _ = thread::Builder::new()
         .name("inkvault-search-correction".into())
         .spawn(move || {
             while refresh_rx.recv().is_ok() {
                 while refresh_rx.try_recv().is_ok() {}
-                let snapshot = vocab::build_correction_snapshot(&builder_path);
+                let snapshot = builder_key.as_ref().map_or_else(
+                    || vocab::build_correction_snapshot(&builder_path),
+                    |key| vocab::build_correction_snapshot_encrypted(&builder_path, &**key),
+                );
                 if snapshot_tx.send(snapshot).is_err() {
                     break;
                 }
@@ -100,10 +135,14 @@ fn worker_loop(
                     snapshot = Some(Arc::new(next));
                 }
                 Err(message) => {
-                    tracing::warn!(
-                        %message,
-                        "search correction snapshot unavailable; raw/layout-only search remains active"
-                    );
+                    if redact_sensitive {
+                        tracing::warn!(
+                            backend = "encrypted",
+                            "search correction snapshot unavailable; raw/layout-only search remains active"
+                        );
+                    } else {
+                        tracing::warn!(%message, "search correction snapshot unavailable; raw/layout-only search remains active");
+                    }
                 }
             }
         }
@@ -121,20 +160,37 @@ fn worker_loop(
             request.options.smart_match && !request.options.regex && !request.forced_raw;
         let effective_forced_raw = request.forced_raw || !smart_execution;
         if request.diagnostics {
-            tracing::debug!(
-                target: "inkvault::search",
-                generation = generation.0,
-                query = %request.user_query,
-                scope = ?request.scope,
-                regex = request.options.regex,
-                case_sensitive = request.options.case_sensitive,
-                whole_word = request.options.whole_word,
-                smart_match = smart_execution,
-                forced_raw = effective_forced_raw,
-                indexed_documents,
-                data_version = observed_data_version,
-                "search worker dispatch"
-            );
+            if redact_sensitive {
+                tracing::debug!(
+                    target: "inkvault::search",
+                    backend = "encrypted",
+                    generation = generation.0,
+                    has_scope = request.scope.is_some(),
+                    regex = request.options.regex,
+                    case_sensitive = request.options.case_sensitive,
+                    whole_word = request.options.whole_word,
+                    smart_match = smart_execution,
+                    forced_raw = effective_forced_raw,
+                    indexed_documents,
+                    data_version = observed_data_version,
+                    "search worker dispatch"
+                );
+            } else {
+                tracing::debug!(
+                    target: "inkvault::search",
+                    generation = generation.0,
+                    query = %request.user_query,
+                    scope = ?request.scope,
+                    regex = request.options.regex,
+                    case_sensitive = request.options.case_sensitive,
+                    whole_word = request.options.whole_word,
+                    smart_match = smart_execution,
+                    forced_raw = effective_forced_raw,
+                    indexed_documents,
+                    data_version = observed_data_version,
+                    "search worker dispatch"
+                );
+            }
         }
 
         let execution = if request.options.regex {
@@ -257,23 +313,43 @@ fn worker_loop(
         let result = match execution {
             Ok((hits, interpretation, stats)) => {
                 if request.diagnostics {
-                    tracing::debug!(
-                        target: "inkvault::search",
-                        generation = generation.0,
-                        hits = hits.len(),
-                        candidate_files = stats.candidate_files,
-                        matched_files = stats.matched_files,
-                        occurrences = stats.occurrences,
-                        truncated = stats.truncated,
-                        indexed_documents,
-                        effective_query = %interpretation.effective_query,
-                        interpretation = ?interpretation.kind,
-                        regex = request.options.regex,
-                        case_sensitive = request.options.case_sensitive,
-                        whole_word = request.options.whole_word,
-                        smart_match = smart_execution,
-                        "search worker result"
-                    );
+                    if redact_sensitive {
+                        tracing::debug!(
+                            target: "inkvault::search",
+                            backend = "encrypted",
+                            generation = generation.0,
+                            hits = hits.len(),
+                            candidate_files = stats.candidate_files,
+                            matched_files = stats.matched_files,
+                            occurrences = stats.occurrences,
+                            truncated = stats.truncated,
+                            indexed_documents,
+                            interpretation = ?interpretation.kind,
+                            regex = request.options.regex,
+                            case_sensitive = request.options.case_sensitive,
+                            whole_word = request.options.whole_word,
+                            smart_match = smart_execution,
+                            "search worker result"
+                        );
+                    } else {
+                        tracing::debug!(
+                            target: "inkvault::search",
+                            generation = generation.0,
+                            hits = hits.len(),
+                            candidate_files = stats.candidate_files,
+                            matched_files = stats.matched_files,
+                            occurrences = stats.occurrences,
+                            truncated = stats.truncated,
+                            indexed_documents,
+                            effective_query = %interpretation.effective_query,
+                            interpretation = ?interpretation.kind,
+                            regex = request.options.regex,
+                            case_sensitive = request.options.case_sensitive,
+                            whole_word = request.options.whole_word,
+                            smart_match = smart_execution,
+                            "search worker result"
+                        );
+                    }
                 }
                 SearchWorkerResult::Results {
                     generation,

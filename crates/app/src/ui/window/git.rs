@@ -947,6 +947,11 @@ impl WorkspaceWindow {
     /// Settings row both land here, so the state, the notice and the "a new repository starts
     /// committing hourly" rule have one owner (iteration 93, items 3 and 4).
     pub(super) fn initialize_git_repo(&mut self, cx: &mut Context<Self>) {
+        if !self.vault.storage.capabilities().supports_git {
+            self.show_notice(tr("Git operations are disabled for protected vaults"));
+            cx.notify();
+            return;
+        }
         if !matches!(self.git.repo_state, GitRepoState::NotRepository)
             || self.git.operation_in_flight
         {

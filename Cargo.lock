@@ -3168,6 +3168,7 @@ name = "inkvault-app"
 version = "0.1.0"
 dependencies = [
  "async-channel 2.5.0",
+ "blake3",
  "block2",
  "directories",
  "embed-resource",
@@ -3189,6 +3190,7 @@ dependencies = [
  "tracing-appender",
  "tracing-subscriber",
  "tungstenite",
+ "zeroize",
 ]
 
 [[package]]
@@ -3202,6 +3204,7 @@ dependencies = [
  "directories",
  "floem-editor-core",
  "fs2",
+ "hkdf",
  "notify-debouncer-full",
  "nucleo",
  "proptest",
@@ -3209,6 +3212,7 @@ dependencies = [
  "rusqlite",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "spellbook",
  "tempfile",
  "thiserror 2.0.20",
@@ -3216,6 +3220,7 @@ dependencies = [
  "trash",
  "tree-sitter",
  "tree-sitter-md",
+ "zeroize",
 ]
 
 [[package]]
@@ -3245,6 +3250,7 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.20",
  "tracing",
+ "zeroize",
 ]
 
 [[package]]

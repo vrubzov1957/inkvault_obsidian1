@@ -1,9 +1,25 @@
+use crate::SearchDatabase;
 use crate::correction::{CorrectionSnapshot, CorrectionTerm};
 use rusqlite::Connection;
 use std::{collections::HashMap, path::Path};
 
 pub fn build_correction_snapshot(path: &Path) -> Result<CorrectionSnapshot, String> {
     let connection = Connection::open(path).map_err(|error| error.to_string())?;
+    build_correction_snapshot_from_connection(&connection)
+}
+
+pub fn build_correction_snapshot_encrypted(
+    path: &Path,
+    key: &[u8; 32],
+) -> Result<CorrectionSnapshot, String> {
+    let database = SearchDatabase::open_encrypted(path, key)
+        .map_err(|_| "encrypted search cache unavailable".to_owned())?;
+    build_correction_snapshot_from_connection(database.connection_ref())
+}
+
+fn build_correction_snapshot_from_connection(
+    connection: &Connection,
+) -> Result<CorrectionSnapshot, String> {
     connection
         .execute_batch(
             "DROP TABLE IF EXISTS temp.notes_vocab;\n\

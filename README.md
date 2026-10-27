@@ -310,3 +310,7 @@ docs/architecture/      # Архитектурный регламент, исс�
 **Понравился проект? Поддержите репозиторий звёздочкой: ⭐**
 
 </div>
+
+## Encrypted vault status
+
+Iteration 99 adds the storage boundary, format detection, and fail-closed primitives for Cryptomator Format 8, but encrypted vaults are **not yet enabled as a user-facing feature**. The concrete pinned Cryptomator engine, SQLCipher-enabled dependency graph, and editor/session/search integration must land and pass the interoperability and privacy gates before encrypted vault creation or opening is advertised as supported. Selecting a Cryptomator container in this build will be refused before InkVault writes plain-vault metadata into it.

@@ -1,6 +1,9 @@
-use crate::{FileId, VaultRelativePath};
+use crate::{
+    FileId, VaultRelativePath,
+    vault::storage::{StorageLocation, UnsupportedReason},
+};
 use serde::{Deserialize, Serialize};
-use std::{path::PathBuf, sync::Arc, time::SystemTime};
+use std::{sync::Arc, time::SystemTime};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ImageKind {
@@ -39,9 +42,11 @@ pub struct VaultNode {
 
 #[derive(Clone, Debug)]
 pub struct UnsupportedEntry {
-    pub native_path: PathBuf,
+    /// A native path for a plain-folder entry, or a logical path for an encrypted entry. A
+    /// decrypted path is never represented as a native path.
+    pub location: StorageLocation,
     pub display_name: String,
-    pub reason: String,
+    pub reason: UnsupportedReason,
 }
 
 #[derive(Clone, Debug)]
