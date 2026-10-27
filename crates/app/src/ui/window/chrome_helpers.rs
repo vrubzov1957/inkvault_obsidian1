@@ -279,6 +279,45 @@ pub(super) fn selection_highlight_halves(
     }
 }
 
+/// The height of a single-line field's caret bar, in points before the interface zoom.
+///
+/// The same number the find fields paint since iteration 94, so every field's caret is the same
+/// bar: one shape, one height, nothing for a reader to compare between two fields.
+pub(super) const CARET_SLOT_HEIGHT: f32 = 16.0;
+
+/// The caret of a single-line field: a bar painted at the insertion point, inside a box that takes
+/// no layout space (ADR-0177).
+///
+/// **A caret is a quad, not a glyph.** The fields used to paint a `▏` here, and a glyph carries two
+/// things a caret must not have: an advance width, which is what the layout gives the run after it,
+/// and an ink width of its own (one eighth of the em), which lands on the first pixels of the glyph
+/// that follows. The reader saw the result as the characters after the caret moving by a couple of
+/// pixels (iteration 101, item 3) — the same report the two find fields closed in iteration 94 by
+/// painting a bar, which is why the shape here is copied from them rather than invented again.
+///
+/// The slot is emitted whether or not the caret is visible and is zero-width either way, so the
+/// blink can change a colour and nothing else. `slot_height` is the box the bar fills: each field
+/// passes the height it paints its own text in, so the caret matches the line it annotates.
+#[must_use]
+pub(super) fn caret_slot(visible: bool, slot_height: impl Into<gpui::Length> + Clone) -> gpui::Div {
+    div()
+        .relative()
+        .flex_none()
+        .w(px(0.0))
+        .h(slot_height)
+        .when(visible, |slot| {
+            slot.child(
+                div()
+                    .absolute()
+                    .left(px(0.0))
+                    .top(px(0.0))
+                    .w(px(1.0))
+                    .h_full()
+                    .bg(TEXT),
+            )
+        })
+}
+
 pub(super) fn unix_now_ms() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)

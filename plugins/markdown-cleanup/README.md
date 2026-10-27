@@ -36,10 +36,19 @@ adjacent manifest/illustration and copies the validated package assets into its 
 
 ## What the example demonstrates
 
-`Partial` removes base64 image embeddings, rewrites links to numbered annotations, and normalizes whitespace
-and list markers while preserving Markdown presentation and code. `Full` performs the same base cleanup and
-additionally removes headings, emphasis/strong/strikethrough/highlight presentation markers. Fenced/inline code,
-frontmatter, tables and non-base64 raw HTML stay protected. Both commands are preview-required.
+`Partial` removes base64 image embeddings, rewrites the destination of a local link in place, and normalizes
+whitespace and list markers while preserving Markdown presentation and code. `Full` performs the same base
+cleanup and additionally removes headings, emphasis/strong/strikethrough/highlight presentation markers.
+Fenced/inline code, frontmatter, tables and non-base64 raw HTML stay protected. Both commands are
+preview-required.
+
+> **Public links are no longer turned into annotations (iteration 101).** The rule that pulled an inline
+> public link out of its sentence and listed it as a numbered entry in a `Links:` appendix at the bottom of
+> the note still exists, but it is switched off behind `LINK_ANNOTATIONS_ENABLED` in
+> `crates/markdown-cleanup/src/lib.rs`. With it off, a public link stays exactly where the author wrote it,
+> nothing is appended, and a `[ref]:` definition stays because the reference-style link that points at it is
+> no longer rewritten. When the branch is switched back on, the appendix is separated from the prose by a
+> `---` thematic break. See ADR-0207.
 
 ### Whitespace and structure rules
 

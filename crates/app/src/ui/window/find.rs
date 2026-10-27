@@ -384,9 +384,14 @@ impl WorkspaceWindow {
     }
 
     /// Whether a keystroke or a paste in this bar belongs to the find fields rather than the note.
+    ///
+    /// The bar must be open and its field focused **and** no surface above it may own the keyboard.
+    /// The palette is the one that matters in practice: it is a modal overlay and it is the topmost
+    /// surface whenever it is open, so a find bar left focused behind it used to take the typing, the
+    /// arrows and `Enter` while the reader was looking at the palette (iteration 101, item 2).
     #[must_use]
     pub(super) fn find_accepts_platform_input(&self) -> bool {
-        self.find.open && self.find.input_focused
+        self.find.open && self.find.input_focused && self.search.mode != SearchMode::Spotlight
     }
 
     /// Whether the find bar's match set is still a statement about the note on screen.
@@ -989,7 +994,10 @@ impl WorkspaceWindow {
         cx: &mut Context<Self>,
     ) -> gpui::Stateful<gpui::Div> {
         let zoom = self.app.settings.ui_zoom;
-        let focused = self.find.input_focused && self.find.field == field;
+        // The caret marks the field that owns the keyboard, so it follows the same answer the
+        // routing does: with the palette on screen the find bar keeps its text and its selection,
+        // and loses the caret (iteration 101, item 2).
+        let focused = self.find_accepts_platform_input() && self.find.field == field;
         let (text, caret) = match field {
             FindField::Query => (self.find.query.as_str(), self.find.query_caret),
             FindField::Replace => (self.find.replace_query.as_str(), self.find.replace_caret),
@@ -1058,35 +1066,20 @@ impl WorkspaceWindow {
                 }),
             )
             .child(div().flex_none().child(find_field_text_run(&head, shade)))
-            // The caret is painted, never laid out (iteration 94, item 2).
+            // The caret is painted, never laid out (iteration 94, item 2), and it is painted by the
+            // one helper every single-line field in the window shares (iteration 101, item 3).
             //
             // It used to be a 1 px slot *in flow*, between the run before the caret and the run
             // after it. That is a caret whose width belongs to the text: every glyph to its right sat
             // one pixel off, and each time the caret crossed a glyph that glyph stepped sideways.
-            // The reader saw exactly that — the text shifting by a pixel or two as they typed.
-            //
-            // The box is zero-width and the bar is absolute inside it, which is the same shape the
-            // app's four other single-line fields use (the sidebar filter, the search palette, the
-            // rename field, the settings field). The rule is one rule: a caret occupies no space,
-            // because a caret is an annotation on a position, not a character.
-            .child(
-                div()
-                    .relative()
-                    .flex_none()
-                    .w(px(0.0))
-                    .h(px(16.0 * zoom))
-                    .when(show_caret && selection.is_empty(), |slot| {
-                        slot.child(
-                            div()
-                                .absolute()
-                                .left(px(0.0))
-                                .top(px(0.0))
-                                .w(px(1.0))
-                                .h_full()
-                                .bg(TEXT),
-                        )
-                    }),
-            )
+            // The reader saw exactly that — the text shifting by a pixel or two as they typed — and
+            // then saw it again in the palette, which was painting a `▏` glyph rather than this bar.
+            // The rule is one rule: a caret occupies no space and is a quad, because a caret is an
+            // annotation on a position, not a character.
+            .child(caret_slot(
+                show_caret && selection.is_empty(),
+                px(CARET_SLOT_HEIGHT * zoom),
+            ))
             .when(!selected.is_empty(), |row| {
                 row.child(
                     div()

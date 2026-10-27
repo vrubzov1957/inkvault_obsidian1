@@ -40,6 +40,8 @@ const FAST_SCRYPT_COST_PARAM_LOG2: u8 = 10; // 2^10 = 1024
 /// **InkVault patch:** always `false`. Upstream read `OXCRYPT_FAST_KDF` here; the handbook forbids a
 /// production path that the environment can weaken. The constant remains for a future test-only
 /// feature gate, but it is deliberately unreachable from the packaged binary.
+///
+/// `INKVAULT-PATCH(2)` — see `UPSTREAM.md` §"Local changes".
 #[inline]
 fn is_fast_kdf_enabled() -> bool {
     false

@@ -34,18 +34,19 @@ other crates (`oxcrypt-fuse`, `oxcrypt-webdav`). Verified on 2026-10-27 with
 MPL-2.0 is file-level: these edits stay under MPL-2.0, and InkVault's own adapter remains outside
 it.
 
-1. **`Cargo.toml`** — the workspace-inherited keys are spelled out so the crate builds outside
-   upstream's workspace: `edition = "2024"`, `rust-version = "1.98.0"`, `license = "MPL-2.0"`,
-   `repository = "https://github.com/agucova/oxcrypt"`, `thiserror = "2"`, `tracing = "0.1"`;
-   upstream's `[lints] workspace = true` section is dropped (InkVault's lint policy is for its own
-   crates, and `-D warnings` on third-party research code would be a promise we do not keep).
-2. **`src/vault/master_key.rs`** — `is_fast_kdf_enabled()` now returns `false` unconditionally.
-   Upstream read `OXCRYPT_FAST_KDF` from the environment, which let a variable weaken a vault
-   created by the packaged application; handbook §4.2 and §15.4 forbid that. The
-   `FAST_SCRYPT_COST_PARAM_LOG2` constant is kept so a future test-only feature gate can reach it,
-   but no release path reads the environment any more.
-3. **`LICENSE`** — copied from the upstream repository root; the crate directory carries no license
-   file of its own.
+Every change below carries a marker in the file it lives in — `INKVAULT-PATCH(<n>)`, in a comment —
+and this table is the register of those markers. The audit guard *the vendored provider's patch
+register matches the markers in its files* reads both and fails when they disagree, so a rebase
+cannot silently drop a patch and a new patch cannot be added without a line here. The table is what
+a rebase re-applies: read it top to bottom, restore each site, then run the checks at the end of
+this file.
+
+| n | Site | Marker in the file | What it does, and why it cannot be upstreamed |
+|---|---|---|---|
+| 1 | `Cargo.toml` | `INKVAULT-PATCH(1)` on `edition` and `rust-version` | Spells out the workspace-inherited keys (`edition`, `rust-version`, `license`, `repository`, `thiserror`, `tracing`) so the crate builds outside upstream's workspace, and drops `[lints] workspace = true`. Upstream's lint policy is not InkVault's, and `-D warnings` on third-party research code is a promise we would not keep. |
+| 2 | `src/vault/master_key.rs` | `INKVAULT-PATCH(2)` above `is_fast_kdf_enabled` | `is_fast_kdf_enabled()` returns `false` unconditionally. Upstream read `OXCRYPT_FAST_KDF` from the environment, which let a variable weaken a vault created by the packaged application; handbook §4.2 and §15.4 forbid that. `FAST_SCRYPT_COST_PARAM_LOG2` stays for a future test-only feature gate. |
+| 3 | `LICENSE` | — (a copied file carries no comment) | Copied from the upstream repository root, because the crate directory has no license file of its own. |
+| 4 | `src/vault/password.rs` | `INKVAULT-PATCH(4)` on `ValidatedPassword::master_key` and on the accessor of the same name | `#[cfg_attr(not(feature = "async"), allow(dead_code))]` on both. The field and its accessor are read only by `VaultOperationsAsync::from_validated`, a module behind `#[cfg(feature = "async")]`; InkVault builds this crate with `default-features = false`, so rustc reported both as dead code on every `just check`. The attribute is conditional so the async build still warns if upstream stops reading the key. **Do not** replace it with a bare `#[allow(dead_code)]`. |
 
 No other file differs from upstream. Re-check that at any time with:
 
@@ -55,7 +56,7 @@ cd /tmp/oxcrypt && git archive 50e49e88244992ede0ca15718a0dc5010381c612 crates/o
 diff -rq /tmp/oxcrypt-probe/crates/oxcrypt-core <path-to-this-repo>/vendor/oxcrypt-core
 ```
 
-Expected differences: the three items above, plus upstream files that are not vendored (`benches/`
+Expected differences: the four items above, plus upstream files that are not vendored (`benches/`
 and `tests/` sources are vendored, their `test_vault/` fixture is not).
 
 ## Rebasing onto a newer upstream
@@ -63,10 +64,15 @@ and `tests/` sources are vendored, their `test_vault/` fixture is not).
 A rebase is its own change, never mixed into product or UI work (handbook §18.2):
 
 1. Clone upstream and pick the commit; record its 40-character SHA and the archive hash here first.
-2. Extract `crates/oxcrypt-core/` over `vendor/oxcrypt-core/`, then re-apply the three local changes
-   above (they are small and listed in that order).
+2. Extract `crates/oxcrypt-core/` over `vendor/oxcrypt-core/`, then re-apply the four local changes
+   from the table above, in that order. Each one is a small edit at a site the table names, and each
+   one leaves its `INKVAULT-PATCH(<n>)` marker behind — the guard compares the markers with the
+   table, so a site that is forgotten is a failing audit, not a silent regression. (`LICENSE` is a
+   copy, not an edit: it has no marker and is restored by copying the file.)
 3. Run `just check`, `just audit-encrypted-vault` and `just test-cryptomator-provider`; the
-   provider's create/reopen/wrong-password tests are the compatibility gate.
+   provider's create/reopen/wrong-password tests are the compatibility gate. `just check` must print
+   no warning for `oxcrypt-core`: the two `dead_code` findings iteration 100 left behind are what
+   local change 4 exists for, and a rebase that brings them back means the `async` gate moved.
 4. If a rebase needs a patch beyond privacy, KDF, durability, API surface or a bug fix, the gate in
    handbook §1.3 has failed — stop and record an ADR rather than growing the patch list.
 

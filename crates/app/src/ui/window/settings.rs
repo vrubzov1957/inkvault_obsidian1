@@ -1344,11 +1344,8 @@ impl SettingsWindow {
         }
         let after = StyledText::new(after_text).with_highlights(after_highlights);
         let input_color = if query.is_empty() { TEXT_MUTED } else { TEXT };
-        let caret = if focused && self.font_filter_caret_visible {
-            "▏"
-        } else {
-            ""
-        };
+        // The caret is painted by `caret_slot` — a bar, never a glyph (iteration 101, item 3).
+        let caret_visible = focused && self.font_filter_caret_visible;
         let bounds = self.font_filter_bounds.clone();
         div()
             .id("settings-window-font-filter-row")
@@ -1394,7 +1391,7 @@ impl SettingsWindow {
                             .overflow_hidden()
                             .whitespace_nowrap()
                             .child(before)
-                            .child(div().w(px(0.0)).flex_none().text_color(TEXT).child(caret))
+                            .child(caret_slot(caret_visible, rems(CARET_SLOT_HEIGHT / 16.0)))
                             .child(after),
                     )
                     // The control's slot, claimed only while there is something to clear: a control

@@ -787,11 +787,21 @@ impl WorkspaceWindow {
                 }
                 match history {
                     Ok(history) if history.preserves_history() => {
+                        // A dirty path is offered the Git rename too (iteration 101, item 6): the
+                        // command commits the note's current content first and moves it afterwards,
+                        // so the prompt has to say so rather than let the reader find a commit they
+                        // did not ask for in their history.
+                        let commits_first = history.commits_before_move();
                         if let Some(pending) = self.pending_git_rename.as_mut() {
                             pending.checking = false;
+                            pending.commits_first = commits_first;
                         }
                         self.git.error = None;
-                        self.show_notice(tr("Git history found; choose how to rename the file"));
+                        self.show_notice(if commits_first {
+                            tr("Uncommitted changes found; choose how to rename the file")
+                        } else {
+                            tr("Git history found; choose how to rename the file")
+                        });
                     }
                     Ok(history) => {
                         // Git cannot carry this rename, and asking it would refuse *after* the
@@ -2463,6 +2473,7 @@ impl WorkspaceWindow {
         }
         let from = pending.from.0.to_string();
         let to = pending.to.0.to_string();
+        let commits_first = pending.commits_first;
         let button = |id: &'static str| {
             div()
                 .id(id)
@@ -2511,7 +2522,11 @@ impl WorkspaceWindow {
                             .flex_none()
                             .text_size(ui_text_px(&self.app.settings, 16.0))
                             .text_color(TEXT)
-                            .child(tr("This file has Git history")),
+                            .child(if commits_first {
+                                tr("This note has uncommitted Git changes")
+                            } else {
+                                tr("This file has Git history")
+                            }),
                     )
                     .child(
                         div()
@@ -2526,10 +2541,21 @@ impl WorkspaceWindow {
                                     .text_size(ui_text_px(&self.app.settings, 12.0))
                                     .line_height(ui_text_px(&self.app.settings, 18.0))
                                     .text_color(TEXT_MUTED)
-                                    .child(tr(
-                                        "A plain filesystem rename can make the existing history harder to follow. InkVault can perform the move through Git and create a rename commit, or rename only on disk without touching Git.",
-                                    )),
-                            )
+                            .child(tr(
+                                "A plain filesystem rename can make the existing history harder to follow. InkVault can perform the move through Git and create a rename commit, or rename only on disk without touching Git.",
+                            ))
+                            .when(commits_first, |column| {
+                                column.child(
+                                    div()
+                                        .text_size(ui_text_px(&self.app.settings, 12.0))
+                                        .line_height(ui_text_px(&self.app.settings, 18.0))
+                                        .text_color(TEXT_MUTED)
+                                        .child(tr(
+                                            "Renaming with Git commits the note's current content first, because Git will not move a file with uncommitted changes. The rename commit follows immediately, so the history keeps both.",
+                                        )),
+                                )
+                            }),
+                    )
                             .child(
                                 div()
                                     .p_2()

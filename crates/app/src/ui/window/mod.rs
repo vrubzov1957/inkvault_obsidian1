@@ -781,6 +781,10 @@ struct PendingGitRenameDecision {
     to: VaultRelativePath,
     new_stem: String,
     checking: bool,
+    /// Whether the Git path has to commit the note's current content before it can move it
+    /// (iteration 101, item 6). Known only after the preflight answers, so the prompt says what
+    /// "Rename with Git" will do instead of the reader discovering a commit afterwards.
+    commits_first: bool,
     focus_editor_after_commit: bool,
 }
 
@@ -6223,7 +6227,9 @@ impl WorkspaceWindow {
             cx.notify();
             return;
         }
-        if self.find.open && self.find.input_focused {
+        // The find bar's own keys only while it owns the keyboard: the palette is the topmost
+        // surface, so a find field left focused behind it takes nothing (iteration 101, item 2).
+        if self.find_accepts_platform_input() {
             self.handle_find_key(event, cx);
             cx.stop_propagation();
             cx.notify();
@@ -6490,7 +6496,7 @@ impl WorkspaceWindow {
             && !self.settings_open
             && !self.vault_switcher_open
             && self.font_picker.is_none()
-            && !(self.find.open && self.find.input_focused)
+            && !self.find_accepts_platform_input()
             && !self.sidebar_filter.focused
             && !self.outline_filter.focused
             && !self.git_changes_filter.focused
@@ -7529,6 +7535,7 @@ impl WorkspaceWindow {
                 to,
                 new_stem: edit.value,
                 checking: true,
+                commits_first: false,
                 focus_editor_after_commit: edit.focus_editor_after_commit,
             });
             self.show_notice(tr("Checking Git history before rename…"));
@@ -8357,19 +8364,67 @@ impl WorkspaceWindow {
         }
     }
 
+    /// Whether the platform's text input belongs to a search field.
+    ///
+    /// One answer, and it is [`Self::search_captures_keyboard`]'s: the Spotlight overlay owns the
+    /// keyboard for as long as it is open (it has no separate "focused" flag — being open *is* being
+    /// focused), while the sidebar search owns it only while its field is focused, because that
+    /// panel stays visible and usable after the field loses focus.
+    ///
+    /// This used to require `search.input_focused` for both, which is what let the in-file find bar
+    /// keep the text while the palette was on screen: opening the find bar writes
+    /// `search.input_focused = false` (`find::open_find_in_file`), so the palette's own input handler
+    /// no longer claimed the platform text and the find field — which was still focused — took it
+    /// (iteration 101, item 2).
     fn search_accepts_platform_input(&self) -> bool {
-        self.search.mode != SearchMode::None && self.search.input_focused
+        self.search_captures_keyboard()
     }
 
     /// Whether the search surface currently owns the keyboard.
     ///
     /// The Spotlight overlay always does; the sidebar search does only while its field is focused,
-    /// because the sidebar stays visible and usable after the field loses focus. `on_key_down` and
-    /// `zoom_shortcut_targets_editor` both route on this one answer.
+    /// because the sidebar stays visible and usable after the field loses focus. `on_key_down`,
+    /// `zoom_shortcut_targets_editor` and the platform input handler all route on this one answer.
     #[must_use]
     fn search_captures_keyboard(&self) -> bool {
         self.search.mode == SearchMode::Spotlight
             || (self.search.mode == SearchMode::Global && self.search.input_focused)
+    }
+
+    /// Whether a surface **above the editor** currently owns the keyboard.
+    ///
+    /// One answer for the one rule — the key belongs to the topmost surface — over every surface
+    /// `on_key_down` answers *before* the editor's own branches: the two modal vault dialogs, the
+    /// fullscreen image viewer, the rename decision prompt, the plugin chooser and its transform
+    /// preview, the context menu, the font picker, the settings pane, the rail's overflow popup, the
+    /// vault switcher, the rename lane, the two search surfaces and every filter field.
+    ///
+    /// Two consumers:
+    ///
+    /// * the correction popup carries `SpellingPopup` as a key context on the editor, and gpui
+    ///   matches a keymap binding **before** it runs `on_key_down` (iteration 100, §3.3) — so a
+    ///   context that stays armed over an overlay takes `Escape` (and `Alt+Enter`) away from that
+    ///   overlay. The palette was the first surface this was noticed on (iteration 81) and the
+    ///   lightbox the second (iteration 101, item 7); the list lives here so the third one is a
+    ///   line in a predicate instead of a fresh report;
+    /// * the editor's own input handler, which must not take a keystroke meant for the surface in
+    ///   front of it.
+    #[must_use]
+    fn overlay_owns_keyboard(&self) -> bool {
+        self.encrypted_dialog_owns_keyboard()
+            || self.image_viewer.is_some()
+            || self.pending_git_rename.is_some()
+            || self.plugin_command_picker.is_some()
+            || self.pending_transform_preview.is_some()
+            || self.context_menu.is_some()
+            || self.font_picker.is_some()
+            || self.settings_open
+            || self.activity_rail_plugin_overflow_open
+            || self.vault_switcher_open
+            || self.rename_edit.is_some()
+            || self.search_captures_keyboard()
+            || self.find_accepts_platform_input()
+            || self.active_filter_target().is_some()
     }
 
     fn normalized_search_input_utf16_range(&self, range: &Range<usize>) -> Option<Range<usize>> {
@@ -10630,7 +10685,7 @@ impl WorkspaceWindow {
             && !self.vault_switcher_open
             && !self.vault_switcher_accepts_platform_input()
             && self.rename_edit.is_none()
-            && !(self.find.open && self.find.input_focused)
+            && !self.find_accepts_platform_input()
             && !self.sidebar_filter.focused
             && !self.outline_filter.focused
             && !self.git_changes_filter.focused
@@ -18290,11 +18345,8 @@ impl WorkspaceWindow {
         }
         let after = StyledText::new(after_text).with_highlights(after_highlights);
         let input_color = if query.is_empty() { TEXT_MUTED } else { TEXT };
-        let caret = if field.focused && self.caret_visible {
-            "▏"
-        } else {
-            ""
-        };
+        // The caret is painted by `caret_slot` — a bar, never a glyph (iteration 101, item 3).
+        let caret_visible = field.focused && self.caret_visible;
         let bounds = self.filter_bounds.clone();
         let slot = target.index();
         let clear_tooltip = target.clear_tooltip();
@@ -18350,7 +18402,7 @@ impl WorkspaceWindow {
                             .overflow_hidden()
                             .whitespace_nowrap()
                             .child(before)
-                            .child(div().w(px(0.0)).flex_none().text_color(TEXT).child(caret))
+                            .child(caret_slot(caret_visible, rems(CARET_SLOT_HEIGHT / 16.0)))
                             .child(after),
                     )
                     // The control's slot, claimed only while there is something to clear. Reserved
@@ -20617,11 +20669,7 @@ impl WorkspaceWindow {
         }
         let prompt_after = StyledText::new(after_text).with_highlights(after_highlights);
         let prompt_color = if query.is_empty() { TEXT_MUTED } else { TEXT };
-        let caret_text = if self.search.input_focused && self.caret_visible {
-            "▏"
-        } else {
-            ""
-        };
+        let caret_visible = self.search.input_focused && self.caret_visible;
         let input_entity = cx.entity();
         let input_focus = self.focus_handle.clone();
         let input_bounds = self.search_input_bounds.clone();
@@ -20692,21 +20740,7 @@ impl WorkspaceWindow {
                                 }),
                             )
                             .child(prompt_before)
-                            .child(
-                                div()
-                                    .relative()
-                                    .w(px(0.0))
-                                    .h(rems(20.0 / 16.0))
-                                    .flex_none()
-                                    .child(
-                                        div()
-                                            .absolute()
-                                            .left(px(0.0))
-                                            .top(px(0.0))
-                                            .text_color(TEXT)
-                                            .child(caret_text),
-                                    ),
-                            )
+                            .child(caret_slot(caret_visible, rems(CARET_SLOT_HEIGHT / 16.0)))
                             .child(prompt_after)
                             .when(search_busy, |input| {
                                 // Emitted after the query text so the glyph paints above it. The
@@ -23342,7 +23376,7 @@ impl WorkspaceWindow {
         }
         let prompt_after = StyledText::new(after_text).with_highlights(after_highlights);
         let prompt_color = if query.is_empty() { TEXT_MUTED } else { TEXT };
-        let caret_text = if self.caret_visible { "▏" } else { "" };
+        let caret_visible = self.caret_visible;
         let input_entity = cx.entity();
         let input_focus = self.focus_handle.clone();
         let input_bounds = self.search_input_bounds.clone();
@@ -23423,21 +23457,10 @@ impl WorkspaceWindow {
                                     .text_size(ui_text_px(&self.app.settings, 14.0))
                                     .text_color(prompt_color)
                                     .child(prompt_before)
-                                    .child(
-                                        div()
-                                            .relative()
-                                            .w(px(0.0))
-                                            .h(rems(20.0 / 16.0))
-                                            .flex_none()
-                                            .child(
-                                                div()
-                                                    .absolute()
-                                                    .left(px(0.0))
-                                                    .top(px(0.0))
-                                                    .text_color(TEXT)
-                                                    .child(caret_text),
-                                            ),
-                                    )
+                                    .child(caret_slot(
+                                        caret_visible,
+                                        rems(CARET_SLOT_HEIGHT / 16.0),
+                                    ))
                                     .child(prompt_after)
                                     .child(
                                         canvas(
@@ -23551,11 +23574,7 @@ impl WorkspaceWindow {
             query[caret_byte..].to_owned()
         };
         let input_color = if query.is_empty() { TEXT_MUTED } else { TEXT };
-        let caret = if self.vault_switcher_input_focused && self.caret_visible {
-            "▏"
-        } else {
-            ""
-        };
+        let caret_visible = self.vault_switcher_input_focused && self.caret_visible;
         let input_bounds = self.vault_switcher_input_bounds.clone();
         let input_entity = cx.entity();
         let input_focus = self.focus_handle.clone();
@@ -23591,7 +23610,7 @@ impl WorkspaceWindow {
                 }),
             )
             .child(before)
-            .child(div().w(px(0.0)).flex_none().text_color(TEXT).child(caret))
+            .child(caret_slot(caret_visible, rems(CARET_SLOT_HEIGHT / 16.0)))
             .child(after)
             .child(
                 canvas(

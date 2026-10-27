@@ -1,5 +1,50 @@
 # Changelog
 
+## Iteration 101 — the wizard fits the window, and every surface knows who owns the keyboard — 2026-10-28
+
+- **The create-protected-vault wizard is a window-sized modal.** Its root was a zero-width flex item
+  at the right end of the landing row, so the backdrop it contains covered nothing: the panel was
+  cut off on the right, Cancel and Create fell below the window, `Choose…` could not be pressed, and
+  the ordinary-vault rows under the dialog were still live. The root is now an absolute, full-window
+  overlay; the panel is capped at 92 % of the window, its body is the only item that can shrink and
+  it scrolls, and the footer is last and cannot be shrunk (ADR-0206).
+- **Create says what is missing.** The button is pressable whenever the form is idle and only turns
+  accent-coloured once the form validates; a press on a half-filled form answers with the same
+  validation message Enter uses, instead of a dead muted button.
+- **The landing row's button is «Set password»** («Задать пароль») rather than «Protect», which read
+  as a state change on an existing vault.
+- **Every field paints its caret as a quad.** The palette and the wizard were the last two surfaces
+  painting the `▏` glyph, whose advance and ink widths are what moved the characters after the caret
+  by a couple of pixels. Both use the shared `caret_slot`; the wizard splits its text run around the
+  caret and now shows one at all (ADR-0208).
+- **The palette owns the keyboard over the find bar.** A find field left focused behind the palette
+  took the typing, the arrows and `Enter`, because opening the find bar clears `search.input_focused`
+  and the palette was asked for that flag too. Both predicates now answer through
+  `search_captures_keyboard()` and `find_accepts_platform_input()` (ADR-0209).
+- **`Escape` closes the fullscreen image viewer.** The correction popup carried its key context over
+  the lightbox, and gpui matches a binding before it dispatches the key. `spelling_keys_armed` now
+  asks `overlay_owns_keyboard()` — the one list of surfaces above the editor — before anything else.
+- **`Escape` cancels the plan it is looking at.** The dismissal split words on whitespace while the
+  plan split them on letters and digits, so `(teh` and `ab ,cd` produced keys no plan carried. Both
+  go through one run rule, and the run only grows past the caret when the caret sits on its end
+  (ADR-0211).
+- **A note with uncommitted changes is offered the Git rename.** The preflight stopped at `Dirty` and
+  renamed on disk, which skipped the prompt for the one rename that had work worth carrying. The
+  prompt now appears, says that the current content is committed first, and the Git path commits the
+  note before `git mv` so the rename commit carries the reader's paragraph (ADR-0210).
+- **Markdown cleanup keeps links where the author wrote them.** The link-to-annotation rewrite is one
+  branch behind `LINK_ANNOTATIONS_ENABLED`, which is off; the `[ref]:`-definition deletion lives in
+  the same branch, so a disabled feature cannot leave a dangling reference. The appendix, when the
+  branch is on, starts with a generated `---` rule (ADR-0207).
+- **The vendored provider is quiet and its patches are registered.** `ValidatedPassword`'s master key
+  and its accessor are `allow(dead_code)` only in the build that compiles out their async consumer,
+  and every local change to `vendor/oxcrypt-core` now carries an `INKVAULT-PATCH(n)` marker matched
+  against a table in `UPSTREAM.md` (ADR-0212).
+- **The gates run.** `cargo fmt --check`, `clippy -D warnings`, `cargo test --workspace`, the source
+  audit, the encrypted-vault audit and the markdown-cleanup plugin gates all pass on macOS;
+  `cargo deny` is not installed here and is reported as not run. Official-client interoperability
+  (handbook §1.3, §15.2) is still unrun, so the provider is not release-approved.
+
 ## Iteration 100 — the encrypted vault opens, locks and moves like a first-class vault — 2026-10-27
 
 - **The passphrase reaches the unlock.** `spawn_workspace_switch` and `PendingVaultSwitch` carry an

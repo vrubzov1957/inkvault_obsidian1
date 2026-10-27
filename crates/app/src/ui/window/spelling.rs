@@ -773,13 +773,18 @@ impl WorkspaceWindow {
     /// state costs one call and changes nothing.
     #[must_use]
     pub(super) fn spelling_keys_armed(&self) -> bool {
-        // The command palette is above the editor, so while it is open the correction subsystem has
-        // nothing to say to `Escape` — not even "dismiss the word under the caret" (iteration 81,
-        // item 7, second report). The context is what makes GPUI match the `SpellingDismiss`
-        // *binding* before the key-down dispatch runs, so a caret parked in a word — which it always
-        // is while the reader types a query — armed the popup's Escape over the palette's, and the
-        // palette could not be closed at all.
-        if self.search.mode == SearchMode::Spotlight {
+        // A surface above the editor owns the keyboard, so the correction subsystem has nothing to
+        // say to `Escape` — not even "dismiss the word under the caret" (iteration 81, item 7,
+        // second report; iteration 101, item 7). The context is what makes GPUI match the
+        // `SpellingDismiss` *binding* before the key-down dispatch runs, so a caret parked in a word
+        // — which it always is while the reader types a query, or sits on a note behind a lightbox —
+        // armed the popup's Escape over the surface's own, and that surface could not be closed at
+        // all.
+        //
+        // The palette was the first surface this was found on, and the lightbox the second, so the
+        // answer is the shared predicate rather than another `mode ==` clause: every surface
+        // `on_key_down` answers before the editor belongs in it.
+        if self.overlay_owns_keyboard() {
             return false;
         }
         if self.active_plan().is_some() {

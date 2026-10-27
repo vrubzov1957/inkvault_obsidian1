@@ -631,63 +631,102 @@ pub fn dismiss_boundary(
     // word the space closed, and the next `Enter` must still find it (iteration 90 item 3 — scanning
     // back from the boundary over non-whitespace stopped at that earlier space, so the suppression
     // never landed and the word stayed correctable).
-    let head = source[..boundary].trim_end_matches(char::is_whitespace);
-    let Some(word_start) = head
-        .char_indices()
-        .rev()
-        .take_while(|(_, character)| !character.is_whitespace())
-        .map(|(index, _)| index)
-        .last()
-    else {
+    //
+    // The run is the same alphanumeric run `word_run_at` names, through the same helper: the record
+    // and the suppression must describe one word, or the boundary suppresses a key no plan asks
+    // about and the completed word stays correctable (iteration 101, item 5).
+    let Some(run) = word_run_ending_at(source, boundary) else {
         return false;
     };
-    if word_start != dismissed.word_start.0 {
+    if run.start != dismissed.word_start.0 {
         return false;
     }
     state
         .suppressed
-        .insert((document_id, head[word_start..].to_lowercase()));
+        .insert((document_id, source[run].to_lowercase()));
     true
+}
+
+/// The reader's word run that ends at `end`, in byte offsets.
+///
+/// One rule for the whole subsystem: a word is a run of **letters and digits**, and a separator is
+/// every other character ([`is_word_separator`], handbook §7.1 / ADR-0095). The dotted helpers that
+/// used `char::is_whitespace` were splitting `(teh` into `(teh` and `word,` and disagreeing with the
+/// plan's own range, so `Escape` suppressed a key no plan asked about (iteration 101, item 5).
+///
+/// Separators immediately before `end` are skipped: the caret behind a space, a comma or a bracket
+/// is still *at* the word that separator closed, and a run that carried the separator could never
+/// match a plan's key.
+fn word_run_ending_at(source: &str, end: usize) -> Option<Range<usize>> {
+    let end = end.min(source.len());
+    if !source.is_char_boundary(end) {
+        return None;
+    }
+    let head = &source[..end];
+    let word_end = head
+        .char_indices()
+        .rev()
+        .find(|(_, character)| !is_word_separator(*character))
+        .map(|(index, character)| index + character.len_utf8())?;
+    let word_start = source[..word_end]
+        .char_indices()
+        .rev()
+        .take_while(|(_, character)| !is_word_separator(*character))
+        .map(|(index, _)| index)
+        .last()?;
+    Some(word_start..word_end)
 }
 
 /// The run of word characters the caret is **at** — the word an `Escape` dismisses (ADR-0093).
 ///
 /// Three shapes, one answer: the caret at a word's end mid-typing (the run behind it), the caret
 /// inside a word (the run extends *past* the caret too — mid-word is exactly the case the reader
-/// described), and the caret just after a separator (the word the separator closed). A caret on
-/// nothing — an empty document or pure whitespace behind it — has no word to dismiss.
+/// described), and the caret just after a separator (the word the separator closed). The last two
+/// are told apart by adjacency, not by punctuation: the run grows past the caret only when the caret
+/// sits *on* the run's end, because a caret a separator away is at the word that separator opened.
+/// A caret on nothing — an empty document, pure whitespace behind it, or a run of punctuation with
+/// no word before it — has no word to dismiss.
+///
+/// The word is **letters and digits**, and the separator is every other character, which is the same
+/// rule [`closed_word_range`] applies to the plan and [`dismiss_boundary`] applies to the completed
+/// form. Splitting on whitespace instead made `Escape` name `(teh` where the plan named `teh`, or
+/// start a run at the comma in `ab ,cd` where the plan's word started before it; the suppression
+/// key then matched nothing and the plan the reader had just waved away stayed on screen (iteration
+/// 101, item 5). ADR-0093 D2 already said "never including the separator itself" — the separator is
+/// this one, and the three call sites now share it.
 #[must_use]
 pub fn word_run_at(source: &str, caret: usize) -> Option<Range<SourceOffset>> {
     let caret = caret.min(source.len());
-    let before = &source[..caret];
-    if before.ends_with(char::is_whitespace) || before.is_empty() {
-        // The caret sits just behind a separator (or at the very start): the word the separator
-        // closed, if there is one. The range ends where the word does — the separator itself is
-        // not part of the word, and a suppression key that carried it would never match.
-        let word_end = before.trim_end().len();
-        let word_start = before[..word_end]
-            .char_indices()
-            .rev()
-            .take_while(|(_, character)| !character.is_whitespace())
-            .map(|(index, _)| index)
-            .last()?;
-        return Some(SourceOffset(word_start)..SourceOffset(word_end));
+    if !source.is_char_boundary(caret) {
+        return None;
     }
-    // The caret is at the end of, or inside, a word: the run behind it, extended past the caret
-    // when the word continues there.
-    let word_start = before
-        .char_indices()
-        .rev()
-        .take_while(|(_, character)| !character.is_whitespace())
-        .map(|(index, _)| index)
-        .last()?;
+    // The run behind the caret, whenever it ends: at the caret (mid-word or right at the word's
+    // end) or before a separator the caret has just passed.
+    let run = word_run_ending_at(source, caret)?;
+    // A word that continues **immediately** after the caret is the whole word being typed, so the
+    // dismissal covers it — the reader said no to this word, not to the half of it behind the caret.
+    //
+    // "Immediately" is the whole condition, and it is what the field report turned on: when there
+    // are separators between the run and the caret, the caret is at a *different* word (the one
+    // those separators open), and the word it is at is the one the separators closed. Growing across
+    // them glued `ab ,cd` into one run of `ab ,cd`, which is neither word and could never match the
+    // plan's key — so the plan stayed on screen.
+    if run.end != caret {
+        return Some(SourceOffset(run.start)..SourceOffset(run.end));
+    }
+    let Some(next) = source[caret..].chars().next() else {
+        return Some(SourceOffset(run.start)..SourceOffset(run.end));
+    };
+    if is_word_separator(next) {
+        return Some(SourceOffset(run.start)..SourceOffset(run.end));
+    }
     let grown = caret
         + source[caret..]
             .chars()
-            .take_while(|character| !character.is_whitespace())
+            .take_while(|character| !is_word_separator(*character))
             .map(char::len_utf8)
             .sum::<usize>();
-    Some(SourceOffset(word_start)..SourceOffset(grown))
+    Some(SourceOffset(run.start)..SourceOffset(grown))
 }
 
 /// What waving the plan away means (handbook §5.2.3, ADR-0090).
@@ -1656,6 +1695,53 @@ mod tests {
             Some(SourceOffset(0)..SourceOffset(10)),
             "the separator behind the caret is not part of the word"
         );
+    }
+
+    /// The word a dismissal names is **the word the plan names**, whatever punctuation the caret has
+    /// crossed (iteration 101, item 5). Splitting on whitespace made `(teh` a word of its own and
+    /// `ab ,cd` start at the comma, so the suppression key never matched the plan's and the plan the
+    /// reader had waved away stayed on screen.
+    #[test]
+    fn the_dismissed_word_is_the_plans_word_across_punctuation() {
+        assert_eq!(
+            word_run_at("(teh", 4),
+            Some(SourceOffset(1)..SourceOffset(4)),
+            "an opening bracket is not part of the word"
+        );
+        assert_eq!(
+            word_run_at("ab ,cd", 4),
+            Some(SourceOffset(0)..SourceOffset(2)),
+            "the caret just past a comma still sits at the word the comma closed"
+        );
+        assert_eq!(
+            word_run_at("«делаь", 12),
+            Some(SourceOffset(2)..SourceOffset(12)),
+            "a guillemet is a separator, not a letter"
+        );
+        assert_eq!(word_run_at("(--", 3), None, "punctuation is not a word");
+    }
+
+    /// The plan and the dismissal agree on the word they name, for the two shapes the field report
+    /// described: a word behind an opening bracket and a word behind a separator and a comma.
+    #[test]
+    fn a_plan_behind_punctuation_is_dismissed_by_the_word_it_names() {
+        for (source, ranges, caret) in [
+            ("(teh", vec![SourceOffset(1)..SourceOffset(4)], 4usize),
+            ("ab ,cd", vec![SourceOffset(0)..SourceOffset(2)], 4usize),
+        ] {
+            let plan = closed_word_range(&ranges, SourceOffset(caret), source, false)
+                .expect("the pass flagged a word and the caret is just past it");
+            let run = word_run_at(source, caret).expect("the caret is at a word");
+            assert_eq!(
+                run.start, plan.start,
+                "{source:?}: the dismissal must name the plan's word"
+            );
+            assert_eq!(
+                source[run.start.0..run.end.0].to_lowercase(),
+                source[plan.start.0..plan.end.0].to_lowercase(),
+                "{source:?}: and the suppression key must be the plan's key"
+            );
+        }
     }
 
     /// A caret on nothing — an empty document, or pure whitespace behind it — has no word to

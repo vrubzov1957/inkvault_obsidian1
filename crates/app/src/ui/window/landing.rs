@@ -79,6 +79,39 @@ impl CreateEncryptedState {
         }
     }
 
+    fn line(&self, field: CreateField) -> &SecretLine {
+        match field {
+            CreateField::Name => &self.name,
+            CreateField::Passphrase => &self.passphrase,
+            CreateField::Confirmation => &self.confirmation,
+        }
+    }
+
+    /// Where `field`'s caret falls in the run that line **paints**.
+    ///
+    /// Two lines paint their value as typed and two paint one `•` per character, so the caret has to
+    /// be mapped through characters rather than bytes: an astral character is two UTF-16 code units
+    /// and four UTF-8 bytes in the text, and one `•` (and one caret position) in the mask. `masked`
+    /// says which of the two spaces the answer is measured in, and the answer is a byte offset into
+    /// the string the renderer actually draws.
+    fn caret_byte_in_run(&self, field: CreateField, masked: bool) -> usize {
+        let line = self.line(field);
+        let caret_utf16 = {
+            let selection = line.selection();
+            if line.selection_reversed() {
+                selection.start
+            } else {
+                selection.end
+            }
+        };
+        let caret_byte = utf8_offset_for_utf16_in_str(line.as_str(), caret_utf16, false);
+        if masked {
+            line.as_str()[..caret_byte].chars().count()
+        } else {
+            caret_byte
+        }
+    }
+
     /// Why the form cannot be submitted, or `None` when it can.
     ///
     /// The 20-code-point minimum and the generic messages are the ones the provider itself enforces
@@ -164,6 +197,13 @@ pub struct LandingWindow {
     busy_recent: std::collections::HashSet<std::path::PathBuf>,
     /// The create-protected-vault wizard, while it is open.
     create_encrypted: Option<CreateEncryptedState>,
+    /// Whether the wizard's caret is in the visible half of its blink, and whether a blink loop is
+    /// already running.
+    ///
+    /// Two flags because the loop owns the phase: a second loop would toggle against the first and
+    /// the caret would flicker at twice the rate. The same pair the Settings font filter keeps.
+    create_caret_visible: bool,
+    create_caret_blink_running: bool,
     /// The wizard's focus handle. Text input only exists while a surface tracks a handle *and* the
     /// window holds focus on it, and the landing screen has no editor to borrow one from — this is
     /// also why the handle is created lazily: the constructors take no `Context`.
@@ -188,6 +228,8 @@ impl LandingWindow {
             busy: None,
             busy_recent,
             create_encrypted: None,
+            create_caret_visible: true,
+            create_caret_blink_running: false,
             focus_handle: None,
             _theme_appearance_subscription: theme_appearance_subscription,
         }
@@ -214,6 +256,8 @@ impl LandingWindow {
             busy: None,
             busy_recent,
             create_encrypted: None,
+            create_caret_visible: true,
+            create_caret_blink_running: false,
             focus_handle: None,
             _theme_appearance_subscription: theme_appearance_subscription,
         }
@@ -240,6 +284,8 @@ impl LandingWindow {
             busy: None,
             busy_recent,
             create_encrypted: None,
+            create_caret_visible: true,
+            create_caret_blink_running: false,
             focus_handle: None,
             _theme_appearance_subscription: theme_appearance_subscription,
         }
@@ -526,9 +572,50 @@ impl LandingWindow {
         self.error = None;
         self.landing_notice = None;
         self.create_encrypted = Some(CreateEncryptedState::new());
+        self.restart_create_caret_blink(cx);
         let focus = self.ensure_focus_handle(cx);
         window.focus(&focus);
         cx.notify();
+    }
+
+    /// Put the wizard's caret back in the visible half of its blink and make sure a blink is running.
+    ///
+    /// Every edit, every caret move and every line change calls this, so the caret is solid while the
+    /// reader is typing rather than disappearing mid-keystroke. One loop per landing window, guarded
+    /// by a flag, retired by the loop itself when the wizard closes — this window has no event pump of
+    /// its own, so the field owns its own timer (the shape the Settings font filter uses).
+    fn restart_create_caret_blink(&mut self, cx: &mut Context<Self>) {
+        self.create_caret_visible = true;
+        cx.notify();
+        // Nothing to blink for: the wizard is closed. The running loop retires on its own next tick
+        // (it asks the same question), and clearing the flag here would let a wizard reopened inside
+        // one blink period start a second loop beside the first.
+        if self.create_encrypted.is_none() || self.create_caret_blink_running {
+            return;
+        }
+        self.create_caret_blink_running = true;
+        cx.spawn(async move |this, cx| {
+            loop {
+                Timer::after(CARET_BLINK).await;
+                let keep_going = this
+                    .update(cx, |landing, cx| {
+                        if landing.create_encrypted.is_none() {
+                            landing.create_caret_visible = true;
+                            landing.create_caret_blink_running = false;
+                            cx.notify();
+                            return false;
+                        }
+                        landing.create_caret_visible = !landing.create_caret_visible;
+                        cx.notify();
+                        true
+                    })
+                    .unwrap_or(false);
+                if !keep_going {
+                    break;
+                }
+            }
+        })
+        .detach();
     }
 
     /// Close the wizard. Nothing has been written at this point, so there is nothing of ours to
@@ -582,7 +669,7 @@ impl LandingWindow {
         }
         let focus = self.ensure_focus_handle(cx);
         window.focus(&focus);
-        cx.notify();
+        self.restart_create_caret_blink(cx);
     }
 
     /// Validate and create. The whole operation — staging directory, self-check, rename, reopen —
@@ -772,6 +859,7 @@ impl LandingWindow {
         {
             cx.notify();
         }
+        self.restart_create_caret_blink(cx);
     }
 
     fn on_select_all(&mut self, _: &SelectAll, _: &mut Window, cx: &mut Context<Self>) {
@@ -779,6 +867,7 @@ impl LandingWindow {
             state.active_mut().select_all();
             cx.notify();
         }
+        self.restart_create_caret_blink(cx);
     }
 
     /// Copy is offered for the vault name and refused for either password line.
@@ -814,6 +903,7 @@ impl LandingWindow {
         {
             cx.notify();
         }
+        self.restart_create_caret_blink(cx);
     }
 
     fn open_system_external_vault(
@@ -1124,17 +1214,53 @@ impl LandingWindow {
         .bottom(px(0.0))
         .left(px(0.0));
 
-        let name_empty = state.name.as_str().is_empty();
+        // The caret's blink is the *window's*, not one line's, so it is read once and each line is
+        // told whether it is the line it belongs to.
+        let caret_visible = self.create_caret_visible;
+        let masked_passphrase = "•".repeat(password_len);
+        let masked_confirmation = "•".repeat(confirmation_len);
+        // One value, one caret, one placeholder: the split every single-line field in the window
+        // builds (ADR-0177). An empty line has nothing before the caret and the placeholder after it,
+        // so the caret stands at the left edge of the field rather than at the end of the label.
+        let split = |value: &str, caret: usize, placeholder: &'static str| {
+            if value.is_empty() {
+                (
+                    SharedString::from(""),
+                    SharedString::from(placeholder),
+                    true,
+                )
+            } else {
+                let caret = caret.min(value.len());
+                (
+                    SharedString::from(value[..caret].to_owned()),
+                    SharedString::from(value[caret..].to_owned()),
+                    false,
+                )
+            }
+        };
+        let (name_before, name_after, name_placeholder) = split(
+            &name,
+            state.caret_byte_in_run(CreateField::Name, false),
+            tr("Vault name"),
+        );
+        let (password_before, password_after, password_placeholder) = split(
+            &masked_passphrase,
+            state.caret_byte_in_run(CreateField::Passphrase, true),
+            tr("Password"),
+        );
+        let (confirmation_before, confirmation_after, confirmation_placeholder) = split(
+            &masked_confirmation,
+            state.caret_byte_in_run(CreateField::Confirmation, true),
+            tr("Confirm password"),
+        );
         let name_line = create_field_line(
             &settings,
             "create-vault-name",
-            if name_empty {
-                SharedString::from(tr("Vault name"))
-            } else {
-                SharedString::from(name)
-            },
-            name_empty,
+            name_before,
+            name_after,
+            name_placeholder,
             field == CreateField::Name,
+            caret_visible && field == CreateField::Name,
             cx.listener(|this, _, window, cx| {
                 this.select_create_field(CreateField::Name, window, cx);
             }),
@@ -1142,13 +1268,11 @@ impl LandingWindow {
         let password_line = create_field_line(
             &settings,
             "create-vault-password",
-            if password_len == 0 {
-                SharedString::from(tr("Password"))
-            } else {
-                SharedString::from("•".repeat(password_len))
-            },
-            password_len == 0,
+            password_before,
+            password_after,
+            password_placeholder,
             field == CreateField::Passphrase,
+            caret_visible && field == CreateField::Passphrase,
             cx.listener(|this, _, window, cx| {
                 this.select_create_field(CreateField::Passphrase, window, cx);
             }),
@@ -1156,13 +1280,11 @@ impl LandingWindow {
         let confirmation_line = create_field_line(
             &settings,
             "create-vault-confirmation",
-            if confirmation_len == 0 {
-                SharedString::from(tr("Confirm password"))
-            } else {
-                SharedString::from("•".repeat(confirmation_len))
-            },
-            confirmation_len == 0,
+            confirmation_before,
+            confirmation_after,
+            confirmation_placeholder,
             field == CreateField::Confirmation,
+            caret_visible && field == CreateField::Confirmation,
             cx.listener(|this, _, window, cx| {
                 this.select_create_field(CreateField::Confirmation, window, cx);
             }),
@@ -1194,172 +1316,218 @@ impl LandingWindow {
         let choose_enabled = !busy;
         let acknowledged_row = acknowledged;
 
-        // Wrapped in a root of its own so the closed and open answers are the same element type:
-        // the landing's child list takes one element either way.
-        div().id("create-protected-vault-root").child(
-            modal_backdrop().child(
-            modal_panel("create-protected-vault", tr("Create protected vault"))
-                .track_focus(&focus)
-                // The keyboard half: Escape closes, Enter creates, Tab moves between the lines.
-                .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
-                    if this.handle_create_key(event, window, cx) {
-                        cx.notify();
-                    }
-                }))
-                .child(
-                    div()
-                        .text_size(ui_text_px(&settings, 11.5))
-                        .line_height(ui_text_px(&settings, 17.0))
-                        .text_color(TEXT_MUTED)
-                        .child(tr(
-                            "InkVault creates a Name.inkvault folder here. Nothing is written until you press Create.",
-                        )),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .gap_3()
-                        .child(
-                            div()
-                                .min_w(rems(0.0 / 16.0))
-                                .flex_1()
-                                .min_h(rems(38.0 / 16.0))
-                                .px_3()
-                                .rounded_md()
-                                .bg(BG_ROOT)
-                                .border_1()
-                                .border_color(BORDER)
-                                .flex()
-                                .flex_col()
-                                .justify_center()
-                                .text_size(ui_text_px(&settings, 12.0))
-                                .text_color(if parent.is_some() {
-                                    TEXT
-                                } else {
-                                    TEXT_MUTED
-                                })
-                                .child(if parent.is_some() {
-                                    SharedString::from(parent_path.clone())
-                                } else {
-                                    SharedString::from(tr("No folder chosen yet"))
-                                }),
-                        )
-                        .child(dialog_button(
-                            "create-vault-choose-folder",
-                            tr("Choose…"),
-                            false,
-                            choose_enabled,
-                            cx.listener(|this, _, _window, cx| this.choose_vault_parent(cx)),
-                        )),
-                )
-                .child(form_label(&settings, tr("Vault name")))
-                .child(
-                    div()
-                        .relative()
-                        .w_full()
-                        .child(name_line),
-                )
-                .child(form_label(&settings, tr("Password")))
-                .child(
-                    div()
-                        .relative()
-                        .w_full()
-                        .child(password_line),
-                )
-                .child(form_label(&settings, tr("Confirm password")))
-                .child(
-                    div()
-                        .relative()
-                        .w_full()
-                        .child(confirmation_line),
-                )
-                .child(
-                    div()
-                        .text_size(ui_text_px(&settings, 11.0))
-                        .text_color(TEXT_MUTED)
-                        .child(tr(
-                            "At least 20 characters. The password is never saved and no composition rule applies; a password manager may fill it.",
-                        )),
-                )
-                .child(
-                    div()
-                        .p_3()
-                        .rounded_md()
-                        .bg(ERROR.with_alpha(0.18))
-                        .border_1()
-                        .border_color(ERROR)
-                        .text_size(ui_text_px(&settings, 11.5))
-                        .line_height(ui_text_px(&settings, 17.0))
-                        .text_color(ERROR)
-                        .child(tr(
-                            "There is no password recovery: no server reset and no recovery key in this version. A lost password means the notes cannot be opened again.",
-                        )),
-                )
-                .child(
-                    div()
-                        .id("create-vault-acknowledge")
-                        .w_full()
-                        .flex()
-                        .items_center()
-                        .gap_2()
-                        .cursor_pointer()
-                        .text_size(ui_text_px(&settings, 12.0))
-                        .text_color(TEXT)
-                        .hover(|style| style.bg(BG_HOVER))
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.toggle_create_acknowledged(cx)
-                        }))
-                        .child(
-                            div()
-                                .w(rems(1.0))
-                                .h(rems(1.0))
-                                .rounded_sm()
-                                .border_1()
-                                .border_color(if acknowledged_row { ACCENT } else { BORDER })
-                                .bg(if acknowledged_row { ACCENT } else { BG_ROOT })
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .text_color(TEXT)
-                                .text_size(ui_text_px(&settings, 11.0))
-                                .child(if acknowledged_row { "✓" } else { "" }),
-                        )
-                        .child(tr("I understand that a lost password cannot be recovered")),
-                )
-                .when_some(error, |panel, error| {
-                    panel.child(
+        // --- The form, as four items on the panel --------------------------------------------
+        //
+        // The panel holds the title it was born with, the description below, the **body**, and the
+        // **footer** — and nothing else. That shape is the answer to three of this iteration's
+        // reports at once: the body is the only item that may give up height, the footer is the last
+        // thing in the panel and cannot leave it, and the panel's own height is bounded by the
+        // window rather than by its content (iteration 101, item 1).
+        let folder_row = div()
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap_2()
+            .child(
+                div()
+                    .min_w(rems(0.0 / 16.0))
+                    .flex_1()
+                    .min_h(rems(34.0 / 16.0))
+                    .px_3()
+                    .rounded_md()
+                    .bg(BG_ROOT)
+                    .border_1()
+                    .border_color(BORDER)
+                    .flex()
+                    .flex_col()
+                    .justify_center()
+                    .text_size(ui_text_px(&settings, 12.0))
+                    .text_color(if parent.is_some() { TEXT } else { TEXT_MUTED })
+                    .child(if parent.is_some() {
+                        SharedString::from(parent_path.clone())
+                    } else {
+                        SharedString::from(tr("No folder chosen yet"))
+                    }),
+            )
+            .child(dialog_button(
+                "create-vault-choose-folder",
+                tr("Choose…"),
+                false,
+                choose_enabled,
+                cx.listener(|this, _, _window, cx| this.choose_vault_parent(cx)),
+            ));
+
+        // Everything between the description and the buttons: the part that scrolls when the window
+        // is shorter than the form.
+        //
+        // `min_h(px(0.0))` is what lets it shrink below its own content — without it a flex item's
+        // automatic minimum size is its content's, the panel grows past `max_h`, and Cancel and
+        // Create are what leave the window. That was the report, and this is the shape that cannot
+        // repeat it: the panel never exceeds 92 % of the window, and the footer is always the last
+        // thing in it.
+        //
+        // `flex_auto`, **not** `flex_1`. `flex_1` is `flex-basis: 0`, and the panel's own height is
+        // auto (it is bounded by `max_h`, not given a height) — so a zero basis makes the body's
+        // hypothetical height zero, the panel shrinks to its title, the description and the footer,
+        // and the whole form collapses. `flex-basis: auto` asks for the body's content height first
+        // and then lets the `max_h` above take the excess away from *it* alone, which is the scroll
+        // this row is for.
+        let body = div()
+            .id("create-protected-vault-body")
+            .flex_auto()
+            .min_h(px(0.0))
+            .flex()
+            .flex_col()
+            .gap_2()
+            .overflow_y_scroll()
+            .child(folder_row)
+            .child(form_label(&settings, tr("Vault name")))
+            .child(div().relative().w_full().child(name_line))
+            .child(form_label(&settings, tr("Password")))
+            .child(div().relative().w_full().child(password_line))
+            .child(form_label(&settings, tr("Confirm password")))
+            .child(div().relative().w_full().child(confirmation_line))
+            .child(
+                div()
+                    .text_size(ui_text_px(&settings, 11.0))
+                    .text_color(TEXT_MUTED)
+                    .child(tr(
+                        "At least 20 characters. The password is never saved and no composition rule applies; a password manager may fill it.",
+                    )),
+            )
+            .child(
+                div()
+                    .p_2()
+                    .rounded_md()
+                    .bg(ERROR.with_alpha(0.18))
+                    .border_1()
+                    .border_color(ERROR)
+                    .text_size(ui_text_px(&settings, 11.0))
+                    .line_height(ui_text_px(&settings, 16.0))
+                    .text_color(ERROR)
+                    .child(tr(
+                        "There is no password recovery: no server reset and no recovery key in this version. A lost password means the notes cannot be opened again.",
+                    )),
+            )
+            .child(
+                div()
+                    .id("create-vault-acknowledge")
+                    .w_full()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .cursor_pointer()
+                    .text_size(ui_text_px(&settings, 11.5))
+                    .text_color(TEXT)
+                    .hover(|style| style.bg(BG_HOVER))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.toggle_create_acknowledged(cx)
+                    }))
+                    .child(
                         div()
-                            .text_size(ui_text_px(&settings, 11.5))
-                            .text_color(ERROR)
-                            .child(SharedString::from(error)),
+                            .w(rems(1.0))
+                            .h(rems(1.0))
+                            .rounded_sm()
+                            .border_1()
+                            .border_color(if acknowledged_row { ACCENT } else { BORDER })
+                            .bg(if acknowledged_row { ACCENT } else { BG_ROOT })
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_color(TEXT)
+                            .text_size(ui_text_px(&settings, 11.0))
+                            .child(if acknowledged_row { "✓" } else { "" }),
                     )
-                })
-                .child(
+                    .child(tr("I understand that a lost password cannot be recovered")),
+            );
+
+        // The footer: last in the panel, and `flex_none()` so the one item that must stay legible is
+        // also the one item the shrinking body can never take height from.
+        let footer = div()
+            .flex()
+            .flex_none()
+            .justify_end()
+            .gap_2()
+            .child(dialog_button(
+                "create-vault-cancel",
+                tr("Cancel"),
+                false,
+                !busy,
+                cx.listener(|this, _, _, cx| this.cancel_create_encrypted(cx)),
+            ))
+            // Always pressable while the form is idle: a disabled Create with no explanation is the
+            // state the reader reported as "there is no Create button", and it leaves them guessing
+            // which line is the problem. The button is `primary` — the accent — only once the form
+            // validates, and a press on a half-filled form answers with `validation_error()` instead
+            // of doing nothing (`submit_create_encrypted`).
+            .child(dialog_button(
+                "create-vault-create",
+                if busy {
+                    tr("Creating…")
+                } else {
+                    tr("Create")
+                },
+                ready,
+                !busy,
+                cx.listener(|this, _, window, cx| this.submit_create_encrypted(window, cx)),
+            ));
+
+        let panel = modal_panel("create-protected-vault", tr("Create protected vault"))
+            // Tighter than the dialog chrome it borrows, and bounded by the window (iteration 101,
+            // item 1). The wizard is the tallest dialog in the app and the reader asked for it to be
+            // more compact, so it sets its own padding and gap and caps its height.
+            .p_4()
+            .gap_2()
+            .max_h(DefiniteLength::Fraction(0.92))
+            .track_focus(&focus)
+            // The keyboard half: Escape closes, Enter creates, Tab moves between the lines.
+            .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                if this.handle_create_key(event, window, cx) {
+                    // Every key the form answers has just moved the caret — Tab to another line,
+                    // Backspace or an arrow inside this one — so the caret is left solid. Ordinary
+                    // text does not come through here; the input handler resets the same blink.
+                    this.restart_create_caret_blink(cx);
+                }
+            }))
+            .child(
+                div()
+                    .text_size(ui_text_px(&settings, 11.5))
+                    .line_height(ui_text_px(&settings, 16.0))
+                    .text_color(TEXT_MUTED)
+                    .child(tr(
+                        "InkVault creates a Name.inkvault folder here. Nothing is written until you press Create.",
+                    )),
+            )
+            .child(body)
+            .when_some(error, |panel, error| {
+                panel.child(
                     div()
-                        .flex()
-                        .justify_end()
-                        .gap_2()
-                        .child(dialog_button(
-                            "create-vault-cancel",
-                            tr("Cancel"),
-                            false,
-                            !busy,
-                            cx.listener(|this, _, _, cx| this.cancel_create_encrypted(cx)),
-                        ))
-                        .child(dialog_button(
-                            "create-vault-create",
-                            if busy { tr("Creating…") } else { tr("Create") },
-                            true,
-                            ready,
-                            cx.listener(|this, _, window, cx| {
-                                this.submit_create_encrypted(window, cx)
-                            }),
-                        )),
-                ),
-        ),
-        )
+                        .text_size(ui_text_px(&settings, 11.5))
+                        .text_color(ERROR)
+                        .child(SharedString::from(error)),
+                )
+            })
+            .child(footer);
+
+        // Wrapped in a root of its own so the closed and open answers are the same element type: the
+        // landing's child list takes one element either way.
+        //
+        // The root is the **window**, not a slot in the landing row (iteration 101, item 1).
+        //
+        // It used to be a plain `div()`, which made it a zero-width flex item at the right end of the
+        // landing row — and `modal_backdrop` is `absolute + size_full`, so the backdrop and the panel
+        // were laid out inside *that* box rather than inside the window. One cause, four reports: the
+        // panel was centred in a box with no width (half of it past the right edge), the Cancel/Create
+        // row fell below the window's bottom edge, the `Choose…` button sat off-screen and could not
+        // be pressed, and `.occlude()` covered no pixels — which is why the ordinary-vault rows under
+        // the backdrop were still live.
+        div()
+            .id("create-protected-vault-root")
+            .absolute()
+            .top_0()
+            .left_0()
+            .size_full()
+            .child(modal_backdrop().child(panel))
     }
 
     fn landing_action_row(
@@ -1460,7 +1628,12 @@ impl Render for LandingWindow {
             tr(
                 "A vault whose notes and folder names are encrypted on disk, opened with a password.",
             ),
-            tr("Protect"),
+            // Not «Protect» and not «Set up» (iteration 101, item 1g). The row's title already says
+            // *create*, so the button names the step that distinguishes this row from the one above
+            // it — the password, which is the only thing the reader has to decide here that the
+            // plain vault never asks for. «Protect» read as a state change on an existing vault and
+            // «Set up» as a settings screen; both were reported as odd, and both are true of neither.
+            tr("Set password"),
             "landing-create-protected-vault",
             false,
             cx.listener(Self::open_create_encrypted),
@@ -1687,21 +1860,30 @@ fn form_label(settings: &AppSettings, text: &'static str) -> gpui::Div {
 }
 
 /// One line of the create-protected-vault form: a bordered box holding the text (or its masked
-/// form), with the line that owns the caret outlined in the accent colour. A click on any line
-/// moves the caret's line to it — the text itself is only reachable through the platform's own
-/// text input, which the active line paints for itself.
+/// form) with a painted caret at the insertion point, and the line that owns the caret outlined in
+/// the accent colour. A click on any line moves the caret's line to it — the text itself is only
+/// reachable through the platform's own text input, which the active line paints for itself.
+///
+/// The run is split around the caret rather than drawn as one child, because the caret has to stand
+/// *between* the glyphs on either side of it: a caret appended after the whole run would sit at the
+/// end of the line no matter where the reader was typing. That split is the shape every other
+/// single-line field in this window uses ([`caret_slot`], ADR-0177); the wizard was the last field
+/// without a caret at all (iteration 101, item 1).
+#[allow(clippy::too_many_arguments)]
 fn create_field_line(
     settings: &AppSettings,
     id: &'static str,
-    text: SharedString,
-    placeholder: bool,
+    before: SharedString,
+    after: SharedString,
+    after_is_placeholder: bool,
     active: bool,
+    caret_visible: bool,
     listener: impl Fn(&gpui::ClickEvent, &mut Window, &mut App) + 'static,
 ) -> gpui::Stateful<gpui::Div> {
     div()
         .id(id)
         .w_full()
-        .h(rems(38.0 / 16.0))
+        .h(rems(34.0 / 16.0))
         .px_3()
         .rounded_md()
         .bg(BG_ROOT)
@@ -1711,9 +1893,15 @@ fn create_field_line(
         .items_center()
         .cursor_pointer()
         .text_size(ui_text_px(settings, 13.0))
-        .text_color(if placeholder { TEXT_MUTED } else { TEXT })
+        .text_color(if after_is_placeholder {
+            TEXT_MUTED
+        } else {
+            TEXT
+        })
         .on_click(listener)
-        .child(text)
+        .child(before)
+        .child(caret_slot(caret_visible, rems(CARET_SLOT_HEIGHT / 16.0)))
+        .child(after)
 }
 
 /// Text input for the wizard.
@@ -1765,6 +1953,7 @@ impl EntityInputHandler for LandingWindow {
             state.active_mut().unmark();
             cx.notify();
         }
+        self.restart_create_caret_blink(cx);
     }
 
     fn replace_text_in_range(
@@ -1779,6 +1968,9 @@ impl EntityInputHandler for LandingWindow {
         {
             cx.notify();
         }
+        // Typing and IME composition are edits: the caret stands solid while the reader works and
+        // starts blinking again when they stop.
+        self.restart_create_caret_blink(cx);
     }
 
     fn replace_and_mark_text_in_range(
@@ -1801,6 +1993,7 @@ impl EntityInputHandler for LandingWindow {
                 cx.notify();
             }
         }
+        self.restart_create_caret_blink(cx);
     }
 
     fn bounds_for_range(

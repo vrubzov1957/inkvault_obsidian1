@@ -1132,9 +1132,26 @@ pub enum RenameHistory {
 
 impl RenameHistory {
     /// Whether the reader may be offered a history-preserving rename.
+    ///
+    /// A **dirty** path is offered too (iteration 101, item 6). The preflight used to stop at
+    /// `Dirty` and rename on disk without asking, which is the one case where the reader's answer
+    /// matters most: the note has history *and* work Git has not seen. Git can still carry it — the
+    /// rename commits the note's current content first and moves it immediately afterwards — so the
+    /// prompt asks, and the uncommitted work becomes part of the trail instead of being the reason
+    /// the trail stops.
     #[must_use]
     pub fn preserves_history(self) -> bool {
-        matches!(self, Self::Preserved)
+        matches!(self, Self::Preserved | Self::Dirty)
+    }
+
+    /// Whether Git has to be given the path's current content before it can carry the move.
+    ///
+    /// True only for [`Self::Dirty`]: `git mv` refuses to move a path whose working tree or index
+    /// has changes, and committing them first is what makes the move a rename of the note the
+    /// reader is looking at rather than of some older committed version.
+    #[must_use]
+    pub fn commits_before_move(self) -> bool {
+        matches!(self, Self::Dirty)
     }
 
     /// The reason a rename of this path cannot go through Git, or `None` when it can.
@@ -1226,12 +1243,31 @@ fn plain_rename(root: &Path, from: &str, to: &str) -> Result<(), String> {
 /// trail, and the reader is told which one they got.
 pub fn rename_file_with_commit(root: &Path, from: &str, to: &str) -> Result<RenameOutcome, String> {
     let history = rename_history(root, from)?;
-    if let Some(reason) = history.plain_reason() {
+    if !history.preserves_history() {
+        let reason = history
+            .plain_reason()
+            .expect("a path Git cannot carry has a reason");
         plain_rename(root, from, to)?;
         return Ok(RenameOutcome::Plain {
             reason,
             detail: String::new(),
         });
+    }
+    if history.commits_before_move() {
+        // `git mv` refuses a dirty path, so the note's current content is committed first and the
+        // move follows. The commit is the *note's*, named so the reader sees why it exists; a
+        // failure here (no identity configured, a hook, a lock) leaves the file where it is, and the
+        // rename still happens on disk — losing the rename is worse than losing the trail
+        // (ADR-0117).
+        let message =
+            format!("InkVault: commit uncommitted changes to {from} before renaming to {to}");
+        if let Err(detail) = commit_file(root, from, &message) {
+            plain_rename(root, from, to)?;
+            return Ok(RenameOutcome::Plain {
+                reason: PlainRenameReason::GitFailed,
+                detail,
+            });
+        }
     }
 
     let mut move_command = git_command(root);
@@ -1709,6 +1745,115 @@ mod tests {
                 .expect("historical old path"),
             "historical body\n"
         );
+
+        let _ = fs::remove_dir_all(root);
+    }
+
+    /// The reader's report (iteration 101, item 6): a note with uncommitted changes skipped the
+    /// prompt entirely and was renamed on disk, so the one rename that had work worth carrying was
+    /// the one Git never got to carry. The current content is committed first, the move follows, and
+    /// the reader's paragraph is in the history rather than in the working tree of a lost trail.
+    #[test]
+    fn a_dirty_note_is_committed_before_it_is_renamed_through_git() {
+        if !git_available() {
+            return;
+        }
+        let root = temp_repo();
+        init_repo(&root);
+
+        fs::write(root.join("draft.md"), "committed body\n").expect("write draft");
+        assert_git_ok(&root, &["add", "--", "draft.md"]);
+        assert_git_ok(&root, &["commit", "-m", "draft one"]);
+        // The reader's unsaved-to-Git work: the working tree is dirty and `git mv` would refuse it.
+        fs::write(root.join("draft.md"), "committed body\nsecond paragraph\n").expect("edit draft");
+
+        assert_eq!(
+            rename_history(&root, "draft.md").expect("preflight"),
+            RenameHistory::Dirty,
+            "a tracked path with work Git has not seen"
+        );
+        assert!(
+            RenameHistory::Dirty.preserves_history(),
+            "and Git can still carry the rename"
+        );
+
+        let outcome = rename_file_with_commit(&root, "draft.md", "final.md").expect("rename");
+        assert_eq!(outcome, RenameOutcome::Committed);
+        assert!(!root.join("draft.md").exists());
+        assert!(root.join("final.md").exists());
+
+        let rename_status = String::from_utf8_lossy(
+            &assert_git_ok(
+                &root,
+                &[
+                    "show",
+                    "--format=",
+                    "--name-status",
+                    "--find-renames",
+                    "HEAD",
+                ],
+            )
+            .stdout,
+        )
+        .to_string();
+        assert!(
+            rename_status
+                .lines()
+                .any(|line| line.starts_with('R') && line.contains("\tdraft.md\tfinal.md")),
+            "the move must be a rename, not a delete plus an add: {rename_status:?}"
+        );
+
+        let history = history_file(&root, "final.md", 20).expect("renamed history");
+        let subjects: Vec<&str> = history.iter().map(|entry| entry.subject.as_str()).collect();
+        assert_eq!(
+            subjects.first().copied(),
+            Some("Rename draft.md to final.md"),
+            "the rename heads the trail: {subjects:?}"
+        );
+        let saved = history
+            .iter()
+            .find(|entry| {
+                entry
+                    .subject
+                    .starts_with("InkVault: commit uncommitted changes")
+            })
+            .expect("the uncommitted content was committed before the move");
+        assert_eq!(saved.historical_path, "draft.md");
+        assert_eq!(
+            read_historical_file(&root, &saved.historical_path, &saved.oid)
+                .expect("the saved body"),
+            "committed body\nsecond paragraph\n",
+            "the reader's paragraph is in the history, before the rename"
+        );
+
+        let _ = fs::remove_dir_all(root);
+    }
+
+    /// A rename Git cannot carry at all still happens on disk, and says why (ADR-0117).
+    #[test]
+    fn an_untracked_note_still_renames_on_disk_with_a_reason() {
+        if !git_available() {
+            return;
+        }
+        let root = temp_repo();
+        init_repo(&root);
+        fs::write(root.join("loose.md"), "never committed\n").expect("write loose");
+
+        assert_eq!(
+            rename_history(&root, "loose.md").expect("preflight"),
+            RenameHistory::Untracked
+        );
+        assert!(!RenameHistory::Untracked.preserves_history());
+        let outcome = rename_file_with_commit(&root, "loose.md", "kept.md").expect("rename");
+        assert_eq!(
+            outcome,
+            RenameOutcome::Plain {
+                reason: PlainRenameReason::Untracked,
+                detail: String::new(),
+            }
+        );
+        assert!(!root.join("loose.md").exists());
+        assert!(root.join("kept.md").exists());
 
         let _ = fs::remove_dir_all(root);
     }

@@ -1,8 +1,8 @@
 [package]
 name = "oxcrypt-core"
 version = "0.3.0"
-edition = "2024"
-rust-version = "1.98.0"
+edition = "2024"          # INKVAULT-PATCH(1): workspace-inherited keys spelled out
+rust-version = "1.98.0"   # INKVAULT-PATCH(1)
 authors = ["Aggustin Covarrubias <gh@agucova.dev>"]
 description = "Core Cryptomator vault encryption library for OxCrypt"
 license = "MPL-2.0"

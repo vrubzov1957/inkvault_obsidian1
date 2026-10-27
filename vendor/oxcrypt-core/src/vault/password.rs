@@ -89,6 +89,18 @@ pub struct ValidatedPassword {
     /// Path to the vault.
     pub(crate) vault_path: PathBuf,
     /// The unlocked master key.
+    ///
+    /// **InkVault patch** (`INKVAULT-PATCH(4)`): `allow(dead_code)` when the `async` feature is off.
+    /// Upstream reads this field only through [`ValidatedPassword::master_key`], whose one caller is
+    /// `VaultOperationsAsync::from_validated` in `vault/operations_async.rs` — a module behind
+    /// `#[cfg(feature = "async")]`. InkVault consumes this crate with `default-features = false`
+    /// (handbook §1.2, `UPSTREAM.md`), so in this build the field and its accessor have no reader and
+    /// rustc reports them as dead code, which `just check` would otherwise print on every run.
+    ///
+    /// The attribute is *conditional* on purpose: it silences the warning only in the configuration
+    /// where the consumer is compiled out, so an upstream release that stops reading the key in the
+    /// async build still warns. Do not replace it with a bare `#[allow(dead_code)]`.
+    #[cfg_attr(not(feature = "async"), allow(dead_code))]
     pub(crate) master_key: Arc<MasterKey>,
     /// The cipher combination from vault config.
     pub(crate) cipher_combo: CipherCombo,
@@ -115,6 +127,11 @@ impl ValidatedPassword {
     /// Get a reference to the master key.
     ///
     /// This is primarily for internal use by the vault operations.
+    ///
+    /// **InkVault patch** (`INKVAULT-PATCH(4)`): the same conditional attribute as the field it
+    /// reads, for the same reason — its only caller is behind the `async` feature, which InkVault
+    /// does not enable. See `UPSTREAM.md` §"Local changes".
+    #[cfg_attr(not(feature = "async"), allow(dead_code))]
     pub(crate) fn master_key(&self) -> Arc<MasterKey> {
         Arc::clone(&self.master_key)
     }

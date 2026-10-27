@@ -294,3 +294,24 @@ Changes to the architectural rules in the implementation handbook require an ADR
 - [ADR-0205](0205-iteration-100-an-encrypted-move-asks-the-tree-not-the-system-picker.md) —
   iteration 100: Move in an encrypted vault asks the decrypted tree, because the system picker can
   only name ciphertext directories.
+- [ADR-0206](0206-iteration-101-the-wizard-is-a-window-sized-modal-and-create-can-say-what-is-missing.md)
+  — iteration 101: the create-protected-vault wizard is a window-sized modal whose body is the only
+  item that can shrink, and Create is pressable so a half-filled form can say what is missing.
+- [ADR-0207](0207-iteration-101-a-link-annotation-is-a-branch-behind-one-constant.md) — iteration
+  101: the link-to-annotation rewrite is one branch behind `LINK_ANNOTATIONS_ENABLED`, off, and the
+  appendix starts with a generated `---` rule.
+- [ADR-0208](0208-iteration-101-a-caret-is-a-quad-in-every-field.md) — iteration 101: every
+  single-line field paints its caret with `caret_slot`, a zero-width quad, and the wizard splits its
+  text run around it.
+- [ADR-0209](0209-iteration-101-one-predicate-names-the-surface-that-owns-the-keyboard.md) —
+  iteration 101: `overlay_owns_keyboard()` is the one list of surfaces above the editor, and the
+  correction popup, the key routing and the platform text input all ask it.
+- [ADR-0210](0210-iteration-101-a-dirty-note-commits-before-it-moves.md) — iteration 101: a note
+  with uncommitted changes is offered the Git rename, and the Git path commits the current content
+  before `git mv`.
+- [ADR-0211](0211-iteration-101-the-dismissed-word-is-the-word-the-plan-names.md) — iteration 101:
+  the dismissal and the plan share one word rule (letters and digits), so `Escape` cancels the plan
+  it is looking at.
+- [ADR-0212](0212-iteration-101-the-vendored-provider-carries-a-patch-register.md) — iteration 101:
+  every local change to `vendor/oxcrypt-core` carries an `INKVAULT-PATCH(n)` marker and a row in
+  `UPSTREAM.md`, and the audit compares the two.
