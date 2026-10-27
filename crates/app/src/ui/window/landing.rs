@@ -22,6 +22,13 @@ enum CreateField {
     Confirmation,
 }
 
+/// The glyph a password line paints once per character of its value.
+///
+/// It is three UTF-8 bytes wide, so any offset measured in it is a byte offset that has to be
+/// multiplied by this string's length — not the character count the mask is built from. Both the
+/// mask and the caret read this constant, so the two cannot drift apart (ADR-0213).
+const MASKED_GLYPH: &str = "•";
+
 /// The "Create protected vault" wizard (handbook §11.1 and §11.2).
 ///
 /// One form rather than a stepper: everything the handbook asks the reader to commit to — parent
@@ -93,7 +100,8 @@ impl CreateEncryptedState {
     /// be mapped through characters rather than bytes: an astral character is two UTF-16 code units
     /// and four UTF-8 bytes in the text, and one `•` (and one caret position) in the mask. `masked`
     /// says which of the two spaces the answer is measured in, and the answer is a byte offset into
-    /// the string the renderer actually draws.
+    /// the string the renderer actually draws — for a masked line that means the character count
+    /// times [`MASKED_GLYPH`]'s width, because a `•` is three bytes and not one.
     fn caret_byte_in_run(&self, field: CreateField, masked: bool) -> usize {
         let line = self.line(field);
         let caret_utf16 = {
@@ -106,7 +114,7 @@ impl CreateEncryptedState {
         };
         let caret_byte = utf8_offset_for_utf16_in_str(line.as_str(), caret_utf16, false);
         if masked {
-            line.as_str()[..caret_byte].chars().count()
+            line.as_str()[..caret_byte].chars().count() * MASKED_GLYPH.len()
         } else {
             caret_byte
         }
@@ -1217,38 +1225,22 @@ impl LandingWindow {
         // The caret's blink is the *window's*, not one line's, so it is read once and each line is
         // told whether it is the line it belongs to.
         let caret_visible = self.create_caret_visible;
-        let masked_passphrase = "•".repeat(password_len);
-        let masked_confirmation = "•".repeat(confirmation_len);
+        let masked_passphrase = MASKED_GLYPH.repeat(password_len);
+        let masked_confirmation = MASKED_GLYPH.repeat(confirmation_len);
         // One value, one caret, one placeholder: the split every single-line field in the window
         // builds (ADR-0177). An empty line has nothing before the caret and the placeholder after it,
         // so the caret stands at the left edge of the field rather than at the end of the label.
-        let split = |value: &str, caret: usize, placeholder: &'static str| {
-            if value.is_empty() {
-                (
-                    SharedString::from(""),
-                    SharedString::from(placeholder),
-                    true,
-                )
-            } else {
-                let caret = caret.min(value.len());
-                (
-                    SharedString::from(value[..caret].to_owned()),
-                    SharedString::from(value[caret..].to_owned()),
-                    false,
-                )
-            }
-        };
-        let (name_before, name_after, name_placeholder) = split(
+        let (name_before, name_after, name_placeholder) = split_run(
             &name,
             state.caret_byte_in_run(CreateField::Name, false),
             tr("Vault name"),
         );
-        let (password_before, password_after, password_placeholder) = split(
+        let (password_before, password_after, password_placeholder) = split_run(
             &masked_passphrase,
             state.caret_byte_in_run(CreateField::Passphrase, true),
             tr("Password"),
         );
-        let (confirmation_before, confirmation_after, confirmation_placeholder) = split(
+        let (confirmation_before, confirmation_after, confirmation_placeholder) = split_run(
             &masked_confirmation,
             state.caret_byte_in_run(CreateField::Confirmation, true),
             tr("Confirm password"),
@@ -1859,6 +1851,37 @@ fn form_label(settings: &AppSettings, text: &'static str) -> gpui::Div {
         .child(text)
 }
 
+/// Split the run a single-line field paints at `caret_byte`.
+///
+/// The caret is a byte offset into `value` — the string the line actually draws — so the two halves
+/// must meet on a character boundary. The offset is clamped to the end and then back to the nearest
+/// boundary: a stale or mis-scaled caret moves the caret, it never aborts the frame. That clamp is
+/// the second half of the iteration-101 correction: the masked lines measure their caret in `•`s, and
+/// slicing one of those three-byte glyphs at byte 1 panicked every frame the password line owned the
+/// caret (ADR-0213).
+fn split_run(
+    value: &str,
+    caret_byte: usize,
+    placeholder: &'static str,
+) -> (SharedString, SharedString, bool) {
+    if value.is_empty() {
+        return (
+            SharedString::from(""),
+            SharedString::from(placeholder),
+            true,
+        );
+    }
+    let mut caret = caret_byte.min(value.len());
+    while !value.is_char_boundary(caret) {
+        caret -= 1;
+    }
+    (
+        SharedString::from(value[..caret].to_owned()),
+        SharedString::from(value[caret..].to_owned()),
+        false,
+    )
+}
+
 /// One line of the create-protected-vault form: a bordered box holding the text (or its masked
 /// form) with a painted caret at the insertion point, and the line that owns the caret outlined in
 /// the accent colour. A click on any line moves the caret's line to it — the text itself is only
@@ -2056,5 +2079,85 @@ impl EntityInputHandler for LandingWindow {
             utf16 = utf16.saturating_add(ch.len_utf16());
         }
         Some(utf16)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The masked caret is a byte offset into the run the line paints — `•` per character — and not
+    /// the character count it is measured in. Returning the count is the iteration-101 panic: on a
+    /// non-empty password line the caret sat at byte 1, inside the first three-byte glyph (ADR-0213).
+    #[test]
+    fn the_caret_in_a_masked_line_lands_after_the_glyphs_it_counts() {
+        let mut state = CreateEncryptedState::new();
+        state.passphrase.replace(None, "ключ🔑", None);
+        let mask = MASKED_GLYPH.repeat(5);
+
+        // After "ключ" the value is four characters and eight bytes, but the mask is twelve bytes:
+        // four three-byte bullets.
+        state.passphrase.set_selection(0, 4);
+        let caret = state.caret_byte_in_run(CreateField::Passphrase, true);
+        assert_eq!(caret, 4 * MASKED_GLYPH.len());
+        let (before, after, placeholder) = split_run(&mask, caret, "Password");
+        assert!(!placeholder);
+        assert_eq!(before.as_ref(), "••••");
+        assert_eq!(after.as_ref(), "•");
+
+        // After the astral character the caret is the end of both runs: five characters, fifteen
+        // bytes, and the whole mask on the before side.
+        state.passphrase.set_selection(0, 6);
+        let caret = state.caret_byte_in_run(CreateField::Passphrase, true);
+        assert_eq!(caret, mask.len());
+        let (before, after, _) = split_run(&mask, caret, "Password");
+        assert_eq!(before.as_ref(), mask.as_str());
+        assert_eq!(after.as_ref(), "");
+    }
+
+    /// The unmasked lines keep the UTF-8 byte offset the text input already uses: four Cyrillic
+    /// characters are eight bytes, and an astral one is four more.
+    #[test]
+    fn the_caret_in_a_typed_line_is_a_byte_offset_into_the_text() {
+        let mut state = CreateEncryptedState::new();
+        state.name.replace(None, "ключ🔑", None);
+
+        state.name.set_selection(0, 4);
+        assert_eq!(state.caret_byte_in_run(CreateField::Name, false), 8);
+
+        state.name.set_selection(0, 6);
+        assert_eq!(
+            state.caret_byte_in_run(CreateField::Name, false),
+            "ключ🔑".len()
+        );
+    }
+
+    /// An offset that is not on a character boundary moves to the glyph's edge instead of slicing
+    /// through it. Byte 1 of a `•` is exactly the offset the panic report named.
+    #[test]
+    fn a_caret_inside_a_multibyte_glyph_moves_to_its_edge() {
+        let (before, after, placeholder) = split_run("•", 1, "Password");
+        assert!(!placeholder);
+        assert_eq!(before.as_ref(), "");
+        assert_eq!(after.as_ref(), "•");
+
+        let (before, after, _) = split_run("•••", 4, "Password");
+        assert_eq!(before.as_ref(), "•");
+        assert_eq!(after.as_ref(), "••");
+
+        // A stale offset past the end is the end of the run, not a second way to fail.
+        let (before, after, _) = split_run("•••", 99, "Password");
+        assert_eq!(before.as_ref(), "•••");
+        assert_eq!(after.as_ref(), "");
+    }
+
+    /// An empty line has nothing before the caret and the placeholder after it, so the caret stands
+    /// at the left edge of the field rather than at the end of the label.
+    #[test]
+    fn an_empty_line_paints_its_placeholder_after_the_caret() {
+        let (before, after, placeholder) = split_run("", 99, "Password");
+        assert!(placeholder);
+        assert_eq!(before.as_ref(), "");
+        assert_eq!(after.as_ref(), "Password");
     }
 }

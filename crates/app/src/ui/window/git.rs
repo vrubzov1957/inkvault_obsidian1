@@ -2523,7 +2523,7 @@ impl WorkspaceWindow {
                             .text_size(ui_text_px(&self.app.settings, 16.0))
                             .text_color(TEXT)
                             .child(if commits_first {
-                                tr("This note has uncommitted Git changes")
+                                tr("This note has uncommitted changes")
                             } else {
                                 tr("This file has Git history")
                             }),
@@ -2541,21 +2541,12 @@ impl WorkspaceWindow {
                                     .text_size(ui_text_px(&self.app.settings, 12.0))
                                     .line_height(ui_text_px(&self.app.settings, 18.0))
                                     .text_color(TEXT_MUTED)
-                            .child(tr(
-                                "A plain filesystem rename can make the existing history harder to follow. InkVault can perform the move through Git and create a rename commit, or rename only on disk without touching Git.",
-                            ))
-                            .when(commits_first, |column| {
-                                column.child(
-                                    div()
-                                        .text_size(ui_text_px(&self.app.settings, 12.0))
-                                        .line_height(ui_text_px(&self.app.settings, 18.0))
-                                        .text_color(TEXT_MUTED)
-                                        .child(tr(
-                                            "Renaming with Git commits the note's current content first, because Git will not move a file with uncommitted changes. The rename commit follows immediately, so the history keeps both.",
-                                        )),
-                                )
-                            }),
-                    )
+                                    .child(if commits_first {
+                                        tr("Changes are saved first, then Git records the rename.")
+                                    } else {
+                                        tr("Git records the rename in the file history.")
+                                    }),
+                            )
                             .child(
                                 div()
                                     .p_2()

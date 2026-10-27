@@ -30,9 +30,12 @@ whether `after` is the placeholder) instead of one string, and paints `before`, 
 That split is the shape every other single-line field already had; the wizard was the last field
 painting one run.
 
-The caret's position inside a masked line is a character count, not a byte offset: `caret_byte_in_run`
-maps the caret through `chars()`, so an astral character is four UTF-8 bytes in the text and one `•`
-(and one caret position) in the mask.
+The caret's position inside a masked line is measured in characters, but the renderer needs a byte
+offset into what it draws: `caret_byte_in_run` maps the caret through `chars()` and then converts
+that count back to bytes through `MASKED_GLYPH`, so an astral character is four UTF-8 bytes in the
+text and one `•` (three bytes, and one caret position) in the mask. **Corrected 2026-10-28:** this
+paragraph originally called the answer a character count, which is what panicked the password line
+when the run was sliced with it — ADR-0213.
 
 ## Consequences
 

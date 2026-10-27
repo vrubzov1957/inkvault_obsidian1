@@ -315,3 +315,9 @@ Changes to the architectural rules in the implementation handbook require an ADR
 - [ADR-0212](0212-iteration-101-the-vendored-provider-carries-a-patch-register.md) — iteration 101:
   every local change to `vendor/oxcrypt-core` carries an `INKVAULT-PATCH(n)` marker and a row in
   `UPSTREAM.md`, and the audit compares the two.
+- [ADR-0213](0213-iteration-101-correction-a-masked-caret-is-a-byte-offset-into-the-mask.md) —
+  iteration 101 correction: a masked line's caret is a byte offset into its `•` run, and the split
+  clamps to a character boundary, so focusing a non-empty password line cannot slice through a glyph.
+- [ADR-0214](0214-iteration-101-correction-a-rename-names-its-destination.md) — iteration 101
+  correction: the rename commit is `Rename > <to>`, and the dirty prompt says the one consequence in
+  one short line instead of explaining Git.

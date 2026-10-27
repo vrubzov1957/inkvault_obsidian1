@@ -1289,7 +1289,10 @@ pub fn rename_file_with_commit(root: &Path, from: &str, to: &str) -> Result<Rena
 
     let mut commit = git_command(root);
     commit.args(["commit", "--only", "-m"]);
-    commit.arg(format!("Rename {from} to {to}"));
+    // The subject is the one line the history list paints, so it names only the destination. The
+    // old path is already the parent of this commit in the trail; repeating it made every rename
+    // row too long to scan (iteration 101 amendment, item 1i).
+    commit.arg(format!("Rename > {to}"));
     commit.arg("--");
     commit.arg(from);
     commit.arg(to);
@@ -1807,7 +1810,7 @@ mod tests {
         let subjects: Vec<&str> = history.iter().map(|entry| entry.subject.as_str()).collect();
         assert_eq!(
             subjects.first().copied(),
-            Some("Rename draft.md to final.md"),
+            Some("Rename > final.md"),
             "the rename heads the trail: {subjects:?}"
         );
         let saved = history
@@ -1887,10 +1890,7 @@ mod tests {
         let subjects: Vec<&str> = history.iter().map(|entry| entry.subject.as_str()).collect();
         assert_eq!(
             subjects,
-            vec![
-                "Rename Untitled 4.md to obs-93.md",
-                "InkVault automatic commit"
-            ],
+            vec!["Rename > obs-93.md", "InkVault automatic commit"],
             "a copy starts a new history; only the copy commit and what came after belong to it"
         );
 

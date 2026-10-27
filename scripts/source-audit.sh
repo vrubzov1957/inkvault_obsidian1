@@ -13084,6 +13084,19 @@ for name, expected in fields.items():
             assert line.lstrip().startswith("//"), (
                 name + ": the caret glyph is painted again: " + line.strip()
             )
+
+# A masked line paints one three-byte `•` per character, so its caret offset is a byte offset into
+# the mask, and the split never slices through a glyph. Returning the character count was the
+# iteration-101 panic (the split asked for byte 1, inside the first three-byte bullet).
+landing = (root / "ui/window/landing.rs").read_text(encoding="utf-8")
+assert "const MASKED_GLYPH: &str = \"\u2022\";" in landing, "the mask glyph is not one constant"
+assert "MASKED_GLYPH.repeat(password_len)" in landing, "the password mask no longer uses the constant"
+assert "chars().count() * MASKED_GLYPH.len()" in landing, (
+    "the masked caret is measured in characters again, and the render slices bytes"
+)
+assert "while !value.is_char_boundary(caret)" in landing, (
+    "a caret off a character boundary slices through a glyph again"
+)
 PY101B'
 
 # The palette is the topmost surface whenever it is open, so the find bar behind it takes nothing:
@@ -13240,6 +13253,28 @@ assert "pending.commits_first = commits_first;" in flat(git_ui), (
     "the prompt state is not told that the move commits first"
 )
 assert "commits_first: false," in flat(window), "the pending decision has no default for the new field"
+
+# A rename commit names its destination and nothing else: the history row is one line, and the old
+# path is already the parent commit. The prompt says what the two buttons do in one short line
+# instead of explaining Git to the reader (iteration 101 amendment, ADR-0214).
+assert "commit.arg(format!(\"Rename > {to}\"));" in rename, (
+    "the rename commit names both paths again, and the history row grows"
+)
+assert "format!(\"Rename {from} to {to}\")" not in command, "the old two-path rename subject is back"
+assert "tr(\"This note has uncommitted changes\")" in flat(git_ui), (
+    "the dirty prompt title is long again"
+)
+assert "tr(\"Changes are saved first, then Git records the rename.\")" in flat(git_ui), (
+    "the dirty prompt no longer says the one thing the reader needs"
+)
+assert "tr(\"Git records the rename in the file history.\")" in flat(git_ui), (
+    "the clean prompt lost its one-line explanation"
+)
+for stale in (
+    "A plain filesystem rename can make the existing history harder to follow",
+    "Renaming with Git commits the note",
+):
+    assert stale not in git_ui, "the long prompt copy is back: " + stale
 PY101E'
 
 # The link-to-annotation rewrite is a branch behind one constant and the constant is off (item 4).
@@ -13350,6 +13385,8 @@ adrs = [
     "0210-iteration-101-a-dirty-note-commits-before-it-moves.md",
     "0211-iteration-101-the-dismissed-word-is-the-word-the-plan-names.md",
     "0212-iteration-101-the-vendored-provider-carries-a-patch-register.md",
+    "0213-iteration-101-correction-a-masked-caret-is-a-byte-offset-into-the-mask.md",
+    "0214-iteration-101-correction-a-rename-names-its-destination.md",
 ]
 index = read("docs/adr/README.md")
 for name in adrs:
@@ -13365,7 +13402,7 @@ assert "## Status" in report, "the report has no Status section"
 assert any(verdict in report for verdict in ("**SUCCESS**", "**PARTIAL**", "**BLOCKED**")), (
     "the report does not state a verdict"
 )
-for number in range(206, 213):
+for number in range(206, 215):
     assert "ADR-0%d" % number in report, number
 PY101H'
 

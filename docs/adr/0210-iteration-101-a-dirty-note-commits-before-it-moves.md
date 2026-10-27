@@ -23,16 +23,20 @@ only for `Dirty`.
 `rename_file_with_commit` asks it and, for a dirty path, commits the note's **current content** first
 (`commit_file`, message `InkVault: commit uncommitted changes to <from> before renaming to <to>`),
 then runs `git mv` and the rename commit exactly as it does for a clean path. The result is one
-rename commit whose parent holds the reader's paragraph.
+rename commit whose parent holds the reader's paragraph. The rename commit itself is
+`Rename > <to>`: the destination is the row, and the source is already the parent commit
+(ADR-0214).
 
 If the commit fails — no identity configured, a hook, a held lock — the rename still happens on disk
 and reports `RenameOutcome::Plain { reason: GitFailed }`. A refused rename is worse than a lost
 trail (ADR-0117), so the fallback direction does not change.
 
 The prompt says what the move will do: `PendingGitRenameDecision::commits_first` is carried from the
-preflight, the title becomes *This note has uncommitted Git changes*, and the body adds a sentence
-saying the current content is committed first because Git will not move a file with uncommitted
-changes. The reader is told before they press the button, not after they read their history.
+preflight, the title becomes *This note has uncommitted changes*, and the body is one sentence —
+*Changes are saved first, then Git records the rename.* The reader is told the one consequence that
+the buttons cannot state, before they press one, not after they read their history; the two
+paragraphs that explained `git mv` and the index were removed in the iteration 101 amendment
+(ADR-0214).
 
 ## Consequences
 

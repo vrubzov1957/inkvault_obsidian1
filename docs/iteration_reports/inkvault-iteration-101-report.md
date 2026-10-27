@@ -1,4 +1,4 @@
-# InkVault iteration 101 report: eight field reports, and the one rule behind five of them
+# InkVault iteration 101 report: eight field reports, three corrections, and the one rule behind five of them
 
 **Project:** InkVault · **Date:** 2026-10-28 · **Working document:** `docs/working/inkvault-iteration-101-worklog.md`
 
@@ -6,9 +6,16 @@
 
 **PARTIAL**
 
-All eight items are done and every gate that can run on this host is green. The status is PARTIAL for
+All eight items are done, and so are the three corrections the first pass's field reports produced
+(items 1h–1j), and every gate that can run on this host is green. The status is PARTIAL for
 the same two reasons iteration 100 was: official-client interoperability (handbook §1.3, §15.2) was not
 run, and `cargo-deny` is not installed here. Nothing in this iteration is half-finished.
+
+**Amendment, 2026-10-28.** Three reports arrived after the first pass and are fixed and gated in this
+same iteration: the create-protected-vault password line panicked when it owned a non-empty caret
+(`end byte index 1 is not a char boundary`), the Git rename commit named both paths and clipped its
+history row, and the uncommitted-changes rename prompt ran past five lines. They are items 12–14
+below, ADR-0213 and ADR-0214, and the verification table was re-run after them.
 
 A second, narrower limitation is recorded honestly in *Not done and limitations*: this host cannot
 drive the gpui window, so the six visual items were verified by reading the code, by the shape they
@@ -25,7 +32,7 @@ guard.
    (`flex_auto + min_h(px(0.0)) + overflow_y_scroll`) and the footer is `flex_none()` and last.
    Evidence: `crates/app/src/ui/window/landing.rs::render_create_encrypted`; ADR-0206; the audit guard
    *Iteration 101 the create-protected-vault wizard is a window-sized modal with a footer that cannot
-   leave*; `cargo check`, `clippy -D warnings` and `cargo test -p inkvault-app` (733 passed) green.
+   leave*; `cargo check`, `clippy -D warnings` and `cargo test -p inkvault-app` (737 passed) green.
    One cause explains four of the six: the root was a zero-width flex item at the right end of the
    landing row, so `modal_backdrop`'s `absolute + size_full` resolved against a box with no size.
 2. **Create is reachable and says what is missing** — **done** (item 1c). `dialog_button(..., ready,
@@ -64,34 +71,47 @@ guard.
     `dead_code` warnings no longer appear in `cargo check`; every local change carries an
     `INKVAULT-PATCH(n)` marker and a row in `vendor/oxcrypt-core/UPSTREAM.md`, compared by a guard.
     ADR-0212.
+12. **Focusing a non-empty password line no longer panics** — **done** (item 1h, amendment). The masked
+    caret was a character count sliced as bytes, so byte 1 landed inside the first `•` and aborted the
+    frame. `MASKED_GLYPH` is one constant for the mask and its caret, `caret_byte_in_run` returns a
+    byte offset into the mask, and `split_run` clamps any offset to a character boundary. Four tests,
+    the caret guard and two probe cases. ADR-0213.
+13. **A rename history row names only the destination** — **done** (item 1i, amendment). The commit
+    subject is `Rename > new-name`; the old path is already the parent commit. The two command tests
+    read the subject back from the trail. ADR-0214.
+14. **The dirty-rename prompt fits five lines** — **done** (item 1j, amendment). Two paragraphs about
+    `git mv`, the index and commit order became one sentence: *Changes are saved first, then Git
+    records the rename.* The title lost its redundant *Git*; the clean prompt says *Git records the
+    rename in the file history.* The catalog still has 730 ids because two long ids became two short
+    ones. ADR-0214.
 
 ## Changed and new files
 
 | Path | Type | What changed and why |
 |---|---|---|
-| `crates/app/src/ui/window/landing.rs` | modified | Wizard root is a window-sized overlay; body/footer/panel split into locals; `flex_auto` body; caret split around the run; label «Set password» |
+| `crates/app/src/ui/window/landing.rs` | modified | Wizard root is a window-sized overlay; body/footer/panel split into locals; `flex_auto` body; caret split around the run; `MASKED_GLYPH` and `split_run`; four caret tests; label «Set password» |
 | `crates/app/src/ui/window/chrome_helpers.rs` | modified | New `caret_slot` and `CARET_SLOT_HEIGHT` — one caret shape for every single-line field |
 | `crates/app/src/ui/window/mod.rs` | modified | `overlay_owns_keyboard()`; `search_accepts_platform_input()` delegates; four caret call sites; the find branch asks the predicate; `PendingGitRenameDecision::commits_first` |
 | `crates/app/src/ui/window/find.rs` | modified | `find_accepts_platform_input()` excludes the palette; the caret follows it; the field uses `caret_slot` |
 | `crates/app/src/ui/window/settings.rs` | modified | Font filter caret uses `caret_slot` |
 | `crates/app/src/ui/window/spelling.rs` | modified | `spelling_keys_armed` asks `overlay_owns_keyboard()` first |
 | `crates/app/src/spelling/popup_state.rs` | modified | `word_run_ending_at` is the one run rule; `word_run_at` grows only at the run's end; two new tests |
-| `crates/app/src/git/command.rs` | modified | `Dirty` preserves history; `commits_before_move`; commit before `git mv`; two new tests |
-| `crates/app/src/ui/window/git.rs` | modified | The prompt says the move commits first |
+| `crates/app/src/git/command.rs` | modified | `Dirty` preserves history; `commits_before_move`; commit before `git mv`; rename subject `Rename > <to>`; two new tests |
+| `crates/app/src/ui/window/git.rs` | modified | The prompt says the move commits first, in one short line; the dirty title loses its redundant *Git* |
 | `crates/markdown-cleanup/src/lib.rs` | modified | `LINK_ANNOTATIONS_ENABLED`, `cleanup_with`, `rewrite_link_as_annotation`, `links_appendix`, `APPENDIX_RULE`; the warning text follows the switch |
-| `crates/app/assets/locales/ru.json` | modified | «Задать пароль» and three missing Git-rename translations |
+| `crates/app/assets/locales/ru.json` | modified | «Задать пароль», three missing Git-rename translations, and the two long dirty-prompt ids replaced by two short sentences |
 | `plugins/markdown-cleanup/README.md` | modified | Documents the disabled branch and the `---` rule |
 | `vendor/oxcrypt-core/src/vault/password.rs` | modified | Conditional `allow(dead_code)` on the master-key field and accessor, marked `INKVAULT-PATCH(4)` |
 | `vendor/oxcrypt-core/src/vault/master_key.rs` | modified | `INKVAULT-PATCH(2)` marker on the existing KDF patch |
 | `vendor/oxcrypt-core/Cargo.toml` | modified | `INKVAULT-PATCH(1)` markers on the spelled-out keys |
 | `vendor/oxcrypt-core/UPSTREAM.md` | modified | The prose list became a register table with markers, plus the rebase recipe and the "no warning" gate |
-| `scripts/source-audit.sh` | modified | Eight new guards; five existing guards retargeted to the shapes they now describe |
-| `docs/adr/0206…0212-*.md` | new | Seven decision records |
-| `docs/adr/README.md` | modified | Index entries for 0206–0212 |
-| `CHANGELOG.md` | modified | Iteration 101 entry |
-| `docs/working/inkvault-iteration-101-worklog.md` | new (inherited, rewritten) | The inherited worklog lagged the code and is now the iteration's record |
+| `scripts/source-audit.sh` | modified | Eight new guards; five existing guards retargeted; the caret guard pins the masked byte offset and the boundary clamp; the dirty-rename guard pins the short subject and copy |
+| `docs/adr/0206…0214-*.md` | new | Nine decision records |
+| `docs/adr/README.md` | modified | Index entries for 0206–0214 |
+| `CHANGELOG.md` | modified | Iteration 101 entry and its three corrections |
+| `docs/working/inkvault-iteration-101-worklog.md` | new (inherited, rewritten) | The inherited worklog lagged the code and is now the iteration's record, amendments §9–§10 |
 | `docs/iteration_reports/inkvault-iteration-101-report.md` | new | This report |
-| `dist/cases.iteration-101.json` | new | 24 negative cases for the guard probe (gitignored, like the previous iterations' case files) |
+| `dist/cases.iteration-101.json` | new | 29 negative cases for the guard probe (gitignored, like the previous iterations' case files) |
 
 ## Key decisions
 
@@ -109,6 +129,12 @@ guard.
   `docs/adr/0211-iteration-101-the-dismissed-word-is-the-word-the-plan-names.md`
 - The vendored provider carries a patch register — ADR-0212:
   `docs/adr/0212-iteration-101-the-vendored-provider-carries-a-patch-register.md`
+- A masked caret is a byte offset into its mask, and the split clamps to a character boundary —
+  ADR-0213:
+  `docs/adr/0213-iteration-101-correction-a-masked-caret-is-a-byte-offset-into-the-mask.md`
+- A rename names its destination, and the dirty prompt says its one consequence in one line —
+  ADR-0214:
+  `docs/adr/0214-iteration-101-correction-a-rename-names-its-destination.md`
 
 Deviations and judgement calls:
 
@@ -130,15 +156,15 @@ Deviations and judgement calls:
 | `bash scripts/cargo_toolchain.sh --run fmt --all --check` | passed | |
 | `bash scripts/cargo_toolchain.sh --run check --workspace --all-targets --locked` | passed | no warning from `oxcrypt-core` (baseline printed two `dead_code` warnings) |
 | `bash scripts/cargo_toolchain.sh --run clippy --workspace --all-targets --all-features --locked -- -D warnings` | passed | |
-| `bash scripts/cargo_toolchain.sh --run test --workspace --locked` | passed | `EXIT=0`; 733 in `inkvault-app`, 248 in `inkvault-core`, 55 in the search index, 35 in `inkvault-markdown-cleanup`, plus the smaller suites |
+| `bash scripts/cargo_toolchain.sh --run test --workspace --locked` | passed | `EXIT=0`; 737 in `inkvault-app`, 248 in `inkvault-core`, 55 in the search index, 35 in `inkvault-markdown-cleanup`, plus the smaller suites (1223 total) |
 | `bash scripts/source-audit.sh` | passed | 1002 checks, 0 failed |
 | `bash scripts/audit-encrypted-vault.sh` | passed | |
 | `python3 scripts/i18n_catalog.py --check` | passed | `ok: 730 message ids, 1 catalog(s)` |
-| `python3 -u guard_probe.py scripts/source-audit.sh dist/cases.iteration-101.json --root .` | passed | 24 cases, 24 non-vacuous, 0 failures |
+| `python3 -u guard_probe.py scripts/source-audit.sh dist/cases.iteration-101.json --root .` | passed | 29 cases, 29 non-vacuous, 0 failures |
 | `bash scripts/plugin-cargo.sh` gates inside `plugins/markdown-cleanup` (`just fmt-check`, `just test`, `just build`) | passed | the plugin crate is outside the workspace |
 | `just deny` / `cargo deny check` | not run | `cargo-deny` is not installed on this host |
 | Official-client interoperability (handbook §1.3, §15.2) | not run | no official Cryptomator client or fixtures on this host |
-| On-screen verification of items 1a–1f, 2, 3, 7 | not run | no way to drive the gpui window from this session; see *Manual verification* |
+| On-screen verification of items 1a–1j, 2, 3, 7 | not run | no way to drive the gpui window from this session; see *Manual verification* |
 
 **Pre-existing errors** (present before this iteration, verified on the base commit `c427d24`):
 
@@ -159,6 +185,16 @@ Deviations and judgement calls:
   `an_untracked_note_still_renames_on_disk_with_a_reason`: `crates/app/src/git/command.rs`.
 - The cleanup promised a link rewrite it no longer performs — no test: the warning text is not
   covered, and the change is a message only (`crates/markdown-cleanup/src/lib.rs`).
+- The create-protected-vault password line panicked as soon as it owned a non-empty caret, because
+  the masked caret was a character count sliced as bytes — tests
+  `the_caret_in_a_masked_line_lands_after_the_glyphs_it_counts` and
+  `a_caret_inside_a_multibyte_glyph_moves_to_its_edge`: `crates/app/src/ui/window/landing.rs`. Both
+  fail on the old code (the first with the reader's exact `end byte index 1` panic); they pass now.
+  The typed-line and empty-placeholder tests hold the other two branches.
+- The rename commit and the dirty prompt carried more copy than their rows could show — the two
+  command tests now assert `Rename > final.md` and `Rename > obs-93.md`, and the dirty-rename guard
+  asserts the short message ids and the absence of the old paragraphs
+  (`crates/app/src/git/command.rs`, `crates/app/src/ui/window/git.rs`).
 
 ## Commands
 
@@ -189,8 +225,9 @@ bash scripts/cargo_toolchain.sh --run run -p inkvault-app --locked
    folder row, the three fields and the footer all visible at 700 px height. Nothing may be cut off on
    the right. Click the ordinary-vault rows behind the backdrop: nothing may react.
 3. Click the name line: a caret must blink at the insertion point and the typed characters must not
-   shift sideways. Repeat for both password lines (one `•` per character, the caret between them).
-   Press **Choose…**: the system folder picker must open.
+   shift sideways. Type a password on each password line — including a Cyrillic or emoji character —
+   then click the other password line: the caret must move between the `•`s and the window must stay
+   open. Press **Choose…**: the system folder picker must open.
 4. Fill everything in, tick the acknowledgement: **Create** must turn accent-coloured. Press it with
    the form half-filled: the form must say which line is the problem rather than doing nothing.
 5. Open a note, press `Cmd+F`, then `Cmd+P`. Type in the palette: the text must go to the palette and
@@ -202,10 +239,11 @@ bash scripts/cargo_toolchain.sh --run run -p inkvault-app --locked
    disappear.
 8. Click an image in a note to open the lightbox, then press `Escape`: the picture must close. The
    plan behind it, if any, must still be there.
-9. In a Git-backed vault, edit a note without committing it. Rename it: the prompt must say
-   **This note has uncommitted Git changes** and that the current content is committed first. Choose
-   **Rename with Git**, then check `git log --follow` on the new path: the commit with your paragraph
-   must be there, followed by the rename commit.
+9. In a Git-backed vault, edit a note without committing it. Rename it: the prompt must fit five
+   lines, say **This note has uncommitted changes** and *Changes are saved first, then Git records
+   the rename.* Choose **Rename with Git**, then check `git log --follow` on the new path: the
+   commit with your paragraph must be there, followed by a rename commit whose subject is
+   **Rename > new-name**, not both paths.
 10. Run **Clean Markdown: Partial** on a note with a public link: the link must stay inline, no
     `Links:` block may be appended, and a `[ref]:` definition must survive.
 
@@ -215,7 +253,7 @@ bash scripts/cargo_toolchain.sh --run run -p inkvault-app --locked
 |---|---|---|
 | Official-client interoperability (handbook §1.3, §15.2) | No official Cryptomator client or fixtures on this host; unchanged from iteration 100 | `vendor/oxcrypt-core/UPSTREAM.md` §"Not proven here" |
 | `cargo deny check` | `cargo-deny` is not installed; reported as `not run`, never as passing | `just deny` fails at the binary lookup |
-| On-screen verification of items 1a–1f, 2, 3 and 7 | This session cannot drive the gpui window; the items are verified by reading, by the shared shapes they now use, and by audit guards | *Manual verification* above lists the steps |
+| On-screen verification of items 1a–1j, 2, 3 and 7 | This session cannot drive the gpui window; the items are verified by reading, by the shared shapes they now use, and by audit guards | *Manual verification* above lists the steps |
 | A test for the cleanup warning text | The warning is a message, not a rule; the change is pinned by the audit guard on the switch, not by a test | `crates/markdown-cleanup/src/lib.rs` |
 
 ## Notes for the next iteration
@@ -237,3 +275,9 @@ bash scripts/cargo_toolchain.sh --run run -p inkvault-app --locked
 - **The dirty-rename commit is named by the app**, `InkVault: commit uncommitted changes to <from>
   before renaming to <to>`. If the vault has a commit-message convention, this is the string to
   change, and it is in one place in `rename_file_with_commit`.
+- **A rename row is `Rename > <to>`.** The destination is the only path in the subject; a future
+  report that wants the source back changes one `format!` in `rename_file_with_commit` and the two
+  command tests, but the history row will grow again.
+- **The mask and its caret share `MASKED_GLYPH`.** Changing the bullet to another glyph keeps the
+  offset correct because both sides read the constant; changing it to a one-byte character would also
+  be safe, and the boundary clamp stays as the last line of defence.

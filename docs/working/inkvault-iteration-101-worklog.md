@@ -35,6 +35,9 @@ Two things were inherited from the previous pass and had to be checked rather th
 | 1e | The wizard's fields show a caret | the active line paints a blinking caret at its insertion point | **done** (ADR-0208) |
 | 1f | The folder chooser can be pressed | "Choose…" opens the system folder picker | **done** (same cause as 1a/1d) |
 | 1g | The landing row's button label is not «Защитить» | the label reads as the step that makes a protected vault, in every catalog | **done** — «Set password» / «Задать пароль» |
+| 1h | Focusing a non-empty password line does not panic | the wizard paints a masked caret on every frame, whatever the password's characters are | **done** — amendment, ADR-0213 |
+| 1i | A rename history row names only the destination | the commit subject is `Rename > new-name`, not both paths | **done** — amendment, ADR-0214 |
+| 1j | The dirty-rename prompt fits five lines | one short consequence, no explanation of `git mv`, the index or commit order | **done** — amendment, ADR-0214 |
 | 2 | Cmd+P owns the keyboard over the in-file find bar | with both open, typing and the edit chords go to the palette; the find bar takes nothing | **done** (ADR-0209) |
 | 3 | The Cmd+P caret does not move the text | the query glyphs stay where the shaping put them while the caret crosses them | **done** (ADR-0208) |
 | 4a | The Markdown-cleanup appendix starts with a `---` rule | the generated Links block is separated from the prose by a thematic break | **done** (`inkvault-markdown-cleanup`: 35/35) |
@@ -48,7 +51,7 @@ Two things were inherited from the previous pass and had to be checked rather th
 
 | Area | Files | Relevance |
 |---|---|---|
-| Landing window | `crates/app/src/ui/window/landing.rs` (`CreateEncryptedState`, `render_create_encrypted`, `create_field_line`, `EntityInputHandler for LandingWindow`, `restart_create_caret_blink`) | 1a–1g |
+| Landing window | `crates/app/src/ui/window/landing.rs` (`CreateEncryptedState`, `render_create_encrypted`, `split_run`, `create_field_line`, `EntityInputHandler for LandingWindow`, `restart_create_caret_blink`) | 1a–1h |
 | Landing root | `crates/app/src/ui/window/landing.rs` (`impl Render for LandingWindow`) | 1a, 1d |
 | Shared dialog chrome | `crates/app/src/ui/window/encrypted_ui.rs` (`modal_backdrop`, `modal_panel`, `dialog_button`, `SecretLine`) | 1a–1f |
 | Shared field chrome | `crates/app/src/ui/window/chrome_helpers.rs` (`caret_slot`, `CARET_SLOT_HEIGHT`) | 1e, 3 |
@@ -56,7 +59,7 @@ Two things were inherited from the previous pass and had to be checked rather th
 | Find bar | `crates/app/src/ui/window/find.rs` (`open_find_in_file`, `find_accepts_platform_input`, `render_find_field`) | 2, 3 |
 | Spell dismissal | `crates/app/src/spelling/popup_state.rs` (`word_run_ending_at`, `word_run_at`, `dismiss_boundary`, `closed_word_range`), `crates/app/src/ui/window/spelling.rs` (`spelling_keys_armed`) | 5, 7 |
 | Image viewer | `crates/app/src/ui/window/mod.rs` (`on_key_down` lightbox branch), `crates/app/src/ui/window/overlays.rs` (`ImageViewer`) | 7 |
-| Git rename | `crates/app/src/git/command.rs` (`RenameHistory`, `commits_before_move`, `rename_file_with_commit`), `crates/app/src/ui/window/git.rs` (preflight result, prompt), `crates/app/src/ui/window/mod.rs` (`PendingGitRenameDecision`) | 6 |
+| Git rename | `crates/app/src/git/command.rs` (`RenameHistory`, `commits_before_move`, `rename_file_with_commit`), `crates/app/src/ui/window/git.rs` (preflight result, prompt), `crates/app/src/ui/window/mod.rs` (`PendingGitRenameDecision`), `crates/app/assets/locales/ru.json` | 6, 1i, 1j |
 | Markdown cleanup | `crates/markdown-cleanup/src/lib.rs` (`LINK_ANNOTATIONS_ENABLED`, `cleanup_with`, `rewrite_link_as_annotation`, `links_appendix`), `plugins/markdown-cleanup/README.md` | 4a, 4b |
 | Vendored provider | `vendor/oxcrypt-core/src/vault/password.rs`, `vendor/oxcrypt-core/src/vault/master_key.rs`, `vendor/oxcrypt-core/Cargo.toml`, `vendor/oxcrypt-core/UPSTREAM.md` | 8 |
 
@@ -92,6 +95,15 @@ Two things were inherited from the previous pass and had to be checked rather th
 10. **The two vendor warnings are the `async` feature being off, not dead code.** ⇒ **confirmed** by
     reading `vault/mod.rs`: `operations_async` — the only reader of `master_key()` — is behind
     `#[cfg(feature = "async")]`, and InkVault builds with `default-features = false`.
+11. **Focusing the password line panics because the masked caret is a character count sliced as
+    bytes.** ⇒ **confirmed** by the reader's backtrace and by reading: `caret_byte_in_run` returned
+    `chars().count()` for a masked line, and `render_create_encrypted` sliced the `•` mask with it.
+    Byte 1 is inside the first three-byte glyph, so the frame aborted before it could paint. Fixed by
+    the amendment in §9 (ADR-0213).
+12. **The history row is too long because the rename commit names both paths, and the dirty prompt is
+    too long because it explains Git.** ⇒ **confirmed** by reading the reader's report against
+    `format!("Rename {from} to {to}")` and the two conditional paragraphs in
+    `render_git_rename_prompt`. Fixed by the amendment in §10 (ADR-0214).
 
 ## 4. Plan and what each step produced
 
@@ -129,6 +141,13 @@ Two things were inherited from the previous pass and had to be checked rather th
   seven ADRs, CHANGELOG, eight audit guards.
 - [x] 4.11 Gates (§6).
 - [x] 4.12 Report.
+- [x] 4.13 **Amendment, item 1h (2026-10-28).** `MASKED_GLYPH`; the masked branch of
+  `caret_byte_in_run` converts its character count back to bytes; `split_run` clamps to a character
+  boundary; four tests; the caret guard and its probe pin both rules. §9 and ADR-0213.
+- [x] 4.14 **Amendment, items 1i–1j (2026-10-28).** The rename commit subject is `Rename > <to>`;
+  the dirty prompt has one short line and no `git mv`/index explanation; the two long message ids
+  are replaced (catalog still 730), the command tests read the new subject, and the dirty-rename
+  guard and probe pin the subject and the copy. §10 and ADR-0214.
 
 ## 5. Decisions, risks, do-not-break
 
@@ -166,10 +185,10 @@ Final full runs (after every edit of the iteration, including the audit-guard ha
 | Command | Result | Note |
 |---|---|---|
 | `bash scripts/cargo_toolchain.sh --run clippy --workspace --all-targets --all-features --locked -- -D warnings` | passed | |
-| `bash scripts/cargo_toolchain.sh --run test --workspace --locked` | passed | `EXIT=0`, 1219 tests across 30 suites; top: 733 `inkvault-app`, 248 `inkvault-core`, 55 search index, 35 `inkvault-markdown-cleanup` |
+| `bash scripts/cargo_toolchain.sh --run test --workspace --locked` | passed | `EXIT=0`, 1223 tests across 30 suites; top: 737 `inkvault-app`, 248 `inkvault-core`, 55 search index, 35 `inkvault-markdown-cleanup` |
 | `bash scripts/source-audit.sh` | passed | `PASS=1002 FAIL=0` (the git-rename guard was hardened until the probe proved the weaker form vacuous — see below) |
 | `bash scripts/audit-encrypted-vault.sh` | passed | |
-| `python3 -u guard_probe.py scripts/source-audit.sh dist/cases.iteration-101.json --root .` | passed | 24 cases, 24 non-vacuous, 0 failures |
+| `python3 -u guard_probe.py scripts/source-audit.sh dist/cases.iteration-101.json --root .` | passed | 29 cases, 29 non-vacuous, 0 failures |
 | `scripts/plugin-cargo.sh fmt --check` / `test` / `build` inside `plugins/markdown-cleanup` | passed | 2 unit tests; the crate is outside the workspace |
 | `cargo deny check` | not run | `cargo-deny` is not installed on this host |
 
@@ -203,10 +222,65 @@ The label was also «Set up» / «Настроить», which the reader had alr
 | Guard | Pins |
 |---|---|
 | the create-protected-vault wizard is a window-sized modal with a footer that cannot leave | the full-window root, the backdrop inside it, `.occlude()`, `max_h(0.92)`, `flex_auto` + `min_h(0)` + scroll, footer last and `flex_none`, Create `ready, !busy`, the wizard painted above the vault menu |
-| a caret is a zero-width quad in every field and no field paints a caret glyph | `caret_slot`'s shape, the per-file call counts, and the glyph surviving only in comments |
+| a caret is a zero-width quad in every field and no field paints a caret glyph | `caret_slot`'s shape, the per-file call counts, the glyph surviving only in comments, `MASKED_GLYPH` used by both the mask and the caret, the byte conversion, and the character-boundary clamp |
 | the palette owns the keyboard over the in-file find bar | both predicates, the `on_key_down` branch, and the absence of the old `open && input_focused` rule |
 | one predicate names the surface above the editor and the correction popup asks it | the member list, the order inside `spelling_keys_armed`, the shared word rule |
 | a note with uncommitted changes is offered the Git rename and the commit comes first | `preserves_history`, `commits_before_move`, commit before `mv`, the `GitFailed` fallback, the prompt's `commits_first` |
 | the link annotation branch is off behind one constant and its appendix rule is generated | the constant, the parameter passing, the two rules inside the branch, `APPENDIX_RULE` before `Links:` |
 | the vendored provider patch register matches the markers in its files | the table rows, the markers in the named files, the set equality, the conditional `allow(dead_code)` |
-| the decision records, worklog and report are bundled | ADR-0206…0212, the CHANGELOG heading, the worklog, the report's verdict |
+| the decision records, worklog and report are bundled | ADR-0206…0214, the CHANGELOG heading, the worklog, the report's verdict |
+
+## 9. Amendment, 2026-10-28: the masked caret is a byte offset
+
+The reader reported that moving the caret into the create-protected-vault password field closed the
+application. `just run-backtrace` named the frame and the unit:
+
+```text
+thread 'main' panicked at crates/app/src/ui/window/landing.rs:1235:45:
+end byte index 1 is not a char boundary; it is inside '•' (bytes 0..3 of string)
+```
+
+The caret's position was right, the space it was measured in was wrong. ADR-0208 had
+`caret_byte_in_run` return `chars().count()` for a masked line, while its caller sliced the run the
+line *paints* — the `•` mask — with that number. The mask is three UTF-8 bytes per character, so the
+first character put the split at byte 1, inside the glyph, and the panic aborted the frame. The typed
+name line was unaffected because `utf8_offset_for_utf16_in_str` already answers in bytes.
+
+The amendment has two halves:
+
+* **The unit is bytes.** `MASKED_GLYPH` is one constant used to build the mask and to convert the
+  count (`chars().count() * MASKED_GLYPH.len()`), so the two cannot drift.
+* **The split cannot abort a frame.** `split_run` clamps the offset to the run's length and back to
+  the nearest character boundary. A stale or mis-scaled caret places the caret; it does not panic.
+
+Regression tests (`crates/app/src/ui/window/landing.rs`): `the_caret_in_a_masked_line_lands_after_the_glyphs_it_counts`
+uses `ключ🔑` and checks four bullets (twelve bytes) and the whole fifteen-byte mask;
+`the_caret_in_a_typed_line_is_a_byte_offset_into_the_text` keeps the unmasked space honest;
+`a_caret_inside_a_multibyte_glyph_moves_to_its_edge` reproduces byte 1 of a `•`;
+`an_empty_line_paints_its_placeholder_after_the_caret` pins the empty case. The iteration-101 caret
+guard now checks the constant, the multiplication and the clamp, and the probe cases
+*the masked caret goes back to a character count* and *the split slices through a multibyte glyph*
+fail it. ADR-0213 records the correction; ADR-0208 now points to it.
+
+## 10. Amendment, 2026-10-28: a rename names its destination, and the prompt says it once
+
+Two pieces of Git-rename copy were longer than the decision they describe.
+
+* **The history row.** `rename_file_with_commit` committed with
+  `format!("Rename {from} to {to}")`. The history list paints the subject on one line, so the
+  destination — the useful half — was clipped behind the old name, which the parent commit already
+  carries. The subject is now `format!("Rename > {to}")`. The `from` path still names the
+  `git commit --only -- <from> <to>` pathspec; it is only the message that no longer repeats it.
+* **The dirty prompt.** `render_git_rename_prompt` painted a paragraph about filesystem renames and
+  history plus a paragraph about `git mv`, uncommitted files and commit order. The reader reported
+  more than five lines. Both are gone; one conditional sentence states the consequence that matters
+  and the buttons name the two choices. The title is *This note has uncommitted changes* (the word
+  *Git* was redundant) and the body is *Changes are saved first, then Git records the rename.* The
+  clean prompt says *Git records the rename in the file history.*
+
+The command tests `a_dirty_note_is_committed_before_it_is_renamed_through_git` and
+`a_copied_note_does_not_inherit_the_history_of_its_donor` now assert `Rename > final.md` and
+`Rename > obs-93.md`. The dirty-rename guard checks the subject format, both short message ids and
+the absence of the old copy; three probe cases restore each piece of the old shape. The catalog still
+has 730 ids: the two long ids were replaced by the two short ones. ADR-0214 records the decision and
+ADR-0210 points to it for the presentation.

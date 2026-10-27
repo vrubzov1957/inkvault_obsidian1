@@ -40,6 +40,16 @@
   and its accessor are `allow(dead_code)` only in the build that compiles out their async consumer,
   and every local change to `vendor/oxcrypt-core` now carries an `INKVAULT-PATCH(n)` marker matched
   against a table in `UPSTREAM.md` (ADR-0212).
+- **Creating a protected vault can type a password without panicking.** The masked caret measured
+  its position in characters (`•`s) while the renderer sliced the mask in bytes, so a non-empty
+  password line aborted the process on its first frame: `end byte index 1 is not a char boundary`.
+  The mask and its caret now share `MASKED_GLYPH`, the masked offset is converted back to bytes, and
+  the split clamps to a character boundary as a last line of defence (ADR-0213).
+- **A rename names its destination, and the dirty prompt is one line.** The rename commit subject was
+  `Rename old.md to new.md`, which pushed the destination off the end of the history row; it is now
+  `Rename > new.md`, with the old path already in the parent commit. The uncommitted-changes prompt
+  lost the two paragraphs about `git mv` and the index and now says *Changes are saved first, then
+  Git records the rename.* (ADR-0214).
 - **The gates run.** `cargo fmt --check`, `clippy -D warnings`, `cargo test --workspace`, the source
   audit, the encrypted-vault audit and the markdown-cleanup plugin gates all pass on macOS;
   `cargo deny` is not installed here and is reported as not run. Official-client interoperability
