@@ -55,17 +55,18 @@ fn format8_provider_rejects_a_wrong_passphrase_without_mutating_the_container() 
     let destination = parent.path().join("Private.inkvault");
     let factory = OxcryptFormat8Factory;
     let opened =
-        create_encrypted_vault(&factory, &destination, passphrase(), passphrase()).unwrap();
+        create_encrypted_vault(&factory, destination.as_path(), passphrase(), passphrase())
+            .unwrap();
     opened
         .storage
         .create_file(&VaultRelativePath("private.md".into()), b"never expose me")
         .unwrap();
     drop(opened);
-    let before = std::fs::read_dir(&destination.join("d")).unwrap().count();
+    let before = std::fs::read_dir(destination.join("d")).unwrap().count();
 
     let result = open_encrypted_vault(
         &factory,
-        &destination,
+        destination.as_path(),
         Zeroizing::new("definitely the wrong passphrase".to_owned()),
     );
     assert!(
@@ -73,7 +74,7 @@ fn format8_provider_rejects_a_wrong_passphrase_without_mutating_the_container() 
         "a wrong passphrase must never unlock a vault"
     );
     assert_eq!(
-        std::fs::read_dir(&destination.join("d")).unwrap().count(),
+        std::fs::read_dir(destination.join("d")).unwrap().count(),
         before
     );
 }

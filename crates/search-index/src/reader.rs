@@ -37,17 +37,17 @@ impl SearchWorker {
         key: Option<Zeroizing<[u8; 32]>>,
         redact_sensitive: bool,
     ) -> SearchResult<Self> {
-        if let Some(parent) = path.parent() {
-            if let Err(source) = std::fs::create_dir_all(parent) {
-                return Err(if redact_sensitive {
-                    SearchError::EncryptedCacheUnavailable
-                } else {
-                    SearchError::Io {
-                        path: parent.to_path_buf(),
-                        source,
-                    }
-                });
-            }
+        if let Some(parent) = path.parent()
+            && let Err(source) = std::fs::create_dir_all(parent)
+        {
+            return Err(if redact_sensitive {
+                SearchError::EncryptedCacheUnavailable
+            } else {
+                SearchError::Io {
+                    path: parent.to_path_buf(),
+                    source,
+                }
+            });
         }
         let (request_tx, request_rx) = async_channel::bounded::<SearchRequest>(capacity.max(1));
         let (result_tx, result_rx) = async_channel::bounded::<SearchWorkerResult>(capacity.max(1));
@@ -57,7 +57,7 @@ impl SearchWorker {
             .spawn(move || {
                 let database = match key.as_ref().map_or_else(
                     || SearchDatabase::open(&path),
-                    |key| SearchDatabase::open_encrypted(&path, &**key),
+                    |key| SearchDatabase::open_encrypted(&path, key),
                 ) {
                     Ok(database) => database,
                     Err(error) => {
@@ -107,7 +107,7 @@ fn worker_loop(
                 while refresh_rx.try_recv().is_ok() {}
                 let snapshot = builder_key.as_ref().map_or_else(
                     || vocab::build_correction_snapshot(&builder_path),
-                    |key| vocab::build_correction_snapshot_encrypted(&builder_path, &**key),
+                    |key| vocab::build_correction_snapshot_encrypted(&builder_path, key),
                 );
                 if snapshot_tx.send(snapshot).is_err() {
                     break;

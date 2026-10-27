@@ -273,8 +273,8 @@ fn plain_capabilities_do_not_claim_app_owned_trash_restore() {
     let dir = tempdir().unwrap();
     let storage = PlainFolderStorage::open(VaultRoot::open(dir.path()).unwrap());
     let capabilities: StorageCapabilities = storage.capabilities();
-    assert_eq!(capabilities.supports_app_trash, false);
-    assert_eq!(capabilities.supports_live_multiwriter, false);
+    assert!(!capabilities.supports_app_trash);
+    assert!(!capabilities.supports_live_multiwriter);
 }
 
 #[test]

@@ -273,3 +273,24 @@ Changes to the architectural rules in the implementation handbook require an ADR
 - [ADR-0198](0198-iteration-98-the-context-menu-is-measured-not-estimated.md) — iteration 98: the
   context menu is measured by `anchored()` instead of clamped against a hand-written height per arm,
   which is what cut its last row off the window when the tree menu grew two rows.
+- [ADR-0199](0199-iteration-99-encrypted-vault-storage-boundary-and-fail-closed-bootstrap.md) —
+  iteration 99: an encrypted container is detected before any plaintext metadata write and fails
+  closed until the Format 8 engine is pinned; the storage boundary is the only path to user data.
+- [ADR-0200](0200-iteration-99-storage-boundary-and-editor-bridge.md) — iteration 99: the editor
+  reads note bytes, images and search previews through `VaultStorage`, and a logical path never
+  becomes a fabricated native path.
+- [ADR-0201](0201-iteration-99-sqlcipher-cache-and-log-redaction.md) — iteration 99: the encrypted
+  index is SQLCipher-only with no plaintext fallback, and encrypted queries and paths are redacted
+  from diagnostics.
+- [ADR-0202](0202-iteration-99-oxcrypt-provider-gate.md) — iteration 99: `oxcrypt-core` sits behind
+  the provider boundary and is not release-approved until the vendored commit and the
+  official-client interoperability matrix exist.
+- [ADR-0203](0203-iteration-100-the-passphrase-prompt-owns-the-clipboard-and-not-the-note.md) —
+  iteration 100: the modal vault dialogs own the clipboard chords, so a pasted password lands in the
+  prompt and no chord edits the note behind it.
+- [ADR-0204](0204-iteration-100-the-vendored-provider-is-a-path-dependency-and-scryptcostparam-is-n.md)
+  — iteration 100: the vendored provider is a path dependency excluded from the workspace, and
+  `scryptCostParam` is N, validated as a power of two in `1024..=262_144` with `r = 8`, `p = 1`.
+- [ADR-0205](0205-iteration-100-an-encrypted-move-asks-the-tree-not-the-system-picker.md) —
+  iteration 100: Move in an encrypted vault asks the decrypted tree, because the system picker can
+  only name ciphertext directories.

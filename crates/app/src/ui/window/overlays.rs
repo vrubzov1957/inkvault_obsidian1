@@ -667,8 +667,6 @@ impl WorkspaceWindow {
         let ui_font_size = self.app.settings.ui_font_size * self.app.settings.ui_zoom;
         let can_reveal_native_path =
             self.vault.storage.capabilities().can_reveal_path || self.external_workspace.is_some();
-        let can_use_native_move_picker =
-            self.vault.storage.kind() != VaultStorageKind::CryptomatorV8;
         let item_base = |id: &'static str| {
             div()
                 .id(id)
@@ -943,6 +941,22 @@ impl WorkspaceWindow {
                 }
                 panel = panel
                     .child(div().h(rems(1.0 / 16.0)).my_1().bg(BORDER))
+                    // Lock is offered only where it means something (handbook §11.4). The row is
+                    // drawn for an encrypted vault; a plain folder has no container to release, so
+                    // the command is not part of that menu rather than being disabled in it. The
+                    // action it dispatches is the same `LockVault` the application menu carries.
+                    .when(self.is_encrypted(), |menu| {
+                        menu.child(
+                            item_base("context-document-lock-vault")
+                                .gap_2()
+                                .child(div().w(rems(1.0)).flex_none())
+                                .child(tr("Lock Vault"))
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.context_menu = None;
+                                    this.lock_vault(window, cx);
+                                })),
+                        )
+                    })
                     .child(
                         item_base("context-document-settings")
                             .gap_2()
@@ -1089,10 +1103,8 @@ impl WorkspaceWindow {
                                 row.opacity(0.4)
                             })
                             .on_click(cx.listener(move |this, _, _, cx| {
-                                if can_reveal_native_path {
-                                    if let Some(file_id) = tab_file {
-                                        this.reveal_in_file_manager(file_id, cx);
-                                    }
+                                if can_reveal_native_path && let Some(file_id) = tab_file {
+                                    this.reveal_in_file_manager(file_id, cx);
                                 }
                                 this.context_menu = None;
                                 cx.notify();

@@ -1,5 +1,5 @@
 use super::super::model::ImageKind;
-use crate::{VaultRelativePath, save::ContentFingerprint};
+use crate::{VaultRelativePath, save::ContentFingerprint, vault::VaultTreeSnapshot};
 use std::{path::PathBuf, sync::Arc, time::SystemTime};
 use thiserror::Error;
 

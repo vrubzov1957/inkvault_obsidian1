@@ -1,12 +1,44 @@
-## Unreleased — iteration 99 continuation
+# Changelog
+
+## Iteration 100 — the encrypted vault opens, locks and moves like a first-class vault — 2026-10-27
+
+- **The passphrase reaches the unlock.** `spawn_workspace_switch` and `PendingVaultSwitch` carry an
+  optional `Zeroizing` passphrase into `bootstrap::prepare_workspace_with_passphrase`, so a switch
+  into a Cryptomator container asks for a password instead of failing, and a failed unlock puts the
+  prompt back with the typed error rather than leaving the switch nowhere to go.
+- **The modal dialogs answer the keyboard.** The unlock prompt and the logical Move picker are asked
+  before the lightbox and every other surface. `Cmd+A`/`Cmd+V` reach the password line, `Cmd+C`/`Cmd+X`
+  are refused rather than copying the note behind the dialog, and `Undo`, `Redo` and every Markdown
+  formatting command are inert while a dialog is open (ADR-0203).
+- **`LockVault` is a domain command.** It refuses while any document is dirty, saving, conflicted,
+  missing or errored; otherwise it writes the session and decorations into SQLCipher private state,
+  flushes the index, joins the watcher that holds the decrypted handle, and only then replaces the
+  window with the landing screen. It is reachable from the application menu, the document `⋯` menu
+  and a persistent "Protected" indicator in the topbar.
+- **Creating a protected vault is a landing-screen flow.** Parent folder, name, password and
+  confirmation, the 20-code-point rule, the no-recovery warning and its acknowledgement live in one
+  modal form; nothing is written until Create is pressed, and the window is replaced only after
+  creation, self-check, the atomic rename and the reopen have all succeeded.
+- **Move in an encrypted vault asks the tree.** The system picker can only name ciphertext
+  directories, so the in-app logical folder picker lists the decrypted folders, refuses a move into
+  the item itself or a descendant, and commits through the same function as the native picker
+  (ADR-0205).
+- **The provider is vendored as a path dependency outside the workspace**, and `scryptCostParam` is
+  validated as N (power of two in `1024..=262_144`, `r = 8`, `p = 1`) as the vendored source defines
+  it, not as a log2 exponent (ADR-0204).
+- **The gates run.** `cargo fmt --check`, `clippy -D warnings`, `cargo test`, `--locked` builds, the
+  source audit and the encrypted-vault audit all pass on macOS; eight lints that were red at baseline
+  in iteration-99 code are fixed. `cargo deny` is not installed here and is reported as not run.
+  Official-client interoperability (handbook §1.3, §15.2) is still unrun, so the provider is not
+  release-approved.
+
+## Iteration 99 continuation — the storage boundary reaches the editor — 2026-10-27
 
 - Routed encrypted image display and search previews through the storage-neutral `VaultStorage` contract; encrypted editor documents do not receive fabricated native plaintext paths.
 - Added logical-path relative links, storage-backed Save Copy, encrypted unsupported-entry reporting, and capability gates for native-only actions.
-- Corrected Cryptomator scrypt log2(N) validation and fail-closed handling for `OXCRYPT_FAST_KDF`.
+- Corrected Cryptomator scrypt parameter validation and fail-closed handling for `OXCRYPT_FAST_KDF`. *(The accepted bounds were recorded here as `log2(N)`; the field is N — see ADR-0204, which corrects the reading and the audit guard that pinned it.)*
 - Strengthened SQLCipher-only search cache checks and redacted encrypted search queries and logical paths from diagnostics.
 - Added provider/SQLCipher regression tests and a static encrypted-vault audit. Provider release gate and cross-platform verification remain open.
-
-# Changelog
 
 ## Iteration 99 — storage boundary and encrypted-vault safety foundation — 2026-10-27
 

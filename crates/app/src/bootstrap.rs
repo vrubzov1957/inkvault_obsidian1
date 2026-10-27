@@ -618,18 +618,100 @@ fn prepare_encrypted_workspace(
     clear_cache: bool,
     passphrase: Zeroizing<String>,
 ) -> Result<WorkspaceInit, String> {
-    use inkvault_core::vault::storage::{
-        OxcryptFormat8Factory, derive_cache_key_for_engine, open_encrypted_vault,
-    };
+    use inkvault_core::vault::storage::{OxcryptFormat8Factory, open_encrypted_vault};
 
-    let mut opened = open_encrypted_vault(&OxcryptFormat8Factory, &requested_root.native, passphrase)
-        .map_err(|error| match error {
-            inkvault_core::vault::storage::StorageError::AuthenticationFailed => "Could not unlock this vault. The password may be incorrect or the vault may be damaged.".to_owned(),
-            inkvault_core::vault::storage::StorageError::LockBusy => "This vault is already open in another InkVault window.".to_owned(),
-            inkvault_core::vault::storage::StorageError::UnsupportedKdfParameters => "This vault uses unsupported password-derivation parameters.".to_owned(),
-            inkvault_core::vault::storage::StorageError::UnsupportedFormat => "This Cryptomator vault format or cipher suite is not supported.".to_owned(),
-            other => format!("Could not safely open encrypted vault: {other}"),
-        })?;
+    let opened = open_encrypted_vault(&OxcryptFormat8Factory, &requested_root.native, passphrase)
+        .map_err(encrypted_open_error)?;
+    finish_encrypted_workspace(opened, clear_cache)
+}
+
+/// Create a new encrypted Format 8 vault and return the fully prepared workspace.
+///
+/// The core helper creates the vault in a private sibling staging directory, self-checks the
+/// ciphertext, renames it to `parent/name`, reopens it, and keeps the container lock held. We build
+/// the workspace from that same unlocked session rather than spending a second scrypt derivation.
+pub(crate) fn create_encrypted_workspace(
+    parent: PathBuf,
+    name: String,
+    passphrase: Zeroizing<String>,
+    confirmation: Zeroizing<String>,
+) -> Result<WorkspaceInit, String> {
+    use inkvault_core::vault::storage::{OxcryptFormat8Factory, create_encrypted_vault};
+
+    let name = encrypted_vault_name(&name)?;
+    let destination = parent.join(name);
+    let opened = create_encrypted_vault(
+        &OxcryptFormat8Factory,
+        &destination,
+        passphrase,
+        confirmation,
+    )
+    .map_err(encrypted_create_error)?;
+    finish_encrypted_workspace(opened, false)
+}
+
+/// The final directory name for a new encrypted vault.
+///
+/// The `.inkvault` suffix is part of the contract: detection must never fall through to plain-folder
+/// mode, and users should recognize the container in Finder/Explorer. Only the leaf name is accepted;
+/// the parent comes from the folder picker and is never reinterpreted from typed text.
+fn encrypted_vault_name(input: &str) -> Result<String, String> {
+    let trimmed = input.trim();
+    if trimmed.is_empty()
+        || trimmed == "."
+        || trimmed == ".."
+        || trimmed.contains(['/', '\\', '\0'])
+    {
+        return Err("Enter a vault name without path separators.".to_owned());
+    }
+    let name = if trimmed.to_ascii_lowercase().ends_with(".inkvault") {
+        trimmed.to_owned()
+    } else {
+        format!("{trimmed}.inkvault")
+    };
+    inkvault_core::vault::storage::validate_export_component(&name)
+        .map_err(|_| "That vault name cannot be used on every supported platform.".to_owned())?;
+    Ok(name)
+}
+
+fn encrypted_open_error(error: inkvault_core::vault::storage::StorageError) -> String {
+    use inkvault_core::vault::storage::StorageError;
+    match error {
+        StorageError::AuthenticationFailed => "Could not unlock this vault. The password may be incorrect or the vault may be damaged.".to_owned(),
+        StorageError::LockBusy => "This vault is already open in another InkVault window.".to_owned(),
+        StorageError::UnsupportedKdfParameters => "This vault uses unsupported password-derivation parameters.".to_owned(),
+        StorageError::UnsupportedFormat => "This Cryptomator vault format or cipher suite is not supported.".to_owned(),
+        other => format!("Could not safely open encrypted vault: {other}"),
+    }
+}
+
+fn encrypted_create_error(error: inkvault_core::vault::storage::StorageError) -> String {
+    use inkvault_core::vault::storage::StorageError;
+    match error {
+        StorageError::PassphraseTooShort => {
+            "Use at least 20 characters for a new vault password.".to_owned()
+        }
+        StorageError::PassphraseMismatch => "The password and confirmation do not match.".to_owned(),
+        StorageError::Collision => "That folder already exists. Choose another name.".to_owned(),
+        StorageError::InvalidPath => {
+            "That vault name cannot be used on every supported platform.".to_owned()
+        }
+        StorageError::RecoveryRequired => {
+            "The vault was created but its temporary files could not be cleaned up. Check the selected folder and remove any InkVault-Create-Staging directory before trying again.".to_owned()
+        }
+        StorageError::LockBusy => "The new vault is already open in another InkVault window.".to_owned(),
+        other => format!("Could not create the encrypted vault: {other}"),
+    }
+}
+
+fn finish_encrypted_workspace(
+    mut opened: inkvault_core::vault::storage::OpenedCryptomatorVault<
+        inkvault_core::vault::storage::OxcryptFormat8Engine,
+    >,
+    clear_cache: bool,
+) -> Result<WorkspaceInit, String> {
+    use inkvault_core::vault::storage::derive_cache_key_for_engine;
+
     let root = VaultRoot::open(&opened.root)
         .map_err(|_| "The encrypted vault root is invalid.".to_owned())?;
     if let Some(endpoint) = crate::activation::endpoint()
@@ -640,7 +722,8 @@ fn prepare_encrypted_workspace(
     let jti = opened.storage.engine().vault_jti().to_owned();
     let cache_key = derive_cache_key_for_engine(opened.storage.engine(), &opened.root)
         .map_err(|_| "The encrypted search cache could not be initialized.".to_owned())?;
-    let cache_dir = inkvault_core::vault::encrypted_cache_dir_for_vault(&opened.root, &jti);
+    let cache_dir = inkvault_core::vault::encrypted_cache_dir_for_vault(&opened.root, &jti)
+        .map_err(|_| "The encrypted cache location could not be resolved.".to_owned())?;
     std::fs::create_dir_all(&cache_dir)
         .map_err(|_| "The encrypted cache location could not be created.".to_owned())?;
     if clear_cache {

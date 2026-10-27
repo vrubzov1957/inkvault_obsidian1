@@ -90,7 +90,7 @@ pub fn save_once(request: &SaveRequest) -> CoreResult<ContentFingerprint> {
                 }
             })?;
             if meta.file_type().is_symlink() {
-                return Err(CoreError::SymlinkNote(target.clone()));
+                return Err(CoreError::SymlinkNote(target.to_path_buf()));
             }
             let current = fs::read(target).map_err(|e| crate::errors::io_error(target, e))?;
             let current_fp = ContentFingerprint::from_bytes(&current);

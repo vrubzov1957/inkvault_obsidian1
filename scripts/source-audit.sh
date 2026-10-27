@@ -469,7 +469,22 @@ check "no nested git directory" bash -c '
 '
 check "no source TODO/FIXME/unimplemented markers" tree_not_grep_q -u 'TODO|FIXME|todo!\(|unimplemented!\(' crates
 check "vault operations re-exported" grep_q 'create_folder, create_note, move_to, move_to_trash, rename, validate_rename_stem' crates/core/src/vault/mod.rs
-check "reconcile APIs re-exported" bash -c 'gq -q "full_reconcile, full_reconcile_after_rename, reconcile_snapshot_after_known_rename" crates/core/src/vault/mod.rs'
+# The three reconcile entry points are one `pub use` statement, and rustfmt decides where its list
+# wraps — a line-oriented grep here went red the first time the list crossed the width. The names are
+# pinned one by one against whitespace-collapsed text instead, so the assertion survives a reflow and
+# still fails if any of the three stops being re-exported.
+check "reconcile APIs re-exported" bash -c 'python3 -S - <<"PYREC"
+import re
+from pathlib import Path
+
+flat = re.sub(r"\s+", " ", Path("crates/core/src/vault/mod.rs").read_text(encoding="utf-8"))
+for name in (
+    "full_reconcile,",
+    "full_reconcile_after_rename,",
+    "reconcile_snapshot_after_known_rename,",
+):
+    assert name in flat, name + " is no longer re-exported from vault::mod"
+PYREC'
 check "watcher rename echo is normalized before external-delta handling" grep_q 'reconcile_snapshot_after_known_rename' crates/app/src/ui/window
 check "Git rename preflight checks file history" bash -c 'gq -q "GitRequest::RenamePreflight" crates/app/src/ui/window && gq -q "pub enum RenameHistory" crates/app/src/git/command.rs && gq -q "fn preserves_history" crates/app/src/git/command.rs && gq -q "preserves_history()" crates/app/src/ui/window'
 check "Git rename is serialized through git mv" grep_q 'move_command.args\(\["mv", "--"\]\)' crates/app/src/git/command.rs
@@ -973,8 +988,42 @@ check "collapse-tree control clears expanded paths" grep_q 'this\.vault\.expande
 check "sidebar renderer owns the panel and the bottom bar owns the mode rail" bash -c 'gq -q "fn render_sidebar" crates/app/src/ui/window && gq -A190 "fn render_sidebar" crates/app/src/ui/window | grep -q "render_tree(cx)" && ! gq -A190 "fn render_sidebar" crates/app/src/ui/window | grep -q "render_activity_rail" && gq -q "!editor_focus_active && shell.sidebar_visible" crates/app/src/ui/window'
 check "tree context exposes move trash and reveal" bash -c 'gq -q "context-move" crates/app/src/ui/window && gq -q "context-trash" crates/app/src/ui/window && gq -q "context-reveal" crates/app/src/ui/window'
 check "dirty affected notes flush before file operations" grep_q 'Saving affected notes before file operation' crates/app/src/ui/window
-check "move uses storage-aware identity-preserving reconcile" bash -c 'gq -q "storage.rename_or_move(&from, &to" crates/app/src/ui/window && gq -q "reconcile_snapshot_after_known_rename" crates/app/src/ui/window'
-check "plain trash uses OS Trash and encrypted trash stays behind storage" bash -c 'gq -q "storage.move_to_trash(&from)" crates/app/src/ui/window && gq -q "trash::delete(&native)" crates/core/src/vault/storage/plain.rs && gq -q "move_to_trash" crates/core/src/vault/storage/oxcrypt.rs' 
+# Both guards below read a *call*, and a call is what rustfmt reflows: `storage\n    .rename_or_move(`
+# is the same statement as `storage.rename_or_move(` and a line-oriented grep cannot tell them apart
+# from a missing call. Comparing whitespace-collapsed text keeps the receiver, the method and the
+# arguments as one pinned construct while leaving the wrapping to the formatter.
+check "move uses storage-aware identity-preserving reconcile" bash -c 'python3 -S - <<"PYMOVE"
+import re
+from pathlib import Path
+
+source = Path("crates/app/src/ui/window/mod.rs").read_text(encoding="utf-8")
+squashed = re.sub(r"\s+", "", source)
+assert "storage.rename_or_move(&from,&to)" in squashed, (
+    "a move must go through the storage boundary, not through a native path"
+)
+assert "reconcile_snapshot_after_known_rename" in squashed, (
+    "a move must reconcile by identity instead of rescanning the tree"
+)
+PYMOVE'
+check "plain trash uses OS Trash and encrypted trash stays behind storage" bash -c 'python3 -S - <<"PYTRASH"
+import re
+from pathlib import Path
+
+
+def squashed(rel):
+    return re.sub(r"\s+", "", Path(rel).read_text(encoding="utf-8"))
+
+
+assert "storage.move_to_trash(&from)" in squashed("crates/app/src/ui/window/mod.rs"), (
+    "the window must ask the storage boundary to trash an entry"
+)
+assert "trash::delete(&native)" in squashed("crates/core/src/vault/storage/plain.rs"), (
+    "a plain folder still uses the operating system Trash"
+)
+assert "move_to_trash" in squashed("crates/core/src/vault/storage/oxcrypt.rs"), (
+    "an encrypted entry is trashed inside the container, never in the OS Trash"
+)
+PYTRASH'
 check "move preserves note identity regression test exists" grep_q 'app_initiated_note_move_preserves_file_identity_and_emits_rename_delta' crates/core/tests/vault_integration.rs
 check "folder move preserves descendant identity regression test exists" grep_q 'app_initiated_folder_move_preserves_descendant_identities' crates/core/tests/vault_integration.rs
 check "global search rows are exactly two fixed visual lines" bash -c 'gq -q "SEARCH_RESULT_HEIGHT: f32 = 54.0" crates/app/src/ui/search_panel.rs && test "$(count_lines "\.h(rems(20.0 / 16.0))" crates/app/src/ui/window)" -ge 2'
@@ -2911,7 +2960,9 @@ from pathlib import Path
 source = __import__("window_source").text()
 for name in ("fn on_paste(", "fn on_paste_plain_text("):
     start = source.index(name)
-    body = source[start:start + 1200]
+    # Slice to the end of the function, not to a byte budget: the handler grew a modal-dialog branch
+    # in iteration 100, and a fixed 1200-character window silently stopped covering the find field.
+    body = source[start:source.index("\n    fn ", start + 10)]
     assert "find_accepts_platform_input()" in body, (name, "must ask the find surface first")
     assert "paste_find_clipboard" in body, (name, "must hand the paste to the focused find field")
 PY48A'
@@ -11284,7 +11335,12 @@ assert "[patch.crates-io]" not in manifest, (
     "a patch section is how a vendored dependency comes back unnoticed (ADR-0165)"
 )
 assert "vendor/gpui" not in manifest and "[patch.crates-io] gpui" not in manifest
-assert not Path("vendor").is_dir(), "the vendored tree was removed by ADR-0165, not renamed"
+# ADR-0165 removed the *vendored gpui patch*, and that is what this pins. It is not a rule against a
+# vendor directory: iteration 100 vendors the MPL-2.0 `oxcrypt-core` provider under `vendor/`, as
+# handbook §1.2 and §18.2 require, and that directory must not be what re-introduces a patched gpui.
+assert not Path("vendor/gpui").is_dir(), (
+    "the vendored line breaker was removed by ADR-0165, not renamed"
+)
 reversal = read(
     "docs/adr/0165-iteration-91-the-line-breaker-stays-upstream-and-the-closing-mark-is-left-to-upstream.md"
 )
@@ -12735,6 +12791,190 @@ assert "- Status:" in report or "**Status:" in report, "the report does not stat
 for number in range(193, 199):
     assert "ADR-0%d" % number in report, number
 PY98J'
+
+# --- Iteration 100: the encrypted vault answers the keyboard -----------------------------------
+#
+# The two encrypted-vault dialogs live inside the workspace entity, and gpui matches the keymap
+# *before* it dispatches a `KeyDown`. So `Cmd+V` in the passphrase prompt is not a key event the
+# dialog can see: it arrives as the `Paste` action, dispatched on the workspace, and the handler
+# that used to paste into the note behind the dialog is the one that runs. This guard is that
+# ordering: every action that would read or write the note asks the modal predicate first, and the
+# prompt takes the clipboard itself.
+check "Iteration 100 a modal vault dialog owns the clipboard and the note behind it takes nothing" bash -c 'python3 -S - <<"PY100A"
+import re
+from pathlib import Path
+
+window = Path("crates/app/src/ui/window/mod.rs").read_text(encoding="utf-8")
+dialog = Path("crates/app/src/ui/window/encrypted_ui.rs").read_text(encoding="utf-8")
+
+
+def flat(text):
+    return re.sub(r"\s+", " ", text)
+
+
+def body(name):
+    start = window.index("    fn " + name + "(")
+    end = window.index("\n    fn ", start + 10)
+    return flat(window[start:end])
+
+
+# One question, asked by every action that could touch the note behind a dialog.
+assert (
+    "pub(super) fn encrypted_dialog_owns_keyboard(&self) -> bool { self.unlock_prompt.is_some() || self.move_picker.is_some() }"
+    in flat(dialog)
+), "the modal predicate no longer covers both dialogs"
+
+# Paste is the one chord the prompt accepts: a password manager fills the field, not the note.
+paste = body("on_paste")
+assert (
+    "if self.unlock_prompt.is_some() { let text = cx.read_from_clipboard().and_then(|item| item.text());"
+    in paste
+), "paste no longer routes the clipboard to the passphrase prompt"
+assert "self.paste_into_unlock_prompt(&text, cx);" in paste, "paste reads the clipboard but never delivers it"
+assert paste.index("paste_into_unlock_prompt") < paste.index("paste_rename_clipboard"), (
+    "the prompt must be asked before any other field of the shell"
+)
+
+# Copy, cut, undo and select-all: refused or rerouted, never the note behind the dialog.
+assert (
+    "if self.encrypted_dialog_owns_keyboard() { return; } let changed = if self.rename_edit.is_some()"
+    in body("on_copy")
+), "copy reaches the note behind a modal dialog"
+assert (
+    "if self.encrypted_dialog_owns_keyboard() { return; } let changed = if self.rename_edit.is_some()"
+    in body("on_cut")
+), "cut reaches the note behind a modal dialog"
+assert (
+    "if self.unlock_prompt.is_some() { self.select_all_in_unlock_prompt(cx); return; }"
+    in body("on_select_all")
+), "select-all reaches the note behind the passphrase prompt"
+assert (
+    "if self.encrypted_dialog_owns_keyboard() { return; } if self.search_accepts_platform_input()"
+    in body("on_undo")
+), "undo reaches the note behind a modal dialog"
+assert (
+    "&& !self.encrypted_dialog_owns_keyboard()" in body("formatting_targets_editor")
+), "a Markdown chord still formats the note behind the dialog"
+PY100A'
+
+# Lock is a domain command, not a screen transition (handbook §7.3): refuse while the in-memory
+# copy is the only one, flush the encrypted session, join the watcher that holds the decrypted
+# handle, and only then let the window go. The order is the whole point, so it is asserted as an
+# order rather than as a set of statements that merely exist.
+check "Iteration 100 Lock flushes the vault and stops its watcher before the container is released" bash -c 'python3 -S - <<"PY100B"
+import re
+from pathlib import Path
+
+source = Path("crates/app/src/ui/window/encrypted_ui.rs").read_text(encoding="utf-8")
+
+
+def flat(text):
+    return re.sub(r"\s+", " ", text)
+
+
+start = source.index("    pub(super) fn lock_vault(")
+end = source.index("\n    pub(super) fn on_lock_vault(", start)
+lock = flat(source[start:end])
+
+assert "if !self.is_encrypted() { self.show_notice(" in lock, "Lock no longer refuses a plain vault"
+assert (
+    lock.index("find(|document| !matches!(document.disk.save_state, SaveState::Clean))")
+    < lock.index("self.flush_encrypted_state();")
+), "a dirty or conflicted document is flushed instead of refused"
+assert (
+    lock.index("self.flush_encrypted_state();") < lock.index("service.stop(true)")
+), "the watcher is stopped before the encrypted session is flushed"
+assert (
+    lock.index("service.stop(true)") < lock.index("window.replace_root")
+), "the window is replaced before the watcher is joined"
+assert "self.watcher_service.as_mut()" in lock, "the watcher is not joined at all"
+
+flush_start = source.index("    fn flush_encrypted_state(&mut self)")
+flush_end = source.index("\n    /// Lock the encrypted vault", flush_start)
+flush = flat(source[flush_start:flush_end])
+assert (
+    ".put_private_state(\"session\", \"vault\", &session)" in flush
+), "the session no longer reaches the encrypted private state"
+assert (
+    ".put_private_state(\"vault\", \"decorations\", &decorations)" in flush
+), "the decorations no longer reach the encrypted private state"
+assert (
+    flush.index("put_private_state(\"session\"") < flush.index("self.index_writer.flush()")
+), "the index is flushed before the session is written"
+PY100B'
+
+# A native path chosen by the system picker names a ciphertext directory in an encrypted vault, so
+# Move asks the tree instead — and both pickers commit through one function, or the plain and
+# encrypted paths can drift apart in validation while looking like two implementations of one idea.
+check "Iteration 100 the encrypted Move asks the tree and both pickers commit through one function" bash -c 'python3 -S - <<"PY100D"
+import re
+from pathlib import Path
+
+window = Path("crates/app/src/ui/window/mod.rs").read_text(encoding="utf-8")
+dialog = Path("crates/app/src/ui/window/encrypted_ui.rs").read_text(encoding="utf-8")
+
+
+def flat(text):
+    return re.sub(r"\s+", " ", text)
+
+
+def body(name):
+    start = window.index("    fn " + name + "(")
+    end = window.index("\n    fn ", start + 10)
+    return flat(window[start:end])
+
+
+move_body = body("begin_move")
+assert (
+    "if self.vault.storage.kind() == VaultStorageKind::CryptomatorV8 {" in move_body
+), "Move no longer branches on the storage kind"
+assert "self.begin_logical_move(file_id, cx);" in move_body, (
+    "Move in an encrypted vault no longer opens the logical picker"
+)
+assert move_body.index("self.begin_logical_move(file_id, cx);") < move_body.index(
+    "cx.prompt_for_paths("
+), "the system picker must never open for an encrypted vault"
+assert (
+    "self.finish_move_to_folder(file_id, destination);" in body("finish_move_destination")
+), "the native picker no longer commits through the shared function"
+assert (
+    "self.finish_move_to_folder(picker.file_id, picker.destination);" in flat(dialog)
+), "the logical picker no longer commits through the shared function"
+assert (
+    ".filter(|node| matches!(&node.kind, VaultNodeKind::Folder))" in flat(dialog)
+), "the picker no longer lists the folders of the decrypted tree"
+assert (
+    "path_is_within(folder, &source)" in flat(dialog)
+), "the picker no longer refuses a move into itself or a descendant"
+PY100D'
+
+check "Iteration 100 the decision records, worklog and report are bundled" bash -c 'python3 -S - <<"PY100C"
+from pathlib import Path
+
+
+def read(rel):
+    return Path(rel).read_text(encoding="utf-8")
+
+
+adrs = [
+    "0203-iteration-100-the-passphrase-prompt-owns-the-clipboard-and-not-the-note.md",
+    "0204-iteration-100-the-vendored-provider-is-a-path-dependency-and-scryptcostparam-is-n.md",
+    "0205-iteration-100-an-encrypted-move-asks-the-tree-not-the-system-picker.md",
+]
+index = read("docs/adr/README.md")
+for name in adrs:
+    text = read("docs/adr/" + name)
+    assert "- Status: Accepted" in text, name
+    assert "- Date: 2026-10-27" in text, name
+    assert name in index, name + " is not indexed"
+    assert "## Decision" in text and "## Consequences" in text, name
+assert "## Iteration 100 " in read("CHANGELOG.md"), "the changelog does not carry the iteration"
+assert Path("docs/working/inkvault-iteration-100-worklog.md").is_file(), "the worklog is missing"
+report = read("docs/iteration_reports/inkvault-iteration-100-report.md")
+assert "- Status:" in report or "**Status:" in report, "the report does not state a verdict"
+for number in range(203, 206):
+    assert "ADR-0%d" % number in report, number
+PY100C'
 
 # --- Worker: report and stop -------------------------------------------------
 #

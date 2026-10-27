@@ -6,6 +6,11 @@ members = [
     "crates/plugin-runtime",
     "crates/search-index",
 ]
+# The vendored provider stays a plain path dependency, not a workspace member (handbook §2 keeps
+# the workspace at five InkVault crates). As a member it would also be built with `--all-targets`
+# and tested by `just test`, and its own suite is written against upstream's `test_vault/` fixture
+# vault, which is not part of the snapshot — see `vendor/oxcrypt-core/UPSTREAM.md`.
+exclude = ["vendor/oxcrypt-core"]
 resolver = "3"
 
 [workspace.package]
@@ -35,8 +40,9 @@ camino = { version = "1", features = ["serde1"] }
 blake3 = "1"
 hkdf = "=0.12.4"
 sha2 = "=0.10.9"
-# Cryptomator Format 8 provider. Exact pin; the adapter is isolated behind core::vault::storage.
-oxcrypt-core = { version = "=0.3.0", default-features = false }
+# Cryptomator Format 8 provider. Vendored exact upstream commit (see
+# `vendor/oxcrypt-core/UPSTREAM.md`); path dependency so the build never follows a branch.
+oxcrypt-core = { path = "vendor/oxcrypt-core", default-features = false }
 jsonwebtoken = "=10.2.0"
 base64 = "=0.22.1"
 uuid = { version = "=1.26.0", features = ["v4"] }

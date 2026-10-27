@@ -225,7 +225,7 @@ impl<E: CryptomatorEngine> VaultStorage for CryptomatorStorage<E> {
         self.engine
             .current_version(path)
             .map_err(StorageSaveError::Failed)?
-            .ok_or_else(|| StorageSaveError::Failed(StorageError::RecoveryRequired))
+            .ok_or(StorageSaveError::Failed(StorageError::RecoveryRequired))
     }
 
     fn create_folder(&self, path: &VaultRelativePath) -> Result<(), StorageError> {

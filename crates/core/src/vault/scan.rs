@@ -90,7 +90,7 @@ pub(crate) fn scan_vault_preserving_ids(
             };
             let file_type = match entry.file_type() {
                 Ok(value) => value,
-                Err(error) => {
+                Err(_error) => {
                     unsupported.push(UnsupportedEntry {
                         location: StorageLocation::PlainNative(path),
                         display_name: name.to_owned(),

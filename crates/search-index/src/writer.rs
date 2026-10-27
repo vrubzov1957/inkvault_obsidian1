@@ -98,7 +98,7 @@ fn writer_loop(
 ) {
     let database = match key.as_ref().map_or_else(
         || SearchDatabase::open(&path),
-        |key| SearchDatabase::open_encrypted(&path, &**key),
+        |key| SearchDatabase::open_encrypted(&path, key),
     ) {
         Ok(db) => {
             let _ = ready.send(Ok(()));

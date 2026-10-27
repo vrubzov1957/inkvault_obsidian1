@@ -24,9 +24,10 @@ use jsonwebtoken::{Algorithm, Header};
 use oxcrypt_core::{
     crypto::keys::MasterKey,
     vault::{
-        config::validate_vault_claims,
-        master_key::{create_masterkey_file, extract_master_key},
-        operations::{DirId, VaultOperations},
+        DirId,
+        config::{extract_master_key, validate_vault_claims},
+        master_key::create_masterkey_file,
+        operations::VaultOperations,
     },
 };
 use serde::{Deserialize, Serialize};
@@ -53,6 +54,20 @@ const TRASH_DIR: &str = ".inkvault-internal/trash";
 const TRASH_INDEX: &str = ".inkvault-internal/trash-index.json";
 const CONFIG_LIMIT: u64 = 64 * 1024;
 const CIPHERTEXT_OVERHEAD_LIMIT: u64 = 1024 * 1024;
+
+/// One entry of the engine's *complete* logical namespace, as the walk sees it: the logical path,
+/// what kind of entry it is, the ciphertext file that backs it (files only) and the directory id
+/// (directories only).
+///
+/// It is a named type rather than an inline tuple because three call sites — the walk itself, the
+/// Trash reconciler and the export — pass the same four-field shape around, and an inline tuple
+/// that long is unreadable at the point of use.
+type ListedEntry = (
+    VaultRelativePath,
+    StorageEntryKind,
+    Option<PathBuf>,
+    Option<DirId>,
+);
 
 /// The production provider for Cryptomator Format 8. The unlocked library handle is protected by a
 /// mutex because its API is synchronous and all operations for one vault must serialize. The
@@ -123,15 +138,6 @@ impl OxcryptFormat8Engine {
             .list_directories(&parent)
             .map_err(map_upstream_error)?;
         Ok(directories.into_iter().find(|entry| entry.name == name))
-    }
-
-    fn parent_and_name(&self, path: &VaultRelativePath) -> Result<(DirId, String), StorageError> {
-        validate_logical_path(path)?;
-        self.operations
-            .lock()
-            .map_err(|_| StorageError::WorkerUnavailable)?
-            .resolve_parent_path(path.0.as_str())
-            .map_err(map_upstream_error)
     }
 
     fn current_version_locked(
@@ -282,17 +288,7 @@ impl OxcryptFormat8Engine {
         Ok(())
     }
 
-    fn list_all_paths(
-        &self,
-    ) -> Result<
-        Vec<(
-            VaultRelativePath,
-            StorageEntryKind,
-            Option<PathBuf>,
-            Option<DirId>,
-        )>,
-        StorageError,
-    > {
+    fn list_all_paths(&self) -> Result<Vec<ListedEntry>, StorageError> {
         let operations = self
             .operations
             .lock()
@@ -426,9 +422,7 @@ impl OxcryptFormat8Engine {
                 .move_file_by_path(from.0.as_str(), to.0.as_str())
                 .map_err(map_upstream_error)
         } else if is_directory {
-            operations
-                .move_directory_by_path(from.0.as_str(), to.0.as_str())
-                .map_err(map_upstream_error)
+            move_directory_locked(&operations, from.0.as_str(), to.0.as_str())
         } else {
             Err(StorageError::Missing)
         }
@@ -439,7 +433,7 @@ impl OxcryptFormat8Engine {
             self.operations
                 .lock()
                 .map_err(|_| StorageError::WorkerUnavailable)?
-                .delete_file_by_path(path.0.as_str())
+                .delete_by_path(path.0.as_str())
                 .map_err(map_upstream_error)
         } else if self.directory_info(path)?.is_some() {
             let children = {
@@ -783,10 +777,12 @@ impl CryptomatorVaultFactory for OxcryptFormat8Factory {
             operations: Mutex::new(operations),
             trash_available: Mutex::new(true),
         };
-        if engine.recover_trash().is_err() {
-            if let Ok(mut available) = engine.trash_available.lock() {
-                *available = false;
-            }
+        // A container whose Trash cannot be reconciled still opens: the entries stay where they are
+        // and the adapter reports the Trash as unavailable rather than refusing the vault.
+        if engine.recover_trash().is_err()
+            && let Ok(mut available) = engine.trash_available.lock()
+        {
+            *available = false;
         }
         Ok(engine)
     }
@@ -1033,7 +1029,7 @@ impl CryptomatorEngine for OxcryptFormat8Engine {
         self.operations
             .lock()
             .map_err(|_| StorageError::WorkerUnavailable)?
-            .delete_file_by_path(path.0.as_str())
+            .delete_by_path(path.0.as_str())
             .map_err(map_upstream_error)
     }
 
@@ -1062,11 +1058,11 @@ impl CryptomatorEngine for OxcryptFormat8Engine {
                 .move_file_by_path(from.0.as_str(), to.0.as_str())
                 .map_err(map_upstream_error)
         } else if self.directory_info(from)?.is_some() {
-            self.operations
+            let operations = self
+                .operations
                 .lock()
-                .map_err(|_| StorageError::WorkerUnavailable)?
-                .move_directory_by_path(from.0.as_str(), to.0.as_str())
-                .map_err(map_upstream_error)
+                .map_err(|_| StorageError::WorkerUnavailable)?;
+            move_directory_locked(&operations, from.0.as_str(), to.0.as_str())
         } else {
             Err(StorageError::Missing)
         }
@@ -1200,6 +1196,90 @@ enum TrashState {
     Purging,
 }
 
+/// Move a directory through the upstream synchronous API.
+///
+/// Upstream exposes `rename_directory_by_path` (same parent) and `move_file`, but no cross-parent
+/// directory move. The adapter composes one from those primitives: create the destination directory,
+/// move files, recurse into child directories, recreate symlinks, then remove the empty source. A
+/// failure leaves at least one complete copy because every child is moved only after the destination
+/// parent exists and a move across directories creates before deleting.
+///
+/// This is deliberately not presented as atomic: Cryptomator has no multi-entry transaction. The
+/// caller serializes mutations and a partial result is surfaced as `RecoveryRequired` rather than
+/// silently reported as success.
+fn move_directory_locked(
+    operations: &VaultOperations,
+    from: &str,
+    to: &str,
+) -> Result<(), StorageError> {
+    let (from_parent, from_name) = operations
+        .resolve_parent_path(from)
+        .map_err(map_upstream_error)?;
+    let (to_parent, to_name) = operations
+        .resolve_parent_path(to)
+        .map_err(map_upstream_error)?;
+    if from_parent == to_parent {
+        return operations
+            .rename_directory_by_path(from, &to_name)
+            .map_err(map_upstream_error);
+    }
+    let source = operations
+        .list_directories(&from_parent)
+        .map_err(map_upstream_error)?
+        .into_iter()
+        .find(|entry| entry.name == from_name)
+        .ok_or(StorageError::Missing)?;
+    if operations
+        .list_directories(&to_parent)
+        .map_err(map_upstream_error)?
+        .iter()
+        .any(|entry| entry.name == to_name)
+    {
+        return Err(StorageError::Collision);
+    }
+    let destination = operations
+        .create_directory(&to_parent, &to_name)
+        .map_err(map_upstream_error)?;
+    let result = (|| -> Result<(), StorageError> {
+        for file in operations
+            .list_files(&source.directory_id)
+            .map_err(map_upstream_error)?
+        {
+            operations
+                .move_file(&source.directory_id, &file.name, &destination)
+                .map_err(map_upstream_error)?;
+        }
+        for directory in operations
+            .list_directories(&source.directory_id)
+            .map_err(map_upstream_error)?
+        {
+            move_directory_locked(
+                operations,
+                &format!("{from}/{}", directory.name),
+                &format!("{to}/{}", directory.name),
+            )?;
+        }
+        for symlink in operations
+            .list_symlinks(&source.directory_id)
+            .map_err(map_upstream_error)?
+        {
+            let target = operations
+                .read_symlink(&source.directory_id, &symlink.name)
+                .map_err(map_upstream_error)?;
+            operations
+                .create_symlink(&destination, &symlink.name, &target)
+                .map_err(map_upstream_error)?;
+            operations
+                .delete_symlink(&source.directory_id, &symlink.name)
+                .map_err(map_upstream_error)?;
+        }
+        operations
+            .delete_directory(&from_parent, &from_name)
+            .map_err(map_upstream_error)
+    })();
+    result.map_err(|_| StorageError::RecoveryRequired)
+}
+
 fn validate_masterkey_kdf(path: &Path) -> Result<(), StorageError> {
     let metadata = fs::metadata(path).map_err(|error| io_error(&error))?;
     if metadata.len() > CONFIG_LIMIT {
@@ -1207,12 +1287,10 @@ fn validate_masterkey_kdf(path: &Path) -> Result<(), StorageError> {
     }
     let value: Value = serde_json::from_slice(&fs::read(path).map_err(|error| io_error(&error))?)
         .map_err(|_| StorageError::CorruptContainer)?;
-    // Cryptomator's scryptCostParam is log2(N); do not allow an untrusted masterkey file to select
-    // an unbounded allocation before authentication.
-    // Cryptomator stores log2(N) in scryptCostParam (for example, 15 means N = 2^15).
-    // Comparing that field with 2^10..=2^18 would reject every normal Format 8 vault and is also
-    // the wrong unit for bounding untrusted KDF work.
-    let log_n = value
+    // Cryptomator's `scryptCostParam` is N, not log2(N): official Format 8 files contain 32768.
+    // Accept only a power of two in [2^10, 2^18] so an untrusted file cannot force an unbounded
+    // allocation before the key is authenticated.
+    let n = value
         .get("scryptCostParam")
         .and_then(Value::as_u64)
         .ok_or(StorageError::UnsupportedKdfParameters)?;
@@ -1220,11 +1298,16 @@ fn validate_masterkey_kdf(path: &Path) -> Result<(), StorageError> {
         .get("scryptBlockSize")
         .and_then(Value::as_u64)
         .ok_or(StorageError::UnsupportedKdfParameters)?;
-    let p = value
-        .get("scryptParallelization")
-        .and_then(Value::as_u64)
-        .ok_or(StorageError::UnsupportedKdfParameters)?;
-    if !(10..=18).contains(&log_n) || r != 8 || p != 1 {
+    // Cryptomator always uses p = 1. Older writers omit the field entirely, and `oxcrypt-core`'s
+    // `MasterKeyFile` has no `scryptParallelization` member, so a missing field means the default
+    // rather than "unsupported". A present field must still say 1.
+    let p = match value.get("scryptParallelization") {
+        None => 1,
+        Some(value) => value
+            .as_u64()
+            .ok_or(StorageError::UnsupportedKdfParameters)?,
+    };
+    if !(1024..=262_144).contains(&n) || !n.is_power_of_two() || r != 8 || p != 1 {
         return Err(StorageError::UnsupportedKdfParameters);
     }
     Ok(())
@@ -1351,28 +1434,44 @@ mod tests {
     }
 
     #[test]
-    fn validates_cryptomator_scrypt_log2_cost_in_the_documented_range() {
+    fn validates_cryptomator_scrypt_cost_as_power_of_two_n_in_the_documented_range() {
         let dir = tempdir().expect("tempdir");
         let path = dir.path().join("masterkey.cryptomator");
-        std::fs::write(&path, masterkey_file(15, 8, 1)).expect("write fixture");
+        // Official Format 8 default: N = 2^15.
+        std::fs::write(&path, masterkey_file(32_768, 8, 1)).expect("write fixture");
+        assert_eq!(validate_masterkey_kdf(&path), Ok(()));
+        std::fs::write(&path, masterkey_file(1024, 8, 1)).expect("write fixture");
+        assert_eq!(validate_masterkey_kdf(&path), Ok(()));
+        std::fs::write(&path, masterkey_file(262_144, 8, 1)).expect("write fixture");
         assert_eq!(validate_masterkey_kdf(&path), Ok(()));
 
-        std::fs::write(&path, masterkey_file(9, 8, 1)).expect("write fixture");
+        // A log2 value (15) is not N and must not be accepted.
+        std::fs::write(&path, masterkey_file(15, 8, 1)).expect("write fixture");
         assert_eq!(
             validate_masterkey_kdf(&path),
             Err(StorageError::UnsupportedKdfParameters)
         );
-        std::fs::write(&path, masterkey_file(19, 8, 1)).expect("write fixture");
+        std::fs::write(&path, masterkey_file(512, 8, 1)).expect("write fixture");
         assert_eq!(
             validate_masterkey_kdf(&path),
             Err(StorageError::UnsupportedKdfParameters)
         );
-        std::fs::write(&path, masterkey_file(15, 7, 1)).expect("write fixture");
+        std::fs::write(&path, masterkey_file(524_288, 8, 1)).expect("write fixture");
         assert_eq!(
             validate_masterkey_kdf(&path),
             Err(StorageError::UnsupportedKdfParameters)
         );
-        std::fs::write(&path, masterkey_file(15, 8, 2)).expect("write fixture");
+        std::fs::write(&path, masterkey_file(1000, 8, 1)).expect("write fixture");
+        assert_eq!(
+            validate_masterkey_kdf(&path),
+            Err(StorageError::UnsupportedKdfParameters)
+        );
+        std::fs::write(&path, masterkey_file(32_768, 7, 1)).expect("write fixture");
+        assert_eq!(
+            validate_masterkey_kdf(&path),
+            Err(StorageError::UnsupportedKdfParameters)
+        );
+        std::fs::write(&path, masterkey_file(32_768, 8, 2)).expect("write fixture");
         assert_eq!(
             validate_masterkey_kdf(&path),
             Err(StorageError::UnsupportedKdfParameters)

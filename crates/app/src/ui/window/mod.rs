@@ -27,7 +27,8 @@ use crate::{
         spotlight_results_surface_height,
     },
     platform::paths::{
-        move_prompt_options, plugin_prompt_options, theme_prompt_options, vault_prompt_options,
+        encrypted_vault_parent_prompt_options, move_prompt_options, plugin_prompt_options,
+        theme_prompt_options, vault_prompt_options,
     },
     plugins::{
         PluginCatalog, PluginRunRequest, PluginRunResult, PluginStore, PluginWorker,
@@ -140,9 +141,9 @@ use inkvault_core::{
     speech::{SpeechChunkPolicy, build_speech_plan_with_policy},
     vault::{
         TreeLabelColor, VaultDecorations, VaultDelta, VaultMetadata, VaultNode, VaultNodeKind,
-        VaultPresentationSettings, VaultTreeSnapshot, VaultWatcher, create_folder, create_note,
-        full_reconcile, full_reconcile_after_rename, move_to, move_to_trash,
-        reconcile_snapshot_after_known_rename, rename, save_metadata, save_vault_decorations,
+        VaultPresentationSettings, VaultTreeSnapshot, VaultWatcher, create_folder, full_reconcile,
+        full_reconcile_after_rename, reconcile_snapshot_after_known_rename, save_metadata,
+        save_vault_decorations,
         storage::{StorageVersion, VaultStorageKind},
         validate_rename_stem,
     },
@@ -156,7 +157,7 @@ use std::{
     cell::{Cell, RefCell},
     collections::{BTreeSet, HashMap, HashSet, VecDeque},
     ops::Range,
-    path::PathBuf,
+    path::{Path, PathBuf},
     rc::Rc,
     sync::Arc,
     thread,
@@ -1153,6 +1154,9 @@ struct PendingFileOperation {
 
 struct PendingVaultSwitch {
     path: std::path::PathBuf,
+    /// One-use password for a Cryptomator destination. It is dropped immediately after the unlock
+    /// task takes it, and is never written to settings or logs.
+    passphrase: Option<Zeroizing<String>>,
     window: AnyWindowHandle,
     waiting_for_save: HashSet<DocumentId>,
 }
@@ -2850,6 +2854,12 @@ pub struct WorkspaceWindow {
     /// watcher is the primary authority for external changes, but it cannot see a change that
     /// landed while the process was suspended, so activation is the second, cheap safety net.
     _window_activation_subscription: gpui::Subscription,
+    /// Decrypted poller for an encrypted vault. Stopped before the container lock is released.
+    watcher_service: Option<WatcherService>,
+    /// Passphrase prompt shown after a Cryptomator vault is chosen from this window.
+    unlock_prompt: Option<WorkspaceUnlockPrompt>,
+    /// In-app logical folder picker for encrypted Move, which cannot use the system picker.
+    move_picker: Option<MovePickerState>,
 }
 
 /// What a link under the caret resolves to, decided while the document is still borrowed.
@@ -2891,6 +2901,11 @@ use debug::DebugFrame;
 // needs importing; the pending-job record is named here because the field holds it.
 mod image_prompt;
 use image_prompt::ImageLocalisePending;
+
+// Encrypted-vault workspace surfaces (iteration 100): passphrase prompt, logical Move picker and
+// the Lock lifecycle. Inherent methods resolve by type; the state records are named here.
+mod encrypted_ui;
+use encrypted_ui::{MovePickerState, WorkspaceUnlockPrompt};
 
 // The shell-profile policy adapter. Its inherent methods resolve by type, so nothing needs to be
 // imported; only the notice types are named outside it.
@@ -2947,7 +2962,7 @@ impl WorkspaceWindow {
                 })
                 .collect::<HashMap<_, _>>()
         });
-        start_watcher_service(
+        let watcher_service = start_watcher_service(
             init.root.clone(),
             init.storage.clone(),
             init.tree.clone(),
@@ -3373,6 +3388,9 @@ impl WorkspaceWindow {
             follow_suspended_until_active_file: false,
             _theme_appearance_subscription: theme_appearance_subscription,
             _window_activation_subscription: window_activation_subscription,
+            watcher_service: Some(watcher_service),
+            unlock_prompt: None,
+            move_picker: None,
         };
         if workspace.vault.tree_sort == TreeSortMode::Manual {
             workspace.ensure_manual_tree_order_seeded();
@@ -6075,6 +6093,26 @@ impl WorkspaceWindow {
 
     fn on_key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         self.reset_caret_blink();
+        // The two encrypted-vault dialogs are modal, so they are asked first — before the lightbox
+        // and before every other surface, because the topmost surface is the one the key belongs to
+        // (the rule the command palette, the find bar and the rename prompt already follow).
+        //
+        // Both handlers stop propagation themselves when they take the key and answer `false` when
+        // the keystroke is text input: an early `return` here is what keeps the editor's arm at the
+        // end of this chain from seeing it, and *not* stopping propagation is what lets gpui deliver
+        // the character to `EntityInputHandler`, which routes it back to the open dialog.
+        if self.unlock_prompt.is_some() {
+            if self.handle_unlock_key(event, window, cx) {
+                cx.notify();
+            }
+            return;
+        }
+        if self.move_picker.is_some() {
+            if self.handle_move_picker_key(event, cx) {
+                cx.notify();
+            }
+            return;
+        }
         if self.image_viewer.is_some() {
             // The lightbox is the topmost surface while it is open, so it takes the keyboard before
             // anything under it: `Escape` closes it, and every other key stops here. A keystroke
@@ -7684,7 +7722,7 @@ impl WorkspaceWindow {
                         .by_path(&from)
                         .ok_or_else(|| "The item no longer exists".to_owned())?;
                     let is_file = !matches!(&node.kind, VaultNodeKind::Folder);
-                    validate_rename_stem(&new_stem, is_file).map_err(|error| error.to_string())?;
+                    validate_rename_stem(&new_stem).map_err(|error| error.to_string())?;
                     let to = rename_target_relative_path(&from, &new_stem, is_file);
                     storage
                         .rename_or_move(&from, &to)
@@ -7827,10 +7865,9 @@ impl WorkspaceWindow {
 
     fn begin_move(&mut self, file_id: FileId, cx: &mut Context<Self>) {
         if self.vault.storage.kind() == VaultStorageKind::CryptomatorV8 {
-            // The system file picker sees encrypted ciphertext names, not logical folder names.
-            // Refuse the native picker rather than translating its paths into bogus vault paths.
-            self.show_notice(tr("Moving items in protected vaults needs the in-app folder picker, which is not available yet"));
-            cx.notify();
+            // The system file picker sees encrypted ciphertext names, not logical folder names, so
+            // Move uses the in-app logical folder picker instead.
+            self.begin_logical_move(file_id, cx);
             return;
         }
         let receiver = cx.prompt_for_paths(move_prompt_options());
@@ -7848,14 +7885,6 @@ impl WorkspaceWindow {
     }
 
     fn finish_move_destination(&mut self, file_id: FileId, path: std::path::PathBuf) {
-        let Some(source) = self
-            .vault
-            .tree
-            .node(file_id)
-            .map(|node| node.relative_path.clone())
-        else {
-            return;
-        };
         let selected = path.canonicalize().unwrap_or(path);
         let destination = if selected == self.vault.root.native {
             None
@@ -7874,6 +7903,27 @@ impl WorkspaceWindow {
             }
             Some(relative)
         };
+        self.finish_move_to_folder(file_id, destination);
+    }
+
+    /// Validate and commit a Move once the destination is known as a logical folder.
+    ///
+    /// The native picker resolves its answer to a [`VaultRelativePath`] first and calls this; the
+    /// encrypted picker calls it directly because ciphertext directories have no meaningful logical
+    /// names outside the unlocked storage adapter.
+    fn finish_move_to_folder(&mut self, file_id: FileId, destination: Option<VaultRelativePath>) {
+        let Some(source) = self
+            .vault
+            .tree
+            .node(file_id)
+            .map(|node| node.relative_path.clone())
+        else {
+            return;
+        };
+        if destination == Some(source.clone()) {
+            self.show_notice(tr("The item is already in that folder"));
+            return;
+        }
         if destination
             .as_ref()
             .is_some_and(|folder| path_is_within(folder, &source))
@@ -12532,9 +12582,29 @@ impl WorkspaceWindow {
         window: AnyWindowHandle,
         cx: &mut Context<Self>,
     ) {
+        if path != self.vault.root.native && Self::path_needs_passphrase(&path) {
+            // The reader picked an encrypted container: the switch does not start until a password
+            // exists for it, so this is where the prompt appears (handbook §7.1, step 6).
+            self.vault_switcher_open = false;
+            self.settings_open = false;
+            self.context_menu = None;
+            self.show_unlock_prompt(path, window, cx);
+            return;
+        }
+        self.request_vault_switch_with_passphrase(path, None, window, cx);
+    }
+
+    fn request_vault_switch_with_passphrase(
+        &mut self,
+        path: std::path::PathBuf,
+        passphrase: Option<Zeroizing<String>>,
+        window: AnyWindowHandle,
+        cx: &mut Context<Self>,
+    ) {
         self.vault_switcher_open = false;
         self.settings_open = false;
         self.context_menu = None;
+        self.unlock_prompt = None;
 
         if path == self.vault.root.native {
             self.show_notice(tr("This vault is already open"));
@@ -12580,7 +12650,7 @@ impl WorkspaceWindow {
             .collect::<HashSet<_>>();
 
         if waiting_for_save.is_empty() {
-            self.spawn_workspace_switch(path, window, cx);
+            self.spawn_workspace_switch(path, passphrase, window, cx);
             return;
         }
 
@@ -12598,6 +12668,7 @@ impl WorkspaceWindow {
             .collect::<Vec<_>>();
         self.pending_vault_switch = Some(PendingVaultSwitch {
             path,
+            passphrase,
             window,
             waiting_for_save,
         });
@@ -12634,7 +12705,7 @@ impl WorkspaceWindow {
                 .pending_vault_switch
                 .take()
                 .expect("pending vault switch checked above");
-            self.spawn_workspace_switch(pending.path, pending.window, cx);
+            self.spawn_workspace_switch(pending.path, pending.passphrase, pending.window, cx);
         }
     }
 
@@ -12653,6 +12724,7 @@ impl WorkspaceWindow {
     fn spawn_workspace_switch(
         &mut self,
         path: std::path::PathBuf,
+        passphrase: Option<Zeroizing<String>>,
         window_handle: AnyWindowHandle,
         cx: &mut Context<Self>,
     ) {
@@ -12663,9 +12735,19 @@ impl WorkspaceWindow {
         let settings = self.app.settings.clone();
         let diagnostics = self.app.diagnostics;
         let retry_path = path.clone();
+        // Whether this switch is an unlock attempt. The password itself is moved into the task and
+        // is never cloned: a retry (a save that arrived late, a wrong password) asks again, which
+        // keeps the key material in one place and gives the reader the prompt back with the error.
+        let unlocking = Self::path_needs_passphrase(&path);
         self.show_notice(tr("Opening vault…"));
-        let task = gpui::background_executor()
-            .spawn(async move { bootstrap::prepare_workspace(path, false) });
+        let task = gpui::background_executor().spawn(async move {
+            match passphrase {
+                Some(passphrase) => {
+                    bootstrap::prepare_workspace_with_passphrase(path, false, passphrase)
+                }
+                None => bootstrap::prepare_workspace(path, false),
+            }
+        });
         cx.spawn(async move |this, cx| match task.await {
             Ok(mut init) => {
                 // Resolve the destination vault's persisted theme/fonts/sidebar/focus state before
@@ -12716,7 +12798,18 @@ impl WorkspaceWindow {
             }
             Err(message) => {
                 let _ = this.update(cx, |workspace, cx| {
-                    workspace.show_notice(format!("Could not open vault: {message}"));
+                    // The current workspace is untouched by a failed unlock, so the reader's next
+                    // move is another password: put the prompt back with the typed error instead
+                    // of a notice that would leave the switch with nowhere to go. The error is the
+                    // provider's own user-facing text; it never carries a path or a key.
+                    if unlocking {
+                        workspace.show_unlock_prompt(retry_path, window_handle, cx);
+                        if let Some(prompt) = workspace.unlock_prompt.as_mut() {
+                            prompt.error = Some(message);
+                        }
+                    } else {
+                        workspace.show_notice(format!("Could not open vault: {message}"));
+                    }
                     cx.notify();
                 });
             }
@@ -14595,6 +14688,11 @@ impl WorkspaceWindow {
     }
 
     fn on_undo(&mut self, _: &Undo, _: &mut Window, cx: &mut Context<Self>) {
+        // An undo while the unlock prompt or the Move picker is open would rewrite the note behind
+        // the dialog, which the reader cannot see and did not ask for.
+        if self.encrypted_dialog_owns_keyboard() {
+            return;
+        }
         if self.search_accepts_platform_input() {
             self.apply_search_input_history(false);
         } else {
@@ -14603,6 +14701,9 @@ impl WorkspaceWindow {
         cx.notify();
     }
     fn on_redo(&mut self, _: &Redo, _: &mut Window, cx: &mut Context<Self>) {
+        if self.encrypted_dialog_owns_keyboard() {
+            return;
+        }
         if self.search_accepts_platform_input() {
             self.apply_search_input_history(true);
         } else {
@@ -14614,6 +14715,9 @@ impl WorkspaceWindow {
     fn formatting_targets_editor(&self) -> bool {
         self.rename_edit.is_none()
             && !self.settings_open
+            // A modal encrypted-vault dialog takes the Markdown commands too: `Cmd+B` while the
+            // unlock prompt is open must not wrap a selection in the note behind it.
+            && !self.encrypted_dialog_owns_keyboard()
             && !self.sidebar_filter.focused
             && !self.outline_filter.focused
             && !self.git_changes_filter.focused
@@ -15009,6 +15113,13 @@ impl WorkspaceWindow {
     }
 
     fn on_copy(&mut self, _: &Copy, _: &mut Window, cx: &mut Context<Self>) {
+        // A modal encrypted-vault dialog owns the keyboard. Copying from the note behind it would
+        // put text the reader cannot see on the clipboard, and a password line is deliberately not
+        // copyable: the clipboard is outside everything the vault protects and InkVault cannot
+        // clear it afterwards. `Cmd+C` in the prompt is therefore a no-op, not a copy of the note.
+        if self.encrypted_dialog_owns_keyboard() {
+            return;
+        }
         let changed = if self.rename_edit.is_some() {
             self.copy_rename_selection(cx)
         } else if self.vault_switcher_accepts_platform_input() {
@@ -15027,6 +15138,11 @@ impl WorkspaceWindow {
         }
     }
     fn on_cut(&mut self, _: &Cut, _: &mut Window, cx: &mut Context<Self>) {
+        // See `on_copy`: the dialog is modal, and cutting the note behind it would both change the
+        // note and move its text to the clipboard.
+        if self.encrypted_dialog_owns_keyboard() {
+            return;
+        }
         let changed = if self.rename_edit.is_some() {
             self.cut_rename_selection(cx)
         } else if self.vault_switcher_accepts_platform_input() {
@@ -15045,6 +15161,21 @@ impl WorkspaceWindow {
         }
     }
     fn on_paste(&mut self, _: &Paste, _: &mut Window, cx: &mut Context<Self>) {
+        // The unlock prompt is the one dialog that accepts text: a pasted password must land in its
+        // line, and `Cmd+V` must never reach the note behind the dialog (handbook §11.2 allows a
+        // password manager to fill the field). The Move picker takes no text at all.
+        if self.unlock_prompt.is_some() {
+            let text = cx.read_from_clipboard().and_then(|item| item.text());
+            if let Some(text) = text
+                && !text.is_empty()
+            {
+                self.paste_into_unlock_prompt(&text, cx);
+            }
+            return;
+        }
+        if self.encrypted_dialog_owns_keyboard() {
+            return;
+        }
         let changed = if self.rename_edit.is_some() {
             self.paste_rename_clipboard(cx)
         } else if self.vault_switcher_accepts_platform_input() {
@@ -15066,6 +15197,20 @@ impl WorkspaceWindow {
     /// clipboard's flavour, not about which field has focus, so the text inputs get the same
     /// guarantee as the editor.
     fn on_paste_plain_text(&mut self, _: &PastePlainText, _: &mut Window, cx: &mut Context<Self>) {
+        // Same routing as `on_paste`: the prompt takes the clipboard literally, and the note behind
+        // a modal dialog takes nothing.
+        if self.unlock_prompt.is_some() {
+            let text = cx.read_from_clipboard().and_then(|item| item.text());
+            if let Some(text) = text
+                && !text.is_empty()
+            {
+                self.paste_into_unlock_prompt(&text, cx);
+            }
+            return;
+        }
+        if self.encrypted_dialog_owns_keyboard() {
+            return;
+        }
         let changed = if self.rename_edit.is_some() {
             self.paste_rename_clipboard(cx)
         } else if self.vault_switcher_accepts_platform_input() {
@@ -15084,6 +15229,15 @@ impl WorkspaceWindow {
         }
     }
     fn on_select_all(&mut self, _: &SelectAll, _: &mut Window, cx: &mut Context<Self>) {
+        // `Cmd+A` in the prompt selects the password line; with any dialog open it must not reach
+        // the note behind it.
+        if self.unlock_prompt.is_some() {
+            self.select_all_in_unlock_prompt(cx);
+            return;
+        }
+        if self.encrypted_dialog_owns_keyboard() {
+            return;
+        }
         let changed = if self.rename_edit.is_some() {
             self.select_all_rename()
         } else if self.vault_switcher_accepts_platform_input() {
@@ -15444,7 +15598,7 @@ impl WorkspaceWindow {
                 if let Some(session) = external_session {
                     if folder {
                         create_folder(&root, parent.as_ref(), stem)
-                            .and_then(|path| root.relative_utf8(&path).map_err(Into::into))
+                            .and_then(|path| root.relative_utf8(&path))
                             .map(|relative| (relative, None))
                             .map_err(|error| error.to_string())
                     } else {
@@ -21026,6 +21180,11 @@ impl WorkspaceWindow {
         if shell.app_menu_visible {
             controls = controls.child(self.render_document_more_control(cx));
         }
+        // The lock indicator is drawn before the `⋯` so the menu keeps its place at the end of the
+        // cluster. It is shown only for an encrypted vault: a plain folder has nothing to lock.
+        if self.is_encrypted() {
+            controls = controls.child(self.render_vault_lock_indicator());
+        }
         controls = controls.child(self.render_editor_focus_control(cx));
 
         // The caption is a topbar child rather than more of `controls` so that it is painted last:
@@ -25055,6 +25214,15 @@ impl EntityInputHandler for WorkspaceWindow {
         _window: &mut Window,
         _cx: &mut Context<Self>,
     ) -> Option<String> {
+        // The unlock prompt outranks every field: it is modal, and its buffer is the only text the
+        // reader is allowed to be editing while it is on screen.
+        if let Some(field) = self.unlock_field() {
+            let range = field.normalized(&range_utf16)?;
+            adjusted_range.replace(range.clone());
+            let start = utf8_offset_for_utf16_in_str(field.as_str(), range.start, false);
+            let end = utf8_offset_for_utf16_in_str(field.as_str(), range.end, true);
+            return field.as_str().get(start..end).map(str::to_owned);
+        }
         if self.vault_switcher_accepts_platform_input() {
             let range = self.normalized_vault_switcher_utf16_range(&range_utf16)?;
             adjusted_range.replace(range.clone());
@@ -25106,6 +25274,12 @@ impl EntityInputHandler for WorkspaceWindow {
         _window: &mut Window,
         _cx: &mut Context<Self>,
     ) -> Option<UTF16Selection> {
+        if let Some(field) = self.unlock_field() {
+            return Some(UTF16Selection {
+                range: field.selection(),
+                reversed: field.selection_reversed(),
+            });
+        }
         if self.vault_switcher_accepts_platform_input() {
             let range = self.normalized_vault_switcher_utf16_range(
                 &self.vault_switcher_input_selection_utf16,
@@ -25172,6 +25346,9 @@ impl EntityInputHandler for WorkspaceWindow {
         _window: &mut Window,
         _cx: &mut Context<Self>,
     ) -> Option<Range<usize>> {
+        if let Some(field) = self.unlock_field() {
+            return field.marked_range();
+        }
         if self.vault_switcher_accepts_platform_input() {
             return self
                 .vault_switcher_input_marked_range_utf16
@@ -25207,6 +25384,11 @@ impl EntityInputHandler for WorkspaceWindow {
     }
 
     fn unmark_text(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(field) = self.unlock_field_mut() {
+            field.unmark();
+            cx.notify();
+            return;
+        }
         if self.vault_switcher_accepts_platform_input() {
             self.vault_switcher_input_marked_range_utf16 = None;
             cx.notify();
@@ -25238,6 +25420,12 @@ impl EntityInputHandler for WorkspaceWindow {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if let Some(field) = self.unlock_field_mut() {
+            if field.replace(range_utf16, new_text, None) {
+                cx.notify();
+            }
+            return;
+        }
         if self.vault_switcher_accepts_platform_input() {
             if self.replace_vault_switcher_text(range_utf16, new_text, None) {
                 cx.notify();
@@ -25325,6 +25513,16 @@ impl EntityInputHandler for WorkspaceWindow {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if let Some(field) = self.unlock_field_mut() {
+            let marked_selection = new_selected_range_utf16.or_else(|| {
+                let end = new_text.encode_utf16().count();
+                Some(end..end)
+            });
+            if field.replace(range_utf16, new_text, marked_selection) {
+                cx.notify();
+            }
+            return;
+        }
         if self.vault_switcher_accepts_platform_input() {
             let marked_selection = new_selected_range_utf16.or_else(|| {
                 let end = new_text.encode_utf16().count();
@@ -25420,6 +25618,32 @@ impl EntityInputHandler for WorkspaceWindow {
         window: &mut Window,
         _cx: &mut Context<Self>,
     ) -> Option<Bounds<Pixels>> {
+        // The unlock prompt is painted over a workspace that may have no note to measure against,
+        // so it answers from its own line: the caret a click or a composition asked for, in the
+        // password line's coordinates.
+        if let Some(field) = self.unlock_field() {
+            let range = field.normalized(&range_utf16)?;
+            let byte = utf8_offset_for_utf16_in_str(field.as_str(), range.start, false);
+            let prefix = &field.as_str()[..byte];
+            let ui_font = font(self.app.settings.ui_font_family.clone());
+            let font_id = window.text_system().resolve_font(&ui_font);
+            let font_size = ui_text_px(&self.app.settings, 13.0);
+            let prefix_width = prefix.chars().fold(0.0_f32, |width, ch| {
+                width
+                    + window
+                        .text_system()
+                        .advance(font_id, font_size, ch)
+                        .map(|advance| f32::from(advance.width))
+                        .unwrap_or(f32::from(font_size) * 0.5)
+            });
+            return Some(Bounds::new(
+                Point::new(
+                    px(f32::from(element_bounds.origin.x) + prefix_width),
+                    element_bounds.origin.y,
+                ),
+                size(px(1.0), element_bounds.size.height),
+            ));
+        }
         if self.vault_switcher_accepts_platform_input() {
             let range = self.normalized_vault_switcher_utf16_range(&range_utf16)?;
             let byte = utf8_offset_for_utf16_in_str(&self.vault_switcher_query, range.start, false);
@@ -25517,6 +25741,28 @@ impl EntityInputHandler for WorkspaceWindow {
         window: &mut Window,
         _cx: &mut Context<Self>,
     ) -> Option<usize> {
+        if let (Some(prompt), Some(field)) = (self.unlock_prompt.as_ref(), self.unlock_field()) {
+            let bounds = (*prompt.bounds.borrow())?;
+            let x = (f32::from(point.x) - f32::from(bounds.origin.x)).max(0.0);
+            let ui_font = font(self.app.settings.ui_font_family.clone());
+            let font_id = window.text_system().resolve_font(&ui_font);
+            let font_size = ui_text_px(&self.app.settings, 13.0);
+            let mut width = 0.0_f32;
+            let mut utf16 = 0usize;
+            for ch in field.as_str().chars() {
+                let advance = window
+                    .text_system()
+                    .advance(font_id, font_size, ch)
+                    .map(|advance| f32::from(advance.width))
+                    .unwrap_or(f32::from(font_size) * 0.5);
+                if x < width + advance * 0.5 {
+                    return Some(utf16);
+                }
+                width += advance;
+                utf16 = utf16.saturating_add(ch.len_utf16());
+            }
+            return Some(utf16);
+        }
         if self.vault_switcher_accepts_platform_input() {
             let Some(bounds) = self.vault_switcher_input_bounds.borrow().as_ref().cloned() else {
                 return Some(self.vault_switcher_caret_utf16());
@@ -26717,6 +26963,9 @@ impl Render for WorkspaceWindow {
         };
         let plugin_command_picker = self.render_plugin_command_picker(cx);
         let transform_preview = self.render_transform_preview(cx);
+        // Last in the frame: the passphrase prompt and the logical folder picker are modal, so they
+        // paint over every surface above, including a full-pane plugin surface.
+        let encrypted_overlays = self.render_encrypted_overlays(cx);
         let ui_font_family = self.app.settings.ui_font_family.clone();
         let ui_font_size = self.app.settings.ui_font_size * self.app.settings.ui_zoom;
 
@@ -26796,6 +27045,7 @@ impl Render for WorkspaceWindow {
             )
             .on_key_down(cx.listener(Self::on_key_down))
             .on_action(cx.listener(Self::on_open_vault))
+            .on_action(cx.listener(Self::on_lock_vault))
             .on_action(cx.listener(Self::on_toggle_sidebar))
             .on_action(cx.listener(Self::on_toggle_editor_focus))
             .on_action(cx.listener(Self::on_quick_open))
@@ -26852,6 +27102,7 @@ impl Render for WorkspaceWindow {
             .when_some(shell, |root, shell| root.child(shell))
             .child(plugin_command_picker)
             .child(transform_preview)
+            .child(encrypted_overlays)
     }
 }
 

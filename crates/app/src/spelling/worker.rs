@@ -313,7 +313,7 @@ fn worker_loop(
             // for everything, which the engine reads as "no evidence" (handbook §8.3).
             vocab = match key.as_ref().map_or_else(
                 || TermFrequencyReader::open(&vocab_path),
-                |key| TermFrequencyReader::open_encrypted(&vocab_path, &**key),
+                |key| TermFrequencyReader::open_encrypted(&vocab_path, key),
             ) {
                 Ok(reader) => Some(VocabFrequency(reader)),
                 Err(error) => {

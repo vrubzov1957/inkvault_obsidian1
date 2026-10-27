@@ -5,17 +5,47 @@
 
 use super::*;
 
+pub(super) struct WatcherService {
+    shutdown: Arc<std::sync::atomic::AtomicBool>,
+    handle: Option<thread::JoinHandle<()>>,
+}
+
+impl WatcherService {
+    /// Ask the encrypted-vault poll loop to stop and wait for it.
+    ///
+    /// Only the encrypted branch polls, and that is the branch that holds a decrypted storage handle.
+    /// Native watchers block on their own event channel; they hold no key material, so they are
+    /// simply detached.
+    pub(super) fn stop(&mut self, encrypted: bool) {
+        self.shutdown
+            .store(true, std::sync::atomic::Ordering::Release);
+        if encrypted && let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+impl Drop for WatcherService {
+    fn drop(&mut self) {
+        self.stop(false);
+    }
+}
+
 pub(super) fn start_watcher_service(
     root: inkvault_core::VaultRoot,
     storage: Arc<dyn inkvault_core::vault::storage::VaultStorage>,
     mut tree: inkvault_core::vault::VaultTreeSnapshot,
     reconcile_immediately: bool,
     tx: Sender<AppEvent>,
-) {
-    thread::Builder::new()
+) -> WatcherService {
+    let shutdown = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let thread_shutdown = shutdown.clone();
+    let handle = thread::Builder::new()
         .name("inkvault-reconcile".into())
         .spawn(move || {
             use inkvault_core::vault::storage::VaultStorageKind;
+            let stopped =
+                || thread_shutdown.load(std::sync::atomic::Ordering::Acquire) || tx.is_closed();
             if storage.kind() == VaultStorageKind::CryptomatorV8 {
                 // The encrypted directory contains opaque ciphertext paths, so a native watcher
                 // cannot produce logical paths. Poll the backend snapshot and revalidate open
@@ -35,10 +65,14 @@ pub(super) fn start_watcher_service(
                         }
                     }
                 }
-                while !tx.is_closed() {
-                    thread::sleep(Duration::from_secs(2));
-                    if tx.is_closed() {
-                        break;
+                while !stopped() {
+                    // Sleep in short slices so a lock does not have to wait a full poll interval
+                    // before the decrypted storage handle is released.
+                    for _ in 0..20 {
+                        if stopped() {
+                            return;
+                        }
+                        thread::sleep(Duration::from_millis(100));
                     }
                     match storage.scan(Some(&tree)) {
                         Ok(next) => {
@@ -140,6 +174,10 @@ pub(super) fn start_watcher_service(
             }
         })
         .expect("failed to start reconcile thread");
+    WatcherService {
+        shutdown,
+        handle: Some(handle),
+    }
 }
 
 pub(super) fn start_initial_index(

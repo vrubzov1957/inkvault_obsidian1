@@ -3,6 +3,7 @@
 //! Split out of `window.rs` in iteration 68. The code is moved verbatim; `use super::*` reaches the
 //! helpers it already used when it lived in the parent module.
 
+use super::encrypted_ui::{SecretLine, dialog_button, modal_backdrop, modal_panel};
 use super::*;
 use crate::i18n::tr;
 use inkvault_core::vault::{VaultOwner, vault_owner_if_busy};
@@ -11,6 +12,106 @@ use inkvault_core::vault::{VaultOwner, vault_owner_if_busy};
 struct VaultManagerMenuState {
     path: std::path::PathBuf,
     position: Point<Pixels>,
+}
+
+/// Which line of the create-protected-vault form owns the caret.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CreateField {
+    Name,
+    Passphrase,
+    Confirmation,
+}
+
+/// The "Create protected vault" wizard (handbook §11.1 and §11.2).
+///
+/// One form rather than a stepper: everything the handbook asks the reader to commit to — parent
+/// folder, name, password, confirmation and the irreversible-password acknowledgement — is on
+/// screen at once, so the whole choice is visible before anything is written to disk. Nothing is
+/// created until the reader presses Create, which means cancelling writes nothing at all and needs
+/// no cleanup of its own.
+struct CreateEncryptedState {
+    /// The folder the `Name.inkvault` container is created in. Picked from the system dialog, so it
+    /// is a path the platform chose rather than a string the app has to reinterpret.
+    parent: Option<std::path::PathBuf>,
+    /// The container's name without the suffix; bootstrap appends `.inkvault`.
+    name: SecretLine,
+    passphrase: SecretLine,
+    confirmation: SecretLine,
+    /// The line the caret is in. The form opens with the name line selected.
+    field: CreateField,
+    /// Whether the lost-password warning has been acknowledged. Create stays disabled until it is.
+    acknowledged: bool,
+    /// The bounds of the line that owns the caret, captured when it paints. The platform asks for
+    /// them to place the caret a click asked for and to position the IME candidate window.
+    bounds: Rc<RefCell<Option<Bounds<Pixels>>>>,
+    busy: bool,
+    error: Option<String>,
+}
+
+impl CreateEncryptedState {
+    fn new() -> Self {
+        Self {
+            parent: None,
+            name: SecretLine::new(),
+            passphrase: SecretLine::new(),
+            confirmation: SecretLine::new(),
+            field: CreateField::Name,
+            acknowledged: false,
+            bounds: Rc::new(RefCell::new(None)),
+            busy: false,
+            error: None,
+        }
+    }
+
+    fn active(&self) -> &SecretLine {
+        match self.field {
+            CreateField::Name => &self.name,
+            CreateField::Passphrase => &self.passphrase,
+            CreateField::Confirmation => &self.confirmation,
+        }
+    }
+
+    fn active_mut(&mut self) -> &mut SecretLine {
+        match self.field {
+            CreateField::Name => &mut self.name,
+            CreateField::Passphrase => &mut self.passphrase,
+            CreateField::Confirmation => &mut self.confirmation,
+        }
+    }
+
+    /// Why the form cannot be submitted, or `None` when it can.
+    ///
+    /// The 20-code-point minimum and the generic messages are the ones the provider itself enforces
+    /// (`bootstrap::create_encrypted_workspace`), checked here so the reader is told *before* a
+    /// scrypt derivation runs rather than after it fails.
+    fn validation_error(&self) -> Option<String> {
+        if self.parent.is_none() {
+            return Some(tr("Choose a folder for the new vault.").into());
+        }
+        if self.name.as_str().trim().is_empty() {
+            return Some(tr("Enter a name for the new vault.").into());
+        }
+        if self.passphrase.as_str().chars().count() < 20 {
+            return Some(tr("Use at least 20 characters for a new vault password.").into());
+        }
+        if self.passphrase.as_str() != self.confirmation.as_str() {
+            return Some(tr("The password and confirmation do not match.").into());
+        }
+        if !self.acknowledged {
+            return Some(tr("Confirm that a lost password cannot be recovered.").into());
+        }
+        None
+    }
+
+    /// Whether Create may be pressed at all: the form is filled in, validated and not working.
+    fn ready_to_create(&self) -> bool {
+        self.parent.is_some()
+            && !self.name.as_str().trim().is_empty()
+            && self.passphrase.as_str().chars().count() >= 20
+            && self.passphrase.as_str() == self.confirmation.as_str()
+            && self.acknowledged
+            && !self.busy
+    }
 }
 
 /// A vault this process may not open because another process already has it (iteration 95, item 1).
@@ -61,6 +162,12 @@ pub struct LandingWindow {
     busy: Option<BusyVault>,
     /// The recent vaults another process holds, probed once when this window was built.
     busy_recent: std::collections::HashSet<std::path::PathBuf>,
+    /// The create-protected-vault wizard, while it is open.
+    create_encrypted: Option<CreateEncryptedState>,
+    /// The wizard's focus handle. Text input only exists while a surface tracks a handle *and* the
+    /// window holds focus on it, and the landing screen has no editor to borrow one from — this is
+    /// also why the handle is created lazily: the constructors take no `Context`.
+    focus_handle: Option<FocusHandle>,
     _theme_appearance_subscription: gpui::Subscription,
 }
 
@@ -80,6 +187,8 @@ impl LandingWindow {
             vault_manager_menu: None,
             busy: None,
             busy_recent,
+            create_encrypted: None,
+            focus_handle: None,
             _theme_appearance_subscription: theme_appearance_subscription,
         }
     }
@@ -104,6 +213,8 @@ impl LandingWindow {
             vault_manager_menu: None,
             busy: None,
             busy_recent,
+            create_encrypted: None,
+            focus_handle: None,
             _theme_appearance_subscription: theme_appearance_subscription,
         }
     }
@@ -128,6 +239,8 @@ impl LandingWindow {
             vault_manager_menu: None,
             busy: None,
             busy_recent,
+            create_encrypted: None,
+            focus_handle: None,
             _theme_appearance_subscription: theme_appearance_subscription,
         }
     }
@@ -393,6 +506,316 @@ impl LandingWindow {
         .detach();
     }
 
+    /// The landing screen's focus handle, created on first use (see the field's own doc).
+    fn ensure_focus_handle(&mut self, cx: &Context<Self>) -> FocusHandle {
+        if let Some(handle) = self.focus_handle.clone() {
+            return handle;
+        }
+        let handle = cx.focus_handle();
+        self.focus_handle = Some(handle.clone());
+        handle
+    }
+
+    /// Open the create-protected-vault wizard and give it the keyboard.
+    fn open_create_encrypted(
+        &mut self,
+        _: &gpui::ClickEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.error = None;
+        self.landing_notice = None;
+        self.create_encrypted = Some(CreateEncryptedState::new());
+        let focus = self.ensure_focus_handle(cx);
+        window.focus(&focus);
+        cx.notify();
+    }
+
+    /// Close the wizard. Nothing has been written at this point, so there is nothing of ours to
+    /// clean up — and the typed passwords go with the state, zeroized.
+    fn cancel_create_encrypted(&mut self, cx: &mut Context<Self>) {
+        self.create_encrypted = None;
+        cx.notify();
+    }
+
+    /// Pick the folder the new container will live in.
+    fn choose_vault_parent(&mut self, cx: &mut Context<Self>) {
+        let receiver = cx.prompt_for_paths(encrypted_vault_parent_prompt_options());
+        cx.spawn(async move |this, cx| {
+            if let Ok(Ok(Some(paths))) = receiver.await
+                && let Some(path) = paths.into_iter().next()
+            {
+                let _ = this.update(cx, |landing, cx| {
+                    if let Some(state) = landing.create_encrypted.as_mut() {
+                        state.parent = Some(path);
+                        state.error = None;
+                        cx.notify();
+                    }
+                });
+            }
+        })
+        .detach();
+    }
+
+    fn toggle_create_acknowledged(&mut self, cx: &mut Context<Self>) {
+        if let Some(state) = self.create_encrypted.as_mut() {
+            state.acknowledged = !state.acknowledged;
+            if state.acknowledged {
+                state.error = None;
+            }
+            cx.notify();
+        }
+    }
+
+    fn select_create_field(
+        &mut self,
+        field: CreateField,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(state) = self.create_encrypted.as_mut() {
+            state.field = field;
+            // A new line owns the caret, so the old line's captured bounds are stale: the platform
+            // would otherwise place a click's caret in the *previous* line's coordinates.
+            *state.bounds.borrow_mut() = None;
+            state.active_mut().set_selection(usize::MAX, usize::MAX);
+        }
+        let focus = self.ensure_focus_handle(cx);
+        window.focus(&focus);
+        cx.notify();
+    }
+
+    /// Validate and create. The whole operation — staging directory, self-check, rename, reopen —
+    /// runs on a blocking worker so the window keeps painting during scrypt (handbook §11.2).
+    fn submit_create_encrypted(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(state) = self.create_encrypted.as_mut() else {
+            return;
+        };
+        if state.busy {
+            return;
+        }
+        if let Some(error) = state.validation_error() {
+            state.error = Some(error);
+            cx.notify();
+            return;
+        }
+        let Some(parent) = state.parent.clone() else {
+            return;
+        };
+        let name = state.name.as_str().trim().to_owned();
+        let passphrase = state.passphrase.take();
+        let confirmation = state.confirmation.take();
+        state.busy = true;
+        state.error = None;
+        let settings = self.settings.clone();
+        let diagnostics = self.diagnostics;
+        let source_window = window.window_handle();
+        let task = gpui::background_executor().spawn(async move {
+            bootstrap::create_encrypted_workspace(parent, name, passphrase, confirmation)
+        });
+        cx.spawn(async move |this, cx| match task.await {
+            Ok(init) => {
+                // The window is replaced only after creation, self-check and the reopen have all
+                // succeeded: the reader's current screen stays exactly as it was until then
+                // (handbook §7.2).
+                let replaced = source_window.update(cx, move |_, window, app| {
+                    window.replace_root(app, move |window, cx| {
+                        WorkspaceWindow::new(init, AppModel::new(settings, diagnostics), window, cx)
+                    });
+                });
+                if let Err(error) = replaced {
+                    let _ = this.update(cx, |landing, cx| {
+                        landing.error =
+                            Some(format!("Could not replace the vault window: {error}"));
+                        cx.notify();
+                    });
+                }
+            }
+            Err(message) => {
+                let _ = this.update(cx, |landing, cx| {
+                    if let Some(state) = landing.create_encrypted.as_mut() {
+                        state.busy = false;
+                        state.error = Some(message);
+                    }
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    /// Keyboard half of the wizard: Escape closes, Enter creates, Tab moves to the next line, and
+    /// everything else is answered the way the workspace's own fields answer it.
+    fn handle_create_key(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.create_encrypted.is_none() {
+            return false;
+        }
+        let key = event.keystroke.key.as_str();
+        let selection = self
+            .create_encrypted
+            .as_ref()
+            .map(|state| state.active().selection())
+            .unwrap_or_default();
+        match key {
+            "escape" => {
+                self.cancel_create_encrypted(cx);
+                cx.stop_propagation();
+            }
+            "tab" | "backtab" => {
+                let order = [
+                    CreateField::Name,
+                    CreateField::Passphrase,
+                    CreateField::Confirmation,
+                ];
+                if let Some(state) = self.create_encrypted.as_mut() {
+                    let index = order
+                        .iter()
+                        .position(|field| *field == state.field)
+                        .unwrap_or(0);
+                    let step = if key == "backtab" || event.keystroke.modifiers.shift {
+                        order.len() - 1
+                    } else {
+                        1
+                    };
+                    let next = order[(index + step) % order.len()];
+                    state.field = next;
+                    *state.bounds.borrow_mut() = None;
+                    state.active_mut().set_selection(usize::MAX, usize::MAX);
+                    cx.notify();
+                }
+                cx.stop_propagation();
+            }
+            "enter" => {
+                // Enter always means "create": the form validates first and says what is missing,
+                // so a reader who tabbed through it cannot create a vault they have not filled in.
+                if let Some(state) = self.create_encrypted.as_ref()
+                    && state.ready_to_create()
+                {
+                    self.submit_create_encrypted(window, cx);
+                } else if let Some(state) = self.create_encrypted.as_mut()
+                    && let Some(error) = state.validation_error()
+                {
+                    state.error = Some(error);
+                    cx.notify();
+                }
+                cx.stop_propagation();
+            }
+            "backspace" | "delete" => {
+                let backward = key == "backspace";
+                if let Some(state) = self.create_encrypted.as_mut()
+                    && state.active_mut().delete(backward)
+                {
+                    cx.notify();
+                }
+                cx.stop_propagation();
+            }
+            "left" | "right" | "home" | "end" => {
+                let forward = key == "right" || key == "end";
+                let extend = event.keystroke.modifiers.shift;
+                if let Some(state) = self.create_encrypted.as_mut() {
+                    match key {
+                        "home" | "end" => {
+                            state.active_mut().move_caret_to_edge(key == "end", extend)
+                        }
+                        _ if !selection.is_empty() && !extend => {
+                            let edge = if forward {
+                                selection.end
+                            } else {
+                                selection.start
+                            };
+                            state.active_mut().set_selection(edge, edge);
+                        }
+                        _ => state.active_mut().move_caret(forward, extend),
+                    }
+                    cx.notify();
+                }
+                cx.stop_propagation();
+            }
+            "a" | "c" | "v" | "x"
+                if (event.keystroke.modifiers.platform || event.keystroke.modifiers.control)
+                    && !event.keystroke.modifiers.alt =>
+            {
+                return false;
+            }
+            _ if !event.keystroke.modifiers.platform
+                && !event.keystroke.modifiers.control
+                && !event.keystroke.modifiers.alt =>
+            {
+                // Ordinary text: the platform delivers it to the input handler painted by the field
+                // that owns the caret, which routes it back to this form.
+                return false;
+            }
+            _ => {
+                cx.stop_propagation();
+            }
+        }
+        true
+    }
+
+    /// `Cmd+V` in the wizard: the clipboard is how a password manager fills a field, so it lands in
+    /// the line that owns the caret. With the wizard closed the landing screen has no text field at
+    /// all, and the action is a no-op rather than a paste into nothing.
+    fn on_paste(&mut self, _: &Paste, _: &mut Window, cx: &mut Context<Self>) {
+        let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) else {
+            return;
+        };
+        if text.is_empty() {
+            return;
+        }
+        if let Some(state) = self.create_encrypted.as_mut()
+            && state.active_mut().replace(None, &text, None)
+        {
+            cx.notify();
+        }
+    }
+
+    fn on_select_all(&mut self, _: &SelectAll, _: &mut Window, cx: &mut Context<Self>) {
+        if let Some(state) = self.create_encrypted.as_mut() {
+            state.active_mut().select_all();
+            cx.notify();
+        }
+    }
+
+    /// Copy is offered for the vault name and refused for either password line.
+    ///
+    /// The name is ordinary text the reader typed; a password is not, and the clipboard is outside
+    /// everything the vault protects — InkVault cannot clear it afterwards. That is the same rule
+    /// the workspace's unlock prompt keeps, so the two surfaces answer `Cmd+C` alike.
+    fn on_copy(&mut self, _: &Copy, _: &mut Window, cx: &mut Context<Self>) {
+        let Some(state) = self.create_encrypted.as_ref() else {
+            return;
+        };
+        if state.field != CreateField::Name {
+            return;
+        }
+        if let Some(text) = state.active().selected_text() {
+            cx.write_to_clipboard(ClipboardItem::new_string(text));
+        }
+    }
+
+    fn on_cut(&mut self, _: &Cut, _: &mut Window, cx: &mut Context<Self>) {
+        let Some(state) = self.create_encrypted.as_ref() else {
+            return;
+        };
+        if state.field != CreateField::Name {
+            return;
+        }
+        let Some(text) = state.active().selected_text() else {
+            return;
+        };
+        cx.write_to_clipboard(ClipboardItem::new_string(text));
+        if let Some(state) = self.create_encrypted.as_mut()
+            && state.active_mut().delete(false)
+        {
+            cx.notify();
+        }
+    }
+
     fn open_system_external_vault(
         &mut self,
         _: &gpui::ClickEvent,
@@ -653,6 +1076,292 @@ impl LandingWindow {
         recent
     }
 
+    /// The create-protected-vault wizard: a modal form over the landing screen (handbook §11.2).
+    ///
+    /// An empty stand-in div is returned when the wizard is closed, the same shape the vault menu
+    /// uses, so the landing's child list does not grow a conditional.
+    fn render_create_encrypted(&mut self, cx: &mut Context<Self>) -> gpui::Stateful<gpui::Div> {
+        let Some(state) = self.create_encrypted.as_ref() else {
+            return div().id("create-encrypted-empty");
+        };
+        // The handle before the state: cloning it ends the borrow of `self.focus_handle`, so the
+        // wizard's own state can be read immutably below without a second mutable borrow.
+        let Some(focus) = self.focus_handle.clone() else {
+            return div().id("create-encrypted-empty");
+        };
+        let settings = self.settings.clone();
+        let entity = cx.entity();
+        let paint_focus = focus.clone();
+        let input_bounds = state.bounds.clone();
+        let field = state.field;
+        let busy = state.busy;
+        let ready = state.ready_to_create();
+        let acknowledged = state.acknowledged;
+        let error = state.error.clone();
+        let parent = state.parent.clone();
+        let name = state.name.as_str().to_owned();
+        let password_len = state.passphrase.as_str().chars().count();
+        let confirmation_len = state.confirmation.as_str().chars().count();
+
+        // The one input surface of this frame, painted inside the line that owns the caret. Two
+        // things ride on it: the platform's text input for the form, and the line's own bounds,
+        // which is how a click and the IME candidate window find their coordinates.
+        let input_surface = canvas(
+            move |bounds, _, _| {
+                *input_bounds.borrow_mut() = Some(bounds);
+            },
+            move |bounds, _, window, app| {
+                window.handle_input(
+                    &paint_focus,
+                    ElementInputHandler::new(bounds, entity.clone()),
+                    app,
+                );
+            },
+        )
+        .absolute()
+        .top(px(0.0))
+        .right(px(0.0))
+        .bottom(px(0.0))
+        .left(px(0.0));
+
+        let name_empty = state.name.as_str().is_empty();
+        let name_line = create_field_line(
+            &settings,
+            "create-vault-name",
+            if name_empty {
+                SharedString::from(tr("Vault name"))
+            } else {
+                SharedString::from(name)
+            },
+            name_empty,
+            field == CreateField::Name,
+            cx.listener(|this, _, window, cx| {
+                this.select_create_field(CreateField::Name, window, cx);
+            }),
+        );
+        let password_line = create_field_line(
+            &settings,
+            "create-vault-password",
+            if password_len == 0 {
+                SharedString::from(tr("Password"))
+            } else {
+                SharedString::from("•".repeat(password_len))
+            },
+            password_len == 0,
+            field == CreateField::Passphrase,
+            cx.listener(|this, _, window, cx| {
+                this.select_create_field(CreateField::Passphrase, window, cx);
+            }),
+        );
+        let confirmation_line = create_field_line(
+            &settings,
+            "create-vault-confirmation",
+            if confirmation_len == 0 {
+                SharedString::from(tr("Confirm password"))
+            } else {
+                SharedString::from("•".repeat(confirmation_len))
+            },
+            confirmation_len == 0,
+            field == CreateField::Confirmation,
+            cx.listener(|this, _, window, cx| {
+                this.select_create_field(CreateField::Confirmation, window, cx);
+            }),
+        );
+        // Only the active line carries the surface: a second one would register a second handler
+        // for the same focus handle and answer with the wrong line's coordinates.
+        let (name_line, password_line, confirmation_line) = match field {
+            CreateField::Name => (
+                name_line.child(input_surface),
+                password_line,
+                confirmation_line,
+            ),
+            CreateField::Passphrase => (
+                name_line,
+                password_line.child(input_surface),
+                confirmation_line,
+            ),
+            CreateField::Confirmation => (
+                name_line,
+                password_line,
+                confirmation_line.child(input_surface),
+            ),
+        };
+
+        let parent_path = parent
+            .as_ref()
+            .map(|path| path.display().to_string())
+            .unwrap_or_default();
+        let choose_enabled = !busy;
+        let acknowledged_row = acknowledged;
+
+        // Wrapped in a root of its own so the closed and open answers are the same element type:
+        // the landing's child list takes one element either way.
+        div().id("create-protected-vault-root").child(
+            modal_backdrop().child(
+            modal_panel("create-protected-vault", tr("Create protected vault"))
+                .track_focus(&focus)
+                // The keyboard half: Escape closes, Enter creates, Tab moves between the lines.
+                .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                    if this.handle_create_key(event, window, cx) {
+                        cx.notify();
+                    }
+                }))
+                .child(
+                    div()
+                        .text_size(ui_text_px(&settings, 11.5))
+                        .line_height(ui_text_px(&settings, 17.0))
+                        .text_color(TEXT_MUTED)
+                        .child(tr(
+                            "InkVault creates a Name.inkvault folder here. Nothing is written until you press Create.",
+                        )),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_3()
+                        .child(
+                            div()
+                                .min_w(rems(0.0 / 16.0))
+                                .flex_1()
+                                .min_h(rems(38.0 / 16.0))
+                                .px_3()
+                                .rounded_md()
+                                .bg(BG_ROOT)
+                                .border_1()
+                                .border_color(BORDER)
+                                .flex()
+                                .flex_col()
+                                .justify_center()
+                                .text_size(ui_text_px(&settings, 12.0))
+                                .text_color(if parent.is_some() {
+                                    TEXT
+                                } else {
+                                    TEXT_MUTED
+                                })
+                                .child(if parent.is_some() {
+                                    SharedString::from(parent_path.clone())
+                                } else {
+                                    SharedString::from(tr("No folder chosen yet"))
+                                }),
+                        )
+                        .child(dialog_button(
+                            "create-vault-choose-folder",
+                            tr("Choose…"),
+                            false,
+                            choose_enabled,
+                            cx.listener(|this, _, _window, cx| this.choose_vault_parent(cx)),
+                        )),
+                )
+                .child(form_label(&settings, tr("Vault name")))
+                .child(
+                    div()
+                        .relative()
+                        .w_full()
+                        .child(name_line),
+                )
+                .child(form_label(&settings, tr("Password")))
+                .child(
+                    div()
+                        .relative()
+                        .w_full()
+                        .child(password_line),
+                )
+                .child(form_label(&settings, tr("Confirm password")))
+                .child(
+                    div()
+                        .relative()
+                        .w_full()
+                        .child(confirmation_line),
+                )
+                .child(
+                    div()
+                        .text_size(ui_text_px(&settings, 11.0))
+                        .text_color(TEXT_MUTED)
+                        .child(tr(
+                            "At least 20 characters. The password is never saved and no composition rule applies; a password manager may fill it.",
+                        )),
+                )
+                .child(
+                    div()
+                        .p_3()
+                        .rounded_md()
+                        .bg(ERROR.with_alpha(0.18))
+                        .border_1()
+                        .border_color(ERROR)
+                        .text_size(ui_text_px(&settings, 11.5))
+                        .line_height(ui_text_px(&settings, 17.0))
+                        .text_color(ERROR)
+                        .child(tr(
+                            "There is no password recovery: no server reset and no recovery key in this version. A lost password means the notes cannot be opened again.",
+                        )),
+                )
+                .child(
+                    div()
+                        .id("create-vault-acknowledge")
+                        .w_full()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .cursor_pointer()
+                        .text_size(ui_text_px(&settings, 12.0))
+                        .text_color(TEXT)
+                        .hover(|style| style.bg(BG_HOVER))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.toggle_create_acknowledged(cx)
+                        }))
+                        .child(
+                            div()
+                                .w(rems(1.0))
+                                .h(rems(1.0))
+                                .rounded_sm()
+                                .border_1()
+                                .border_color(if acknowledged_row { ACCENT } else { BORDER })
+                                .bg(if acknowledged_row { ACCENT } else { BG_ROOT })
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .text_color(TEXT)
+                                .text_size(ui_text_px(&settings, 11.0))
+                                .child(if acknowledged_row { "✓" } else { "" }),
+                        )
+                        .child(tr("I understand that a lost password cannot be recovered")),
+                )
+                .when_some(error, |panel, error| {
+                    panel.child(
+                        div()
+                            .text_size(ui_text_px(&settings, 11.5))
+                            .text_color(ERROR)
+                            .child(SharedString::from(error)),
+                    )
+                })
+                .child(
+                    div()
+                        .flex()
+                        .justify_end()
+                        .gap_2()
+                        .child(dialog_button(
+                            "create-vault-cancel",
+                            tr("Cancel"),
+                            false,
+                            !busy,
+                            cx.listener(|this, _, _, cx| this.cancel_create_encrypted(cx)),
+                        ))
+                        .child(dialog_button(
+                            "create-vault-create",
+                            if busy { tr("Creating…") } else { tr("Create") },
+                            true,
+                            ready,
+                            cx.listener(|this, _, window, cx| {
+                                this.submit_create_encrypted(window, cx)
+                            }),
+                        )),
+                ),
+        ),
+        )
+    }
+
     fn landing_action_row(
         settings: &AppSettings,
         title: &'static str,
@@ -745,6 +1454,17 @@ impl Render for LandingWindow {
             true,
             cx.listener(Self::open_vault),
         );
+        let create_protected = Self::landing_action_row(
+            &self.settings,
+            tr("Create protected vault"),
+            tr(
+                "A vault whose notes and folder names are encrypted on disk, opened with a password.",
+            ),
+            tr("Protect"),
+            "landing-create-protected-vault",
+            false,
+            cx.listener(Self::open_create_encrypted),
+        );
         let temporary = Self::landing_action_row(
             &self.settings,
             tr("Temporary files"),
@@ -773,6 +1493,14 @@ impl Render for LandingWindow {
             .font_family(self.settings.ui_font_family.clone())
             .text_size(px(self.settings.ui_font_size * self.settings.ui_zoom))
             .text_color(TEXT)
+            // The wizard's clipboard chords. gpui matches the keymap before it dispatches a
+            // `KeyDown`, so `Cmd+A/C/V/X` never reach an element handler here; they arrive as
+            // actions, and the landing screen — which has no editor — is where they must be
+            // answered, or a pasted password would go nowhere.
+            .on_action(cx.listener(Self::on_paste))
+            .on_action(cx.listener(Self::on_select_all))
+            .on_action(cx.listener(Self::on_copy))
+            .on_action(cx.listener(Self::on_cut))
             .flex()
             .child(
                 div()
@@ -859,6 +1587,8 @@ impl Render for LandingWindow {
                             .overflow_hidden()
                             .child(create)
                             .child(div().mx_5().h(rems(1.0 / 16.0)).bg(BORDER))
+                            .child(create_protected)
+                            .child(div().mx_5().h(rems(1.0 / 16.0)).bg(BORDER))
                             .child(open)
                             .child(div().mx_5().h(rems(1.0 / 16.0)).bg(BORDER))
                             .child(temporary)
@@ -938,8 +1668,200 @@ impl Render for LandingWindow {
                     }),
             )
             .child(vault_context_menu)
+            // Last: the wizard is modal over the whole landing screen, so it paints above the
+            // vault menu as well as above the action rows.
+            .child(self.render_create_encrypted(cx))
             .when_some(floating_windows_caption(window), |root, caption| {
                 root.child(caption)
             })
+    }
+}
+
+/// The label above a wizard line. It sits outside the box on purpose: a label inside would be
+/// text the reader could appear to have typed.
+fn form_label(settings: &AppSettings, text: &'static str) -> gpui::Div {
+    div()
+        .text_size(ui_text_px(settings, 11.0))
+        .text_color(TEXT_MUTED)
+        .child(text)
+}
+
+/// One line of the create-protected-vault form: a bordered box holding the text (or its masked
+/// form), with the line that owns the caret outlined in the accent colour. A click on any line
+/// moves the caret's line to it — the text itself is only reachable through the platform's own
+/// text input, which the active line paints for itself.
+fn create_field_line(
+    settings: &AppSettings,
+    id: &'static str,
+    text: SharedString,
+    placeholder: bool,
+    active: bool,
+    listener: impl Fn(&gpui::ClickEvent, &mut Window, &mut App) + 'static,
+) -> gpui::Stateful<gpui::Div> {
+    div()
+        .id(id)
+        .w_full()
+        .h(rems(38.0 / 16.0))
+        .px_3()
+        .rounded_md()
+        .bg(BG_ROOT)
+        .border_1()
+        .border_color(if active { ACCENT } else { BORDER })
+        .flex()
+        .items_center()
+        .cursor_pointer()
+        .text_size(ui_text_px(settings, 13.0))
+        .text_color(if placeholder { TEXT_MUTED } else { TEXT })
+        .on_click(listener)
+        .child(text)
+}
+
+/// Text input for the wizard.
+///
+/// The landing window has no editor and no search field, so this is its *only* input surface: the
+/// active line paints an `ElementInputHandler` for the wizard's focus handle and gpui delivers the
+/// platform's text to this impl, which routes it to whichever line owns the caret.
+impl EntityInputHandler for LandingWindow {
+    fn text_for_range(
+        &mut self,
+        range_utf16: Range<usize>,
+        adjusted_range: &mut Option<Range<usize>>,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<String> {
+        let state = self.create_encrypted.as_ref()?;
+        let field = state.active();
+        let range = field.normalized(&range_utf16)?;
+        adjusted_range.replace(range.clone());
+        let start = utf8_offset_for_utf16_in_str(field.as_str(), range.start, false);
+        let end = utf8_offset_for_utf16_in_str(field.as_str(), range.end, true);
+        field.as_str().get(start..end).map(str::to_owned)
+    }
+
+    fn selected_text_range(
+        &mut self,
+        _ignore_disabled_input: bool,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<UTF16Selection> {
+        let state = self.create_encrypted.as_ref()?;
+        let field = state.active();
+        Some(UTF16Selection {
+            range: field.selection(),
+            reversed: field.selection_reversed(),
+        })
+    }
+
+    fn marked_text_range(
+        &self,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<Range<usize>> {
+        self.create_encrypted.as_ref()?.active().marked_range()
+    }
+
+    fn unmark_text(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(state) = self.create_encrypted.as_mut() {
+            state.active_mut().unmark();
+            cx.notify();
+        }
+    }
+
+    fn replace_text_in_range(
+        &mut self,
+        range_utf16: Option<Range<usize>>,
+        new_text: &str,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(state) = self.create_encrypted.as_mut()
+            && state.active_mut().replace(range_utf16, new_text, None)
+        {
+            cx.notify();
+        }
+    }
+
+    fn replace_and_mark_text_in_range(
+        &mut self,
+        range_utf16: Option<Range<usize>>,
+        new_text: &str,
+        new_selected_range_utf16: Option<Range<usize>>,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(state) = self.create_encrypted.as_mut() {
+            let marked_selection = new_selected_range_utf16.or_else(|| {
+                let end = new_text.encode_utf16().count();
+                Some(end..end)
+            });
+            if state
+                .active_mut()
+                .replace(range_utf16, new_text, marked_selection)
+            {
+                cx.notify();
+            }
+        }
+    }
+
+    fn bounds_for_range(
+        &mut self,
+        range_utf16: Range<usize>,
+        element_bounds: Bounds<Pixels>,
+        window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<Bounds<Pixels>> {
+        let state = self.create_encrypted.as_ref()?;
+        let field = state.active();
+        let range = field.normalized(&range_utf16)?;
+        let byte = utf8_offset_for_utf16_in_str(field.as_str(), range.start, false);
+        let prefix = &field.as_str()[..byte];
+        let ui_font = font(self.settings.ui_font_family.clone());
+        let font_id = window.text_system().resolve_font(&ui_font);
+        let font_size = ui_text_px(&self.settings, 13.0);
+        let prefix_width = prefix.chars().fold(0.0_f32, |width, ch| {
+            width
+                + window
+                    .text_system()
+                    .advance(font_id, font_size, ch)
+                    .map(|advance| f32::from(advance.width))
+                    .unwrap_or(f32::from(font_size) * 0.5)
+        });
+        Some(Bounds::new(
+            Point::new(
+                px(f32::from(element_bounds.origin.x) + prefix_width),
+                element_bounds.origin.y,
+            ),
+            size(px(1.0), element_bounds.size.height),
+        ))
+    }
+
+    fn character_index_for_point(
+        &mut self,
+        point: Point<Pixels>,
+        window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<usize> {
+        let state = self.create_encrypted.as_ref()?;
+        let field = state.active();
+        let bounds = (*state.bounds.borrow())?;
+        let x = (f32::from(point.x) - f32::from(bounds.origin.x)).max(0.0);
+        let ui_font = font(self.settings.ui_font_family.clone());
+        let font_id = window.text_system().resolve_font(&ui_font);
+        let font_size = ui_text_px(&self.settings, 13.0);
+        let mut width = 0.0_f32;
+        let mut utf16 = 0usize;
+        for ch in field.as_str().chars() {
+            let advance = window
+                .text_system()
+                .advance(font_id, font_size, ch)
+                .map(|advance| f32::from(advance.width))
+                .unwrap_or(f32::from(font_size) * 0.5);
+            if x < width + advance * 0.5 {
+                return Some(utf16);
+            }
+            width += advance;
+            utf16 = utf16.saturating_add(ch.len_utf16());
+        }
+        Some(utf16)
     }
 }

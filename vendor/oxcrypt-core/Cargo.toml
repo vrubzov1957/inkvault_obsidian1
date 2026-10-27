@@ -1,0 +1,107 @@
+[package]
+name = "oxcrypt-core"
+version = "0.3.0"
+edition = "2024"
+rust-version = "1.98.0"
+authors = ["Aggustin Covarrubias <gh@agucova.dev>"]
+description = "Core Cryptomator vault encryption library for OxCrypt"
+license = "MPL-2.0"
+repository = "https://github.com/agucova/oxcrypt"
+readme = "README.md"
+keywords = ["cryptomator", "encryption", "vault", "aes", "cryptography"]
+categories = ["cryptography", "filesystem"]
+
+[package.metadata.docs.rs]
+all-features = true
+rustdoc-args = ["--cfg", "docsrs"]
+
+[features]
+default = ["async"]
+async = ["dep:tokio", "dep:futures"]
+stress = []  # Enable long-running stress tests
+debug-tools = [] # Internal test/debug helpers
+
+[dependencies]
+aead = "0.5"
+aes = "0.8"
+aes-gcm = "0.10"
+aes-siv = "0.7"
+ctr = "0.9"  # AES-CTR mode for SIV_CTRMAC cipher combo (uses ring::hmac for HMAC-SHA256)
+base64 = "0.22"
+data-encoding = "2.9"
+generic-array = "0.14"
+hex = "0.4"
+jsonwebtoken = { version = "10", default-features = false, features = ["rust_crypto"] }
+lru = "0.18"
+rand = "0.9"
+relative-path = "2.0.1"
+ring = "0.17"
+scrypt = "0.11"
+secrecy = { version = "0.10", features = ["serde"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+serde_with = { version = "3", features = ["base64"] }
+thiserror = "2"
+unicode-normalization = "0.1"
+url = "2"
+uuid = { version = "1", features = ["v4", "serde"] }
+walkdir = "2"
+zeroize = { version = "1", features = ["std"] }
+subtle = "2"
+tempfile = "3"
+memsafe = "0.4"
+tracing = "0.1"
+tokio = { version = "1", features = ["fs", "io-util", "sync", "rt", "macros"], optional = true }
+dashmap = "6"
+futures = { version = "0.3", optional = true }
+moka = { version = "0.12.12", features = ["sync"] }
+bumpalo = "3.19.1"
+rayon = "1.11.0"
+
+[dev-dependencies]
+assert_fs = "1"
+criterion = "0.8"
+dudect-bencher = "0.6"
+futures = "0.3"
+hex-literal = "1"
+insta = "1"
+md5 = "0.8"
+proptest = "1"
+rand_chacha = "0.9"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "test-util", "time"] }
+tracing-subscriber = { version = "0.3.22", features = ["env-filter"] }
+wycheproof = "0.6"
+tacet = "0.4"
+
+[[bench]]
+name = "directory_operations"
+harness = false
+
+[[bench]]
+name = "file_operations"
+harness = false
+
+[[bench]]
+name = "vault_operations"
+harness = false
+
+[[bench]]
+name = "workflows"
+harness = false
+
+[[bench]]
+name = "timing_leaks"
+harness = false
+
+[[bench]]
+name = "timing_oracle_tests"
+harness = false
+
+[[bench]]
+name = "file_operations_ctrmac"
+harness = false
+# This vendored package is a path dependency of `inkvault-core` but deliberately excluded from the
+# workspace (`exclude` in the repository's `Cargo.toml`), so it carries concrete dependency
+# versions instead of inheriting InkVault's pins, and its own benches/tests — which need upstream's
+# `test_vault/` fixture vault — are not part of InkVault's gates. See `UPSTREAM.md`.
+

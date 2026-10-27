@@ -115,7 +115,7 @@ impl PlainFolderStorage {
             }
             let existing_path = match parent.as_ref() {
                 Some(parent) => VaultRelativePath(parent.0.join(&name)),
-                None => VaultRelativePath(name.into()),
+                None => VaultRelativePath(name.clone().into()),
             };
             if collision_key(&existing_path).is_ok_and(|key| key == wanted)
                 && name != candidate_name
@@ -202,7 +202,7 @@ impl VaultStorage for PlainFolderStorage {
                 }
             })?;
         file.write_all(bytes).map_err(|error| io_error(&error))?;
-        file.sync_all().map_err(|error| StorageError::Io {
+        file.sync_all().map_err(|_error| StorageError::Io {
             kind: StorageIoKind::Other,
         })?;
         Ok(StorageVersion::Plain(ContentFingerprint::from_bytes(bytes)))

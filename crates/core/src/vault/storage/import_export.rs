@@ -10,7 +10,7 @@ use std::{
     collections::HashSet,
     fs,
     io::{Read, Write},
-    path::{Path, PathBuf},
+    path::Path,
     sync::atomic::{AtomicU64, Ordering},
 };
 
