@@ -47,6 +47,22 @@ impl TermFrequencyReader {
         }
     }
 
+    /// Open a SQLCipher-protected index for spelling-frequency lookups.
+    pub fn open_encrypted(db_path: &Path, key: &[u8; 32]) -> SearchResult<Self> {
+        let connection = crate::encrypted::open_connection(db_path, key)?;
+        match prepare_vocabulary(&connection) {
+            Ok(()) => Ok(Self {
+                connection,
+                ready: true,
+            }),
+            Err(error) if is_not_a_database(&error) => Err(error.into()),
+            Err(_) => Ok(Self {
+                connection,
+                ready: false,
+            }),
+        }
+    }
+
     /// Whether the vocabulary table was usable at open time.
     #[must_use]
     pub fn is_ready(&self) -> bool {

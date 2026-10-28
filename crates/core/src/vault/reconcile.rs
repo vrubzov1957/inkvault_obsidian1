@@ -118,6 +118,16 @@ fn path_before_known_rename(
     Some(VaultRelativePath(from.0.join(suffix)))
 }
 
+/// Diff two backend-produced logical snapshots without assuming that either one has native paths.
+/// Storage adapters and polling watchers use this instead of rescanning the container as a plain
+/// filesystem directory.
+pub fn diff_vault_snapshots(
+    previous: &VaultTreeSnapshot,
+    next: &VaultTreeSnapshot,
+) -> Vec<VaultDelta> {
+    diff_snapshots(previous, next, &[])
+}
+
 fn diff_snapshots(
     previous: &VaultTreeSnapshot,
     next: &VaultTreeSnapshot,

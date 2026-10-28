@@ -1,6 +1,6 @@
 use crate::commands::{
-    FindInFile, InsertSeparator, OpenLink, OpenSettings, OpenVaultManager, ToggleEditorFocus,
-    ZoomIn, ZoomOut, ZoomReset,
+    FindInFile, InsertSeparator, LockVault, OpenLink, OpenSettings, OpenVaultManager,
+    ToggleEditorFocus, ZoomIn, ZoomOut, ZoomReset,
 };
 use crate::i18n::tr;
 use gpui::{App, Menu, MenuItem, SystemMenuType};
@@ -14,6 +14,10 @@ pub fn install(cx: &mut App) {
             items: vec![
                 MenuItem::action(tr("Settings…"), OpenSettings),
                 MenuItem::action(tr("Vault Manager…"), OpenVaultManager),
+                // Lock is a vault command, so it lives in the vault menu next to the manager. The
+                // row is always installed and the workspace answers it with a short notice for a
+                // plain vault: the menu is built once at startup, long before any vault is open.
+                MenuItem::action(tr("Lock Vault"), LockVault),
                 MenuItem::separator(),
                 MenuItem::os_submenu(tr("Services"), SystemMenuType::Services),
             ],

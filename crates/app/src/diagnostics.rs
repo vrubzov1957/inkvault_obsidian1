@@ -16,6 +16,13 @@ pub fn init(enabled: bool) -> DiagnosticsGuard {
         "inkvault=info,warn"
     };
     let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new(level));
+    // oxcrypt-core currently emits path/name-bearing spans. This directive is added after reading
+    // RUST_LOG and is more specific than global verbosity, so `RUST_LOG=trace` cannot re-enable it.
+    let filter = filter.add_directive(
+        "oxcrypt_core=off"
+            .parse()
+            .expect("static tracing directive"),
+    );
     if let Some(dirs) = ProjectDirs::from("io", "inkvault", "InkVault") {
         let log_dir = dirs.data_local_dir().join("logs");
         let _ = std::fs::create_dir_all(&log_dir);

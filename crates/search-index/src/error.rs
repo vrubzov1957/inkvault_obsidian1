@@ -19,4 +19,6 @@ pub enum SearchError {
     ChannelClosed,
     #[error("search worker failed to initialize: {0}")]
     WorkerInit(String),
+    #[error("encrypted search cache is unavailable; no plaintext index was opened")]
+    EncryptedCacheUnavailable,
 }

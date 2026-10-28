@@ -108,7 +108,12 @@ impl WorkspaceWindow {
             cx.notify();
             return;
         }
-        let note_dir = document.native_path.parent().map_or_else(
+        let Some(native_path) = document.backing.native_path() else {
+            self.show_notice(tr("Image localization is unavailable in encrypted vaults"));
+            cx.notify();
+            return;
+        };
+        let note_dir = native_path.parent().map_or_else(
             || self.vault.root.native.clone(),
             std::path::Path::to_path_buf,
         );

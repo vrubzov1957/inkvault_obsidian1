@@ -16,7 +16,7 @@ use crate::{
     inline_image::{
         InlineImageCache, InlineImageContext, InlineImageOwner, InlineImageRequest,
         InlineImageSource, InlineImageState, InlineImageWorker, preview_image_state,
-        resolve_image_target,
+        resolve_image_source,
     },
     minimap::{MinimapRequest, MinimapSnapshot, MinimapWorker},
     models::{
@@ -27,7 +27,8 @@ use crate::{
         spotlight_results_surface_height,
     },
     platform::paths::{
-        move_prompt_options, plugin_prompt_options, theme_prompt_options, vault_prompt_options,
+        encrypted_vault_parent_prompt_options, move_prompt_options, plugin_prompt_options,
+        theme_prompt_options, vault_prompt_options,
     },
     plugins::{
         PluginCatalog, PluginRunRequest, PluginRunResult, PluginStore, PluginWorker,
@@ -107,7 +108,7 @@ use inkvault_core::{
     },
     document::{
         CoordinateMapper, Document, EditOutcome, EditorAdapter, SourceTextEdit, encode_utf8,
-        load_note_file,
+        load_note_from_storage,
     },
     external_workspace::{
         DocumentLanguage, ExternalEntry, ExternalFileStatus, ExternalWorkspaceSession,
@@ -121,7 +122,8 @@ use inkvault_core::{
     quick_open::{PathItem, PathItemKind},
     save::{
         ConflictObservation, ConflictToken, ContentFingerprint, SaveBase, SaveFailure, SaveIntent,
-        SaveRequest, SaveResult, SaveState, SaveWorker, worker::write_copy_atomic,
+        SaveRequest, SaveResult, SaveState, SaveWorker, StorageSaveContext,
+        worker::write_copy_atomic,
     },
     session::{
         AppSettings, DEFAULT_CODE_FONT_FAMILY, DEFAULT_EDITOR_FONT_FAMILY,
@@ -139,9 +141,10 @@ use inkvault_core::{
     speech::{SpeechChunkPolicy, build_speech_plan_with_policy},
     vault::{
         TreeLabelColor, VaultDecorations, VaultDelta, VaultMetadata, VaultNode, VaultNodeKind,
-        VaultPresentationSettings, VaultTreeSnapshot, VaultWatcher, create_folder, create_note,
-        full_reconcile, full_reconcile_after_rename, move_to, move_to_trash,
-        reconcile_snapshot_after_known_rename, rename, save_metadata, save_vault_decorations,
+        VaultPresentationSettings, VaultTreeSnapshot, VaultWatcher, create_folder, full_reconcile,
+        full_reconcile_after_rename, reconcile_snapshot_after_known_rename, save_metadata,
+        save_vault_decorations,
+        storage::{StorageVersion, VaultStorageKind},
         validate_rename_stem,
     },
 };
@@ -154,12 +157,13 @@ use std::{
     cell::{Cell, RefCell},
     collections::{BTreeSet, HashMap, HashSet, VecDeque},
     ops::Range,
-    path::PathBuf,
+    path::{Path, PathBuf},
     rc::Rc,
     sync::Arc,
     thread,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
+use zeroize::Zeroizing;
 
 const EVENT_PUMP: Duration = Duration::from_millis(32);
 const AUTOSAVE_DELAY: Duration = Duration::from_millis(500);
@@ -777,6 +781,10 @@ struct PendingGitRenameDecision {
     to: VaultRelativePath,
     new_stem: String,
     checking: bool,
+    /// Whether the Git path has to commit the note's current content before it can move it
+    /// (iteration 101, item 6). Known only after the preflight answers, so the prompt says what
+    /// "Rename with Git" will do instead of the reader discovering a commit afterwards.
+    commits_first: bool,
     focus_editor_after_commit: bool,
 }
 
@@ -1150,6 +1158,9 @@ struct PendingFileOperation {
 
 struct PendingVaultSwitch {
     path: std::path::PathBuf,
+    /// One-use password for a Cryptomator destination. It is dropped immediately after the unlock
+    /// task takes it, and is never written to settings or logs.
+    passphrase: Option<Zeroizing<String>>,
     window: AnyWindowHandle,
     waiting_for_save: HashSet<DocumentId>,
 }
@@ -2847,6 +2858,12 @@ pub struct WorkspaceWindow {
     /// watcher is the primary authority for external changes, but it cannot see a change that
     /// landed while the process was suspended, so activation is the second, cheap safety net.
     _window_activation_subscription: gpui::Subscription,
+    /// Decrypted poller for an encrypted vault. Stopped before the container lock is released.
+    watcher_service: Option<WatcherService>,
+    /// Passphrase prompt shown after a Cryptomator vault is chosen from this window.
+    unlock_prompt: Option<WorkspaceUnlockPrompt>,
+    /// In-app logical folder picker for encrypted Move, which cannot use the system picker.
+    move_picker: Option<MovePickerState>,
 }
 
 /// What a link under the caret resolves to, decided while the document is still borrowed.
@@ -2889,6 +2906,11 @@ use debug::DebugFrame;
 mod image_prompt;
 use image_prompt::ImageLocalisePending;
 
+// Encrypted-vault workspace surfaces (iteration 100): passphrase prompt, logical Move picker and
+// the Lock lifecycle. Inherent methods resolve by type; the state records are named here.
+mod encrypted_ui;
+use encrypted_ui::{MovePickerState, WorkspaceUnlockPrompt};
+
 // The shell-profile policy adapter. Its inherent methods resolve by type, so nothing needs to be
 // imported; only the notice types are named outside it.
 mod shell_policy;
@@ -2910,6 +2932,7 @@ impl WorkspaceWindow {
         cx: &mut Context<Self>,
     ) -> Self {
         let external_workspace = init.external_session.clone();
+        let supports_git = init.storage.capabilities().supports_git;
         let initial_relative_path = init.initial_relative_path.clone();
         let warm_tree_reconcile = init.warm_tree_reconcile;
         // The proxy field's initial text. Read here rather than in the struct literal below, which
@@ -2943,14 +2966,15 @@ impl WorkspaceWindow {
                 })
                 .collect::<HashMap<_, _>>()
         });
-        start_watcher_service(
+        let watcher_service = start_watcher_service(
             init.root.clone(),
+            init.storage.clone(),
             init.tree.clone(),
             warm_tree_reconcile,
             events_tx.clone(),
         );
         start_initial_index(
-            init.root.clone(),
+            init.storage.clone(),
             init.tree.clone(),
             external_index_names,
             init.index_writer.clone(),
@@ -3071,9 +3095,18 @@ impl WorkspaceWindow {
         let mut git = GitUiState::default();
         let repo_generation = git.next_generation();
         git.repo_generation = repo_generation;
-        let _ = git_worker.requests.try_send(GitRequest::ProbeRepo {
-            generation: repo_generation,
-        });
+        if supports_git {
+            let _ = git_worker.requests.try_send(GitRequest::ProbeRepo {
+                generation: repo_generation,
+            });
+        } else {
+            // Never probe the encrypted container root as if it were a plaintext working tree.
+            // The UI consumes the ordinary Unavailable state and leaves all Git actions disabled.
+            git.repo_state = GitRepoState::Unavailable(
+                tr("Git operations are disabled for protected vaults").into(),
+            );
+            git.error = Some(tr("Git operations are disabled for protected vaults").into());
+        }
         let loose_search = app.settings.loose_search;
         let mut search = SearchState::default();
         search.loose_search = loose_search;
@@ -3106,6 +3139,12 @@ impl WorkspaceWindow {
         // Read once, here: the user dictionary is a file, and every later change goes through
         // [`Self::refresh_spelling_dictionary`] rather than through a second read.
         let spelling_claimed_words = crate::spelling::claimed_words();
+        let spelling_worker = match init.encrypted_cache_key.as_ref() {
+            Some(key) => {
+                SpellingWorker::spawn_encrypted(init.index_path.clone(), Zeroizing::new(**key))
+            }
+            None => SpellingWorker::spawn(init.index_path.clone()),
+        };
         let mut workspace = Self {
             vault: VaultModel::new(
                 init.root,
@@ -3113,6 +3152,8 @@ impl WorkspaceWindow {
                 init.lock,
                 init.session,
                 init.decorations,
+                init.storage,
+                init.private_state,
             ),
             vault_metadata: init.metadata,
             app,
@@ -3135,7 +3176,7 @@ impl WorkspaceWindow {
             spellcheck_suggestions: HashMap::new(),
             spellcheck_last_error: None,
             spelling: SpellingState::new(),
-            spelling_worker: SpellingWorker::spawn(init.index_path),
+            spelling_worker,
             spelling_exclusions: None,
             save_worker: SaveWorker::spawn(64),
             git_worker,
@@ -3351,6 +3392,9 @@ impl WorkspaceWindow {
             follow_suspended_until_active_file: false,
             _theme_appearance_subscription: theme_appearance_subscription,
             _window_activation_subscription: window_activation_subscription,
+            watcher_service: Some(watcher_service),
+            unlock_prompt: None,
+            move_picker: None,
         };
         if workspace.vault.tree_sort == TreeSortMode::Manual {
             workspace.ensure_manual_tree_order_seeded();
@@ -4047,6 +4091,7 @@ impl WorkspaceWindow {
                 native_path,
                 decoded,
                 fingerprint,
+                storage_version,
             } => {
                 if self.vault.file_to_document.contains_key(&file_id) {
                     self.vault.loading_files.remove(&file_id);
@@ -4058,6 +4103,7 @@ impl WorkspaceWindow {
                     native_path,
                     decoded,
                     fingerprint,
+                    storage_version,
                 );
                 let document_id = document.id;
                 self.vault.attach_document(document);
@@ -4068,11 +4114,11 @@ impl WorkspaceWindow {
             }
             AppEvent::NoteLoadFailed {
                 file_id,
-                path,
+                relative_path,
                 message,
             } => {
                 self.vault.loading_files.remove(&file_id);
-                self.show_notice(format!("Failed to open {}: {message}", path.display()))
+                self.show_notice(format!("Failed to open {}: {message}", relative_path.0))
             }
             AppEvent::OperationFailed { message } => {
                 self.expected_self_rename = None;
@@ -4256,13 +4302,32 @@ impl WorkspaceWindow {
                 document_id,
                 decoded,
                 fingerprint,
+                storage_version,
             } => {
                 let unchanged = self
                     .vault
                     .documents
                     .get(&document_id)
-                    .is_some_and(|document| document.disk.base_fingerprint == Some(fingerprint));
+                    .is_some_and(|document| {
+                        document.disk.base_fingerprint == Some(fingerprint)
+                            && document.backing.storage_version() == storage_version
+                    });
                 if unchanged {
+                    return;
+                }
+                // Cryptomator may re-encrypt identical plaintext (for example after a compatible
+                // client rewrites the object). Refresh the ciphertext token without rebuilding the
+                // editor buffer or its undo history when the decrypted bytes are unchanged.
+                let same_content = self
+                    .vault
+                    .documents
+                    .get(&document_id)
+                    .is_some_and(|document| document.disk.base_fingerprint == Some(fingerprint));
+                if same_content {
+                    if let Some(document) = self.vault.documents.get_mut(&document_id) {
+                        document.backing.set_storage_version(storage_version);
+                        document.disk.conflict_storage_version = None;
+                    }
                     return;
                 }
                 let dirty = self
@@ -4279,26 +4344,39 @@ impl WorkspaceWindow {
                     });
                 if dirty {
                     if let Some(document) = self.vault.documents.get_mut(&document_id) {
+                        document.disk.conflict_storage_version = Some(storage_version);
                         document.disk.save_state = SaveState::Conflict {
                             local_revision: document.editor.revision(),
                             observed_disk: ConflictObservation {
                                 fingerprint: Some(fingerprint),
-                                path: document.native_path.clone(),
+                                path: document.backing.native_path().map(Path::to_path_buf),
+                                storage_version: Some(storage_version),
                                 message: tr("File changed outside InkVault").into(),
                             },
                         };
                     }
                 } else if self.vault.documents.contains_key(&document_id) {
-                    self.reload_document_preserving_view(document_id, decoded, fingerprint);
+                    self.reload_document_preserving_view(
+                        document_id,
+                        decoded,
+                        fingerprint,
+                        storage_version,
+                    );
                 }
             }
             AppEvent::DiskReloaded {
                 document_id,
                 decoded,
                 fingerprint,
+                storage_version,
             } => {
                 if self.vault.documents.contains_key(&document_id) {
-                    self.reload_document_preserving_view(document_id, decoded, fingerprint);
+                    self.reload_document_preserving_view(
+                        document_id,
+                        decoded,
+                        fingerprint,
+                        storage_version,
+                    );
                     self.show_notice(tr("Reloaded disk version"));
                 }
                 self.close_pending_tabs_for_document(document_id);
@@ -4575,14 +4653,15 @@ impl WorkspaceWindow {
         document_id: DocumentId,
         relative_path: VaultRelativePath,
     ) {
-        let path = self.vault.root.resolve(&relative_path);
+        let storage = self.vault.storage.clone();
         let tx = self.events_tx.clone();
         thread::spawn(move || {
-            if let Ok(loaded) = load_note_file(&path) {
+            if let Ok(loaded) = load_note_from_storage(storage.as_ref(), &relative_path) {
                 let _ = tx.send_blocking(AppEvent::ExternalObserved {
                     document_id,
                     decoded: loaded.decoded,
                     fingerprint: loaded.fingerprint,
+                    storage_version: loaded.storage_version,
                 });
             }
         });
@@ -4618,6 +4697,7 @@ impl WorkspaceWindow {
         document_id: DocumentId,
         decoded: inkvault_core::document::DecodedText,
         fingerprint: ContentFingerprint,
+        storage_version: StorageVersion,
     ) {
         let active = self.vault.active_document == Some(document_id);
         let top_source_line = active.then(|| self.current_editor_top_source_line(document_id));
@@ -4636,7 +4716,7 @@ impl WorkspaceWindow {
             )
         });
         if let Some(document) = self.vault.documents.get_mut(&document_id) {
-            document.reload_from_decoded(decoded, fingerprint);
+            document.reload_from_decoded(decoded, fingerprint, storage_version);
             if let Some((start, end)) = safe_selection {
                 let _ = document.editor.select(start, end);
             } else {
@@ -4787,7 +4867,11 @@ impl WorkspaceWindow {
                         && let Some(document) = self.vault.documents.get_mut(&document_id)
                     {
                         document.relative_path = to.clone();
-                        document.native_path = self.vault.root.resolve(to);
+                        if self.vault.storage.capabilities().can_reveal_path {
+                            document
+                                .backing
+                                .set_native_path(self.vault.root.resolve(to));
+                        }
                     }
                 }
                 VaultDelta::Created(_) | VaultDelta::UnsupportedChanged => {}
@@ -4848,10 +4932,11 @@ impl WorkspaceWindow {
             return;
         }
 
-        let root = self.vault.root.clone();
+        let storage = self.vault.storage.clone();
         let index_writer = self.index_writer.clone();
         let events = self.events_tx.clone();
         let diagnostics = self.app.diagnostics || render_telemetry::enabled();
+        let redact_sensitive = storage.kind() == VaultStorageKind::CryptomatorV8;
         let external_index_names = self.external_workspace.as_ref().map(|session| {
             session
                 .entries
@@ -4884,16 +4969,19 @@ impl WorkspaceWindow {
                     .commands
                     .send_blocking(IndexCommand::DeleteByPath(path.0.to_string()))
                 {
-                    tracing::warn!(
-                        target: "inkvault::search",
-                        path = %path.0,
-                        %error,
-                        "could not queue search index delete"
-                    );
+                    if redact_sensitive {
+                        tracing::warn!(target: "inkvault::search", backend = "encrypted", "could not queue search index delete");
+                    } else {
+                        tracing::warn!(
+                            target: "inkvault::search",
+                            path = %path.0,
+                            %error,
+                            "could not queue search index delete"
+                        );
+                    }
                 }
             }
             for relative_path in upserts {
-                let native_path = root.resolve(&relative_path);
                 // Reconcile notifications can arrive while another process is still completing
                 // a newly-created file. A one-shot read loses that note until another watcher
                 // event happens, which is not guaranteed after coalescing. Retry a few bounded
@@ -4901,18 +4989,22 @@ impl WorkspaceWindow {
                 let loaded = {
                     let mut attempt = 0u32;
                     loop {
-                        match load_note_file(&native_path) {
+                        match load_note_from_storage(storage.as_ref(), &relative_path) {
                             Ok(loaded) => break Some(loaded),
                             Err(error) => {
                                 attempt += 1;
                                 if attempt >= 4 {
-                                    tracing::warn!(
-                                        target: "inkvault::search",
-                                        path = %native_path.display(),
-                                        attempts = attempt,
-                                        %error,
-                                        "incremental search indexing skipped unreadable note after retry"
-                                    );
+                                    if redact_sensitive {
+                                        tracing::warn!(target: "inkvault::search", backend = "encrypted", attempts = attempt, "incremental search indexing skipped unreadable note after retry");
+                                    } else {
+                                        tracing::warn!(
+                                            target: "inkvault::search",
+                                            relative_path = %relative_path.0,
+                                            attempts = attempt,
+                                            %error,
+                                            "incremental search indexing skipped unreadable note after retry"
+                                        );
+                                    }
                                     break None;
                                 }
                                 thread::sleep(Duration::from_millis(40 * (1u64 << (attempt - 1))));
@@ -4932,7 +5024,7 @@ impl WorkspaceWindow {
                         if let Some(name) = names.get(&relative_path) {
                             name.clone()
                         } else {
-                            if diagnostics {
+                            if diagnostics && !redact_sensitive {
                                 tracing::debug!(
                                     target: "inkvault::search",
                                     path = %relative_path.0,
@@ -4961,13 +5053,17 @@ impl WorkspaceWindow {
                     content_hash: Some(loaded.fingerprint.blake3.to_vec()),
                 };
                 if let Err(error) = index_writer.upsert_latest(index_document) {
-                    tracing::warn!(
-                        target: "inkvault::search",
-                        path = %relative_path.0,
-                        %error,
-                        "could not queue incremental search index upsert"
-                    );
-                } else if diagnostics {
+                    if redact_sensitive {
+                        tracing::warn!(target: "inkvault::search", backend = "encrypted", "could not queue incremental search index upsert");
+                    } else {
+                        tracing::warn!(
+                            target: "inkvault::search",
+                            path = %relative_path.0,
+                            %error,
+                            "could not queue incremental search index upsert"
+                        );
+                    }
+                } else if diagnostics && !redact_sensitive {
                     tracing::debug!(
                         target: "inkvault::search",
                         path = %relative_path.0,
@@ -5072,7 +5168,8 @@ impl WorkspaceWindow {
                 size_bytes: *size_bytes,
             })
             .collect::<Vec<_>>();
-        let root = self.vault.root.clone();
+        let storage = self.vault.storage.clone();
+        let redact_sensitive = storage.kind() == VaultStorageKind::CryptomatorV8;
         let index_writer = self.index_writer.clone();
         let events = self.events_tx.clone();
         let diagnostics = self.app.diagnostics || render_telemetry::enabled();
@@ -5108,18 +5205,30 @@ impl WorkspaceWindow {
                     }
                 };
                 if diagnostics {
-                    eprintln!(
-                        "[search-telemetry] health-audit expected={} files={} fts={} missing={} outdated={} stale={} missing_sample={:?} outdated_sample={:?} stale_sample={:?}",
-                        expected_count,
-                        first.indexed_documents,
-                        first.indexed_fts_documents,
-                        first.missing_paths.len(),
-                        first.outdated_paths.len(),
-                        first.stale_paths.len(),
-                        first.missing_paths.iter().take(6).collect::<Vec<_>>(),
-                        first.outdated_paths.iter().take(6).collect::<Vec<_>>(),
-                        first.stale_paths.iter().take(6).collect::<Vec<_>>()
-                    );
+                    if redact_sensitive {
+                        eprintln!(
+                            "[search-telemetry] encrypted health-audit expected={} files={} fts={} missing={} outdated={} stale={}",
+                            expected_count,
+                            first.indexed_documents,
+                            first.indexed_fts_documents,
+                            first.missing_paths.len(),
+                            first.outdated_paths.len(),
+                            first.stale_paths.len()
+                        );
+                    } else {
+                        eprintln!(
+                            "[search-telemetry] health-audit expected={} files={} fts={} missing={} outdated={} stale={} missing_sample={:?} outdated_sample={:?} stale_sample={:?}",
+                            expected_count,
+                            first.indexed_documents,
+                            first.indexed_fts_documents,
+                            first.missing_paths.len(),
+                            first.outdated_paths.len(),
+                            first.stale_paths.len(),
+                            first.missing_paths.iter().take(6).collect::<Vec<_>>(),
+                            first.outdated_paths.iter().take(6).collect::<Vec<_>>(),
+                            first.stale_paths.iter().take(6).collect::<Vec<_>>()
+                        );
+                    }
                 }
 
                 let missing_before = first.missing_paths.len();
@@ -5139,12 +5248,16 @@ impl WorkspaceWindow {
                         Ok(()) => removed += 1,
                         Err(error) => {
                             failed += 1;
-                            tracing::warn!(
-                                target: "inkvault::search",
-                                %path,
-                                %error,
-                                "search index health repair could not queue stale path delete"
-                            );
+                            if redact_sensitive {
+                                tracing::warn!(target: "inkvault::search", backend = "encrypted", "search index health repair could not queue stale path delete");
+                            } else {
+                                tracing::warn!(
+                                    target: "inkvault::search",
+                                    %path,
+                                    %error,
+                                    "search index health repair could not queue stale path delete"
+                                );
+                            }
                         }
                     }
                 }
@@ -5160,23 +5273,26 @@ impl WorkspaceWindow {
                         continue;
                     };
                     let relative_path = VaultRelativePath(path.as_str().into());
-                    let native_path = root.resolve(&relative_path);
                     let loaded = {
                         let mut attempt = 0u32;
                         loop {
-                            match load_note_file(&native_path) {
+                            match load_note_from_storage(storage.as_ref(), &relative_path) {
                                 Ok(loaded) => break Some(loaded),
                                 Err(error) => {
                                     attempt += 1;
                                     if attempt >= 4 {
                                         failed += 1;
-                                        tracing::warn!(
-                                            target: "inkvault::search",
-                                            path = %native_path.display(),
-                                            attempts = attempt,
-                                            %error,
-                                            "search index health repair skipped unreadable note"
-                                        );
+                                        if redact_sensitive {
+                                            tracing::warn!(target: "inkvault::search", backend = "encrypted", attempts = attempt, "search index health repair skipped unreadable note");
+                                        } else {
+                                            tracing::warn!(
+                                                target: "inkvault::search",
+                                                relative_path = %relative_path.0,
+                                                attempts = attempt,
+                                                %error,
+                                                "search index health repair skipped unreadable note"
+                                            );
+                                        }
                                         break None;
                                     }
                                     thread::sleep(Duration::from_millis(
@@ -5209,12 +5325,16 @@ impl WorkspaceWindow {
                         Ok(()) => repaired += 1,
                         Err(error) => {
                             failed += 1;
-                            tracing::warn!(
-                                target: "inkvault::search",
-                                %path,
-                                %error,
-                                "search index health repair could not queue note upsert"
-                            );
+                            if redact_sensitive {
+                                tracing::warn!(target: "inkvault::search", backend = "encrypted", "search index health repair could not queue note upsert");
+                            } else {
+                                tracing::warn!(
+                                    target: "inkvault::search",
+                                    %path,
+                                    %error,
+                                    "search index health repair could not queue note upsert"
+                                );
+                            }
                         }
                     }
                 }
@@ -5291,24 +5411,26 @@ impl WorkspaceWindow {
             self.vault.loading_files.remove(&file_id);
             return;
         }
-        let path = self.vault.root.resolve(&node.relative_path);
         let relative_path = node.relative_path;
+        let storage = self.vault.storage.clone();
+        let native_path = (storage.kind() == VaultStorageKind::PlainFolder)
+            .then(|| self.vault.root.resolve(&relative_path));
         let tx = self.events_tx.clone();
         thread::spawn(move || {
-            let result = (|| {
-                let loaded = load_note_file(&path).map_err(|e| e.to_string())?;
-                Ok(AppEvent::NoteLoaded {
+            let result = load_note_from_storage(storage.as_ref(), &relative_path).map(|loaded| {
+                AppEvent::NoteLoaded {
                     file_id,
-                    relative_path,
-                    native_path: path.clone(),
+                    relative_path: relative_path.clone(),
+                    native_path,
                     decoded: loaded.decoded,
                     fingerprint: loaded.fingerprint,
-                })
-            })();
-            let event = result.unwrap_or_else(|message| AppEvent::NoteLoadFailed {
+                    storage_version: loaded.storage_version,
+                }
+            });
+            let event = result.unwrap_or_else(|error| AppEvent::NoteLoadFailed {
                 file_id,
-                path,
-                message,
+                relative_path,
+                message: error.to_string(),
             });
             let _ = tx.send_blocking(event);
         });
@@ -5707,7 +5829,13 @@ impl WorkspaceWindow {
             VaultNodeKind::Folder => {}
             VaultNodeKind::Markdown => self.begin_rename_on(file_id, RenameSurface::Tree),
             VaultNodeKind::Image(_) => {
-                cx.open_with_system(&self.vault.root.resolve(&node.relative_path))
+                if self.vault.storage.capabilities().can_open_external {
+                    cx.open_with_system(&self.vault.root.resolve(&node.relative_path));
+                } else {
+                    // The normal image tab reads bytes through VaultStorage; never hand the
+                    // ciphertext container path to the OS as if it were a plaintext image.
+                    self.navigate_to_file(file_id, NavigationDisposition::CurrentTab);
+                }
             }
         }
         cx.notify();
@@ -5969,6 +6097,26 @@ impl WorkspaceWindow {
 
     fn on_key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         self.reset_caret_blink();
+        // The two encrypted-vault dialogs are modal, so they are asked first — before the lightbox
+        // and before every other surface, because the topmost surface is the one the key belongs to
+        // (the rule the command palette, the find bar and the rename prompt already follow).
+        //
+        // Both handlers stop propagation themselves when they take the key and answer `false` when
+        // the keystroke is text input: an early `return` here is what keeps the editor's arm at the
+        // end of this chain from seeing it, and *not* stopping propagation is what lets gpui deliver
+        // the character to `EntityInputHandler`, which routes it back to the open dialog.
+        if self.unlock_prompt.is_some() {
+            if self.handle_unlock_key(event, window, cx) {
+                cx.notify();
+            }
+            return;
+        }
+        if self.move_picker.is_some() {
+            if self.handle_move_picker_key(event, cx) {
+                cx.notify();
+            }
+            return;
+        }
         if self.image_viewer.is_some() {
             // The lightbox is the topmost surface while it is open, so it takes the keyboard before
             // anything under it: `Escape` closes it, and every other key stops here. A keystroke
@@ -6079,7 +6227,9 @@ impl WorkspaceWindow {
             cx.notify();
             return;
         }
-        if self.find.open && self.find.input_focused {
+        // The find bar's own keys only while it owns the keyboard: the palette is the topmost
+        // surface, so a find field left focused behind it takes nothing (iteration 101, item 2).
+        if self.find_accepts_platform_input() {
             self.handle_find_key(event, cx);
             cx.stop_propagation();
             cx.notify();
@@ -6346,7 +6496,7 @@ impl WorkspaceWindow {
             && !self.settings_open
             && !self.vault_switcher_open
             && self.font_picker.is_none()
-            && !(self.find.open && self.find.input_focused)
+            && !self.find_accepts_platform_input()
             && !self.sidebar_filter.focused
             && !self.outline_filter.focused
             && !self.git_changes_filter.focused
@@ -7385,6 +7535,7 @@ impl WorkspaceWindow {
                 to,
                 new_stem: edit.value,
                 checking: true,
+                commits_first: false,
                 focus_editor_after_commit: edit.focus_editor_after_commit,
             });
             self.show_notice(tr("Checking Git history before rename…"));
@@ -7535,7 +7686,12 @@ impl WorkspaceWindow {
     }
 
     fn spawn_file_operation(&mut self, kind: FileOperationKind) {
+        let capabilities = self.vault.storage.capabilities();
         if let FileOperationKind::GitRename { from, to } = &kind {
+            if !capabilities.supports_git {
+                self.show_notice(tr("Git operations are disabled for protected vaults"));
+                return;
+            }
             self.arm_pending_rename_preview(from, to);
             self.dispatch_git_rename_operation(from.clone(), to.clone());
             return;
@@ -7556,7 +7712,9 @@ impl WorkspaceWindow {
             });
             self.arm_pending_rename_preview(from, &to);
         }
+        let supports_git = capabilities.supports_git;
         let root = self.vault.root.clone();
+        let storage = self.vault.storage.clone();
         let baseline = self.vault.tree.clone();
         let tx = self.events_tx.clone();
         self.show_notice(kind.progress_message());
@@ -7567,20 +7725,27 @@ impl WorkspaceWindow {
                 note,
             } => {
                 let result = (|| {
-                    let target =
-                        rename(&root, &from, &new_stem).map_err(|error| error.to_string())?;
-                    let to = root
-                        .relative_utf8(&target)
+                    let node = baseline
+                        .by_path(&from)
+                        .ok_or_else(|| "The item no longer exists".to_owned())?;
+                    let is_file = !matches!(&node.kind, VaultNodeKind::Folder);
+                    validate_rename_stem(&new_stem).map_err(|error| error.to_string())?;
+                    let to = rename_target_relative_path(&from, &new_stem, is_file);
+                    storage
+                        .rename_or_move(&from, &to)
                         .map_err(|error| error.to_string())?;
-                    let (tree, deltas) = full_reconcile_after_rename(&root, &baseline, &from, &to)
+                    let scanned = storage
+                        .scan(Some(&baseline))
                         .map_err(|error| error.to_string())?;
+                    let (tree, deltas) =
+                        inkvault_core::vault::reconcile_snapshot_after_known_rename(
+                            &baseline, scanned, &from, &to,
+                        );
                     Ok::<_, String>((tree, deltas, to))
                 })();
                 match result {
                     Ok((tree, deltas, to)) => {
                         let _ = tx.send_blocking(AppEvent::VaultReconciled { tree, deltas });
-                        // The caveat travels with the success, so the reader cannot read one without
-                        // the other: "Renamed to X" alone would imply the history came along.
                         let message = match note {
                             Some(reason) => format!(
                                 "Renamed to {} without Git history: {reason}",
@@ -7602,23 +7767,40 @@ impl WorkspaceWindow {
             }
             FileOperationKind::Move { from, destination } => {
                 let result = (|| {
-                    let target = move_to(&root, &from, destination.as_ref())
+                    let name = from.file_name();
+                    let to = match destination.as_ref() {
+                        Some(parent) if !parent.0.as_str().is_empty() => {
+                            VaultRelativePath(format!("{}/{}", parent.0, name).into())
+                        }
+                        _ => VaultRelativePath(name.into()),
+                    };
+                    if to == from {
+                        return Err("The item is already in that folder".to_owned());
+                    }
+                    if to.0.as_str().starts_with(&format!("{}/", from.0)) {
+                        return Err("A folder cannot be moved inside itself".to_owned());
+                    }
+                    storage
+                        .rename_or_move(&from, &to)
                         .map_err(|error| error.to_string())?;
-                    let to = root
-                        .relative_utf8(&target)
+                    let scanned = storage
+                        .scan(Some(&baseline))
                         .map_err(|error| error.to_string())?;
-                    let (tree, deltas) = full_reconcile_after_rename(&root, &baseline, &from, &to)
-                        .map_err(|error| error.to_string())?;
+                    let (tree, deltas) =
+                        inkvault_core::vault::reconcile_snapshot_after_known_rename(
+                            &baseline, scanned, &from, &to,
+                        );
                     Ok::<_, String>((tree, deltas, to))
                 })();
                 match result {
                     Ok((tree, deltas, to)) => {
                         let _ = tx.send_blocking(AppEvent::VaultReconciled { tree, deltas });
+                        let parent =
+                            to.0.parent()
+                                .map(|path| path.to_string())
+                                .unwrap_or_else(|| "/".to_owned());
                         let _ = tx.send_blocking(AppEvent::OperationSucceeded {
-                            message: format!(
-                                "Moved to {}",
-                                to.0.parent().unwrap_or(to.0.as_path())
-                            ),
+                            message: format!("Moved to {parent}"),
                         });
                     }
                     Err(message) => {
@@ -7633,20 +7815,21 @@ impl WorkspaceWindow {
                 affected_files,
                 history,
             } => {
-                // A vault with a repository deletes into its own trash (iteration 82, item 81.12):
-                // one commit for the gesture, and the file is still there to be restored. Without a
-                // repository the operating system's Trash is the only recoverable place, and
-                // inventing a hidden folder in a plain directory of Markdown would be a delete the
-                // reader cannot find.
-                let outcome = if history {
+                let use_git_history = history && supports_git;
+                let outcome = if use_git_history {
                     let originals = trash_members(&root.native, from.0.as_str());
-                    trash_paths_with_commit(&root.native, &originals, now_unix_ms()).map(|_| ())
+                    trash_paths_with_commit(&root.native, &originals, now_unix_ms())
+                        .map(|_| ())
+                        .map_err(|error| error.to_string())
                 } else {
-                    move_to_trash(&root, &from).map_err(|error| error.to_string())
+                    storage
+                        .move_to_trash(&from)
+                        .map(|_| ())
+                        .map_err(|error| error.to_string())
                 };
                 match outcome {
                     Ok(()) => {
-                        let message = if history {
+                        let message = if use_git_history {
                             format!("Moved {} to the InkVault trash", from.file_name())
                         } else {
                             format!("Moved {} to Trash", from.file_name())
@@ -7655,16 +7838,16 @@ impl WorkspaceWindow {
                             file_ids: affected_files,
                             message,
                         });
-                        if history {
-                            // A folder's files are gone from disk one by one; the directory itself
-                            // is only emptied, so it is removed here rather than by `git mv`.
+                        if use_git_history {
                             remove_empty_directories(
                                 &root.native,
                                 &root.native.join(from.0.as_str()),
                             );
                         }
-                        match full_reconcile(&root, &baseline) {
-                            Ok((tree, deltas)) => {
+                        match storage.scan(Some(&baseline)) {
+                            Ok(tree) => {
+                                let deltas =
+                                    inkvault_core::vault::diff_vault_snapshots(&baseline, &tree);
                                 let _ =
                                     tx.send_blocking(AppEvent::VaultReconciled { tree, deltas });
                             }
@@ -7688,6 +7871,12 @@ impl WorkspaceWindow {
     }
 
     fn begin_move(&mut self, file_id: FileId, cx: &mut Context<Self>) {
+        if self.vault.storage.kind() == VaultStorageKind::CryptomatorV8 {
+            // The system file picker sees encrypted ciphertext names, not logical folder names, so
+            // Move uses the in-app logical folder picker instead.
+            self.begin_logical_move(file_id, cx);
+            return;
+        }
         let receiver = cx.prompt_for_paths(move_prompt_options());
         cx.spawn(async move |this, cx| {
             if let Ok(Ok(Some(paths))) = receiver.await
@@ -7703,14 +7892,6 @@ impl WorkspaceWindow {
     }
 
     fn finish_move_destination(&mut self, file_id: FileId, path: std::path::PathBuf) {
-        let Some(source) = self
-            .vault
-            .tree
-            .node(file_id)
-            .map(|node| node.relative_path.clone())
-        else {
-            return;
-        };
         let selected = path.canonicalize().unwrap_or(path);
         let destination = if selected == self.vault.root.native {
             None
@@ -7729,6 +7910,27 @@ impl WorkspaceWindow {
             }
             Some(relative)
         };
+        self.finish_move_to_folder(file_id, destination);
+    }
+
+    /// Validate and commit a Move once the destination is known as a logical folder.
+    ///
+    /// The native picker resolves its answer to a [`VaultRelativePath`] first and calls this; the
+    /// encrypted picker calls it directly because ciphertext directories have no meaningful logical
+    /// names outside the unlocked storage adapter.
+    fn finish_move_to_folder(&mut self, file_id: FileId, destination: Option<VaultRelativePath>) {
+        let Some(source) = self
+            .vault
+            .tree
+            .node(file_id)
+            .map(|node| node.relative_path.clone())
+        else {
+            return;
+        };
+        if destination == Some(source.clone()) {
+            self.show_notice(tr("The item is already in that folder"));
+            return;
+        }
         if destination
             .as_ref()
             .is_some_and(|folder| path_is_within(folder, &source))
@@ -7772,6 +7974,14 @@ impl WorkspaceWindow {
         let Some(node) = self.vault.tree.node(file_id) else {
             return;
         };
+        if !self.vault.storage.capabilities().can_reveal_path && self.external_workspace.is_none() {
+            self.show_notice(tr(
+                "Reveal in File Manager is unavailable for protected vaults",
+            ));
+            self.context_menu = None;
+            cx.notify();
+            return;
+        }
         if let Some(original_path) = self
             .external_workspace
             .as_ref()
@@ -7823,12 +8033,9 @@ impl WorkspaceWindow {
         };
         let target_path = node.relative_path.clone();
         let is_image = matches!(node.kind, VaultNodeKind::Image(_));
-        let note_native = self.vault.root.resolve(&note_path);
-        let note_dir = note_native
-            .parent()
-            .map_or_else(|| PathBuf::from("."), |parent| parent.to_path_buf());
-        let target_native = self.vault.root.resolve(&target_path);
-        let Some(link) = crate::image_media::relative_link(&note_dir, &target_native) else {
+        let Some(link) =
+            crate::image_media::relative_vault_link(note_path.0.as_str(), target_path.0.as_str())
+        else {
             self.show_notice(tr("That file cannot be linked from this note"));
             cx.notify();
             return false;
@@ -8157,19 +8364,67 @@ impl WorkspaceWindow {
         }
     }
 
+    /// Whether the platform's text input belongs to a search field.
+    ///
+    /// One answer, and it is [`Self::search_captures_keyboard`]'s: the Spotlight overlay owns the
+    /// keyboard for as long as it is open (it has no separate "focused" flag — being open *is* being
+    /// focused), while the sidebar search owns it only while its field is focused, because that
+    /// panel stays visible and usable after the field loses focus.
+    ///
+    /// This used to require `search.input_focused` for both, which is what let the in-file find bar
+    /// keep the text while the palette was on screen: opening the find bar writes
+    /// `search.input_focused = false` (`find::open_find_in_file`), so the palette's own input handler
+    /// no longer claimed the platform text and the find field — which was still focused — took it
+    /// (iteration 101, item 2).
     fn search_accepts_platform_input(&self) -> bool {
-        self.search.mode != SearchMode::None && self.search.input_focused
+        self.search_captures_keyboard()
     }
 
     /// Whether the search surface currently owns the keyboard.
     ///
     /// The Spotlight overlay always does; the sidebar search does only while its field is focused,
-    /// because the sidebar stays visible and usable after the field loses focus. `on_key_down` and
-    /// `zoom_shortcut_targets_editor` both route on this one answer.
+    /// because the sidebar stays visible and usable after the field loses focus. `on_key_down`,
+    /// `zoom_shortcut_targets_editor` and the platform input handler all route on this one answer.
     #[must_use]
     fn search_captures_keyboard(&self) -> bool {
         self.search.mode == SearchMode::Spotlight
             || (self.search.mode == SearchMode::Global && self.search.input_focused)
+    }
+
+    /// Whether a surface **above the editor** currently owns the keyboard.
+    ///
+    /// One answer for the one rule — the key belongs to the topmost surface — over every surface
+    /// `on_key_down` answers *before* the editor's own branches: the two modal vault dialogs, the
+    /// fullscreen image viewer, the rename decision prompt, the plugin chooser and its transform
+    /// preview, the context menu, the font picker, the settings pane, the rail's overflow popup, the
+    /// vault switcher, the rename lane, the two search surfaces and every filter field.
+    ///
+    /// Two consumers:
+    ///
+    /// * the correction popup carries `SpellingPopup` as a key context on the editor, and gpui
+    ///   matches a keymap binding **before** it runs `on_key_down` (iteration 100, §3.3) — so a
+    ///   context that stays armed over an overlay takes `Escape` (and `Alt+Enter`) away from that
+    ///   overlay. The palette was the first surface this was noticed on (iteration 81) and the
+    ///   lightbox the second (iteration 101, item 7); the list lives here so the third one is a
+    ///   line in a predicate instead of a fresh report;
+    /// * the editor's own input handler, which must not take a keystroke meant for the surface in
+    ///   front of it.
+    #[must_use]
+    fn overlay_owns_keyboard(&self) -> bool {
+        self.encrypted_dialog_owns_keyboard()
+            || self.image_viewer.is_some()
+            || self.pending_git_rename.is_some()
+            || self.plugin_command_picker.is_some()
+            || self.pending_transform_preview.is_some()
+            || self.context_menu.is_some()
+            || self.font_picker.is_some()
+            || self.settings_open
+            || self.activity_rail_plugin_overflow_open
+            || self.vault_switcher_open
+            || self.rename_edit.is_some()
+            || self.search_captures_keyboard()
+            || self.find_accepts_platform_input()
+            || self.active_filter_target().is_some()
     }
 
     fn normalized_search_input_utf16_range(&self, range: &Range<usize>) -> Option<Range<usize>> {
@@ -9926,6 +10181,7 @@ impl WorkspaceWindow {
         self.search_worker.interrupt.interrupt();
         self.search.generation.0 = self.search.generation.0.wrapping_add(1);
         let search_diagnostics = self.app.diagnostics || render_telemetry::enabled();
+        let redact_search = self.vault.storage.kind() == VaultStorageKind::CryptomatorV8;
         if search_diagnostics {
             let vault_markdown_files = self
                 .vault
@@ -9934,27 +10190,50 @@ impl WorkspaceWindow {
                 .iter()
                 .filter(|node| matches!(&node.kind, VaultNodeKind::Markdown))
                 .count();
-            tracing::debug!(
-                target: "inkvault::search",
-                generation = self.search.generation.0,
-                query = %self.search.query,
-                scope = ?scope,
-                forced_raw,
-                options = ?options,
-                vault_markdown_files,
-                indexing = ?self.search.indexing,
-                "search UI dispatch"
-            );
-            eprintln!(
-                "[search-telemetry] dispatch generation={} query={:?} scope={:?} raw={} options={:?} vault_markdown_files={} indexing={:?}",
-                self.search.generation.0,
-                self.search.query,
-                scope,
-                forced_raw,
-                options,
-                vault_markdown_files,
-                self.search.indexing
-            );
+            if redact_search {
+                tracing::debug!(
+                    target: "inkvault::search",
+                    backend = "encrypted",
+                    generation = self.search.generation.0,
+                    has_scope = scope.is_some(),
+                    forced_raw,
+                    options = ?options,
+                    vault_markdown_files,
+                    indexing = ?self.search.indexing,
+                    "search UI dispatch"
+                );
+                eprintln!(
+                    "[search-telemetry] encrypted dispatch generation={} has_scope={} raw={} options={:?} vault_markdown_files={} indexing={:?}",
+                    self.search.generation.0,
+                    scope.is_some(),
+                    forced_raw,
+                    options,
+                    vault_markdown_files,
+                    self.search.indexing
+                );
+            } else {
+                tracing::debug!(
+                    target: "inkvault::search",
+                    generation = self.search.generation.0,
+                    query = %self.search.query,
+                    scope = ?scope,
+                    forced_raw,
+                    options = ?options,
+                    vault_markdown_files,
+                    indexing = ?self.search.indexing,
+                    "search UI dispatch"
+                );
+                eprintln!(
+                    "[search-telemetry] dispatch generation={} query={:?} scope={:?} raw={} options={:?} vault_markdown_files={} indexing={:?}",
+                    self.search.generation.0,
+                    self.search.query,
+                    scope,
+                    forced_raw,
+                    options,
+                    vault_markdown_files,
+                    self.search.indexing
+                );
+            }
         }
         let request = SearchRequest {
             generation: self.search.generation,
@@ -10406,7 +10685,7 @@ impl WorkspaceWindow {
             && !self.vault_switcher_open
             && !self.vault_switcher_accepts_platform_input()
             && self.rename_edit.is_none()
-            && !(self.find.open && self.find.input_focused)
+            && !self.find_accepts_platform_input()
             && !self.sidebar_filter.focused
             && !self.outline_filter.focused
             && !self.git_changes_filter.focused
@@ -12033,16 +12312,16 @@ impl WorkspaceWindow {
             document.disk.line_ending,
             document.disk.had_utf8_bom,
         );
-        let expected_base = forced_base.unwrap_or_else(|| {
-            document
-                .disk
-                .base_fingerprint
-                .map_or(SaveBase::Missing, SaveBase::Existing)
-        });
+        let expected_base = forced_base
+            .unwrap_or_else(|| SaveBase::StorageExisting(document.backing.storage_version()));
         let request = SaveRequest {
             document_id,
             file_id: document.file_id,
-            target_path: document.native_path.clone(),
+            target_path: document.backing.native_path().map(Path::to_path_buf),
+            storage_context: Some(StorageSaveContext {
+                storage: self.vault.storage.clone(),
+                relative_path: document.relative_path.clone(),
+            }),
             snapshot_revision: revision,
             raw_bytes: Arc::from(raw),
             expected_base,
@@ -12072,6 +12351,7 @@ impl WorkspaceWindow {
                 document_id,
                 revision,
                 fingerprint,
+                storage_version,
             } => {
                 self.editor.save_in_flight.remove(&document_id);
                 if let Some(relative_path) = self
@@ -12103,6 +12383,10 @@ impl WorkspaceWindow {
                     committed_relative_path = Some(document.relative_path.clone());
                     committed_source = Some(document.editor.source());
                     document.disk.base_fingerprint = Some(fingerprint);
+                    if let Some(storage_version) = storage_version {
+                        document.backing.set_storage_version(storage_version);
+                    }
+                    document.disk.conflict_storage_version = None;
                     document.last_saved_revision = revision;
                     if document.editor.revision() == revision {
                         document.disk.save_state = SaveState::Clean;
@@ -12227,6 +12511,7 @@ impl WorkspaceWindow {
                 document_id,
                 revision: _,
                 observed,
+                observed_storage_version,
             } => {
                 self.editor.save_in_flight.remove(&document_id);
                 if let Some(relative_path) = self
@@ -12252,10 +12537,12 @@ impl WorkspaceWindow {
                         local_revision: document.editor.revision(),
                         observed_disk: ConflictObservation {
                             fingerprint: observed,
-                            path: document.native_path.clone(),
+                            path: document.backing.native_path().map(Path::to_path_buf),
+                            storage_version: observed_storage_version,
                             message: tr("File changed on disk during save").into(),
                         },
                     };
+                    document.disk.conflict_storage_version = observed_storage_version;
                 }
 
                 let managed_retry = self.external_workspace.is_some()
@@ -12350,9 +12637,29 @@ impl WorkspaceWindow {
         window: AnyWindowHandle,
         cx: &mut Context<Self>,
     ) {
+        if path != self.vault.root.native && Self::path_needs_passphrase(&path) {
+            // The reader picked an encrypted container: the switch does not start until a password
+            // exists for it, so this is where the prompt appears (handbook §7.1, step 6).
+            self.vault_switcher_open = false;
+            self.settings_open = false;
+            self.context_menu = None;
+            self.show_unlock_prompt(path, window, cx);
+            return;
+        }
+        self.request_vault_switch_with_passphrase(path, None, window, cx);
+    }
+
+    fn request_vault_switch_with_passphrase(
+        &mut self,
+        path: std::path::PathBuf,
+        passphrase: Option<Zeroizing<String>>,
+        window: AnyWindowHandle,
+        cx: &mut Context<Self>,
+    ) {
         self.vault_switcher_open = false;
         self.settings_open = false;
         self.context_menu = None;
+        self.unlock_prompt = None;
 
         if path == self.vault.root.native {
             self.show_notice(tr("This vault is already open"));
@@ -12398,7 +12705,7 @@ impl WorkspaceWindow {
             .collect::<HashSet<_>>();
 
         if waiting_for_save.is_empty() {
-            self.spawn_workspace_switch(path, window, cx);
+            self.spawn_workspace_switch(path, passphrase, window, cx);
             return;
         }
 
@@ -12416,6 +12723,7 @@ impl WorkspaceWindow {
             .collect::<Vec<_>>();
         self.pending_vault_switch = Some(PendingVaultSwitch {
             path,
+            passphrase,
             window,
             waiting_for_save,
         });
@@ -12452,7 +12760,7 @@ impl WorkspaceWindow {
                 .pending_vault_switch
                 .take()
                 .expect("pending vault switch checked above");
-            self.spawn_workspace_switch(pending.path, pending.window, cx);
+            self.spawn_workspace_switch(pending.path, pending.passphrase, pending.window, cx);
         }
     }
 
@@ -12471,6 +12779,7 @@ impl WorkspaceWindow {
     fn spawn_workspace_switch(
         &mut self,
         path: std::path::PathBuf,
+        passphrase: Option<Zeroizing<String>>,
         window_handle: AnyWindowHandle,
         cx: &mut Context<Self>,
     ) {
@@ -12481,9 +12790,19 @@ impl WorkspaceWindow {
         let settings = self.app.settings.clone();
         let diagnostics = self.app.diagnostics;
         let retry_path = path.clone();
+        // Whether this switch is an unlock attempt. The password itself is moved into the task and
+        // is never cloned: a retry (a save that arrived late, a wrong password) asks again, which
+        // keeps the key material in one place and gives the reader the prompt back with the error.
+        let unlocking = Self::path_needs_passphrase(&path);
         self.show_notice(tr("Opening vault…"));
-        let task = gpui::background_executor()
-            .spawn(async move { bootstrap::prepare_workspace(path, false) });
+        let task = gpui::background_executor().spawn(async move {
+            match passphrase {
+                Some(passphrase) => {
+                    bootstrap::prepare_workspace_with_passphrase(path, false, passphrase)
+                }
+                None => bootstrap::prepare_workspace(path, false),
+            }
+        });
         cx.spawn(async move |this, cx| match task.await {
             Ok(mut init) => {
                 // Resolve the destination vault's persisted theme/fonts/sidebar/focus state before
@@ -12534,7 +12853,18 @@ impl WorkspaceWindow {
             }
             Err(message) => {
                 let _ = this.update(cx, |workspace, cx| {
-                    workspace.show_notice(format!("Could not open vault: {message}"));
+                    // The current workspace is untouched by a failed unlock, so the reader's next
+                    // move is another password: put the prompt back with the typed error instead
+                    // of a notice that would leave the switch with nowhere to go. The error is the
+                    // provider's own user-facing text; it never carries a path or a key.
+                    if unlocking {
+                        workspace.show_unlock_prompt(retry_path, window_handle, cx);
+                        if let Some(prompt) = workspace.unlock_prompt.as_mut() {
+                            prompt.error = Some(message);
+                        }
+                    } else {
+                        workspace.show_notice(format!("Could not open vault: {message}"));
+                    }
                     cx.notify();
                 });
             }
@@ -12936,7 +13266,21 @@ impl WorkspaceWindow {
         if let Some(presentation) = self.vault_metadata.presentation.as_mut() {
             presentation.normalize();
         }
-        if let Err(error) = save_metadata(&self.vault.root.native, &self.vault_metadata) {
+        let result = if let Some(private_state) = self.vault.private_state.clone() {
+            serde_json::to_vec(&self.vault_metadata)
+                .map_err(|_| "metadata serialization failed".to_owned())
+                .and_then(|bytes| {
+                    private_state
+                        .lock()
+                        .map_err(|_| "private state lock poisoned".to_owned())?
+                        .put_private_state("vault", "metadata", &bytes)
+                        .map_err(|_| "encrypted metadata write failed".to_owned())
+                })
+        } else {
+            save_metadata(&self.vault.root.native, &self.vault_metadata)
+                .map_err(|error| error.to_string())
+        };
+        if let Err(error) = result {
             tracing::warn!(%error, "failed to persist vault metadata");
             self.show_notice(format!("Vault metadata persistence failed: {error}"));
         }
@@ -14399,6 +14743,11 @@ impl WorkspaceWindow {
     }
 
     fn on_undo(&mut self, _: &Undo, _: &mut Window, cx: &mut Context<Self>) {
+        // An undo while the unlock prompt or the Move picker is open would rewrite the note behind
+        // the dialog, which the reader cannot see and did not ask for.
+        if self.encrypted_dialog_owns_keyboard() {
+            return;
+        }
         if self.search_accepts_platform_input() {
             self.apply_search_input_history(false);
         } else {
@@ -14407,6 +14756,9 @@ impl WorkspaceWindow {
         cx.notify();
     }
     fn on_redo(&mut self, _: &Redo, _: &mut Window, cx: &mut Context<Self>) {
+        if self.encrypted_dialog_owns_keyboard() {
+            return;
+        }
         if self.search_accepts_platform_input() {
             self.apply_search_input_history(true);
         } else {
@@ -14418,6 +14770,9 @@ impl WorkspaceWindow {
     fn formatting_targets_editor(&self) -> bool {
         self.rename_edit.is_none()
             && !self.settings_open
+            // A modal encrypted-vault dialog takes the Markdown commands too: `Cmd+B` while the
+            // unlock prompt is open must not wrap a selection in the note behind it.
+            && !self.encrypted_dialog_owns_keyboard()
             && !self.sidebar_filter.focused
             && !self.outline_filter.focused
             && !self.git_changes_filter.focused
@@ -14813,6 +15168,13 @@ impl WorkspaceWindow {
     }
 
     fn on_copy(&mut self, _: &Copy, _: &mut Window, cx: &mut Context<Self>) {
+        // A modal encrypted-vault dialog owns the keyboard. Copying from the note behind it would
+        // put text the reader cannot see on the clipboard, and a password line is deliberately not
+        // copyable: the clipboard is outside everything the vault protects and InkVault cannot
+        // clear it afterwards. `Cmd+C` in the prompt is therefore a no-op, not a copy of the note.
+        if self.encrypted_dialog_owns_keyboard() {
+            return;
+        }
         let changed = if self.rename_edit.is_some() {
             self.copy_rename_selection(cx)
         } else if self.vault_switcher_accepts_platform_input() {
@@ -14831,6 +15193,11 @@ impl WorkspaceWindow {
         }
     }
     fn on_cut(&mut self, _: &Cut, _: &mut Window, cx: &mut Context<Self>) {
+        // See `on_copy`: the dialog is modal, and cutting the note behind it would both change the
+        // note and move its text to the clipboard.
+        if self.encrypted_dialog_owns_keyboard() {
+            return;
+        }
         let changed = if self.rename_edit.is_some() {
             self.cut_rename_selection(cx)
         } else if self.vault_switcher_accepts_platform_input() {
@@ -14849,6 +15216,21 @@ impl WorkspaceWindow {
         }
     }
     fn on_paste(&mut self, _: &Paste, _: &mut Window, cx: &mut Context<Self>) {
+        // The unlock prompt is the one dialog that accepts text: a pasted password must land in its
+        // line, and `Cmd+V` must never reach the note behind the dialog (handbook §11.2 allows a
+        // password manager to fill the field). The Move picker takes no text at all.
+        if self.unlock_prompt.is_some() {
+            let text = cx.read_from_clipboard().and_then(|item| item.text());
+            if let Some(text) = text
+                && !text.is_empty()
+            {
+                self.paste_into_unlock_prompt(&text, cx);
+            }
+            return;
+        }
+        if self.encrypted_dialog_owns_keyboard() {
+            return;
+        }
         let changed = if self.rename_edit.is_some() {
             self.paste_rename_clipboard(cx)
         } else if self.vault_switcher_accepts_platform_input() {
@@ -14870,6 +15252,20 @@ impl WorkspaceWindow {
     /// clipboard's flavour, not about which field has focus, so the text inputs get the same
     /// guarantee as the editor.
     fn on_paste_plain_text(&mut self, _: &PastePlainText, _: &mut Window, cx: &mut Context<Self>) {
+        // Same routing as `on_paste`: the prompt takes the clipboard literally, and the note behind
+        // a modal dialog takes nothing.
+        if self.unlock_prompt.is_some() {
+            let text = cx.read_from_clipboard().and_then(|item| item.text());
+            if let Some(text) = text
+                && !text.is_empty()
+            {
+                self.paste_into_unlock_prompt(&text, cx);
+            }
+            return;
+        }
+        if self.encrypted_dialog_owns_keyboard() {
+            return;
+        }
         let changed = if self.rename_edit.is_some() {
             self.paste_rename_clipboard(cx)
         } else if self.vault_switcher_accepts_platform_input() {
@@ -14888,6 +15284,15 @@ impl WorkspaceWindow {
         }
     }
     fn on_select_all(&mut self, _: &SelectAll, _: &mut Window, cx: &mut Context<Self>) {
+        // `Cmd+A` in the prompt selects the password line; with any dialog open it must not reach
+        // the note behind it.
+        if self.unlock_prompt.is_some() {
+            self.select_all_in_unlock_prompt(cx);
+            return;
+        }
+        if self.encrypted_dialog_owns_keyboard() {
+            return;
+        }
         let changed = if self.rename_edit.is_some() {
             self.select_all_rename()
         } else if self.vault_switcher_accepts_platform_input() {
@@ -15212,19 +15617,30 @@ impl WorkspaceWindow {
             .map(|parent| parent.relative_path.clone())
     }
 
+    fn inline_image_source_for_vault_path(
+        &self,
+        relative_path: &VaultRelativePath,
+    ) -> InlineImageSource {
+        if self.vault.storage.kind() == VaultStorageKind::CryptomatorV8 {
+            InlineImageSource::Vault {
+                storage: self.vault.storage.clone(),
+                path: relative_path.clone(),
+                namespace: blake3::hash(self.vault.root.native.to_string_lossy().as_bytes())
+                    .to_hex()
+                    .to_string(),
+            }
+        } else {
+            InlineImageSource::File(self.vault.root.resolve(relative_path))
+        }
+    }
+
     fn spawn_create_with_parent(&self, folder: bool, parent: Option<VaultRelativePath>) {
-        // A nested create (the sidebar context menu always names a parent) renames the new item
-        // immediately; a root create (Cmd+N, a toolbar button) does not. Decided here because the
-        // parent is the only thing that distinguishes the two, and it is moved into the worker below.
         let begin_rename = parent.is_some();
         let tx = self.events_tx.clone();
         let root = self.vault.root.clone();
+        let storage = self.vault.storage.clone();
         let baseline = self.vault.tree.clone();
         let external_session = self.external_workspace.clone();
-        // The name the new item is born with, resolved on this thread (iteration 96, item 1): the
-        // worker must not read the language itself, because the reader can switch it while a create is
-        // in flight and the file on disk would then disagree with the frame that asked for it. The
-        // core holds no translatable string, so this is the only place the word can come from.
         let note_stem = tr("Untitled").to_owned();
         let folder_stem = tr("New Folder").to_owned();
         thread::spawn(move || {
@@ -15233,46 +15649,53 @@ impl WorkspaceWindow {
             } else {
                 note_stem.as_str()
             };
-            let result: Result<(std::path::PathBuf, Option<ExternalEntry>), String> =
+            let result: Result<(VaultRelativePath, Option<ExternalEntry>), String> =
                 if let Some(session) = external_session {
                     if folder {
                         create_folder(&root, parent.as_ref(), stem)
-                            .map(|path| (path, None))
+                            .and_then(|path| root.relative_utf8(&path))
+                            .map(|relative| (relative, None))
                             .map_err(|error| error.to_string())
                     } else {
                         create_unsourced_mirror_entry(&root.native, &session, parent.as_ref(), stem)
-                            .map(|entry| {
-                                let path = root.resolve(&entry.cache_relative_path);
-                                (path, Some(entry))
-                            })
+                            .map(|entry| (entry.cache_relative_path.clone(), Some(entry)))
                             .map_err(|error| error.to_string())
                     }
                 } else if folder {
-                    create_folder(&root, parent.as_ref(), stem)
-                        .map(|path| (path, None))
-                        .map_err(|error| error.to_string())
+                    inkvault_core::vault::storage::create_folder_in_storage(
+                        storage.as_ref(),
+                        parent.as_ref(),
+                        stem,
+                    )
+                    .map(|relative| (relative, None))
+                    .map_err(|error| error.to_string())
                 } else {
-                    create_note(&root, parent.as_ref(), stem)
-                        .map(|path| (path, None))
-                        .map_err(|error| error.to_string())
+                    inkvault_core::vault::storage::create_note_in_storage(
+                        storage.as_ref(),
+                        parent.as_ref(),
+                        stem,
+                    )
+                    .map(|relative| (relative, None))
+                    .map_err(|error| error.to_string())
                 };
 
             match result {
-                Ok((path, created_external_entry)) => {
+                Ok((relative_path, created_external_entry)) => {
                     let display_name = if created_external_entry.is_some() {
                         stem.to_owned()
                     } else {
-                        path.file_name()
-                            .and_then(|n| n.to_str())
-                            .unwrap_or("item")
-                            .to_owned()
+                        relative_path.file_name().to_owned()
                     };
-                    match (root.relative_utf8(&path), full_reconcile(&root, &baseline)) {
-                        (Ok(relative_path), Ok((tree, deltas))) => {
-                            // Register managed-mirror metadata before reconciliation. The
-                            // reconciliation handler immediately schedules search indexing and
-                            // needs the display-name map to already contain this newly-created
-                            // entry; the old ordering silently skipped the file from the index.
+                    let reconcile = storage
+                        .scan(Some(&baseline))
+                        .map(|tree| {
+                            let deltas =
+                                inkvault_core::vault::diff_vault_snapshots(&baseline, &tree);
+                            (tree, deltas)
+                        })
+                        .map_err(|error| error.to_string());
+                    match reconcile {
+                        Ok((tree, deltas)) => {
                             if let Some(entry) = created_external_entry {
                                 let _ = tx.send_blocking(AppEvent::ExternalWorkspaceEntryCreated {
                                     entry,
@@ -15286,11 +15709,11 @@ impl WorkspaceWindow {
                                 begin_rename,
                             });
                         }
-                        (Err(error), _) | (_, Err(error)) => {
+                        Err(error) => {
                             let _ = tx.send_blocking(AppEvent::OperationFailed {
                                 message: tr_args(
                                     "Created {name}, but refresh failed: {error}",
-                                    &[("name", &display_name), ("error", &error.to_string())],
+                                    &[("name", &display_name), ("error", &error)],
                                 ),
                             });
                         }
@@ -15312,18 +15735,28 @@ impl WorkspaceWindow {
                 .documents
                 .get(&id)
                 .and_then(|document| match &document.disk.save_state {
-                    SaveState::Conflict { observed_disk, .. } => Some(
-                        observed_disk
-                            .fingerprint
-                            .map_or(SaveBase::Missing, |observed| SaveBase::ConflictConfirmed {
-                                observed,
-                            }),
-                    ),
+                    SaveState::Conflict { observed_disk, .. } => {
+                        Some(observed_disk.storage_version.map_or_else(
+                            || {
+                                observed_disk
+                                    .fingerprint
+                                    .map_or(SaveBase::Missing, |observed| {
+                                        SaveBase::ConflictConfirmed { observed }
+                                    })
+                            },
+                            |observed| SaveBase::StorageConflictConfirmed { observed },
+                        ))
+                    }
                     _ => None,
                 });
         if let Some(base) = base {
             let intent = match base {
                 SaveBase::ConflictConfirmed { observed } => SaveIntent::ConflictKeepMine {
+                    confirmed_against: ConflictToken {
+                        observed: StorageVersion::Plain(observed),
+                    },
+                },
+                SaveBase::StorageConflictConfirmed { observed } => SaveIntent::ConflictKeepMine {
                     confirmed_against: ConflictToken { observed },
                 },
                 _ => SaveIntent::Explicit,
@@ -15344,22 +15777,26 @@ impl WorkspaceWindow {
         let Some(document) = self.vault.documents.get(&id) else {
             return;
         };
-        let path = document.native_path.clone();
+        let relative_path = document.relative_path.clone();
+        let storage = self.vault.storage.clone();
         let tx = self.events_tx.clone();
-        thread::spawn(move || match load_note_file(&path) {
-            Ok(loaded) => {
-                let _ = tx.send_blocking(AppEvent::DiskReloaded {
-                    document_id: id,
-                    decoded: loaded.decoded,
-                    fingerprint: loaded.fingerprint,
-                });
-            }
-            Err(error) => {
-                let _ = tx.send_blocking(AppEvent::OperationFailed {
-                    message: error.to_string(),
-                });
-            }
-        });
+        thread::spawn(
+            move || match load_note_from_storage(storage.as_ref(), &relative_path) {
+                Ok(loaded) => {
+                    let _ = tx.send_blocking(AppEvent::DiskReloaded {
+                        document_id: id,
+                        decoded: loaded.decoded,
+                        fingerprint: loaded.fingerprint,
+                        storage_version: loaded.storage_version,
+                    });
+                }
+                Err(error) => {
+                    let _ = tx.send_blocking(AppEvent::OperationFailed {
+                        message: error.to_string(),
+                    });
+                }
+            },
+        );
     }
 
     fn on_reload_disk(&mut self, _: &ReloadDisk, _: &mut Window, _: &mut Context<Self>) {
@@ -15383,17 +15820,46 @@ impl WorkspaceWindow {
             document.disk.line_ending,
             document.disk.had_utf8_bom,
         );
+        let encrypted = self.vault.storage.kind() == VaultStorageKind::CryptomatorV8;
+        let root = self.vault.root.clone();
+        let storage = self.vault.storage.clone();
+        let baseline = self.vault.tree.clone();
         let tx = self.events_tx.clone();
         cx.spawn(async move |_, _cx| {
             if let Ok(Ok(Some(path))) = receiver.await {
                 thread::spawn(move || {
-                    let event = match write_copy_atomic(&path, &raw) {
-                        Ok(()) => AppEvent::OperationSucceeded {
-                            message: format!("Saved copy to {}", path.display()),
-                        },
-                        Err(message) => AppEvent::OperationFailed { message },
-                    };
-                    let _ = tx.send_blocking(event);
+                    if encrypted {
+                        let result = (|| {
+                            let relative = root.relative_utf8(&path).map_err(|_| {
+                                "Save Copy destination must remain inside the protected vault".to_owned()
+                            })?;
+                            storage.create_file(&relative, &raw).map_err(|error| {
+                                format!("Could not create encrypted copy: {error}")
+                            })?;
+                            let tree = storage.scan(Some(&baseline)).map_err(|_| {
+                                "Encrypted copy was saved, but the vault tree could not be refreshed".to_owned()
+                            })?;
+                            Ok::<_, String>((relative, tree))
+                        })();
+                        match result {
+                            Ok((relative, tree)) => {
+                                let deltas = inkvault_core::vault::diff_vault_snapshots(&baseline, &tree);
+                                let _ = tx.send_blocking(AppEvent::VaultReconciled { tree, deltas });
+                                let _ = tx.send_blocking(AppEvent::OperationSucceeded {
+                                    message: format!("Saved encrypted copy as {}", relative.file_name()),
+                                });
+                            }
+                            Err(message) => { let _ = tx.send_blocking(AppEvent::OperationFailed { message }); }
+                        }
+                    } else {
+                        let event = match write_copy_atomic(&path, &raw) {
+                            Ok(()) => AppEvent::OperationSucceeded {
+                                message: format!("Saved copy to {}", path.display()),
+                            },
+                            Err(message) => AppEvent::OperationFailed { message },
+                        };
+                        let _ = tx.send_blocking(event);
+                    }
                 });
             }
         })
@@ -15535,11 +16001,23 @@ impl WorkspaceWindow {
                 return changed;
             }
             let cache_dir = self.vault._instance_lock.cache_dir.clone();
+            let private_state = self.vault.private_state.clone();
             let snapshot = self.vault.session.clone();
             self.session_dirty_since = None;
             self.session_write_thread = Some(thread::spawn(move || {
-                let result =
-                    save_vault_session(&cache_dir, &snapshot).map_err(|error| error.to_string());
+                let result = if let Some(private_state) = private_state {
+                    serde_json::to_vec(&snapshot)
+                        .map_err(|_| "session serialization failed".to_owned())
+                        .and_then(|bytes| {
+                            private_state
+                                .lock()
+                                .map_err(|_| "private state lock poisoned".to_owned())?
+                                .put_private_state("session", "vault", &bytes)
+                                .map_err(|_| "encrypted session write failed".to_owned())
+                        })
+                } else {
+                    save_vault_session(&cache_dir, &snapshot).map_err(|error| error.to_string())
+                };
                 (snapshot, result)
             }));
         }
@@ -15609,11 +16087,23 @@ impl WorkspaceWindow {
                 return changed;
             }
             let root = self.vault.root.native.clone();
+            let private_state = self.vault.private_state.clone();
             let snapshot = self.vault.decorations.clone();
             self.decorations_dirty_since = None;
             self.decorations_write_thread = Some(thread::spawn(move || {
-                let result =
-                    save_vault_decorations(&root, &snapshot).map_err(|error| error.to_string());
+                let result = if let Some(private_state) = private_state {
+                    serde_json::to_vec(&snapshot)
+                        .map_err(|_| "decorations serialization failed".to_owned())
+                        .and_then(|bytes| {
+                            private_state
+                                .lock()
+                                .map_err(|_| "private state lock poisoned".to_owned())?
+                                .put_private_state("vault", "decorations", &bytes)
+                                .map_err(|_| "encrypted decorations write failed".to_owned())
+                        })
+                } else {
+                    save_vault_decorations(&root, &snapshot).map_err(|error| error.to_string())
+                };
                 (snapshot, result)
             }));
         }
@@ -16038,14 +16528,14 @@ impl WorkspaceWindow {
                 .borrow_mut()
                 .retain(|path, _| live.contains(path));
         }
-        let root = self.vault.root.clone();
+        let storage = self.vault.storage.clone();
         let read = cx.background_spawn(async move {
             missing
                 .into_iter()
                 .map(|(path, modified)| {
-                    let preview = std::fs::read_to_string(root.resolve(&path))
+                    let preview = load_note_from_storage(storage.as_ref(), &path)
                         .ok()
-                        .map(|body| SharedString::from(flat_row_preview(&body)));
+                        .map(|loaded| SharedString::from(flat_row_preview(&loaded.decoded.text)));
                     (path, modified, preview)
                 })
                 .collect::<Vec<_>>()
@@ -16287,13 +16777,18 @@ impl WorkspaceWindow {
     fn managed_mirror_forced_base(&self, document_id: DocumentId) -> Option<SaveBase> {
         let document = self.vault.documents.get(&document_id)?;
         match &document.disk.save_state {
-            SaveState::Conflict { observed_disk, .. } => Some(
-                observed_disk
-                    .fingerprint
-                    .map_or(SaveBase::Missing, |observed| SaveBase::ConflictConfirmed {
-                        observed,
-                    }),
-            ),
+            SaveState::Conflict { observed_disk, .. } => {
+                Some(observed_disk.storage_version.map_or_else(
+                    || {
+                        observed_disk
+                            .fingerprint
+                            .map_or(SaveBase::Missing, |observed| SaveBase::ConflictConfirmed {
+                                observed,
+                            })
+                    },
+                    |observed| SaveBase::StorageConflictConfirmed { observed },
+                ))
+            }
             SaveState::Missing { .. } => Some(SaveBase::Missing),
             SaveState::Clean
             | SaveState::Dirty { .. }
@@ -17850,11 +18345,8 @@ impl WorkspaceWindow {
         }
         let after = StyledText::new(after_text).with_highlights(after_highlights);
         let input_color = if query.is_empty() { TEXT_MUTED } else { TEXT };
-        let caret = if field.focused && self.caret_visible {
-            "▏"
-        } else {
-            ""
-        };
+        // The caret is painted by `caret_slot` — a bar, never a glyph (iteration 101, item 3).
+        let caret_visible = field.focused && self.caret_visible;
         let bounds = self.filter_bounds.clone();
         let slot = target.index();
         let clear_tooltip = target.clear_tooltip();
@@ -17910,7 +18402,7 @@ impl WorkspaceWindow {
                             .overflow_hidden()
                             .whitespace_nowrap()
                             .child(before)
-                            .child(div().w(px(0.0)).flex_none().text_color(TEXT).child(caret))
+                            .child(caret_slot(caret_visible, rems(CARET_SLOT_HEIGHT / 16.0)))
                             .child(after),
                     )
                     // The control's slot, claimed only while there is something to clear. Reserved
@@ -20177,11 +20669,7 @@ impl WorkspaceWindow {
         }
         let prompt_after = StyledText::new(after_text).with_highlights(after_highlights);
         let prompt_color = if query.is_empty() { TEXT_MUTED } else { TEXT };
-        let caret_text = if self.search.input_focused && self.caret_visible {
-            "▏"
-        } else {
-            ""
-        };
+        let caret_visible = self.search.input_focused && self.caret_visible;
         let input_entity = cx.entity();
         let input_focus = self.focus_handle.clone();
         let input_bounds = self.search_input_bounds.clone();
@@ -20252,21 +20740,7 @@ impl WorkspaceWindow {
                                 }),
                             )
                             .child(prompt_before)
-                            .child(
-                                div()
-                                    .relative()
-                                    .w(px(0.0))
-                                    .h(rems(20.0 / 16.0))
-                                    .flex_none()
-                                    .child(
-                                        div()
-                                            .absolute()
-                                            .left(px(0.0))
-                                            .top(px(0.0))
-                                            .text_color(TEXT)
-                                            .child(caret_text),
-                                    ),
-                            )
+                            .child(caret_slot(caret_visible, rems(CARET_SLOT_HEIGHT / 16.0)))
                             .child(prompt_after)
                             .when(search_busy, |input| {
                                 // Emitted after the query text so the glyph paints above it. The
@@ -20739,6 +21213,11 @@ impl WorkspaceWindow {
         // focus mode.
         if shell.app_menu_visible {
             controls = controls.child(self.render_document_more_control(cx));
+        }
+        // The lock indicator is drawn before the `⋯` so the menu keeps its place at the end of the
+        // cluster. It is shown only for an encrypted vault: a plain folder has nothing to lock.
+        if self.is_encrypted() {
+            controls = controls.child(self.render_vault_lock_indicator());
         }
         controls = controls.child(self.render_editor_focus_control(cx));
 
@@ -21965,8 +22444,7 @@ impl WorkspaceWindow {
         if !matches!(&node.kind, VaultNodeKind::Image(_)) {
             return None;
         }
-        let path = self.vault.root.resolve(&node.relative_path);
-        let source = InlineImageSource::File(path);
+        let source = self.inline_image_source_for_vault_path(&node.relative_path);
         let key = source.cache_key(None);
         // One tested borrow guard for the whole cache decision; the inline spelling this
         // replaced re-borrowed the cell it still held and aborted the app (§11 correction).
@@ -22898,7 +23376,7 @@ impl WorkspaceWindow {
         }
         let prompt_after = StyledText::new(after_text).with_highlights(after_highlights);
         let prompt_color = if query.is_empty() { TEXT_MUTED } else { TEXT };
-        let caret_text = if self.caret_visible { "▏" } else { "" };
+        let caret_visible = self.caret_visible;
         let input_entity = cx.entity();
         let input_focus = self.focus_handle.clone();
         let input_bounds = self.search_input_bounds.clone();
@@ -22979,21 +23457,10 @@ impl WorkspaceWindow {
                                     .text_size(ui_text_px(&self.app.settings, 14.0))
                                     .text_color(prompt_color)
                                     .child(prompt_before)
-                                    .child(
-                                        div()
-                                            .relative()
-                                            .w(px(0.0))
-                                            .h(rems(20.0 / 16.0))
-                                            .flex_none()
-                                            .child(
-                                                div()
-                                                    .absolute()
-                                                    .left(px(0.0))
-                                                    .top(px(0.0))
-                                                    .text_color(TEXT)
-                                                    .child(caret_text),
-                                            ),
-                                    )
+                                    .child(caret_slot(
+                                        caret_visible,
+                                        rems(CARET_SLOT_HEIGHT / 16.0),
+                                    ))
                                     .child(prompt_after)
                                     .child(
                                         canvas(
@@ -23107,11 +23574,7 @@ impl WorkspaceWindow {
             query[caret_byte..].to_owned()
         };
         let input_color = if query.is_empty() { TEXT_MUTED } else { TEXT };
-        let caret = if self.vault_switcher_input_focused && self.caret_visible {
-            "▏"
-        } else {
-            ""
-        };
+        let caret_visible = self.vault_switcher_input_focused && self.caret_visible;
         let input_bounds = self.vault_switcher_input_bounds.clone();
         let input_entity = cx.entity();
         let input_focus = self.focus_handle.clone();
@@ -23147,7 +23610,7 @@ impl WorkspaceWindow {
                 }),
             )
             .child(before)
-            .child(div().w(px(0.0)).flex_none().text_color(TEXT).child(caret))
+            .child(caret_slot(caret_visible, rems(CARET_SLOT_HEIGHT / 16.0)))
             .child(after)
             .child(
                 canvas(
@@ -24770,6 +25233,15 @@ impl EntityInputHandler for WorkspaceWindow {
         _window: &mut Window,
         _cx: &mut Context<Self>,
     ) -> Option<String> {
+        // The unlock prompt outranks every field: it is modal, and its buffer is the only text the
+        // reader is allowed to be editing while it is on screen.
+        if let Some(field) = self.unlock_field() {
+            let range = field.normalized(&range_utf16)?;
+            adjusted_range.replace(range.clone());
+            let start = utf8_offset_for_utf16_in_str(field.as_str(), range.start, false);
+            let end = utf8_offset_for_utf16_in_str(field.as_str(), range.end, true);
+            return field.as_str().get(start..end).map(str::to_owned);
+        }
         if self.vault_switcher_accepts_platform_input() {
             let range = self.normalized_vault_switcher_utf16_range(&range_utf16)?;
             adjusted_range.replace(range.clone());
@@ -24821,6 +25293,12 @@ impl EntityInputHandler for WorkspaceWindow {
         _window: &mut Window,
         _cx: &mut Context<Self>,
     ) -> Option<UTF16Selection> {
+        if let Some(field) = self.unlock_field() {
+            return Some(UTF16Selection {
+                range: field.selection(),
+                reversed: field.selection_reversed(),
+            });
+        }
         if self.vault_switcher_accepts_platform_input() {
             let range = self.normalized_vault_switcher_utf16_range(
                 &self.vault_switcher_input_selection_utf16,
@@ -24887,6 +25365,9 @@ impl EntityInputHandler for WorkspaceWindow {
         _window: &mut Window,
         _cx: &mut Context<Self>,
     ) -> Option<Range<usize>> {
+        if let Some(field) = self.unlock_field() {
+            return field.marked_range();
+        }
         if self.vault_switcher_accepts_platform_input() {
             return self
                 .vault_switcher_input_marked_range_utf16
@@ -24922,6 +25403,11 @@ impl EntityInputHandler for WorkspaceWindow {
     }
 
     fn unmark_text(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(field) = self.unlock_field_mut() {
+            field.unmark();
+            cx.notify();
+            return;
+        }
         if self.vault_switcher_accepts_platform_input() {
             self.vault_switcher_input_marked_range_utf16 = None;
             cx.notify();
@@ -24953,6 +25439,12 @@ impl EntityInputHandler for WorkspaceWindow {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if let Some(field) = self.unlock_field_mut() {
+            if field.replace(range_utf16, new_text, None) {
+                cx.notify();
+            }
+            return;
+        }
         if self.vault_switcher_accepts_platform_input() {
             if self.replace_vault_switcher_text(range_utf16, new_text, None) {
                 cx.notify();
@@ -25040,6 +25532,16 @@ impl EntityInputHandler for WorkspaceWindow {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if let Some(field) = self.unlock_field_mut() {
+            let marked_selection = new_selected_range_utf16.or_else(|| {
+                let end = new_text.encode_utf16().count();
+                Some(end..end)
+            });
+            if field.replace(range_utf16, new_text, marked_selection) {
+                cx.notify();
+            }
+            return;
+        }
         if self.vault_switcher_accepts_platform_input() {
             let marked_selection = new_selected_range_utf16.or_else(|| {
                 let end = new_text.encode_utf16().count();
@@ -25135,6 +25637,32 @@ impl EntityInputHandler for WorkspaceWindow {
         window: &mut Window,
         _cx: &mut Context<Self>,
     ) -> Option<Bounds<Pixels>> {
+        // The unlock prompt is painted over a workspace that may have no note to measure against,
+        // so it answers from its own line: the caret a click or a composition asked for, in the
+        // password line's coordinates.
+        if let Some(field) = self.unlock_field() {
+            let range = field.normalized(&range_utf16)?;
+            let byte = utf8_offset_for_utf16_in_str(field.as_str(), range.start, false);
+            let prefix = &field.as_str()[..byte];
+            let ui_font = font(self.app.settings.ui_font_family.clone());
+            let font_id = window.text_system().resolve_font(&ui_font);
+            let font_size = ui_text_px(&self.app.settings, 13.0);
+            let prefix_width = prefix.chars().fold(0.0_f32, |width, ch| {
+                width
+                    + window
+                        .text_system()
+                        .advance(font_id, font_size, ch)
+                        .map(|advance| f32::from(advance.width))
+                        .unwrap_or(f32::from(font_size) * 0.5)
+            });
+            return Some(Bounds::new(
+                Point::new(
+                    px(f32::from(element_bounds.origin.x) + prefix_width),
+                    element_bounds.origin.y,
+                ),
+                size(px(1.0), element_bounds.size.height),
+            ));
+        }
         if self.vault_switcher_accepts_platform_input() {
             let range = self.normalized_vault_switcher_utf16_range(&range_utf16)?;
             let byte = utf8_offset_for_utf16_in_str(&self.vault_switcher_query, range.start, false);
@@ -25232,6 +25760,28 @@ impl EntityInputHandler for WorkspaceWindow {
         window: &mut Window,
         _cx: &mut Context<Self>,
     ) -> Option<usize> {
+        if let (Some(prompt), Some(field)) = (self.unlock_prompt.as_ref(), self.unlock_field()) {
+            let bounds = (*prompt.bounds.borrow())?;
+            let x = (f32::from(point.x) - f32::from(bounds.origin.x)).max(0.0);
+            let ui_font = font(self.app.settings.ui_font_family.clone());
+            let font_id = window.text_system().resolve_font(&ui_font);
+            let font_size = ui_text_px(&self.app.settings, 13.0);
+            let mut width = 0.0_f32;
+            let mut utf16 = 0usize;
+            for ch in field.as_str().chars() {
+                let advance = window
+                    .text_system()
+                    .advance(font_id, font_size, ch)
+                    .map(|advance| f32::from(advance.width))
+                    .unwrap_or(f32::from(font_size) * 0.5);
+                if x < width + advance * 0.5 {
+                    return Some(utf16);
+                }
+                width += advance;
+                utf16 = utf16.saturating_add(ch.len_utf16());
+            }
+            return Some(utf16);
+        }
         if self.vault_switcher_accepts_platform_input() {
             let Some(bounds) = self.vault_switcher_input_bounds.borrow().as_ref().cloned() else {
                 return Some(self.vault_switcher_caret_utf16());
@@ -25361,11 +25911,20 @@ impl Render for EditorSurface {
         // Resolved once for the whole frame: every row of this note resolves its targets against the
         // same directory and the same answer, so asking per row would be the same two answers many
         // times over.
+        let encrypted = workspace.vault.storage.kind() == VaultStorageKind::CryptomatorV8;
         let inline_image_context = InlineImageContext {
             note_dir: document
-                .native_path
-                .parent()
-                .map(std::path::Path::to_path_buf),
+                .backing
+                .native_path()
+                .and_then(Path::parent)
+                .map(Path::to_path_buf),
+            vault_storage: encrypted.then(|| workspace.vault.storage.clone()),
+            vault_note_path: encrypted.then(|| document.relative_path.clone()),
+            vault_namespace: encrypted.then(|| {
+                blake3::hash(workspace.vault.root.native.to_string_lossy().as_bytes())
+                    .to_hex()
+                    .to_string()
+            }),
             network_images: workspace.image_network_policy(document_id),
         };
         let (minimap_viewport_start, minimap_viewport_rows) = if minimap_visible {
@@ -26423,6 +26982,9 @@ impl Render for WorkspaceWindow {
         };
         let plugin_command_picker = self.render_plugin_command_picker(cx);
         let transform_preview = self.render_transform_preview(cx);
+        // Last in the frame: the passphrase prompt and the logical folder picker are modal, so they
+        // paint over every surface above, including a full-pane plugin surface.
+        let encrypted_overlays = self.render_encrypted_overlays(cx);
         let ui_font_family = self.app.settings.ui_font_family.clone();
         let ui_font_size = self.app.settings.ui_font_size * self.app.settings.ui_zoom;
 
@@ -26502,6 +27064,7 @@ impl Render for WorkspaceWindow {
             )
             .on_key_down(cx.listener(Self::on_key_down))
             .on_action(cx.listener(Self::on_open_vault))
+            .on_action(cx.listener(Self::on_lock_vault))
             .on_action(cx.listener(Self::on_toggle_sidebar))
             .on_action(cx.listener(Self::on_toggle_editor_focus))
             .on_action(cx.listener(Self::on_quick_open))
@@ -26558,6 +27121,7 @@ impl Render for WorkspaceWindow {
             .when_some(shell, |root, shell| root.child(shell))
             .child(plugin_command_picker)
             .child(transform_preview)
+            .child(encrypted_overlays)
     }
 }
 

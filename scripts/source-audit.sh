@@ -469,7 +469,22 @@ check "no nested git directory" bash -c '
 '
 check "no source TODO/FIXME/unimplemented markers" tree_not_grep_q -u 'TODO|FIXME|todo!\(|unimplemented!\(' crates
 check "vault operations re-exported" grep_q 'create_folder, create_note, move_to, move_to_trash, rename, validate_rename_stem' crates/core/src/vault/mod.rs
-check "reconcile APIs re-exported" bash -c 'gq -q "full_reconcile, full_reconcile_after_rename, reconcile_snapshot_after_known_rename" crates/core/src/vault/mod.rs'
+# The three reconcile entry points are one `pub use` statement, and rustfmt decides where its list
+# wraps — a line-oriented grep here went red the first time the list crossed the width. The names are
+# pinned one by one against whitespace-collapsed text instead, so the assertion survives a reflow and
+# still fails if any of the three stops being re-exported.
+check "reconcile APIs re-exported" bash -c 'python3 -S - <<"PYREC"
+import re
+from pathlib import Path
+
+flat = re.sub(r"\s+", " ", Path("crates/core/src/vault/mod.rs").read_text(encoding="utf-8"))
+for name in (
+    "full_reconcile,",
+    "full_reconcile_after_rename,",
+    "reconcile_snapshot_after_known_rename,",
+):
+    assert name in flat, name + " is no longer re-exported from vault::mod"
+PYREC'
 check "watcher rename echo is normalized before external-delta handling" grep_q 'reconcile_snapshot_after_known_rename' crates/app/src/ui/window
 check "Git rename preflight checks file history" bash -c 'gq -q "GitRequest::RenamePreflight" crates/app/src/ui/window && gq -q "pub enum RenameHistory" crates/app/src/git/command.rs && gq -q "fn preserves_history" crates/app/src/git/command.rs && gq -q "preserves_history()" crates/app/src/ui/window'
 check "Git rename is serialized through git mv" grep_q 'move_command.args\(\["mv", "--"\]\)' crates/app/src/git/command.rs
@@ -973,8 +988,42 @@ check "collapse-tree control clears expanded paths" grep_q 'this\.vault\.expande
 check "sidebar renderer owns the panel and the bottom bar owns the mode rail" bash -c 'gq -q "fn render_sidebar" crates/app/src/ui/window && gq -A190 "fn render_sidebar" crates/app/src/ui/window | grep -q "render_tree(cx)" && ! gq -A190 "fn render_sidebar" crates/app/src/ui/window | grep -q "render_activity_rail" && gq -q "!editor_focus_active && shell.sidebar_visible" crates/app/src/ui/window'
 check "tree context exposes move trash and reveal" bash -c 'gq -q "context-move" crates/app/src/ui/window && gq -q "context-trash" crates/app/src/ui/window && gq -q "context-reveal" crates/app/src/ui/window'
 check "dirty affected notes flush before file operations" grep_q 'Saving affected notes before file operation' crates/app/src/ui/window
-check "move uses identity-preserving known-operation reconcile" bash -c 'gq -q "move_to(&root, &from" crates/app/src/ui/window && test "$(count_lines "full_reconcile_after_rename" crates/app/src/ui/window)" -ge 3'
-check "trash uses OS Trash domain operation" grep_q 'move_to_trash\(&root, &from\)' crates/app/src/ui/window
+# Both guards below read a *call*, and a call is what rustfmt reflows: `storage\n    .rename_or_move(`
+# is the same statement as `storage.rename_or_move(` and a line-oriented grep cannot tell them apart
+# from a missing call. Comparing whitespace-collapsed text keeps the receiver, the method and the
+# arguments as one pinned construct while leaving the wrapping to the formatter.
+check "move uses storage-aware identity-preserving reconcile" bash -c 'python3 -S - <<"PYMOVE"
+import re
+from pathlib import Path
+
+source = Path("crates/app/src/ui/window/mod.rs").read_text(encoding="utf-8")
+squashed = re.sub(r"\s+", "", source)
+assert "storage.rename_or_move(&from,&to)" in squashed, (
+    "a move must go through the storage boundary, not through a native path"
+)
+assert "reconcile_snapshot_after_known_rename" in squashed, (
+    "a move must reconcile by identity instead of rescanning the tree"
+)
+PYMOVE'
+check "plain trash uses OS Trash and encrypted trash stays behind storage" bash -c 'python3 -S - <<"PYTRASH"
+import re
+from pathlib import Path
+
+
+def squashed(rel):
+    return re.sub(r"\s+", "", Path(rel).read_text(encoding="utf-8"))
+
+
+assert "storage.move_to_trash(&from)" in squashed("crates/app/src/ui/window/mod.rs"), (
+    "the window must ask the storage boundary to trash an entry"
+)
+assert "trash::delete(&native)" in squashed("crates/core/src/vault/storage/plain.rs"), (
+    "a plain folder still uses the operating system Trash"
+)
+assert "move_to_trash" in squashed("crates/core/src/vault/storage/oxcrypt.rs"), (
+    "an encrypted entry is trashed inside the container, never in the OS Trash"
+)
+PYTRASH'
 check "move preserves note identity regression test exists" grep_q 'app_initiated_note_move_preserves_file_identity_and_emits_rename_delta' crates/core/tests/vault_integration.rs
 check "folder move preserves descendant identity regression test exists" grep_q 'app_initiated_folder_move_preserves_descendant_identities' crates/core/tests/vault_integration.rs
 check "global search rows are exactly two fixed visual lines" bash -c 'gq -q "SEARCH_RESULT_HEIGHT: f32 = 54.0" crates/app/src/ui/search_panel.rs && test "$(count_lines "\.h(rems(20.0 / 16.0))" crates/app/src/ui/window)" -ge 2'
@@ -1621,7 +1670,11 @@ start = s.index("let placeholder = match scope.as_ref().map(|scope| scope.kind)"
 end = s.index("fn render_vault_switcher", start)
 chunk = s[start:end]
 assert "Placeholder is presentation only" in chunk
-assert ".w(px(0.0))" in chunk
+# Iteration 101, item 3: the caret is the shared zero-width slot now (ADR-0208). The box takes no
+# layout space and the bar is absolute inside it, which is what "zero-width" has meant since
+# iteration 94 -- the glyph that used to stand here is what moved the text by a couple of pixels.
+assert "caret_slot(" in chunk, "the palette caret is not the shared zero-width slot"
+assert "CARET_SLOT_HEIGHT" in chunk, "the slot is not told the field height it annotates"
 assert "prompt,\n                                        if self.caret_visible" not in chunk
 PY2'
 check "Spotlight uses GPUI platform UTF-16 input with marked-text state" bash -c 'python3 -S - <<"PY2"
@@ -2911,7 +2964,9 @@ from pathlib import Path
 source = __import__("window_source").text()
 for name in ("fn on_paste(", "fn on_paste_plain_text("):
     start = source.index(name)
-    body = source[start:start + 1200]
+    # Slice to the end of the function, not to a byte budget: the handler grew a modal-dialog branch
+    # in iteration 100, and a fixed 1200-character window silently stopped covering the find field.
+    body = source[start:source.index("\n    fn ", start + 10)]
     assert "find_accepts_platform_input()" in body, (name, "must ask the find surface first")
     assert "paste_find_clipboard" in body, (name, "must hand the paste to the focused find field")
 PY48A'
@@ -4227,10 +4282,9 @@ field = source[start:min(end for end in ends if end != -1)]
 # crossed it. The slot is now zero-width with the bar painted absolutely inside it, which is the
 # shape the app four other single-line fields already use. What must not come back is a caret that
 # occupies layout space in any form.
-assert ".w(px(0.0))" in field, "the caret slot takes no layout space"
+assert "caret_slot(" in field, "the caret is the shared zero-width slot (ADR-0208)"
 assert "rems(1.0 / 16.0)" not in field, "and no fixed-width slot may replace it"
-assert ".absolute()" in field, "the bar is painted, not laid out"
-assert field.index(".w(px(0.0))") < field.index("if empty { placeholder } else { &tail }"), "the slot precedes the placeholder"
+assert field.index("caret_slot(") < field.index("if empty { placeholder } else { &tail }"), "the slot precedes the placeholder"
 PY54L'
 check "Iteration 54 the find bar has its own outlined match colour role" bash -c 'gq -Fq "SearchMatchOutline," crates/app/src/theme/mod.rs && gq -Fq "pub search_match_outline: Rgba," crates/app/src/theme/model.rs && gq -Fq "pub const SEARCH_MATCH_OUTLINE" crates/app/src/ui/shell.rs && gq -Fq "pub find_matches: Arc<[Range<SourceOffset>]>," crates/app/src/ui/editor_block.rs && gq -Fq "pub find_match_ranges: Vec<Range<usize>>," crates/app/src/ui/editor_block.rs && gq -Fq "pub active_find_match: Option<Range<usize>>," crates/app/src/ui/editor_block.rs && gq -Fq "const FIND_MATCH_OUTLINE_WIDTH: f32 = 1.0;" crates/app/src/ui/window && gq -Fq "const FIND_MATCH_CORNER_RADIUS: f32 = 1.5;" crates/app/src/ui/window && python3 -S - <<"PY54G"
 from pathlib import Path
@@ -5220,7 +5274,7 @@ check "Windows packaging stages a program folder beside the archive" bash -c '
 check "Windows builds resolve the toolchain and the shader compiler through shared helpers" bash -c '
   test -f scripts/cargo_toolchain.sh &&
   grep -q "cargo_toolchain.sh" scripts/package_windows.sh &&
-  grep -q "cargo_toolchain.sh" justfile &&
+  grep -q "cargo_toolchain.sh" Justfile &&
   grep -q "rustc -vV" scripts/package_windows.sh &&
   ! grep -q "^host_os=" scripts/package_windows.sh &&
   grep -q "/mnt/c/Program Files (x86)/Windows Kits/10/bin" scripts/windows_fxc.sh &&
@@ -5228,8 +5282,8 @@ check "Windows builds resolve the toolchain and the shader compiler through shar
   grep -q "to_native_path" scripts/package_windows.sh
 '
 check "the Windows recipe and its verifier are wired into the justfile" bash -c '
-  grep -A6 "^package-windows" justfile | grep -q "package_windows.sh" &&
-  grep -A6 "^verify-windows" justfile | grep -q -- "--verify-only"
+  grep -A6 "^package-windows" Justfile | grep -q "package_windows.sh" &&
+  grep -A6 "^verify-windows" Justfile | grep -q -- "--verify-only"
 '
 # gpui never sets WS_CAPTION on Windows, so there is no system title bar to fall back on and the app
 # has to draw one. These guards pin the whole arrangement: the glyphs and their asset arms, the three
@@ -8807,7 +8861,7 @@ render = body(settings, "render_font_filter_field")
 # The caret is a zero-width child between the two text halves, exactly as the workspace filter
 # draws it: a caret with a width of its own pushes the text one glyph aside, and a caret drawn
 # after a placeholder is not where typing starts at all.
-assert "div().w(px(0.0)).flex_none().text_color(TEXT).child(caret)" in render, (
+assert "caret_slot(caret_visible, rems(CARET_SLOT_HEIGHT / 16.0))" in render, (
     "the caret has no width of its own"
 )
 # Iteration 95, item 4: the placeholder is drawn through the layer now. It used to be a
@@ -9120,10 +9174,12 @@ body = Path("crates/app/src/ui/window/spelling.rs").read_text(encoding="utf-8")
 start = body.index("pub(super) fn spelling_keys_armed(&self) -> bool {")
 fn_body = body[start:]
 fn_body = fn_body[: fn_body.index("\n    }\n", 1)]
-assert "if self.search.mode == SearchMode::Spotlight {" in fn_body, (
-    "the palette is the topmost surface; its Escape is not the correction subsystem"
+# Iteration 101, item 7: the palette was the first surface this was found on and the lightbox the
+# second, so the clause is now the shared predicate rather than one `mode ==` (ADR-0209).
+assert "if self.overlay_owns_keyboard() {" in fn_body, (
+    "a surface above the editor does not disarm the correction context"
 )
-disarm = fn_body[fn_body.index("if self.search.mode == SearchMode::Spotlight {"):]
+disarm = fn_body[fn_body.index("if self.overlay_owns_keyboard() {"):]
 disarm = disarm[: disarm.index("if self.active_plan().is_some()")]
 assert "return false;" in disarm, "the context must be unarmed, not the dismissal disabled"
 PY81FU2C'
@@ -10573,8 +10629,12 @@ assert "closing_tail_is_one_boundary(tail)" in closed
 # A word dismissed after a space is the word the space closed, so the scan back over whitespace
 # has to happen before the word is read.
 dismiss = spelling.split("pub fn dismiss_boundary(")[1].split("\n}\n")[0]
-assert "trim_end_matches(char::is_whitespace)" in dismiss
-assert "head[word_start..].to_lowercase()" in dismiss
+# Iteration 101, item 5: the word the boundary suppresses is the word the plan names, and both go
+# through one run rule (ADR-0211). The separators are skipped inside that rule now, so the pin is
+# the call and the key it builds rather than the two statements that used to spell it out.
+assert "word_run_ending_at(source, boundary)" in dismiss, "the boundary shares the run rule"
+assert "source[run].to_lowercase()" in dismiss, "the suppression key is the run, lowercased"
+assert "if run.start != dismissed.word_start.0" in dismiss, "the record and the run must agree"
 for case in (
     "a_blank_line_or_a_second_separator_ends_the_correction_radius",
     "the_boundary_rule_keeps_same_line_punctuation_and_ends_at_a_line_break",
@@ -11283,8 +11343,13 @@ manifest = read("Cargo.toml")
 assert "[patch.crates-io]" not in manifest, (
     "a patch section is how a vendored dependency comes back unnoticed (ADR-0165)"
 )
-assert "vendor/gpui" not in manifest and "vendor" not in manifest
-assert not Path("vendor").is_dir(), "the vendored tree was removed by ADR-0165, not renamed"
+assert "vendor/gpui" not in manifest and "[patch.crates-io] gpui" not in manifest
+# ADR-0165 removed the *vendored gpui patch*, and that is what this pins. It is not a rule against a
+# vendor directory: iteration 100 vendors the MPL-2.0 `oxcrypt-core` provider under `vendor/`, as
+# handbook §1.2 and §18.2 require, and that directory must not be what re-introduces a patched gpui.
+assert not Path("vendor/gpui").is_dir(), (
+    "the vendored line breaker was removed by ADR-0165, not renamed"
+)
 reversal = read(
     "docs/adr/0165-iteration-91-the-line-breaker-stays-upstream-and-the-closing-mark-is-left-to-upstream.md"
 )
@@ -11296,7 +11361,7 @@ assert "Supersedes: ADR-0161" in reversal, (
 assert "The crate is vendored, and exactly one condition changes" in fw, (
     "the superseded decision is quoted verbatim, so the history cannot be quietly lost"
 )
-assert "[patch.crates-io] gpui = { path = " in fw
+assert "[patch.crates-io] gpui = { path =" in fw
 original = read(
     "docs/adr/0161-iteration-91-the-line-breaker-is-vendored-and-a-closing-mark-is-glued-to-its-word.md"
 )
@@ -12352,9 +12417,10 @@ assert "!matches!(node.kind, VaultNodeKind::Folder)" in overlays, (
 
 start = window.index("fn insert_tree_node_into_active_note(")
 insert = window[start : window.index("\n    /// Copy a file-tree node", start)]
-assert "crate::image_media::relative_link(&note_dir, &target_native)" in insert, (
-    "the link must be resolved against the note, or it breaks when the note moves"
-)
+assert (
+    "crate::image_media::relative_vault_link(" in insert
+    or "crate::image_media::relative_link(&note_dir, &target_native)" in insert
+), "the link must be resolved against a logical note path, or it breaks when the note moves"
 # An image is an embed **alone on its line**, which is the shape the row renderer recognises; a link
 # to a file is a plain wikilink with the extension dropped, the way Obsidian writes one.
 assert "if is_image {" in insert
@@ -12734,6 +12800,624 @@ assert "- Status:" in report or "**Status:" in report, "the report does not stat
 for number in range(193, 199):
     assert "ADR-0%d" % number in report, number
 PY98J'
+
+# --- Iteration 100: the encrypted vault answers the keyboard -----------------------------------
+#
+# The two encrypted-vault dialogs live inside the workspace entity, and gpui matches the keymap
+# *before* it dispatches a `KeyDown`. So `Cmd+V` in the passphrase prompt is not a key event the
+# dialog can see: it arrives as the `Paste` action, dispatched on the workspace, and the handler
+# that used to paste into the note behind the dialog is the one that runs. This guard is that
+# ordering: every action that would read or write the note asks the modal predicate first, and the
+# prompt takes the clipboard itself.
+check "Iteration 100 a modal vault dialog owns the clipboard and the note behind it takes nothing" bash -c 'python3 -S - <<"PY100A"
+import re
+from pathlib import Path
+
+window = Path("crates/app/src/ui/window/mod.rs").read_text(encoding="utf-8")
+dialog = Path("crates/app/src/ui/window/encrypted_ui.rs").read_text(encoding="utf-8")
+
+
+def flat(text):
+    return re.sub(r"\s+", " ", text)
+
+
+def body(name):
+    start = window.index("    fn " + name + "(")
+    end = window.index("\n    fn ", start + 10)
+    return flat(window[start:end])
+
+
+# One question, asked by every action that could touch the note behind a dialog.
+assert (
+    "pub(super) fn encrypted_dialog_owns_keyboard(&self) -> bool { self.unlock_prompt.is_some() || self.move_picker.is_some() }"
+    in flat(dialog)
+), "the modal predicate no longer covers both dialogs"
+
+# Paste is the one chord the prompt accepts: a password manager fills the field, not the note.
+paste = body("on_paste")
+assert (
+    "if self.unlock_prompt.is_some() { let text = cx.read_from_clipboard().and_then(|item| item.text());"
+    in paste
+), "paste no longer routes the clipboard to the passphrase prompt"
+assert "self.paste_into_unlock_prompt(&text, cx);" in paste, "paste reads the clipboard but never delivers it"
+assert paste.index("paste_into_unlock_prompt") < paste.index("paste_rename_clipboard"), (
+    "the prompt must be asked before any other field of the shell"
+)
+
+# Copy, cut, undo and select-all: refused or rerouted, never the note behind the dialog.
+assert (
+    "if self.encrypted_dialog_owns_keyboard() { return; } let changed = if self.rename_edit.is_some()"
+    in body("on_copy")
+), "copy reaches the note behind a modal dialog"
+assert (
+    "if self.encrypted_dialog_owns_keyboard() { return; } let changed = if self.rename_edit.is_some()"
+    in body("on_cut")
+), "cut reaches the note behind a modal dialog"
+assert (
+    "if self.unlock_prompt.is_some() { self.select_all_in_unlock_prompt(cx); return; }"
+    in body("on_select_all")
+), "select-all reaches the note behind the passphrase prompt"
+assert (
+    "if self.encrypted_dialog_owns_keyboard() { return; } if self.search_accepts_platform_input()"
+    in body("on_undo")
+), "undo reaches the note behind a modal dialog"
+assert (
+    "&& !self.encrypted_dialog_owns_keyboard()" in body("formatting_targets_editor")
+), "a Markdown chord still formats the note behind the dialog"
+PY100A'
+
+# Lock is a domain command, not a screen transition (handbook §7.3): refuse while the in-memory
+# copy is the only one, flush the encrypted session, join the watcher that holds the decrypted
+# handle, and only then let the window go. The order is the whole point, so it is asserted as an
+# order rather than as a set of statements that merely exist.
+check "Iteration 100 Lock flushes the vault and stops its watcher before the container is released" bash -c 'python3 -S - <<"PY100B"
+import re
+from pathlib import Path
+
+source = Path("crates/app/src/ui/window/encrypted_ui.rs").read_text(encoding="utf-8")
+
+
+def flat(text):
+    return re.sub(r"\s+", " ", text)
+
+
+start = source.index("    pub(super) fn lock_vault(")
+end = source.index("\n    pub(super) fn on_lock_vault(", start)
+lock = flat(source[start:end])
+
+assert "if !self.is_encrypted() { self.show_notice(" in lock, "Lock no longer refuses a plain vault"
+assert (
+    lock.index("find(|document| !matches!(document.disk.save_state, SaveState::Clean))")
+    < lock.index("self.flush_encrypted_state();")
+), "a dirty or conflicted document is flushed instead of refused"
+assert (
+    lock.index("self.flush_encrypted_state();") < lock.index("service.stop(true)")
+), "the watcher is stopped before the encrypted session is flushed"
+assert (
+    lock.index("service.stop(true)") < lock.index("window.replace_root")
+), "the window is replaced before the watcher is joined"
+assert "self.watcher_service.as_mut()" in lock, "the watcher is not joined at all"
+
+flush_start = source.index("    fn flush_encrypted_state(&mut self)")
+flush_end = source.index("\n    /// Lock the encrypted vault", flush_start)
+flush = flat(source[flush_start:flush_end])
+assert (
+    ".put_private_state(\"session\", \"vault\", &session)" in flush
+), "the session no longer reaches the encrypted private state"
+assert (
+    ".put_private_state(\"vault\", \"decorations\", &decorations)" in flush
+), "the decorations no longer reach the encrypted private state"
+assert (
+    flush.index("put_private_state(\"session\"") < flush.index("self.index_writer.flush()")
+), "the index is flushed before the session is written"
+PY100B'
+
+# A native path chosen by the system picker names a ciphertext directory in an encrypted vault, so
+# Move asks the tree instead — and both pickers commit through one function, or the plain and
+# encrypted paths can drift apart in validation while looking like two implementations of one idea.
+check "Iteration 100 the encrypted Move asks the tree and both pickers commit through one function" bash -c 'python3 -S - <<"PY100D"
+import re
+from pathlib import Path
+
+window = Path("crates/app/src/ui/window/mod.rs").read_text(encoding="utf-8")
+dialog = Path("crates/app/src/ui/window/encrypted_ui.rs").read_text(encoding="utf-8")
+
+
+def flat(text):
+    return re.sub(r"\s+", " ", text)
+
+
+def body(name):
+    start = window.index("    fn " + name + "(")
+    end = window.index("\n    fn ", start + 10)
+    return flat(window[start:end])
+
+
+move_body = body("begin_move")
+assert (
+    "if self.vault.storage.kind() == VaultStorageKind::CryptomatorV8 {" in move_body
+), "Move no longer branches on the storage kind"
+assert "self.begin_logical_move(file_id, cx);" in move_body, (
+    "Move in an encrypted vault no longer opens the logical picker"
+)
+assert move_body.index("self.begin_logical_move(file_id, cx);") < move_body.index(
+    "cx.prompt_for_paths("
+), "the system picker must never open for an encrypted vault"
+assert (
+    "self.finish_move_to_folder(file_id, destination);" in body("finish_move_destination")
+), "the native picker no longer commits through the shared function"
+assert (
+    "self.finish_move_to_folder(picker.file_id, picker.destination);" in flat(dialog)
+), "the logical picker no longer commits through the shared function"
+assert (
+    ".filter(|node| matches!(&node.kind, VaultNodeKind::Folder))" in flat(dialog)
+), "the picker no longer lists the folders of the decrypted tree"
+assert (
+    "path_is_within(folder, &source)" in flat(dialog)
+), "the picker no longer refuses a move into itself or a descendant"
+PY100D'
+
+check "Iteration 100 the decision records, worklog and report are bundled" bash -c 'python3 -S - <<"PY100C"
+from pathlib import Path
+
+
+def read(rel):
+    return Path(rel).read_text(encoding="utf-8")
+
+
+adrs = [
+    "0203-iteration-100-the-passphrase-prompt-owns-the-clipboard-and-not-the-note.md",
+    "0204-iteration-100-the-vendored-provider-is-a-path-dependency-and-scryptcostparam-is-n.md",
+    "0205-iteration-100-an-encrypted-move-asks-the-tree-not-the-system-picker.md",
+]
+index = read("docs/adr/README.md")
+for name in adrs:
+    text = read("docs/adr/" + name)
+    assert "- Status: Accepted" in text, name
+    assert "- Date: 2026-10-27" in text, name
+    assert name in index, name + " is not indexed"
+    assert "## Decision" in text and "## Consequences" in text, name
+assert "## Iteration 100 " in read("CHANGELOG.md"), "the changelog does not carry the iteration"
+assert Path("docs/working/inkvault-iteration-100-worklog.md").is_file(), "the worklog is missing"
+report = read("docs/iteration_reports/inkvault-iteration-100-report.md")
+assert "- Status:" in report or "**Status:" in report, "the report does not state a verdict"
+for number in range(203, 206):
+    assert "ADR-0%d" % number in report, number
+PY100C'
+
+# --- Iteration 101: the landing wizard, the caret, and who owns the keyboard --------------------
+#
+# Eight field reports, and five of them share one cause: a surface that is *above* another one but
+# does not know it. The wizard was laid out inside a zero-width slot, the caret was painted as a
+# glyph, the find bar kept the keyboard under the palette, the correction popup kept `Escape` over
+# the lightbox, and a dirty note skipped the Git prompt. Each guard below pins the shape that
+# removed the cause rather than the symptom, so the next surface that forgets to ask is a failure
+# here instead of a fresh report.
+
+# The wizard is modal over the whole window, and its footer is the one item that cannot be taken
+# away from it. The root being window-sized is not cosmetic: `modal_backdrop` is `absolute +
+# size_full`, so a root with no size made the backdrop cover nothing — which was simultaneously
+# "centred in a zero-width box", "Create is off the bottom", "Choose cannot be pressed" and "the
+# landing rows are still live under the dialog". One cause, four reports.
+check "Iteration 101 the create-protected-vault wizard is a window-sized modal with a footer that cannot leave" bash -c 'python3 -S - <<"PY101A"
+import re
+from pathlib import Path
+
+landing = Path("crates/app/src/ui/window/landing.rs").read_text(encoding="utf-8")
+dialog = Path("crates/app/src/ui/window/encrypted_ui.rs").read_text(encoding="utf-8")
+
+
+def flat(text):
+    return re.sub(r"\s+", " ", text)
+
+
+def body(text, name):
+    start = text.index("fn " + name + "(")
+    start = text.rindex("\n", 0, start) + 1
+    indent = len(text[start:]) - len(text[start:].lstrip())
+    return flat(text[start : text.index("\n" + " " * indent + "}", start)])
+
+
+wizard = body(landing, "render_create_encrypted")
+
+# 1k: the field selects the folder the `.inkvault` container is created *in*, while the ordinary
+# vault flow selects a folder itself. The copy must name it as the parent, in one line, without
+# explaining the child folder or promising what has not happened yet.
+assert (
+    "\"Parent folder \u2014 the protected .inkvault vault is created inside it.\"" in wizard
+), "the copy above the folder no longer says the folder is the parent of a protected vault"
+assert "Nothing is written until you press Create." not in wizard, (
+    "the dropped second sentence is back above the folder"
+)
+assert "InkVault creates a Name.inkvault folder here" not in landing, (
+    "the old child-folder description is back"
+)
+
+# 1a / 1d: the root is the window, so the backdrop covers it and `.occlude()` means something.
+assert (
+    "div() .id(\"create-protected-vault-root\") .absolute() .top_0() .left_0() .size_full()"
+    in wizard
+), "the wizard root is not a window-sized overlay: the backdrop has no box to cover or occlude"
+assert ".child(modal_backdrop().child(panel))" in wizard, "the backdrop no longer wraps the panel"
+assert ".occlude()" in body(dialog, "modal_backdrop"), (
+    "the backdrop no longer occludes the landing rows behind it"
+)
+
+# 1a / 1b: the panel is bounded by the window and the body is the only shrinkable item. `flex_1`
+# would be `flex-basis: 0`, and against an auto-height panel that collapses the form to nothing.
+assert ".max_h(DefiniteLength::Fraction(0.92))" in wizard, "the panel is not bounded by the window"
+assert ".id(\"create-protected-vault-body\") .flex_auto() .min_h(px(0.0))" in wizard, (
+    "the scrolling body is not an auto-basis, shrinkable item: the panel either overflows or collapses"
+)
+assert ".overflow_y_scroll()" in wizard, "the body does not scroll"
+
+# 1c: the footer is last, and cannot be shrunk by the body above it.
+assert wizard.index(".child(body)") < wizard.index(".child(footer)"), (
+    "the footer is not the last item of the panel"
+)
+assert ".flex() .flex_none() .justify_end()" in wizard, "the footer can be shrunk by the body"
+assert (
+    "\"create-vault-create\", if busy { tr(\"Creating…\") } else { tr(\"Create\") }, ready, !busy,"
+    in wizard
+), "Create is not pressable while the form is idle, so a half-filled form cannot say what is missing"
+
+# 1a: the wizard is the last child of the landing root, so it paints above the vault menu too.
+assert landing.index(".child(self.render_create_encrypted(cx))") > landing.index(
+    ".child(vault_context_menu)"
+), "the wizard no longer paints above the vault menu"
+PY101A'
+
+# A caret is a quad, not a glyph (ADR-0177, extended to the last two fields). The glyph form carried
+# an advance width and an ink width of its own, which is the couple of pixels the reader saw the text
+# move by (item 3); the palette and the wizard were the two fields still painting it.
+check "Iteration 101 a caret is a zero-width quad in every field and no field paints a caret glyph" bash -c 'python3 -S - <<"PY101B"
+from pathlib import Path
+
+root = Path("crates/app/src")
+helpers = (root / "ui/window/chrome_helpers.rs").read_text(encoding="utf-8")
+
+assert "pub(super) fn caret_slot(" in helpers, "the one caret helper is gone"
+start = helpers.index("pub(super) fn caret_slot(")
+slot = helpers[start : helpers.index("\n}\n", start)]
+assert ".w(px(0.0))" in slot, "the caret slot takes layout space again"
+assert ".w(px(1.0))" in slot and ".bg(TEXT)" in slot, "the caret is no longer a one-pixel bar"
+
+# One call per field, and the count is pinned so a field that goes back to its own caret fails here.
+fields = {
+    "ui/window/mod.rs": 4,      # spotlight, global search, filter fields, vault switcher
+    "ui/window/find.rs": 1,
+    "ui/window/settings.rs": 1,
+    "ui/window/landing.rs": 1,  # the create-protected-vault wizard
+}
+for name, expected in fields.items():
+    text = (root / name).read_text(encoding="utf-8")
+    assert text.count("caret_slot(") == expected, name + ": a field paints its caret some other way"
+    for line in text.splitlines():
+        if "\u258f" in line:
+            assert line.lstrip().startswith("//"), (
+                name + ": the caret glyph is painted again: " + line.strip()
+            )
+
+# A masked line paints one three-byte `•` per character, so its caret offset is a byte offset into
+# the mask, and the split never slices through a glyph. Returning the character count was the
+# iteration-101 panic (the split asked for byte 1, inside the first three-byte bullet).
+landing = (root / "ui/window/landing.rs").read_text(encoding="utf-8")
+assert "const MASKED_GLYPH: &str = \"\u2022\";" in landing, "the mask glyph is not one constant"
+assert "MASKED_GLYPH.repeat(password_len)" in landing, "the password mask no longer uses the constant"
+assert "chars().count() * MASKED_GLYPH.len()" in landing, (
+    "the masked caret is measured in characters again, and the render slices bytes"
+)
+assert "while !value.is_char_boundary(caret)" in landing, (
+    "a caret off a character boundary slices through a glyph again"
+)
+PY101B'
+
+# The palette is the topmost surface whenever it is open, so the find bar behind it takes nothing:
+# not the typing, not the arrows, not `Enter`. The rule is one predicate, and both the key routing
+# and the platform text input ask it.
+check "Iteration 101 the palette owns the keyboard over the in-file find bar" bash -c 'python3 -S - <<"PY101C"
+import re
+from pathlib import Path
+
+window = Path("crates/app/src/ui/window/mod.rs").read_text(encoding="utf-8")
+find = Path("crates/app/src/ui/window/find.rs").read_text(encoding="utf-8")
+
+
+def flat(text):
+    return re.sub(r"\s+", " ", text)
+
+
+def body(text, name):
+    start = text.index("fn " + name + "(")
+    start = text.rindex("\n", 0, start) + 1
+    indent = len(text[start:]) - len(text[start:].lstrip())
+    return flat(text[start : text.index("\n" + " " * indent + "}", start)])
+
+
+assert (
+    "self.find.open && self.find.input_focused && self.search.mode != SearchMode::Spotlight"
+    in body(find, "find_accepts_platform_input")
+), "the find bar no longer stands down while the palette is open"
+assert "self.search_captures_keyboard()" in body(window, "search_accepts_platform_input"), (
+    "the palette is asked for a focus flag it never sets, which is what handed the keys to the find bar"
+)
+assert (
+    "if self.find_accepts_platform_input() { self.handle_find_key(event, cx);"
+    in body(window, "on_key_down")
+), "the find bar takes keys without asking whether it owns the keyboard"
+assert "self.find.open && self.find.input_focused" not in window, (
+    "a second copy of the find bar focus rule is back; ask find_accepts_platform_input"
+)
+assert "let focused = self.find_accepts_platform_input() && self.find.field == field;" in flat(find), (
+    "the find caret no longer follows the same answer the routing does"
+)
+PY101C'
+
+# One predicate names every surface that sits above the editor, and the correction popup asks it
+# before `Escape`. gpui matches a keymap binding before it dispatches `KeyDown`, so a key context
+# that stays armed over an overlay takes the key away from that overlay: the palette was the first
+# report (iteration 81) and the lightbox the second (item 7).
+check "Iteration 101 one predicate names the surface above the editor and the correction popup asks it" bash -c 'python3 -S - <<"PY101D"
+import re
+from pathlib import Path
+
+window = Path("crates/app/src/ui/window/mod.rs").read_text(encoding="utf-8")
+spelling = Path("crates/app/src/ui/window/spelling.rs").read_text(encoding="utf-8")
+popup = Path("crates/app/src/spelling/popup_state.rs").read_text(encoding="utf-8")
+
+
+def flat(text):
+    return re.sub(r"\s+", " ", text)
+
+
+def body(text, name):
+    start = text.index("fn " + name + "(")
+    start = text.rindex("\n", 0, start) + 1
+    indent = len(text[start:]) - len(text[start:].lstrip())
+    return flat(text[start : text.index("\n" + " " * indent + "}", start)])
+
+
+overlay = body(window, "overlay_owns_keyboard")
+for member in (
+    "self.encrypted_dialog_owns_keyboard()",
+    "self.image_viewer.is_some()",
+    "self.pending_git_rename.is_some()",
+    "self.context_menu.is_some()",
+    "self.settings_open",
+    "self.vault_switcher_open",
+    "self.rename_edit.is_some()",
+    "self.search_captures_keyboard()",
+    "self.find_accepts_platform_input()",
+    "self.active_filter_target().is_some()",
+):
+    assert member in overlay, "the overlay predicate forgot a surface above the editor: " + member
+
+armed = body(spelling, "spelling_keys_armed")
+assert "if self.overlay_owns_keyboard() { return false; } if self.active_plan().is_some()" in armed, (
+    "the correction popup arms its key context over an overlay again, so Escape cannot reach it"
+)
+
+# The dismissed word is the plan word: one rule for the run, shared by the dismissal and the
+# completed-form boundary (item 5). Whitespace splitting named `(teh` where the plan named `teh`.
+assert "word_run_ending_at(source, boundary)" in body(popup, "dismiss_boundary"), (
+    "the boundary dismissal went back to its own idea of a word"
+)
+run_at = body(popup, "word_run_at")
+assert "word_run_ending_at(source, caret)" in run_at, "the dismissal stopped sharing the word rule"
+assert "is_whitespace" not in run_at, "the dismissal is splitting on whitespace again"
+assert "if run.end != caret {" in run_at, (
+    "the run grows across separators again, gluing `ab ,cd` into one word no plan asks about"
+)
+PY101D'
+
+# A note with uncommitted changes is the one rename that has work worth carrying, and it used to be
+# the one Git never got to carry. It is offered the Git path, and the path commits the note first
+# because `git mv` refuses a dirty path.
+check "Iteration 101 a note with uncommitted changes is offered the Git rename and the commit comes first" bash -c 'python3 -S - <<"PY101E"
+import re
+from pathlib import Path
+
+command = Path("crates/app/src/git/command.rs").read_text(encoding="utf-8")
+git_ui = Path("crates/app/src/ui/window/git.rs").read_text(encoding="utf-8")
+window = Path("crates/app/src/ui/window/mod.rs").read_text(encoding="utf-8")
+
+
+def flat(text):
+    return re.sub(r"\s+", " ", text)
+
+
+def body(text, name):
+    start = text.index("fn " + name + "(")
+    start = text.rindex("\n", 0, start) + 1
+    indent = len(text[start:]) - len(text[start:].lstrip())
+    return flat(text[start : text.index("\n" + " " * indent + "}", start)])
+
+
+assert "matches!(self, Self::Preserved | Self::Dirty)" in body(command, "preserves_history"), (
+    "a dirty path is skipped before the prompt again, which is the report"
+)
+assert "matches!(self, Self::Dirty)" in body(command, "commits_before_move"), (
+    "only a dirty path needs the commit, and the predicate no longer says so"
+)
+rename = body(command, "rename_file_with_commit")
+assert "if !history.preserves_history() {" in rename, "the plain-rename fallback lost its condition"
+assert "if history.commits_before_move() {" in rename, "the rename never commits the current content"
+assert rename.index("commit_file(root, from, &message)") < rename.index(
+    "\"mv\", \"--\""
+), "the move happens before the commit, so git mv refuses the dirty path"
+# Both fallback branches carry the whole construct with its context: `GitFailed` is returned from
+# two places (a failed commit and a failed `git mv`), and an existence check would survive the loss
+# of either one.
+commit_branch = rename[
+    rename.index("if let Err(detail) = commit_file(root, from, &message) {") : rename.index(
+        "args([\"mv\", \"--\"])"
+    )
+]
+assert "return Ok(RenameOutcome::Plain { reason: PlainRenameReason::GitFailed, detail, });" in commit_branch, (
+    "a failed commit no longer falls back to the on-disk rename (ADR-0117)"
+)
+move_branch = rename[rename.index("let detail = stderr_message(&moved);") :]
+assert "return Ok(RenameOutcome::Plain { reason: PlainRenameReason::GitFailed, detail, });" in move_branch, (
+    "a failed git mv no longer falls back to the on-disk rename (ADR-0117)"
+)
+
+assert "history.commits_before_move()" in flat(git_ui), "the prompt does not ask what the move will do"
+assert "pending.commits_first = commits_first;" in flat(git_ui), (
+    "the prompt state is not told that the move commits first"
+)
+assert "commits_first: false," in flat(window), "the pending decision has no default for the new field"
+
+# A rename commit names its destination and nothing else: the history row is one line, and the old
+# path is already the parent commit. The prompt says what the two buttons do in one short line
+# instead of explaining Git to the reader (iteration 101 amendment, ADR-0214).
+assert "commit.arg(format!(\"Rename > {to}\"));" in rename, (
+    "the rename commit names both paths again, and the history row grows"
+)
+assert "format!(\"Rename {from} to {to}\")" not in command, "the old two-path rename subject is back"
+assert "tr(\"This note has uncommitted changes\")" in flat(git_ui), (
+    "the dirty prompt title is long again"
+)
+assert "tr(\"Changes are saved first, then Git records the rename.\")" in flat(git_ui), (
+    "the dirty prompt no longer says the one thing the reader needs"
+)
+assert "tr(\"Git records the rename in the file history.\")" in flat(git_ui), (
+    "the clean prompt lost its one-line explanation"
+)
+for stale in (
+    "A plain filesystem rename can make the existing history harder to follow",
+    "Renaming with Git commits the note",
+):
+    assert stale not in git_ui, "the long prompt copy is back: " + stale
+PY101E'
+
+# The link-to-annotation rewrite is a branch behind one constant and the constant is off (item 4).
+# The rules that exist only to serve the rewrite live inside the same branch, so no position of the
+# switch can leave a document pointing at a definition that was deleted.
+check "Iteration 101 the link annotation branch is off behind one constant and its appendix rule is generated" bash -c 'python3 -S - <<"PY101F"
+import re
+from pathlib import Path
+
+cleanup = Path("crates/markdown-cleanup/src/lib.rs").read_text(encoding="utf-8")
+
+
+def flat(text):
+    return re.sub(r"\s+", " ", text)
+
+
+def body(text, name):
+    start = text.index("fn " + name + "(")
+    start = text.rindex("\n", 0, start) + 1
+    indent = len(text[start:]) - len(text[start:].lstrip())
+    return flat(text[start : text.index("\n" + " " * indent + "}", start)])
+
+
+assert "pub const LINK_ANNOTATIONS_ENABLED: bool = false;" in cleanup, (
+    "the switch is on, or it stopped being one constant"
+)
+assert "cleanup_with(source, mode, LINK_ANNOTATIONS_ENABLED)" in body(cleanup, "cleanup"), (
+    "the production path no longer passes the switch, so the branch and production can drift"
+)
+run = body(cleanup, "cleanup_with")
+assert "if annotations_enabled && !is_generated_annotation_line(source, range.start)" in run, (
+    "the inline rewrite is outside the switch"
+)
+assert "if annotations_enabled { collect_reference_definition_deletions(" in run, (
+    "a reference definition is deleted on a pass that cannot rewrite the link pointing at it"
+)
+
+# The appendix is generated text and starts with a thematic break (item 4a).
+assert "const APPENDIX_RULE: &str = \"---\\n\\n\";" in cleanup, "the appendix rule is gone"
+appendix = body(cleanup, "links_appendix")
+assert appendix.index("APPENDIX_RULE") < appendix.index("\"Links:\""), (
+    "the rule is written after the heading instead of before it"
+)
+PY101F'
+
+# The vendored provider is a path dependency outside the workspace, so nothing stops a rebase from
+# dropping a local patch silently. The register in UPSTREAM.md and the markers in the files are two
+# halves of one answer, and this guard is what makes them one answer.
+check "Iteration 101 the vendored provider patch register matches the markers in its files" bash -c 'python3 -S - <<"PY101G"
+import re
+from pathlib import Path
+
+vendor = Path("vendor/oxcrypt-core")
+upstream = (vendor / "UPSTREAM.md").read_text(encoding="utf-8")
+
+rows = re.findall(r"^\| (\d+) \| `([^`]+)` \| (.+?) \|", upstream, re.M)
+assert len(rows) >= 4, "the patch register lost its rows"
+
+registered = {}
+for number, site, marker in rows:
+    found = re.findall(r"INKVAULT-PATCH\((\d+)\)", marker)
+    if not found:
+        continue
+    assert found == [number], "row " + number + " names marker " + repr(found)
+    registered[number] = site
+
+assert "4" in registered, "the dead-code patch this iteration added is not registered"
+assert any(site == "LICENSE" and not re.findall(r"INKVAULT-PATCH", marker) for _, site, marker in rows), (
+    "the copied LICENSE row is missing"
+)
+
+for number, site in registered.items():
+    text = (vendor / site).read_text(encoding="utf-8")
+    assert "INKVAULT-PATCH(" + number + ")" in text, (
+        site + " carries no marker for patch " + number + ", so a rebase cannot find it"
+    )
+
+marked = set()
+for path in vendor.rglob("*"):
+    if path.is_file() and path.suffix in (".rs", ".toml"):
+        marked |= set(re.findall(r"INKVAULT-PATCH\((\d+)\)", path.read_text(encoding="utf-8")))
+assert marked == set(registered), (
+    "a marker exists that the register does not list: " + repr(sorted(marked))
+)
+
+password = (vendor / "src/vault/password.rs").read_text(encoding="utf-8")
+assert password.count("#[cfg_attr(not(feature = \"async\"), allow(dead_code))]") == 2, (
+    "the dead-code patch is not the conditional one, or it is gone"
+)
+assert "#[allow(dead_code)]\n    pub(crate) master_key" not in password, (
+    "the conditional attribute became a bare allow, which hides the warning in the async build too"
+)
+PY101G'
+
+check "Iteration 101 the decision records, worklog and report are bundled" bash -c 'python3 -S - <<"PY101H"
+from pathlib import Path
+
+
+def read(rel):
+    return Path(rel).read_text(encoding="utf-8")
+
+
+adrs = [
+    "0206-iteration-101-the-wizard-is-a-window-sized-modal-and-create-can-say-what-is-missing.md",
+    "0207-iteration-101-a-link-annotation-is-a-branch-behind-one-constant.md",
+    "0208-iteration-101-a-caret-is-a-quad-in-every-field.md",
+    "0209-iteration-101-one-predicate-names-the-surface-that-owns-the-keyboard.md",
+    "0210-iteration-101-a-dirty-note-commits-before-it-moves.md",
+    "0211-iteration-101-the-dismissed-word-is-the-word-the-plan-names.md",
+    "0212-iteration-101-the-vendored-provider-carries-a-patch-register.md",
+    "0213-iteration-101-correction-a-masked-caret-is-a-byte-offset-into-the-mask.md",
+    "0214-iteration-101-correction-a-rename-names-its-destination.md",
+]
+index = read("docs/adr/README.md")
+for name in adrs:
+    text = read("docs/adr/" + name)
+    assert "- Status: Accepted" in text, name
+    assert "- Date: 2026-10-28" in text, name
+    assert name in index, name + " is not indexed"
+    assert "## Decision" in text and "## Consequences" in text, name
+assert "## Iteration 101 " in read("CHANGELOG.md"), "the changelog does not carry the iteration"
+assert Path("docs/working/inkvault-iteration-101-worklog.md").is_file(), "the worklog is missing"
+report = read("docs/iteration_reports/inkvault-iteration-101-report.md")
+assert "## Status" in report, "the report has no Status section"
+assert any(verdict in report for verdict in ("**SUCCESS**", "**PARTIAL**", "**BLOCKED**")), (
+    "the report does not state a verdict"
+)
+for number in range(206, 215):
+    assert "ADR-0%d" % number in report, number
+PY101H'
 
 # --- Worker: report and stop -------------------------------------------------
 #

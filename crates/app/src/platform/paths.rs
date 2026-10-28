@@ -67,6 +67,21 @@ pub fn vault_prompt_options() -> PathPromptOptions {
     }
 }
 
+/// The folder the reader picks as the *parent* of a new protected vault.
+///
+/// Different from [`vault_prompt_options`] only in what the dialog says: the reader is not opening
+/// an existing vault here, they are choosing where a new `Name.inkvault` container will be created
+/// (handbook §11.2, step 1). The container itself is never picked — it does not exist yet.
+#[must_use]
+pub fn encrypted_vault_parent_prompt_options() -> PathPromptOptions {
+    PathPromptOptions {
+        files: false,
+        directories: true,
+        multiple: false,
+        prompt: Some(SharedString::from("Choose a folder")),
+    }
+}
+
 #[must_use]
 pub fn move_prompt_options() -> PathPromptOptions {
     PathPromptOptions {

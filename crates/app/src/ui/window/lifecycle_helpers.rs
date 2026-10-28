@@ -5,21 +5,126 @@
 
 use super::*;
 
+pub(super) struct WatcherService {
+    shutdown: Arc<std::sync::atomic::AtomicBool>,
+    handle: Option<thread::JoinHandle<()>>,
+}
+
+impl WatcherService {
+    /// Ask the encrypted-vault poll loop to stop and wait for it.
+    ///
+    /// Only the encrypted branch polls, and that is the branch that holds a decrypted storage handle.
+    /// Native watchers block on their own event channel; they hold no key material, so they are
+    /// simply detached.
+    pub(super) fn stop(&mut self, encrypted: bool) {
+        self.shutdown
+            .store(true, std::sync::atomic::Ordering::Release);
+        if encrypted && let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+impl Drop for WatcherService {
+    fn drop(&mut self) {
+        self.stop(false);
+    }
+}
+
 pub(super) fn start_watcher_service(
     root: inkvault_core::VaultRoot,
+    storage: Arc<dyn inkvault_core::vault::storage::VaultStorage>,
     mut tree: inkvault_core::vault::VaultTreeSnapshot,
     reconcile_immediately: bool,
     tx: Sender<AppEvent>,
-) {
-    thread::Builder::new()
+) -> WatcherService {
+    let shutdown = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let thread_shutdown = shutdown.clone();
+    let handle = thread::Builder::new()
         .name("inkvault-reconcile".into())
         .spawn(move || {
+            use inkvault_core::vault::storage::VaultStorageKind;
+            let stopped =
+                || thread_shutdown.load(std::sync::atomic::Ordering::Acquire) || tx.is_closed();
+            if storage.kind() == VaultStorageKind::CryptomatorV8 {
+                // The encrypted directory contains opaque ciphertext paths, so a native watcher
+                // cannot produce logical paths. Poll the backend snapshot and revalidate open
+                // documents through the same storage adapter instead.
+                if reconcile_immediately {
+                    match storage.scan(Some(&tree)) {
+                        Ok(next) => {
+                            let deltas = inkvault_core::vault::diff_vault_snapshots(&tree, &next);
+                            tree = next.clone();
+                            let _ =
+                                tx.send_blocking(AppEvent::VaultReconciled { tree: next, deltas });
+                        }
+                        Err(error) => {
+                            let _ = tx.try_send(AppEvent::OperationFailed {
+                                message: error.to_string(),
+                            });
+                        }
+                    }
+                }
+                while !stopped() {
+                    // Sleep in short slices so a lock does not have to wait a full poll interval
+                    // before the decrypted storage handle is released.
+                    for _ in 0..20 {
+                        if stopped() {
+                            return;
+                        }
+                        thread::sleep(Duration::from_millis(100));
+                    }
+                    match storage.scan(Some(&tree)) {
+                        Ok(next) => {
+                            let deltas = inkvault_core::vault::diff_vault_snapshots(&tree, &next);
+                            tree = next.clone();
+                            let _ = tx.send_blocking(AppEvent::VaultWatcherReconciled {
+                                tree: next,
+                                deltas,
+                                hinted_paths: Vec::new(),
+                                revalidate_loaded: true,
+                            });
+                        }
+                        Err(error) => {
+                            let _ = tx.try_send(AppEvent::OperationFailed {
+                                message: error.to_string(),
+                            });
+                        }
+                    }
+                }
+                return;
+            }
+
             let watcher = match VaultWatcher::start(&root.native) {
                 Ok(watcher) => watcher,
-                Err(error) => {
+                Err(_) => {
                     let _ = tx.send_blocking(AppEvent::WatcherFailed {
-                        message: error.to_string(),
+                        message: "Vault watcher unavailable; using storage polling".into(),
                     });
+                    while !tx.is_closed() {
+                        thread::sleep(Duration::from_secs(2));
+                        if tx.is_closed() {
+                            break;
+                        }
+                        match storage.scan(Some(&tree)) {
+                            Ok(next) => {
+                                let deltas =
+                                    inkvault_core::vault::diff_vault_snapshots(&tree, &next);
+                                tree = next.clone();
+                                let _ = tx.send_blocking(AppEvent::VaultWatcherReconciled {
+                                    tree: next,
+                                    deltas,
+                                    hinted_paths: Vec::new(),
+                                    revalidate_loaded: true,
+                                });
+                            }
+                            Err(error) => {
+                                let _ = tx.try_send(AppEvent::OperationFailed {
+                                    message: error.to_string(),
+                                });
+                            }
+                        }
+                    }
                     return;
                 }
             };
@@ -27,14 +132,15 @@ pub(super) fn start_watcher_service(
                 let _ = tx.try_send(AppEvent::WatcherUsingPolling);
             }
             if reconcile_immediately {
-                match full_reconcile(&root, &tree) {
-                    Ok((next, deltas)) => {
+                match storage.scan(Some(&tree)) {
+                    Ok(next) => {
+                        let deltas = inkvault_core::vault::diff_vault_snapshots(&tree, &next);
                         tree = next.clone();
                         let _ = tx.send_blocking(AppEvent::VaultReconciled { tree: next, deltas });
                     }
                     Err(error) => {
                         let _ = tx.try_send(AppEvent::OperationFailed {
-                            message: format!("Warm vault reconcile failed: {error}"),
+                            message: error.to_string(),
                         });
                     }
                 }
@@ -48,8 +154,9 @@ pub(super) fn start_watcher_service(
                     .collect::<HashSet<_>>()
                     .into_iter()
                     .collect::<Vec<_>>();
-                match full_reconcile(&root, &tree) {
-                    Ok((next, deltas)) => {
+                match storage.scan(Some(&tree)) {
+                    Ok(next) => {
+                        let deltas = inkvault_core::vault::diff_vault_snapshots(&tree, &next);
                         tree = next.clone();
                         let _ = tx.send_blocking(AppEvent::VaultWatcherReconciled {
                             tree: next,
@@ -60,17 +167,21 @@ pub(super) fn start_watcher_service(
                     }
                     Err(error) => {
                         let _ = tx.try_send(AppEvent::OperationFailed {
-                            message: format!("Vault reconcile failed: {error}"),
+                            message: error.to_string(),
                         });
                     }
                 }
             }
         })
         .expect("failed to start reconcile thread");
+    WatcherService {
+        shutdown,
+        handle: Some(handle),
+    }
 }
 
 pub(super) fn start_initial_index(
-    root: inkvault_core::VaultRoot,
+    storage: Arc<dyn inkvault_core::vault::storage::VaultStorage>,
     tree: inkvault_core::vault::VaultTreeSnapshot,
     external_display_names: Option<HashMap<VaultRelativePath, String>>,
     index_writer: IndexWriter,
@@ -78,6 +189,7 @@ pub(super) fn start_initial_index(
     diagnostics: bool,
 ) {
     thread::Builder::new().name("inkvault-initial-index".into()).spawn(move || {
+        let redact_sensitive = storage.kind() == inkvault_core::vault::storage::VaultStorageKind::CryptomatorV8;
         let notes = tree
             .nodes
             .iter()
@@ -96,22 +208,21 @@ pub(super) fn start_initial_index(
             tracing::debug!(
                 target: "inkvault::search",
                 total,
-                root = %root.native.display(),
+                backend = ?storage.kind(),
                 "initial search indexing started"
             );
-            eprintln!(
-                "[search-telemetry] initial-index start root={} total_files={}",
-                root.native.display(),
-                total
-            );
+            eprintln!("[search-telemetry] initial-index start total_files={}", total);
         }
         for (position, node) in notes.into_iter().enumerate() {
-            let path = root.resolve(&node.relative_path);
-            let loaded = match load_note_file(&path) {
+            let loaded = match load_note_from_storage(storage.as_ref(), &node.relative_path) {
                 Ok(loaded) => loaded,
                 Err(error) => {
                     failed += 1;
-                    tracing::warn!(path = %path.display(), %error, "initial search indexing skipped unreadable note");
+                    if redact_sensitive {
+                        tracing::warn!(backend = "encrypted", "initial search indexing skipped unreadable note");
+                    } else {
+                        tracing::warn!(relative_path = %node.relative_path.0, %error, "initial search indexing skipped unreadable note");
+                    }
                     let processed = position + 1;
                     if processed % 32 == 0 || processed == total {
                         let _ = tx.try_send(AppEvent::IndexProgress { indexed: processed, total });
@@ -143,12 +254,16 @@ pub(super) fn start_initial_index(
                 Ok(()) => indexed += 1,
                 Err(error) => {
                     failed += 1;
-                    tracing::warn!(
-                        target: "inkvault::search",
-                        path = %node.relative_path.0,
-                        %error,
-                        "could not queue initial search index upsert"
-                    );
+                    if redact_sensitive {
+                        tracing::warn!(target: "inkvault::search", backend = "encrypted", "could not queue initial search index upsert");
+                    } else {
+                        tracing::warn!(
+                            target: "inkvault::search",
+                            path = %node.relative_path.0,
+                            %error,
+                            "could not queue initial search index upsert"
+                        );
+                    }
                 }
             }
             let processed = position + 1;
@@ -177,11 +292,15 @@ pub(super) fn start_initial_index(
                 let _ = tx.send_blocking(AppEvent::IndexChanged);
             }
             Err(error) => {
-                tracing::error!(
-                    target: "inkvault::search",
-                    %error,
-                    "initial search index flush failed"
-                );
+                if redact_sensitive {
+                    tracing::error!(target: "inkvault::search", backend = "encrypted", "initial search index flush failed");
+                } else {
+                    tracing::error!(
+                        target: "inkvault::search",
+                        %error,
+                        "initial search index flush failed"
+                    );
+                }
                 let _ = tx.try_send(AppEvent::OperationFailed {
                     message: format!("Search index flush failed: {error}"),
                 });

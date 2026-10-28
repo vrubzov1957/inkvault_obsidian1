@@ -59,9 +59,12 @@ mod tests {
         let mut document = Document::from_decoded(
             FileId(1),
             VaultRelativePath("note.md".into()),
-            std::path::PathBuf::from("note.md"),
+            Some(std::path::PathBuf::from("note.md")),
             decoded,
             ContentFingerprint::from_bytes(b"hello"),
+            inkvault_core::vault::storage::StorageVersion::Plain(ContentFingerprint::from_bytes(
+                b"hello",
+            )),
         );
         let current = document.editor.revision().0;
         document.editor.insert("!").expect("local edit");

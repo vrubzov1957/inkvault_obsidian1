@@ -69,7 +69,43 @@ fn parser_options() -> Options {
 /// which it would not be if the appendix wrote the very whitespace the cleanup exists to remove.
 const APPENDIX_LINE_BREAK: &str = "\\\n";
 
+/// The thematic break that separates the Links appendix from the note's own prose.
+///
+/// The appendix is generated text, and without a rule it reads as the note's last paragraph — a
+/// reader scrolling to the end cannot tell where their writing stopped. The rule is emitted by the
+/// appendix writer below and is *not* run through the rest of the cleanup: a `---` written here is
+/// the plugin's own output, not the author's.
+const APPENDIX_RULE: &str = "---\n\n";
+
+/// Whether an inline link is rewritten as a numbered annotation in a document-wide `Links:`
+/// appendix.
+///
+/// **Off since iteration 101.** The reader asked for the conversion to be a branch of its own and
+/// for links to stay where the author wrote them in the meantime, so the code is kept behind this
+/// one switch rather than deleted: it still compiles, it still runs, and every test that covers the
+/// branch drives it through `cleanup_with(source, mode, true)`. The rules that exist only to serve
+/// the rewrite are inside the same branch — the inline rewrite, and the reference-definition
+/// deletion that removes the `[ref]:` line a rewritten link no longer needs — so no position of the
+/// switch can leave a document pointing at a definition that has been deleted.
+///
+/// A **local or non-routable** destination is a different rule and stays on (see
+/// [`is_local_or_non_routable_url`]): that one keeps an operational address next to the sentence
+/// that names it, and it is not an annotation.
+pub const LINK_ANNOTATIONS_ENABLED: bool = false;
+
 fn cleanup(source: &str, mode: CleanupMode) -> CleanupOutput {
+    cleanup_with(source, mode, LINK_ANNOTATIONS_ENABLED)
+}
+
+/// The cleanup, with the annotation branch's position passed in.
+///
+/// The switch arrives as a parameter rather than being read where the rules live, so the branch it
+/// turns off is still a branch the tests can reach: production passes [`LINK_ANNOTATIONS_ENABLED`]
+/// and the tests pass `true`, and two runs on one source differ in nothing else.
+/// `the_disabled_annotation_branch_still_rewrites_and_lists_links` is the test that holds the two
+/// runs against each other; `a_reference_style_link_keeps_its_definition_while_the_branch_is_off`
+/// is the rule that only the switch can break.
+fn cleanup_with(source: &str, mode: CleanupMode, annotations_enabled: bool) -> CleanupOutput {
     let full = mode == CleanupMode::Simplify;
     let mut structural_edits = Vec::new();
     let mut prose_edits = Vec::new();
@@ -136,9 +172,7 @@ fn cleanup(source: &str, mode: CleanupMode) -> CleanupOutput {
                             &mut structural_edits,
                         );
                     }
-                    Tag::Link { dest_url, .. }
-                        if unprotected && !is_generated_annotation_line(source, range.start) =>
-                    {
+                    Tag::Link { dest_url, .. } if unprotected => {
                         let destination = dest_url.to_string();
                         if is_base64_data_uri(&destination) {
                             structural_edits.push(TextEdit {
@@ -155,37 +189,25 @@ fn cleanup(source: &str, mode: CleanupMode) -> CleanupOutput {
                                 });
                                 continue;
                             }
-                            let number = *annotation_numbers
-                                .entry(destination.clone())
-                                .or_insert_with(|| {
-                                    annotations.push(destination.clone());
-                                    annotations.len()
+                            // The annotation branch: disabled as a whole (iteration 101, item 4).
+                            // The link is left exactly as the author wrote it — inline, in place —
+                            // and nothing enters `annotations`, so the appendix below has nothing
+                            // to write either.
+                            if annotations_enabled
+                                && !is_generated_annotation_line(source, range.start)
+                            {
+                                let replacement = rewrite_link_as_annotation(
+                                    &label,
+                                    &destination,
+                                    full,
+                                    &mut annotations,
+                                    &mut annotation_numbers,
+                                );
+                                structural_edits.push(TextEdit {
+                                    range: range.clone(),
+                                    replacement,
                                 });
-                            let label = if full {
-                                plain_inline_preserving_code(&label)
-                            } else {
-                                label
-                            };
-                            let trimmed = label.trim();
-                            // A label that is already a numbered marker *is* the annotation: appending
-                            // the generated one produced `1 [1]`, which says the same number twice (the
-                            // field report's `[1 [1], 2 [2], …]`). The marker is kept exactly as the
-                            // author wrote it rather than re-wrapped as `[n]`, because a bare `1`
-                            // following a literal `[` would re-form `[[1]…]]`, and an InkVault note
-                            // parses `[[…]]` as a wikilink -- so `[1](url)` in a bracketed citation
-                            // list must collapse to `1`, not to `[1]`, or the cleanup stops being
-                            // idempotent and the second pass corrupts the document.
-                            let replacement = if trimmed.is_empty() || trimmed == destination {
-                                format!("[{number}]")
-                            } else if is_numbered_reference_label(trimmed) {
-                                trimmed.to_owned()
-                            } else {
-                                format!("{trimmed} [{number}]")
-                            };
-                            structural_edits.push(TextEdit {
-                                range: range.clone(),
-                                replacement,
-                            });
+                            }
                         }
                     }
                     Tag::Image { dest_url, .. } if unprotected => {
@@ -293,7 +315,17 @@ fn cleanup(source: &str, mode: CleanupMode) -> CleanupOutput {
     if full {
         push_paired_highlight_deletions(source, &highlight_markers, &mut structural_edits);
     }
-    collect_reference_definition_deletions(source, &mut structural_edits, &mut dropped_line_starts);
+    // A `[ref]:` definition is what a reference-style link points at, and the annotation rewrite is
+    // the only rule that removes the link pointing at it: deleting the definition while the branch
+    // is off would leave `[label][ref]` with nothing to resolve to. One rule, one branch
+    // (iteration 101, item 4).
+    if annotations_enabled {
+        collect_reference_definition_deletions(
+            source,
+            &mut structural_edits,
+            &mut dropped_line_starts,
+        );
+    }
 
     let protected_ranges = merge_ranges(protected_ranges);
     let mut edits = Vec::new();
@@ -348,18 +380,7 @@ fn cleanup(source: &str, mode: CleanupMode) -> CleanupOutput {
             "\n".to_owned()
         }
     } else {
-        let mut appendix = String::new();
-        if !terminated {
-            appendix.push('\n');
-        }
-        appendix.push('\n');
-        appendix.push_str("Links:");
-        for (index, destination) in annotations.iter().enumerate() {
-            appendix.push_str(APPENDIX_LINE_BREAK);
-            appendix.push_str(&format!("[{}] {}", index + 1, destination));
-        }
-        appendix.push('\n');
-        appendix
+        links_appendix(&annotations, terminated)
     };
     if source[content_end..] != tail {
         edits.push(TextEdit {
@@ -375,7 +396,17 @@ fn cleanup(source: &str, mode: CleanupMode) -> CleanupOutput {
             "Full cleanup found no supported changes",
             CleanupWarning {
                 code: "lossy-full-cleanup".into(),
-                message: "Full cleanup removes Markdown presentation syntax, embedded base64 images and inline link destinations; review the host diff before applying.".into(),
+                // The warning names what this run actually does. With the annotation branch off
+                // (iteration 101, item 4b) a public link keeps its destination, so the only
+                // destination the cleanup still rewrites is a local one — and a warning that
+                // promised more than that would be the host telling the reader to review a diff
+                // for a change it did not make.
+                message: if annotations_enabled {
+                    "Full cleanup removes Markdown presentation syntax, embedded base64 images and inline link destinations; review the host diff before applying."
+                } else {
+                    "Full cleanup removes Markdown presentation syntax, embedded base64 images and the inline destination of a local link; review the host diff before applying."
+                }
+                .into(),
             },
         )
     } else {
@@ -384,7 +415,12 @@ fn cleanup(source: &str, mode: CleanupMode) -> CleanupOutput {
             "Markdown already matches partial cleanup rules",
             CleanupWarning {
                 code: "lossy-partial-cleanup".into(),
-                message: "Partial cleanup removes embedded base64 images and rewrites links as numbered annotations; review the host diff before applying.".into(),
+                message: if annotations_enabled {
+                    "Partial cleanup removes embedded base64 images and rewrites links as numbered annotations; review the host diff before applying."
+                } else {
+                    "Partial cleanup removes embedded base64 images and the inline destination of a local link; review the host diff before applying."
+                }
+                .into(),
             },
         )
     };
@@ -447,6 +483,67 @@ fn deletion_covering_line(source: &str, range: Range<usize>) -> (Range<usize>, b
 fn is_base64_data_uri(value: &str) -> bool {
     let lower = value.trim().to_ascii_lowercase();
     lower.starts_with("data:") && lower.contains(";base64,")
+}
+
+/// Rewrite one inline link into its numbered annotation, and record the number.
+///
+/// Split out of the [`Tag::Link`] arm so the disabled branch of [`LINK_ANNOTATIONS_ENABLED`] stays
+/// reachable (and tested): the arm decides *whether* the rewrite happens, this decides *what* it is.
+/// The same destination always gets the same number, and the appendix lists the destinations in
+/// first-seen order.
+fn rewrite_link_as_annotation(
+    label: &str,
+    destination: &str,
+    full: bool,
+    annotations: &mut Vec<String>,
+    annotation_numbers: &mut HashMap<String, usize>,
+) -> String {
+    let number = *annotation_numbers
+        .entry(destination.to_owned())
+        .or_insert_with(|| {
+            annotations.push(destination.to_owned());
+            annotations.len()
+        });
+    let label = if full {
+        plain_inline_preserving_code(label)
+    } else {
+        label.to_owned()
+    };
+    let trimmed = label.trim();
+    // A label that is already a numbered marker *is* the annotation: appending the generated one
+    // produced `1 [1]`, which says the same number twice (the field report's `[1 [1], 2 [2], …]`).
+    // The marker is kept exactly as the author wrote it rather than re-wrapped as `[n]`, because a
+    // bare `1` following a literal `[` would re-form `[[1]…]]`, and an InkVault note parses `[[…]]`
+    // as a wikilink -- so `[1](url)` in a bracketed citation list must collapse to `1`, not to
+    // `[1]`, or the cleanup stops being idempotent and the second pass corrupts the document.
+    if trimmed.is_empty() || trimmed == destination {
+        format!("[{number}]")
+    } else if is_numbered_reference_label(trimmed) {
+        trimmed.to_owned()
+    } else {
+        format!("{trimmed} [{number}]")
+    }
+}
+
+/// The generated Links appendix for `annotations`: a `---` rule, the heading, then one hard-broken
+/// line per destination. `terminated` says whether the document already ends in a newline.
+///
+/// One writer for the appendix, so the rule and the numbering cannot be added on one path and
+/// forgotten on the other.
+fn links_appendix(annotations: &[String], terminated: bool) -> String {
+    let mut appendix = String::new();
+    if !terminated {
+        appendix.push('\n');
+    }
+    appendix.push('\n');
+    appendix.push_str(APPENDIX_RULE);
+    appendix.push_str("Links:");
+    for (index, destination) in annotations.iter().enumerate() {
+        appendix.push_str(APPENDIX_LINE_BREAK);
+        appendix.push_str(&format!("[{}] {}", index + 1, destination));
+    }
+    appendix.push('\n');
+    appendix
 }
 
 fn local_link_replacement(label: &str, destination: &str, full: bool) -> String {
@@ -1666,6 +1763,16 @@ mod tests {
         (once, twice)
     }
 
+    /// A cleanup run with the link-to-annotation branch **on**.
+    ///
+    /// The branch is off in production (iteration 101, item 4), so its tests cannot reach it through
+    /// [`transform`]; they ask for that one branch by name instead. Everything else about the run is
+    /// the production path, which is what keeps these tests a description of the branch rather than
+    /// of a second implementation of the cleanup.
+    fn annotated(source: &str, mode: CleanupMode) -> String {
+        apply(source, &cleanup_with(source, mode, true).edits)
+    }
+
     #[test]
     fn runs_of_blank_lines_collapse_to_one() {
         let source = "para\n\n\n\nsecond\n";
@@ -1771,10 +1878,12 @@ mod tests {
         assert_eq!(apply(source, &output.edits), source);
     }
 
-    /// The Links appendix as the plugin writes it: a hard break after the `Links:` label and after
-    /// every entry another entry follows, so the block stays one paragraph without gluing.
+    /// The Links appendix as the plugin writes it: a `---` rule, then the heading, then a hard break
+    /// after the `Links:` label and after every entry another entry follows, so the block stays one
+    /// paragraph without gluing and cannot be read as the tail of the note's own prose.
     fn appendix(entries: &[&str]) -> String {
-        let mut out = String::from("Links:");
+        let mut out = String::from(APPENDIX_RULE);
+        out.push_str("Links:");
         for (index, destination) in entries.iter().enumerate() {
             out.push_str(APPENDIX_LINE_BREAK);
             out.push_str(&format!("[{}] {destination}", index + 1));
@@ -1790,14 +1899,17 @@ mod tests {
     /// another line follows therefore ends in a hard break. The assertion spells the bytes out rather
     /// than going through `appendix`, so a change to the break form cannot make the test agree with
     /// itself.
+    ///
+    /// The `---` rule above the heading is part of the same sentence (iteration 101, item 4a): the
+    /// block is generated text, so the note's own last paragraph has to end before it does.
     #[test]
     fn the_links_appendix_breaks_every_line_so_the_entries_do_not_glue() {
         let source = "see [one](https://a.example) and [two](https://b.example)\n";
         for mode in [CleanupMode::Normalize, CleanupMode::Simplify] {
-            let cleaned = apply(source, &transform(source, mode).edits);
+            let cleaned = annotated(source, mode);
             assert_eq!(
                 cleaned,
-                "see one [1] and two [2]\n\nLinks:\\\n[1] https://a.example\\\n[2] https://b.example\n",
+                "see one [1] and two [2]\n\n---\n\nLinks:\\\n[1] https://a.example\\\n[2] https://b.example\n",
                 "{mode:?}"
             );
             // One entry per line, and no blank line splitting the block into separate paragraphs.
@@ -1806,12 +1918,51 @@ mod tests {
         }
         // A single-entry appendix breaks after the label for the same reason.
         let source = "see [one](https://a.example)\n";
-        let cleaned = apply(source, &transform(source, CleanupMode::Normalize).edits);
+        let cleaned = annotated(source, CleanupMode::Normalize);
         assert_eq!(
             cleaned,
             format!("see one [1]\n\n{}", appendix(&["https://a.example"]))
         );
-        assert_eq!(cleaned, "see one [1]\n\nLinks:\\\n[1] https://a.example\n");
+        assert_eq!(
+            cleaned,
+            "see one [1]\n\n---\n\nLinks:\\\n[1] https://a.example\n"
+        );
+    }
+
+    /// The reader's request (iteration 101, item 4b), from the two sides of the switch.
+    ///
+    /// Public links used to be pulled out of the sentence and listed at the bottom of the page. The
+    /// reader asked for that to stop while the code stays, so this is the test that says what "off"
+    /// means: the same source, run through the production path and through the branch the switch
+    /// keeps, and the only difference between the two runs is the switch. If a later iteration turns
+    /// the branch back on, the `off` assertions below are what it has to delete on purpose.
+    #[test]
+    fn the_disabled_annotation_branch_still_rewrites_and_lists_links() {
+        let source = "see [one](https://a.example) and [two](https://b.example)\n";
+        let off = apply(source, &transform(source, CleanupMode::Normalize).edits);
+        assert_eq!(off, source, "the link stays where the author wrote it");
+        assert!(!off.contains("Links:"), "{off:?}");
+        let on = annotated(source, CleanupMode::Normalize);
+        assert_eq!(
+            on,
+            "see one [1] and two [2]\n\n---\n\nLinks:\\\n[1] https://a.example\\\n[2] https://b.example\n"
+        );
+    }
+
+    /// A definition is deleted only on the pass that can rewrite the link pointing at it.
+    ///
+    /// `[label][ref]` resolves through the `[ref]:` line, and the cleanup's only reason to delete
+    /// that line is that the link has become `label [1]` and no longer needs it. With the branch off
+    /// the link keeps its reference form, so the definition has to stay: deleting it would leave a
+    /// dangling reference that renders as literal text -- a document broken by a disabled feature.
+    #[test]
+    fn a_reference_style_link_keeps_its_definition_while_the_branch_is_off() {
+        let source = "see [label][ref]\n\n[ref]: https://example.com/path\n";
+        let off = apply(source, &transform(source, CleanupMode::Normalize).edits);
+        assert_eq!(off, source, "{off:?}");
+        let on = annotated(source, CleanupMode::Normalize);
+        assert!(on.contains("see label [1]\n"), "{on:?}");
+        assert!(!on.contains("[ref]:"), "{on:?}");
     }
 
     /// Removing a whole line must not fuse the two lines it used to separate.
@@ -1857,19 +2008,29 @@ mod tests {
             "a\n\n- \n\nb\n",
             "a\n\n* \n\nb\n",
             "a\n\n![p](data:image/png;base64,AAAA)\n\nb\n",
-            "a\n\n[c]: https://f.example\n\nb\n",
         ] {
             let (cleaned, again) = apply_twice(source);
             assert_eq!(cleaned, "a\n\nb\n", "{source:?}");
             assert_eq!(again, cleaned, "{source:?}");
         }
+        // The reference definition is the fourth line-deleting rule, and it belongs to the annotation
+        // branch (a `[ref]:` line exists for a reference-style link, and the branch is what replaces
+        // that link), so this fixture is driven through the branch the switch keeps (iteration 101,
+        // item 4). The property under test is the same one.
+        let source = "a\n\n[c]: https://f.example\n\nb\n";
+        let cleaned = annotated(source, CleanupMode::Normalize);
+        assert_eq!(cleaned, "a\n\nb\n", "{source:?}");
+        assert_eq!(
+            annotated(&cleaned, CleanupMode::Normalize),
+            cleaned,
+            "{source:?}"
+        );
     }
 
     #[test]
     fn partial_cleanup_normalizes_whitespace_bullets_links_and_base64_but_keeps_markdown_style() {
         let source = "---\ntitle:  keep  metadata\n---\n\n   * **alpha**   [site](https://example.com)  \n+ `x   y`\n\n![pixel](data:image/png;base64,AAAA)\n";
-        let output = transform(source, CleanupMode::Normalize);
-        let cleaned = apply(source, &output.edits);
+        let cleaned = annotated(source, CleanupMode::Normalize);
         assert!(cleaned.contains("title:  keep  metadata"));
         // The two trailing spaces are noise at the end of a list item's paragraph, not a hard break,
         // so MD009 removes them.
@@ -1888,8 +2049,13 @@ mod tests {
         let output = transform(source, CleanupMode::Simplify);
         let cleaned = apply(source, &output.edits);
         assert!(cleaned.starts_with("Title\n"));
-        assert!(cleaned.contains("A small strong old site [1] and `**code**`."));
-        assert!(cleaned.contains("[1] https://example.com"));
+        // Markers go, `**code**` stays, and the link stays inline: the annotation branch is off
+        // (iteration 101, item 4), so nothing is moved to the bottom of the page.
+        assert!(
+            cleaned.contains("A small strong old [site](https://example.com) and `**code**`."),
+            "{cleaned:?}"
+        );
+        assert!(!cleaned.contains("Links:"), "{cleaned:?}");
         assert!(!output.warnings.is_empty());
     }
 
@@ -1946,10 +2112,12 @@ mod tests {
         assert!(cleaned.contains("<span>raw   text</span>"));
     }
 
+    /// Reference-style and wikilinks become numbered annotations — on the branch that is switched
+    /// off (see [`LINK_ANNOTATIONS_ENABLED`] and `cleanup_with`), not on the production path.
     #[test]
     fn reference_and_wikilinks_become_numbered_annotations() {
         let source = "[label][ref] and [[target|alias]]\n\n[ref]: https://example.com/path\n";
-        let cleaned = apply(source, &transform(source, CleanupMode::Normalize).edits);
+        let cleaned = annotated(source, CleanupMode::Normalize);
         assert!(cleaned.contains("label [1]"));
         assert!(cleaned.contains("alias [2]"));
         assert!(!cleaned.contains("[ref]:"));
@@ -1965,7 +2133,7 @@ mod tests {
     #[test]
     fn a_numeric_marker_label_is_not_duplicated_in_the_annotation() {
         let source = "[[1](https://a.example), [2](https://b.example)]\n";
-        let cleaned = apply(source, &transform(source, CleanupMode::Normalize).edits);
+        let cleaned = annotated(source, CleanupMode::Normalize);
         assert!(cleaned.starts_with("[1, 2]\n"), "{cleaned:?}");
         assert!(!cleaned.contains("1 [1]"), "{cleaned:?}");
         assert!(
@@ -1973,8 +2141,9 @@ mod tests {
             "{cleaned:?}"
         );
         // The rewritten document is a fixed point: the markers are no longer links, so a second pass
-        // must not re-annotate them.
-        let again = apply(&cleaned, &transform(&cleaned, CleanupMode::Normalize).edits);
+        // must not re-annotate them. The second pass runs the same branch, so this pins
+        // `is_generated_annotation_line` rather than the production switch.
+        let again = annotated(&cleaned, CleanupMode::Normalize);
         assert_eq!(again, cleaned);
     }
 
@@ -2018,7 +2187,7 @@ mod tests {
     #[test]
     fn public_links_keep_existing_numbered_annotation_behavior() {
         let source = "[docs](https://example.com/guide)";
-        let cleaned = apply(source, &transform(source, CleanupMode::Normalize).edits);
+        let cleaned = annotated(source, CleanupMode::Normalize);
         assert!(cleaned.contains("docs [1]"));
         assert!(
             cleaned.contains(&appendix(&["https://example.com/guide"])),
@@ -2029,7 +2198,7 @@ mod tests {
     #[test]
     fn globally_reachable_iana_anycast_exception_stays_a_public_link() {
         let source = "[pcp](https://192.0.0.9/status)";
-        let cleaned = apply(source, &transform(source, CleanupMode::Normalize).edits);
+        let cleaned = annotated(source, CleanupMode::Normalize);
         assert!(cleaned.contains("pcp [1]"));
         assert!(
             cleaned.contains(&appendix(&["https://192.0.0.9/status"])),
@@ -2051,8 +2220,8 @@ mod tests {
     #[test]
     fn generated_link_appendix_does_not_reannotate_on_second_pass() {
         let source = "[site](https://example.com)\n";
-        let first = apply(source, &transform(source, CleanupMode::Normalize).edits);
-        let second = apply(&first, &transform(&first, CleanupMode::Normalize).edits);
+        let first = annotated(source, CleanupMode::Normalize);
+        let second = annotated(&first, CleanupMode::Normalize);
         assert_eq!(second.matches("Links:").count(), 1);
         assert_eq!(second.matches("https://example.com").count(), 1);
     }
@@ -2086,13 +2255,13 @@ mod tests {
             "[site](https://example.com)\n",
         ] {
             for mode in [CleanupMode::Normalize, CleanupMode::Simplify] {
-                let cleaned = apply(source, &transform(source, mode).edits);
+                let cleaned = annotated(source, mode);
                 assert_eq!(cleaned, expected, "{mode:?} {source:?}");
             }
         }
         // A document with a trailing blank-line run must not carry that run into the appendix.
         let source = "[site](https://example.com)\n\n\n";
-        let cleaned = apply(source, &transform(source, CleanupMode::Normalize).edits);
+        let cleaned = annotated(source, CleanupMode::Normalize);
         assert_eq!(cleaned, expected);
     }
 

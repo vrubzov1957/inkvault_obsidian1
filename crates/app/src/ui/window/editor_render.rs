@@ -813,8 +813,7 @@ pub(super) fn render_editor_block(
         // A remote target is only resolvable once this note has said yes to the network. `None` is
         // the honest answer before that: the row paints its `IMAGE · …` label, exactly as it does
         // for a target that names nothing.
-        let source_of_bytes =
-            resolve_image_target(target, inline_image_context.note_dir.as_deref())?;
+        let source_of_bytes = resolve_image_source(target, inline_image_context)?;
         if source_of_bytes.is_remote() && !inline_image_context.network_images.allows_network() {
             return None;
         }

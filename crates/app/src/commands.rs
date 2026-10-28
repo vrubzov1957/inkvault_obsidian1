@@ -63,5 +63,9 @@ actions!(
         KeepMine,
         ReloadDisk,
         SaveCopy,
+        // The encrypted vault's own command (handbook §7.3 and §11.4). It is a domain command —
+        // flush, stop the watchers, release the container — and not a screen transition, so it is
+        // dispatched like any other action and the workspace decides whether it is applicable.
+        LockVault,
     ]
 );

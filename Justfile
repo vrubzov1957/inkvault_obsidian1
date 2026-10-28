@@ -80,6 +80,20 @@ test-core:
 test-search:
     {{cargo}} test -p inkvault-search-index --locked
 
+# Storage contract, provider smoke tests and SQLCipher privacy checks are separate recipes so they
+# can be run on every platform in the encrypted-vault release matrix.
+test-vault-storage:
+    {{cargo}} test -p inkvault-core --test storage_contract --locked
+
+test-cryptomator-provider:
+    {{cargo}} test -p inkvault-core --test cryptomator_provider --locked
+
+test-encrypted-index:
+    {{cargo}} test -p inkvault-search-index --test encrypted --locked
+
+audit-encrypted-vault:
+    bash ./scripts/audit-encrypted-vault.sh
+
 deny:
     {{cargo}} deny check
 
@@ -116,6 +130,7 @@ check-compile:
 
 check:
     just audit-source
+    just audit-encrypted-vault
     just fmt-check
     just clippy
     just test

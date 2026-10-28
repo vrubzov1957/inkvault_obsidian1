@@ -1,11 +1,13 @@
 use async_channel::{Receiver, Sender};
 use gpui::RenderImage;
 use inkvault_core::{
-    DocumentId, Revision,
+    DocumentId, Revision, VaultRelativePath,
     display_map::{EmbeddedImageContentKey, image_content_key},
+    vault::storage::{StorageEntryKind, VaultStorage},
 };
 use std::{
     collections::{HashMap, HashSet},
+    fmt,
     io::{Cursor, Read},
     path::{Path, PathBuf},
     process::{Command, Stdio},
@@ -35,15 +37,63 @@ pub type InlineImageKey = EmbeddedImageContentKey;
 /// different file in every note, `C:\…` is not a URL, and a bare name may be neither. Resolution
 /// happens once per frame in [`resolve_image_target`] and the worker receives an absolute answer, so
 /// the worker never needs to know the vault layout or which note it is decoding for.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone)]
 pub enum InlineImageSource {
     /// The address carries the payload (`data:image/…;base64,…`).
     DataUri(String),
-    /// An absolute path on this machine, inside the vault or not.
+    /// An absolute path on this machine, inside the plain vault or outside it.
     File(PathBuf),
     /// An `http(s)` URL. A request for this only exists once the note has allowed network images.
     Remote(String),
+    /// A logical object inside a vault. The worker reads it through the storage contract; it never
+    /// translates the logical path into an on-disk path, so encrypted image bytes stay in memory.
+    Vault {
+        storage: Arc<dyn VaultStorage>,
+        path: VaultRelativePath,
+        namespace: String,
+    },
 }
+
+impl fmt::Debug for InlineImageSource {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::DataUri(_) => formatter.write_str("DataUri([redacted])"),
+            Self::File(path) => formatter.debug_tuple("File").field(path).finish(),
+            Self::Remote(url) => formatter.debug_tuple("Remote").field(url).finish(),
+            Self::Vault {
+                path, namespace, ..
+            } => formatter
+                .debug_struct("Vault")
+                .field("path", path)
+                .field("namespace", namespace)
+                .finish_non_exhaustive(),
+        }
+    }
+}
+
+impl PartialEq for InlineImageSource {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::DataUri(a), Self::DataUri(b)) | (Self::Remote(a), Self::Remote(b)) => a == b,
+            (Self::File(a), Self::File(b)) => a == b,
+            (
+                Self::Vault {
+                    path: a_path,
+                    namespace: a_namespace,
+                    ..
+                },
+                Self::Vault {
+                    path: b_path,
+                    namespace: b_namespace,
+                    ..
+                },
+            ) => a_path == b_path && a_namespace == b_namespace,
+            _ => false,
+        }
+    }
+}
+
+impl Eq for InlineImageSource {}
 
 impl InlineImageSource {
     /// The cache identity for this source.
@@ -57,7 +107,7 @@ impl InlineImageSource {
     pub fn cache_key(&self, projected: Option<InlineImageKey>) -> InlineImageKey {
         match self {
             Self::DataUri(_) => projected.unwrap_or_else(|| self.hash_identity()),
-            Self::File(_) | Self::Remote(_) => self.hash_identity(),
+            Self::File(_) | Self::Remote(_) | Self::Vault { .. } => self.hash_identity(),
         }
     }
 
@@ -65,6 +115,9 @@ impl InlineImageSource {
         match self {
             Self::DataUri(target) | Self::Remote(target) => image_content_key(target),
             Self::File(path) => image_content_key(&path.to_string_lossy()),
+            Self::Vault {
+                path, namespace, ..
+            } => image_content_key(&format!("inkvault-vault:{namespace}:{}", path.0)),
         }
     }
 
@@ -106,6 +159,75 @@ pub fn resolve_image_target(target: &str, note_dir: Option<&Path>) -> Option<Inl
         note_dir?.join(target)
     };
     is_decodable_image_path(&path).then_some(InlineImageSource::File(path))
+}
+
+/// Resolve an embedded-image target for the active vault without exposing storage details to the
+/// renderer. In an encrypted vault, only logical in-vault paths, data URIs and explicitly allowed
+/// remote URLs are accepted; absolute/file URLs are not translated into OS paths.
+#[must_use]
+pub fn resolve_image_source(
+    target: &str,
+    context: &InlineImageContext,
+) -> Option<InlineImageSource> {
+    if context.vault_storage.is_none() {
+        return resolve_image_target(target, context.note_dir.as_deref());
+    }
+
+    // Data and remote targets carry their own address and are handled identically in either backend.
+    if data_uri_parts(target.trim()).is_some()
+        || target.trim().starts_with("https://")
+        || target.trim().starts_with("http://")
+    {
+        return resolve_image_target(target, None);
+    }
+
+    let target = target.trim();
+    if target.is_empty()
+        || target.starts_with("file://")
+        || target.starts_with("~/")
+        || Path::new(target).is_absolute()
+        || target.contains('\\')
+        || target.contains('\0')
+        || target.starts_with('/')
+        || target
+            .split('/')
+            .next()
+            .is_some_and(|component| component.ends_with(':'))
+    {
+        return None;
+    }
+    let note_path = context.vault_note_path.as_ref()?;
+    let storage = context.vault_storage.as_ref()?.clone();
+    let namespace = context.vault_namespace.as_ref()?.clone();
+    let mut components = note_path.0.as_str().split('/').collect::<Vec<_>>();
+    components.pop(); // the source note itself, leaving its logical parent directory
+    for component in target.split('/') {
+        match component {
+            "" | "." => continue,
+            ".." => {
+                components.pop()?;
+            }
+            value => {
+                if value.contains(':') || value.contains('\0') {
+                    return None;
+                }
+                components.push(value);
+            }
+        }
+    }
+    if components.is_empty() {
+        return None;
+    }
+    let path_text = components.join("/");
+    let path = VaultRelativePath(path_text.into());
+    if !is_decodable_image_path(Path::new(path.file_name())) {
+        return None;
+    }
+    Some(InlineImageSource::Vault {
+        storage,
+        path,
+        namespace,
+    })
 }
 
 fn is_decodable_image_path(path: &Path) -> bool {
@@ -153,11 +275,18 @@ fn hex_value(byte: u8) -> Option<u8> {
 ///
 /// Passed once per frame rather than looked up per row: resolving a target is string work, but
 /// asking the vault for the note's directory is not, and the answer is the same for every row.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Default)]
 pub struct InlineImageContext {
-    /// The directory of the note being painted. A relative target resolves against it, which is why
-    /// two notes can each have their own `media/a.png`.
+    /// The directory of the note being painted in a plain folder. A relative target resolves against
+    /// it, which is why two notes can each have their own `media/a.png`.
     pub note_dir: Option<PathBuf>,
+    /// Present for encrypted vaults. Image reads must go through this data-plane handle.
+    pub vault_storage: Option<Arc<dyn VaultStorage>>,
+    /// Logical source note path, used to resolve sibling/parent image references without a native
+    /// plaintext path.
+    pub vault_note_path: Option<VaultRelativePath>,
+    /// Stable cache namespace for this opened container. Never derived from decrypted filenames.
+    pub vault_namespace: Option<String>,
     /// The reader's standing answer for this note's remote images.
     pub network_images: inkvault_core::vault::NetworkImagePolicy,
 }
@@ -276,6 +405,18 @@ fn load_and_decode(source: &InlineImageSource) -> Result<DecodedInlineImage, Str
         InlineImageSource::DataUri(target) => decode_data_uri_bytes(target)?,
         InlineImageSource::File(path) => read_local_image(path)?,
         InlineImageSource::Remote(url) => fetch_remote_image(url)?,
+        InlineImageSource::Vault { storage, path, .. } => {
+            let object = storage
+                .read(path)
+                .map_err(|_| "could not read image from vault".to_owned())?;
+            if !matches!(object.kind, StorageEntryKind::Image(_)) {
+                return Err("vault entry is not a supported image".into());
+            }
+            if object.bytes.len() as u64 > MAX_LOCAL_IMAGE_BYTES {
+                return Err("image file exceeds the preview limit".into());
+            }
+            object.bytes.to_vec()
+        }
     };
     decode_image_bytes(&bytes)
 }
@@ -968,5 +1109,74 @@ mod tests {
         std::fs::write(&text, b"not an image").expect("write");
         assert!(load_and_decode(&InlineImageSource::File(text)).is_err());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn encrypted_image_resolution_uses_logical_paths_and_rejects_native_paths() {
+        use inkvault_core::{
+            VaultRelativePath, VaultRoot,
+            vault::storage::{PlainFolderStorage, VaultStorage},
+        };
+        use std::sync::Arc;
+
+        let temp = std::env::temp_dir().join(format!(
+            "inkvault-image-resolver-{}-{}",
+            std::process::id(),
+            std::thread::current().name().unwrap_or("test")
+        ));
+        std::fs::create_dir_all(&temp).expect("create resolver test directory");
+        let root = VaultRoot::open(&temp).expect("open resolver test directory");
+        let storage: Arc<dyn VaultStorage> = Arc::new(PlainFolderStorage::open(root));
+        let context = InlineImageContext {
+            note_dir: None,
+            vault_storage: Some(storage),
+            vault_note_path: Some(VaultRelativePath("notes/daily.md".into())),
+            vault_namespace: Some("test-vault".into()),
+            network_images: inkvault_core::vault::NetworkImagePolicy::default(),
+        };
+
+        assert!(
+            matches!(resolve_image_source("media/photo.png", &context), Some(InlineImageSource::Vault { path, .. }) if path.0.as_str() == "notes/media/photo.png")
+        );
+        assert!(
+            matches!(resolve_image_source("../media/photo.png", &context), Some(InlineImageSource::Vault { path, .. }) if path.0.as_str() == "media/photo.png")
+        );
+        assert!(resolve_image_source("../../outside.png", &context).is_none());
+        assert!(resolve_image_source("/tmp/private.png", &context).is_none());
+        assert!(resolve_image_source("file:///tmp/private.png", &context).is_none());
+        assert!(resolve_image_source("C:/private.png", &context).is_none());
+        assert!(resolve_image_source("notes.txt", &context).is_none());
+        assert!(matches!(
+            resolve_image_source("https://example.com/photo.png", &context),
+            Some(InlineImageSource::Remote(_))
+        ));
+        let _ = std::fs::remove_dir_all(&temp);
+    }
+
+    #[test]
+    fn vault_image_source_reads_through_storage_without_a_native_note_path() {
+        use inkvault_core::{
+            VaultRelativePath, VaultRoot,
+            vault::storage::{PlainFolderStorage, VaultStorage},
+        };
+        use std::sync::Arc;
+
+        let temp = std::env::temp_dir().join(format!(
+            "inkvault-vault-image-read-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        std::fs::create_dir_all(&temp).expect("create test directory");
+        std::fs::write(temp.join("one.png"), ONE_PIXEL_PNG).expect("write image fixture");
+        let root = VaultRoot::open(&temp).expect("open test directory");
+        let storage: Arc<dyn VaultStorage> = Arc::new(PlainFolderStorage::open(root));
+        let source = InlineImageSource::Vault {
+            storage,
+            path: VaultRelativePath("one.png".into()),
+            namespace: "test-vault".into(),
+        };
+        let decoded = load_and_decode(&source).expect("read via storage and decode");
+        assert_eq!((decoded.width, decoded.height), (1, 1));
+        let _ = std::fs::remove_dir_all(&temp);
     }
 }

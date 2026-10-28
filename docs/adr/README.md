@@ -273,3 +273,51 @@ Changes to the architectural rules in the implementation handbook require an ADR
 - [ADR-0198](0198-iteration-98-the-context-menu-is-measured-not-estimated.md) — iteration 98: the
   context menu is measured by `anchored()` instead of clamped against a hand-written height per arm,
   which is what cut its last row off the window when the tree menu grew two rows.
+- [ADR-0199](0199-iteration-99-encrypted-vault-storage-boundary-and-fail-closed-bootstrap.md) —
+  iteration 99: an encrypted container is detected before any plaintext metadata write and fails
+  closed until the Format 8 engine is pinned; the storage boundary is the only path to user data.
+- [ADR-0200](0200-iteration-99-storage-boundary-and-editor-bridge.md) — iteration 99: the editor
+  reads note bytes, images and search previews through `VaultStorage`, and a logical path never
+  becomes a fabricated native path.
+- [ADR-0201](0201-iteration-99-sqlcipher-cache-and-log-redaction.md) — iteration 99: the encrypted
+  index is SQLCipher-only with no plaintext fallback, and encrypted queries and paths are redacted
+  from diagnostics.
+- [ADR-0202](0202-iteration-99-oxcrypt-provider-gate.md) — iteration 99: `oxcrypt-core` sits behind
+  the provider boundary and is not release-approved until the vendored commit and the
+  official-client interoperability matrix exist.
+- [ADR-0203](0203-iteration-100-the-passphrase-prompt-owns-the-clipboard-and-not-the-note.md) —
+  iteration 100: the modal vault dialogs own the clipboard chords, so a pasted password lands in the
+  prompt and no chord edits the note behind it.
+- [ADR-0204](0204-iteration-100-the-vendored-provider-is-a-path-dependency-and-scryptcostparam-is-n.md)
+  — iteration 100: the vendored provider is a path dependency excluded from the workspace, and
+  `scryptCostParam` is N, validated as a power of two in `1024..=262_144` with `r = 8`, `p = 1`.
+- [ADR-0205](0205-iteration-100-an-encrypted-move-asks-the-tree-not-the-system-picker.md) —
+  iteration 100: Move in an encrypted vault asks the decrypted tree, because the system picker can
+  only name ciphertext directories.
+- [ADR-0206](0206-iteration-101-the-wizard-is-a-window-sized-modal-and-create-can-say-what-is-missing.md)
+  — iteration 101: the create-protected-vault wizard is a window-sized modal whose body is the only
+  item that can shrink, and Create is pressable so a half-filled form can say what is missing.
+- [ADR-0207](0207-iteration-101-a-link-annotation-is-a-branch-behind-one-constant.md) — iteration
+  101: the link-to-annotation rewrite is one branch behind `LINK_ANNOTATIONS_ENABLED`, off, and the
+  appendix starts with a generated `---` rule.
+- [ADR-0208](0208-iteration-101-a-caret-is-a-quad-in-every-field.md) — iteration 101: every
+  single-line field paints its caret with `caret_slot`, a zero-width quad, and the wizard splits its
+  text run around it.
+- [ADR-0209](0209-iteration-101-one-predicate-names-the-surface-that-owns-the-keyboard.md) —
+  iteration 101: `overlay_owns_keyboard()` is the one list of surfaces above the editor, and the
+  correction popup, the key routing and the platform text input all ask it.
+- [ADR-0210](0210-iteration-101-a-dirty-note-commits-before-it-moves.md) — iteration 101: a note
+  with uncommitted changes is offered the Git rename, and the Git path commits the current content
+  before `git mv`.
+- [ADR-0211](0211-iteration-101-the-dismissed-word-is-the-word-the-plan-names.md) — iteration 101:
+  the dismissal and the plan share one word rule (letters and digits), so `Escape` cancels the plan
+  it is looking at.
+- [ADR-0212](0212-iteration-101-the-vendored-provider-carries-a-patch-register.md) — iteration 101:
+  every local change to `vendor/oxcrypt-core` carries an `INKVAULT-PATCH(n)` marker and a row in
+  `UPSTREAM.md`, and the audit compares the two.
+- [ADR-0213](0213-iteration-101-correction-a-masked-caret-is-a-byte-offset-into-the-mask.md) —
+  iteration 101 correction: a masked line's caret is a byte offset into its `•` run, and the split
+  clamps to a character boundary, so focusing a non-empty password line cannot slice through a glyph.
+- [ADR-0214](0214-iteration-101-correction-a-rename-names-its-destination.md) — iteration 101
+  correction: the rename commit is `Rename > <to>`, and the dirty prompt says the one consequence in
+  one short line instead of explaining Git.

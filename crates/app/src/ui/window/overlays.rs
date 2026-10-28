@@ -464,13 +464,15 @@ impl WorkspaceWindow {
             cx,
         );
         let generation = self.file_tooltip_generation;
-        let root = self.vault.root.clone();
+        let storage = self.vault.storage.clone();
         let relative = VaultRelativePath(row.path.clone().into());
         let terms = row.terms.to_vec();
         let range_hint = row.range_hint.clone();
         let read = cx.background_spawn(async move {
-            let body = std::fs::read_to_string(root.resolve(&relative)).ok()?;
-            search_preview_excerpt(&body, &terms, range_hint)
+            let loaded =
+                inkvault_core::document::load_note_from_storage(storage.as_ref(), &relative)
+                    .ok()?;
+            search_preview_excerpt(&loaded.decoded.text, &terms, range_hint)
         });
         cx.spawn(async move |this, cx| {
             let Some((text, highlights)) = read.await else {
@@ -663,6 +665,8 @@ impl WorkspaceWindow {
             return div().id("context-menu-empty");
         };
         let ui_font_size = self.app.settings.ui_font_size * self.app.settings.ui_zoom;
+        let can_reveal_native_path =
+            self.vault.storage.capabilities().can_reveal_path || self.external_workspace.is_some();
         let item_base = |id: &'static str| {
             div()
                 .id(id)
@@ -937,6 +941,22 @@ impl WorkspaceWindow {
                 }
                 panel = panel
                     .child(div().h(rems(1.0 / 16.0)).my_1().bg(BORDER))
+                    // Lock is offered only where it means something (handbook §11.4). The row is
+                    // drawn for an encrypted vault; a plain folder has no container to release, so
+                    // the command is not part of that menu rather than being disabled in it. The
+                    // action it dispatches is the same `LockVault` the application menu carries.
+                    .when(self.is_encrypted(), |menu| {
+                        menu.child(
+                            item_base("context-document-lock-vault")
+                                .gap_2()
+                                .child(div().w(rems(1.0)).flex_none())
+                                .child(tr("Lock Vault"))
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.context_menu = None;
+                                    this.lock_vault(window, cx);
+                                })),
+                        )
+                    })
                     .child(
                         item_base("context-document-settings")
                             .gap_2()
@@ -1079,16 +1099,20 @@ impl WorkspaceWindow {
                     .child(
                         item_base("context-tab-reveal")
                             .child(tr("Reveal in File Manager"))
-                            .when(tab_file.is_none(), |row| row.opacity(0.4))
+                            .when(tab_file.is_none() || !can_reveal_native_path, |row| {
+                                row.opacity(0.4)
+                            })
                             .on_click(cx.listener(move |this, _, _, cx| {
-                                if let Some(file_id) = tab_file {
+                                if can_reveal_native_path && let Some(file_id) = tab_file {
                                     this.reveal_in_file_manager(file_id, cx);
                                 }
                                 this.context_menu = None;
                                 cx.notify();
                             })),
                     )
-                    .child(div().h(rems(1.0 / 16.0)).my_1().bg(BORDER))
+                    .when(can_reveal_native_path, |panel| {
+                        panel.child(div().h(rems(1.0 / 16.0)).my_1().bg(BORDER))
+                    })
                     .child(
                         checked_row_trailing(
                             "context-tab-lock",
@@ -1389,9 +1413,9 @@ impl WorkspaceWindow {
                                     })),
                             );
                 }
-                panel = panel
-                    .child(div().h(rems(1.0 / 16.0)).my_1().bg(BORDER))
-                    .child(
+                panel = panel.child(div().h(rems(1.0 / 16.0)).my_1().bg(BORDER));
+                if can_reveal_native_path {
+                    panel = panel.child(
                         item_base("context-reveal")
                             .child(tr("Reveal in File Manager"))
                             .on_click(cx.listener(move |this, _, _, cx| {
@@ -1399,6 +1423,7 @@ impl WorkspaceWindow {
                                 cx.notify();
                             })),
                     );
+                }
             }
         }
         let close_left = cx.listener(|this, _: &MouseDownEvent, _, cx| {

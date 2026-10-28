@@ -1,5 +1,114 @@
 # Changelog
 
+## Iteration 101 — the wizard fits the window, and every surface knows who owns the keyboard — 2026-10-28
+
+- **The create-protected-vault wizard is a window-sized modal.** Its root was a zero-width flex item
+  at the right end of the landing row, so the backdrop it contains covered nothing: the panel was
+  cut off on the right, Cancel and Create fell below the window, `Choose…` could not be pressed, and
+  the ordinary-vault rows under the dialog were still live. The root is now an absolute, full-window
+  overlay; the panel is capped at 92 % of the window, its body is the only item that can shrink and
+  it scrolls, and the footer is last and cannot be shrunk (ADR-0206).
+- **Create says what is missing.** The button is pressable whenever the form is idle and only turns
+  accent-coloured once the form validates; a press on a half-filled form answers with the same
+  validation message Enter uses, instead of a dead muted button.
+- **The landing row's button is «Set password»** («Задать пароль») rather than «Protect», which read
+  as a state change on an existing vault.
+- **Every field paints its caret as a quad.** The palette and the wizard were the last two surfaces
+  painting the `▏` glyph, whose advance and ink widths are what moved the characters after the caret
+  by a couple of pixels. Both use the shared `caret_slot`; the wizard splits its text run around the
+  caret and now shows one at all (ADR-0208).
+- **The palette owns the keyboard over the find bar.** A find field left focused behind the palette
+  took the typing, the arrows and `Enter`, because opening the find bar clears `search.input_focused`
+  and the palette was asked for that flag too. Both predicates now answer through
+  `search_captures_keyboard()` and `find_accepts_platform_input()` (ADR-0209).
+- **`Escape` closes the fullscreen image viewer.** The correction popup carried its key context over
+  the lightbox, and gpui matches a binding before it dispatches the key. `spelling_keys_armed` now
+  asks `overlay_owns_keyboard()` — the one list of surfaces above the editor — before anything else.
+- **`Escape` cancels the plan it is looking at.** The dismissal split words on whitespace while the
+  plan split them on letters and digits, so `(teh` and `ab ,cd` produced keys no plan carried. Both
+  go through one run rule, and the run only grows past the caret when the caret sits on its end
+  (ADR-0211).
+- **A note with uncommitted changes is offered the Git rename.** The preflight stopped at `Dirty` and
+  renamed on disk, which skipped the prompt for the one rename that had work worth carrying. The
+  prompt now appears, says that the current content is committed first, and the Git path commits the
+  note before `git mv` so the rename commit carries the reader's paragraph (ADR-0210).
+- **Markdown cleanup keeps links where the author wrote them.** The link-to-annotation rewrite is one
+  branch behind `LINK_ANNOTATIONS_ENABLED`, which is off; the `[ref]:`-definition deletion lives in
+  the same branch, so a disabled feature cannot leave a dangling reference. The appendix, when the
+  branch is on, starts with a generated `---` rule (ADR-0207).
+- **The vendored provider is quiet and its patches are registered.** `ValidatedPassword`'s master key
+  and its accessor are `allow(dead_code)` only in the build that compiles out their async consumer,
+  and every local change to `vendor/oxcrypt-core` now carries an `INKVAULT-PATCH(n)` marker matched
+  against a table in `UPSTREAM.md` (ADR-0212).
+- **Creating a protected vault can type a password without panicking.** The masked caret measured
+  its position in characters (`•`s) while the renderer sliced the mask in bytes, so a non-empty
+  password line aborted the process on its first frame: `end byte index 1 is not a char boundary`.
+  The mask and its caret now share `MASKED_GLYPH`, the masked offset is converted back to bytes, and
+  the split clamps to a character boundary as a last line of defence (ADR-0213).
+- **A rename names its destination, and the dirty prompt is one line.** The rename commit subject was
+  `Rename old.md to new.md`, which pushed the destination off the end of the history row; it is now
+  `Rename > new.md`, with the old path already in the parent commit. The uncommitted-changes prompt
+  lost the two paragraphs about `git mv` and the index and now says *Changes are saved first, then
+  Git records the rename.* (ADR-0214).
+- **The wizard's folder is named as the parent folder.** The copy above the field said InkVault
+  creates a `Name.inkvault` folder *here*, while the field selects the folder it will be created
+  **in** — the question the ordinary vault flow also asks, but with the opposite answer. It now
+  reads *Parent folder — the protected .inkvault vault is created inside it* («Корневая (вышестоящая) папка —
+  в ней будет создано защищённое хранилище .inkvault»), with no second sentence.
+- **The gates run.** `cargo fmt --check`, `clippy -D warnings`, `cargo test --workspace`, the source
+  audit, the encrypted-vault audit and the markdown-cleanup plugin gates all pass on macOS;
+  `cargo deny` is not installed here and is reported as not run. Official-client interoperability
+  (handbook §1.3, §15.2) is still unrun, so the provider is not release-approved.
+
+## Iteration 100 — the encrypted vault opens, locks and moves like a first-class vault — 2026-10-27
+
+- **The passphrase reaches the unlock.** `spawn_workspace_switch` and `PendingVaultSwitch` carry an
+  optional `Zeroizing` passphrase into `bootstrap::prepare_workspace_with_passphrase`, so a switch
+  into a Cryptomator container asks for a password instead of failing, and a failed unlock puts the
+  prompt back with the typed error rather than leaving the switch nowhere to go.
+- **The modal dialogs answer the keyboard.** The unlock prompt and the logical Move picker are asked
+  before the lightbox and every other surface. `Cmd+A`/`Cmd+V` reach the password line, `Cmd+C`/`Cmd+X`
+  are refused rather than copying the note behind the dialog, and `Undo`, `Redo` and every Markdown
+  formatting command are inert while a dialog is open (ADR-0203).
+- **`LockVault` is a domain command.** It refuses while any document is dirty, saving, conflicted,
+  missing or errored; otherwise it writes the session and decorations into SQLCipher private state,
+  flushes the index, joins the watcher that holds the decrypted handle, and only then replaces the
+  window with the landing screen. It is reachable from the application menu, the document `⋯` menu
+  and a persistent "Protected" indicator in the topbar.
+- **Creating a protected vault is a landing-screen flow.** Parent folder, name, password and
+  confirmation, the 20-code-point rule, the no-recovery warning and its acknowledgement live in one
+  modal form; nothing is written until Create is pressed, and the window is replaced only after
+  creation, self-check, the atomic rename and the reopen have all succeeded.
+- **Move in an encrypted vault asks the tree.** The system picker can only name ciphertext
+  directories, so the in-app logical folder picker lists the decrypted folders, refuses a move into
+  the item itself or a descendant, and commits through the same function as the native picker
+  (ADR-0205).
+- **The provider is vendored as a path dependency outside the workspace**, and `scryptCostParam` is
+  validated as N (power of two in `1024..=262_144`, `r = 8`, `p = 1`) as the vendored source defines
+  it, not as a log2 exponent (ADR-0204).
+- **The gates run.** `cargo fmt --check`, `clippy -D warnings`, `cargo test`, `--locked` builds, the
+  source audit and the encrypted-vault audit all pass on macOS; eight lints that were red at baseline
+  in iteration-99 code are fixed. `cargo deny` is not installed here and is reported as not run.
+  Official-client interoperability (handbook §1.3, §15.2) is still unrun, so the provider is not
+  release-approved.
+
+## Iteration 99 continuation — the storage boundary reaches the editor — 2026-10-27
+
+- Routed encrypted image display and search previews through the storage-neutral `VaultStorage` contract; encrypted editor documents do not receive fabricated native plaintext paths.
+- Added logical-path relative links, storage-backed Save Copy, encrypted unsupported-entry reporting, and capability gates for native-only actions.
+- Corrected Cryptomator scrypt parameter validation and fail-closed handling for `OXCRYPT_FAST_KDF`. *(The accepted bounds were recorded here as `log2(N)`; the field is N — see ADR-0204, which corrects the reading and the audit guard that pinned it.)*
+- Strengthened SQLCipher-only search cache checks and redacted encrypted search queries and logical paths from diagnostics.
+- Added provider/SQLCipher regression tests and a static encrypted-vault audit. Provider release gate and cross-platform verification remain open.
+
+## Iteration 99 — storage boundary and encrypted-vault safety foundation — 2026-10-27
+
+- **Vault I/O now has a storage boundary.** Added `VaultStorage`, typed storage versions/errors, a plain-folder adapter, and a generic Cryptomator policy adapter with bounded object sizes, path validation, serialized mutations, and version-based conflict checks. The app retains the selected adapter on its workspace model and uses it for cold initial scans.
+- **Cryptomator containers fail closed.** Bootstrap detects `vault.cryptomator`, `masterkey.cryptomator`, and `d/` before plain metadata initialization. A candidate encrypted vault is never initialized as a plain folder, preventing plaintext `vault.json`/decoration writes into the container.
+- **Create/open workflow primitives are in core.** Added passphrase confirmation/minimum-length validation, private staging directories, a final-name reservation, a create/read/delete self-check, and path locking before the unlock provider is called. The concrete Format 8 provider is not yet included, so these workflows are not advertised as a shipped feature.
+- **Encrypted cache handling is fail-closed.** Added the specified HKDF-SHA-256 cache-key derivation, a path-plus-`jti` cache namespace, and an opaque `app_private_state` table wrapper for encrypted session state. `SearchDatabase::open_encrypted` verifies SQLCipher is actually linked before schema access and never silently falls back to plaintext SQLite. The current workspace still needs the approved SQLCipher dependency/lockfile update before this path can succeed.
+- **Safe export and regression contracts.** Added staged exact-byte export for plain folders and tests for path traversal, case collisions, symlinks, conflict handling, size limits, cache identity, passphrase policy, and encrypted-open failure behavior.
+- **Release status remains partial.** The exact `oxcrypt-core` source is not yet vendored/pinned, the concrete engine and editor/session/search integration are outstanding, and Rust checks could not run because Cargo/rustc/Just are absent from this environment. See ADR-0199 and `docs/iteration_reports/inkvault-iteration-99-report.md`.
+
 ## Iteration 98 — the editor keeps its exact place, the file tree can insert and copy a path, vertical tabs drop on a line, the plugin hint fits one line, the follow glyph is a crosshair, and the status-bar speaker opens the spoken tab — 2026-10-27
 
 - **Switching back to a tab lands where it was left, not a little above it.** The saved viewport was

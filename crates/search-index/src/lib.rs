@@ -1,4 +1,5 @@
 pub mod correction;
+pub(crate) mod encrypted;
 pub mod error;
 pub mod model;
 pub mod query;
@@ -55,6 +56,97 @@ pub struct SearchDatabase {
     connection: Connection,
 }
 
+/// Encrypted-only wrapper for private per-vault session state. It can only be constructed after
+/// SQLCipher has been positively identified and the database key has been verified.
+pub struct EncryptedSearchDatabase {
+    database: SearchDatabase,
+}
+
+impl EncryptedSearchDatabase {
+    pub fn open(path: impl AsRef<Path>, key: &[u8; 32]) -> IndexResult<Self> {
+        let database = SearchDatabase::open_encrypted(path, key)?;
+        database
+            .connection
+            .execute_batch(
+                "CREATE TABLE IF NOT EXISTS app_private_state (\
+                namespace TEXT NOT NULL,\
+                state_key TEXT NOT NULL,\
+                value BLOB NOT NULL,\
+                PRIMARY KEY(namespace, state_key)\
+            );",
+            )
+            .map_err(|_| SearchError::EncryptedCacheUnavailable)?;
+        Ok(Self { database })
+    }
+
+    /// Read opaque serialized bytes. The returned buffer is zeroized when dropped.
+    pub fn get_private_state(
+        &self,
+        namespace: &str,
+        state_key: &str,
+    ) -> IndexResult<Option<zeroize::Zeroizing<Vec<u8>>>> {
+        use rusqlite::OptionalExtension;
+        validate_private_state_key(namespace, state_key)?;
+        let value = self
+            .database
+            .connection
+            .query_row(
+                "SELECT value FROM app_private_state WHERE namespace = ?1 AND state_key = ?2",
+                rusqlite::params![namespace, state_key],
+                |row| row.get::<_, Vec<u8>>(0),
+            )
+            .optional()
+            .map_err(|_| SearchError::EncryptedCacheUnavailable)?;
+        Ok(value.map(zeroize::Zeroizing::new))
+    }
+
+    pub fn put_private_state(
+        &self,
+        namespace: &str,
+        state_key: &str,
+        value: &[u8],
+    ) -> IndexResult<()> {
+        validate_private_state_key(namespace, state_key)?;
+        if value.len() > 4 * 1024 * 1024 {
+            return Err(SearchError::EncryptedCacheUnavailable);
+        }
+        self.database
+            .connection
+            .execute(
+                "INSERT INTO app_private_state(namespace, state_key, value) VALUES (?1, ?2, ?3) \
+             ON CONFLICT(namespace, state_key) DO UPDATE SET value = excluded.value",
+                rusqlite::params![namespace, state_key, value],
+            )
+            .map_err(|_| SearchError::EncryptedCacheUnavailable)?;
+        Ok(())
+    }
+
+    pub fn delete_private_state(&self, namespace: &str, state_key: &str) -> IndexResult<()> {
+        validate_private_state_key(namespace, state_key)?;
+        self.database
+            .connection
+            .execute(
+                "DELETE FROM app_private_state WHERE namespace = ?1 AND state_key = ?2",
+                rusqlite::params![namespace, state_key],
+            )
+            .map_err(|_| SearchError::EncryptedCacheUnavailable)?;
+        Ok(())
+    }
+}
+
+fn validate_private_state_key(namespace: &str, state_key: &str) -> IndexResult<()> {
+    if namespace.is_empty()
+        || state_key.is_empty()
+        || namespace.len() > 256
+        || state_key.len() > 256
+        || namespace.contains('\0')
+        || state_key.contains('\0')
+    {
+        return Err(SearchError::EncryptedCacheUnavailable);
+    }
+    Ok(())
+}
+
 impl SearchDatabase {
     pub(crate) fn interrupt_handle(&self) -> rusqlite::InterruptHandle {
         self.connection.get_interrupt_handle()
@@ -100,6 +192,30 @@ impl SearchDatabase {
             .prepare("SELECT rel_path FROM notes_fts ORDER BY rel_path")?;
         let rows = statement.query_map([], |row| row.get::<_, String>(0))?;
         rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
+    }
+
+    /// Open a SQLCipher-backed cache. The key is set before any schema/page access and the
+    /// connection is rejected if SQLCipher is not actually present in the linked SQLite build.
+    /// A corrupt derived cache is disposable; source vault content is never modified here.
+    pub fn open_encrypted(path: impl AsRef<Path>, key: &[u8; 32]) -> IndexResult<Self> {
+        let path = path.as_ref();
+        let mut connection = encrypted::open_connection(path, key)?;
+        let initialized = schema::initialize(&connection).is_ok()
+            && schema::validate(&connection).unwrap_or(false);
+        if !initialized {
+            drop(connection);
+            remove_database_files(path).map_err(|_| SearchError::EncryptedCacheUnavailable)?;
+            connection = encrypted::open_connection(path, key)?;
+            schema::initialize(&connection).map_err(|_| SearchError::EncryptedCacheUnavailable)?;
+            if !schema::validate(&connection).map_err(|_| SearchError::EncryptedCacheUnavailable)? {
+                return Err(SearchError::EncryptedCacheUnavailable);
+            }
+        }
+        Ok(Self { connection })
+    }
+
+    pub(crate) fn connection_ref(&self) -> &Connection {
+        &self.connection
     }
 
     pub fn open(path: impl AsRef<Path>) -> IndexResult<Self> {
