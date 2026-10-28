@@ -38,6 +38,7 @@ Two things were inherited from the previous pass and had to be checked rather th
 | 1h | Focusing a non-empty password line does not panic | the wizard paints a masked caret on every frame, whatever the password's characters are | **done** — amendment, ADR-0213 |
 | 1i | A rename history row names only the destination | the commit subject is `Rename > new-name`, not both paths | **done** — amendment, ADR-0214 |
 | 1j | The dirty-rename prompt fits five lines | one short consequence, no explanation of `git mv`, the index or commit order | **done** — amendment, ADR-0214 |
+| 1k | The protected-vault wizard names the folder as the parent | the copy above the folder says the vault is created inside it, in two short lines | **done** — amendment |
 | 2 | Cmd+P owns the keyboard over the in-file find bar | with both open, typing and the edit chords go to the palette; the find bar takes nothing | **done** (ADR-0209) |
 | 3 | The Cmd+P caret does not move the text | the query glyphs stay where the shaping put them while the caret crosses them | **done** (ADR-0208) |
 | 4a | The Markdown-cleanup appendix starts with a `---` rule | the generated Links block is separated from the prose by a thematic break | **done** (`inkvault-markdown-cleanup`: 35/35) |
@@ -104,6 +105,10 @@ Two things were inherited from the previous pass and had to be checked rather th
     too long because it explains Git.** ⇒ **confirmed** by reading the reader's report against
     `format!("Rename {from} to {to}")` and the two conditional paragraphs in
     `render_git_rename_prompt`. Fixed by the amendment in §10 (ADR-0214).
+13. **The wizard's folder field is confusing because it does not say the folder is the parent.**
+    ⇒ **confirmed** by the screenshot and the copy: the description said *InkVault creates a
+    Name.inkvault folder here*, which is about a child, while the field selects the folder the child
+    goes into. Fixed by the amendment in §11.
 
 ## 4. Plan and what each step produced
 
@@ -148,6 +153,9 @@ Two things were inherited from the previous pass and had to be checked rather th
   the dirty prompt has one short line and no `git mv`/index explanation; the two long message ids
   are replaced (catalog still 730), the command tests read the new subject, and the dirty-rename
   guard and probe pin the subject and the copy. §10 and ADR-0214.
+- [x] 4.15 **Amendment, item 1k (2026-10-28).** The protected-vault wizard's copy above the folder
+  says *Parent folder — the protected .inkvault vault is created inside it.* — a parent sentence, not a
+  child-folder one, and nothing else. One message id replaced, catalog still 730. §11.
 
 ## 5. Decisions, risks, do-not-break
 
@@ -188,7 +196,7 @@ Final full runs (after every edit of the iteration, including the audit-guard ha
 | `bash scripts/cargo_toolchain.sh --run test --workspace --locked` | passed | `EXIT=0`, 1223 tests across 30 suites; top: 737 `inkvault-app`, 248 `inkvault-core`, 55 search index, 35 `inkvault-markdown-cleanup` |
 | `bash scripts/source-audit.sh` | passed | `PASS=1002 FAIL=0` (the git-rename guard was hardened until the probe proved the weaker form vacuous — see below) |
 | `bash scripts/audit-encrypted-vault.sh` | passed | |
-| `python3 -u guard_probe.py scripts/source-audit.sh dist/cases.iteration-101.json --root .` | passed | 29 cases, 29 non-vacuous, 0 failures |
+| `python3 -u guard_probe.py scripts/source-audit.sh dist/cases.iteration-101.json --root .` | passed | 31 cases, 31 non-vacuous, 0 failures |
 | `scripts/plugin-cargo.sh fmt --check` / `test` / `build` inside `plugins/markdown-cleanup` | passed | 2 unit tests; the crate is outside the workspace |
 | `cargo deny check` | not run | `cargo-deny` is not installed on this host |
 
@@ -284,3 +292,22 @@ The command tests `a_dirty_note_is_committed_before_it_is_renamed_through_git` a
 the absence of the old copy; three probe cases restore each piece of the old shape. The catalog still
 has 730 ids: the two long ids were replaced by the two short ones. ADR-0214 records the decision and
 ADR-0210 points to it for the presentation.
+
+## 11. Amendment, 2026-10-28: the wizard's folder is the parent folder
+
+The reader looked at the create-protected-vault screenshot and read *InkVault creates a Name.inkvault
+folder here* above a field that selects the folder the `.inkvault` container will be created **in**.
+The sentence described the child at the moment the reader was choosing the parent, and the ordinary
+vault flow selects existing folders, so the two flows could be mistaken for the same question.
+
+The copy above the field is now one line:
+
+> Parent folder — the protected .inkvault vault is created inside it.
+>
+> Корневая (вышестоящая) папка — в ней будет создано защищённое хранилище .inkvault
+
+It names the field as the parent, states the one fact the reader cannot infer from the placeholder,
+and stops there. The old description also carried *Nothing is written until you press Create.*; the
+reader asked for that sentence to be dropped rather than kept beside the new line, because the
+dialog's Create button and the empty field already say nothing has happened yet. One message id
+replaced another, so the catalog still has 730 ids.

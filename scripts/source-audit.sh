@@ -13020,6 +13020,19 @@ def body(text, name):
 
 wizard = body(landing, "render_create_encrypted")
 
+# 1k: the field selects the folder the `.inkvault` container is created *in*, while the ordinary
+# vault flow selects a folder itself. The copy must name it as the parent, in one line, without
+# explaining the child folder or promising what has not happened yet.
+assert (
+    "\"Parent folder \u2014 the protected .inkvault vault is created inside it.\"" in wizard
+), "the copy above the folder no longer says the folder is the parent of a protected vault"
+assert "Nothing is written until you press Create." not in wizard, (
+    "the dropped second sentence is back above the folder"
+)
+assert "InkVault creates a Name.inkvault folder here" not in landing, (
+    "the old child-folder description is back"
+)
+
 # 1a / 1d: the root is the window, so the backdrop covers it and `.occlude()` means something.
 assert (
     "div() .id(\"create-protected-vault-root\") .absolute() .top_0() .left_0() .size_full()"

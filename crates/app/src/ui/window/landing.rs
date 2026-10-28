@@ -1487,7 +1487,7 @@ impl LandingWindow {
                     .line_height(ui_text_px(&settings, 16.0))
                     .text_color(TEXT_MUTED)
                     .child(tr(
-                        "InkVault creates a Name.inkvault folder here. Nothing is written until you press Create.",
+                        "Parent folder — the protected .inkvault vault is created inside it.",
                     )),
             )
             .child(body)

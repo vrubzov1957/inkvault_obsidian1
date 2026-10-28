@@ -50,6 +50,11 @@
   `Rename > new.md`, with the old path already in the parent commit. The uncommitted-changes prompt
   lost the two paragraphs about `git mv` and the index and now says *Changes are saved first, then
   Git records the rename.* (ADR-0214).
+- **The wizard's folder is named as the parent folder.** The copy above the field said InkVault
+  creates a `Name.inkvault` folder *here*, while the field selects the folder it will be created
+  **in** — the question the ordinary vault flow also asks, but with the opposite answer. It now
+  reads *Parent folder — the protected .inkvault vault is created inside it* («Корневая (вышестоящая) папка —
+  в ней будет создано защищённое хранилище .inkvault»), with no second sentence.
 - **The gates run.** `cargo fmt --check`, `clippy -D warnings`, `cargo test --workspace`, the source
   audit, the encrypted-vault audit and the markdown-cleanup plugin gates all pass on macOS;
   `cargo deny` is not installed here and is reported as not run. Official-client interoperability

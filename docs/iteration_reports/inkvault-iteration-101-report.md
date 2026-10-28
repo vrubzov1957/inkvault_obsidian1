@@ -1,4 +1,4 @@
-# InkVault iteration 101 report: eight field reports, three corrections, and the one rule behind five of them
+# InkVault iteration 101 report: eight field reports, four corrections, and the one rule behind five of them
 
 **Project:** InkVault · **Date:** 2026-10-28 · **Working document:** `docs/working/inkvault-iteration-101-worklog.md`
 
@@ -6,16 +6,17 @@
 
 **PARTIAL**
 
-All eight items are done, and so are the three corrections the first pass's field reports produced
-(items 1h–1j), and every gate that can run on this host is green. The status is PARTIAL for
+All eight items are done, and so are the four corrections the first pass's field reports produced
+(items 1h–1k), and every gate that can run on this host is green. The status is PARTIAL for
 the same two reasons iteration 100 was: official-client interoperability (handbook §1.3, §15.2) was not
 run, and `cargo-deny` is not installed here. Nothing in this iteration is half-finished.
 
-**Amendment, 2026-10-28.** Three reports arrived after the first pass and are fixed and gated in this
+**Amendment, 2026-10-28.** Four reports arrived after the first pass and are fixed and gated in this
 same iteration: the create-protected-vault password line panicked when it owned a non-empty caret
 (`end byte index 1 is not a char boundary`), the Git rename commit named both paths and clipped its
-history row, and the uncommitted-changes rename prompt ran past five lines. They are items 12–14
-below, ADR-0213 and ADR-0214, and the verification table was re-run after them.
+history row, the uncommitted-changes rename prompt ran past five lines, and the wizard's folder copy
+described the child folder while the reader was choosing the parent. They are items 12–15 below,
+ADR-0213 and ADR-0214, and the verification table was re-run after them.
 
 A second, narrower limitation is recorded honestly in *Not done and limitations*: this host cannot
 drive the gpui window, so the six visual items were verified by reading the code, by the shape they
@@ -84,12 +85,18 @@ guard.
     records the rename.* The title lost its redundant *Git*; the clean prompt says *Git records the
     rename in the file history.* The catalog still has 730 ids because two long ids became two short
     ones. ADR-0214.
+15. **The wizard's folder is named as the parent** — **done** (item 1k, amendment). The copy above the
+    field said InkVault creates a `Name.inkvault` folder *here*, while the field selects the folder it
+    is created **in**. It now says *Parent folder — the protected .inkvault vault is created inside it*
+    («Корневая (вышестоящая) папка — в ней будет создано защищённое хранилище .inkvault»), and the
+    *Nothing is written until you press Create* sentence was dropped at the reader's request. One
+    message id replaced another; the catalog is still 730 ids.
 
 ## Changed and new files
 
 | Path | Type | What changed and why |
 |---|---|---|
-| `crates/app/src/ui/window/landing.rs` | modified | Wizard root is a window-sized overlay; body/footer/panel split into locals; `flex_auto` body; caret split around the run; `MASKED_GLYPH` and `split_run`; four caret tests; label «Set password» |
+| `crates/app/src/ui/window/landing.rs` | modified | Wizard root is a window-sized overlay; body/footer/panel split into locals; `flex_auto` body; caret split around the run; `MASKED_GLYPH` and `split_run`; four caret tests; the folder copy names the parent; label «Set password» |
 | `crates/app/src/ui/window/chrome_helpers.rs` | modified | New `caret_slot` and `CARET_SLOT_HEIGHT` — one caret shape for every single-line field |
 | `crates/app/src/ui/window/mod.rs` | modified | `overlay_owns_keyboard()`; `search_accepts_platform_input()` delegates; four caret call sites; the find branch asks the predicate; `PendingGitRenameDecision::commits_first` |
 | `crates/app/src/ui/window/find.rs` | modified | `find_accepts_platform_input()` excludes the palette; the caret follows it; the field uses `caret_slot` |
@@ -99,7 +106,7 @@ guard.
 | `crates/app/src/git/command.rs` | modified | `Dirty` preserves history; `commits_before_move`; commit before `git mv`; rename subject `Rename > <to>`; two new tests |
 | `crates/app/src/ui/window/git.rs` | modified | The prompt says the move commits first, in one short line; the dirty title loses its redundant *Git* |
 | `crates/markdown-cleanup/src/lib.rs` | modified | `LINK_ANNOTATIONS_ENABLED`, `cleanup_with`, `rewrite_link_as_annotation`, `links_appendix`, `APPENDIX_RULE`; the warning text follows the switch |
-| `crates/app/assets/locales/ru.json` | modified | «Задать пароль», three missing Git-rename translations, and the two long dirty-prompt ids replaced by two short sentences |
+| `crates/app/assets/locales/ru.json` | modified | «Задать пароль», three missing Git-rename translations, the two long dirty-prompt ids replaced by two short sentences, and the wizard's parent-folder line |
 | `plugins/markdown-cleanup/README.md` | modified | Documents the disabled branch and the `---` rule |
 | `vendor/oxcrypt-core/src/vault/password.rs` | modified | Conditional `allow(dead_code)` on the master-key field and accessor, marked `INKVAULT-PATCH(4)` |
 | `vendor/oxcrypt-core/src/vault/master_key.rs` | modified | `INKVAULT-PATCH(2)` marker on the existing KDF patch |
@@ -108,10 +115,10 @@ guard.
 | `scripts/source-audit.sh` | modified | Eight new guards; five existing guards retargeted; the caret guard pins the masked byte offset and the boundary clamp; the dirty-rename guard pins the short subject and copy |
 | `docs/adr/0206…0214-*.md` | new | Nine decision records |
 | `docs/adr/README.md` | modified | Index entries for 0206–0214 |
-| `CHANGELOG.md` | modified | Iteration 101 entry and its three corrections |
-| `docs/working/inkvault-iteration-101-worklog.md` | new (inherited, rewritten) | The inherited worklog lagged the code and is now the iteration's record, amendments §9–§10 |
+| `CHANGELOG.md` | modified | Iteration 101 entry and its four corrections |
+| `docs/working/inkvault-iteration-101-worklog.md` | new (inherited, rewritten) | The inherited worklog lagged the code and is now the iteration's record, amendments §9–§11 |
 | `docs/iteration_reports/inkvault-iteration-101-report.md` | new | This report |
-| `dist/cases.iteration-101.json` | new | 29 negative cases for the guard probe (gitignored, like the previous iterations' case files) |
+| `dist/cases.iteration-101.json` | new | 31 negative cases for the guard probe (gitignored, like the previous iterations' case files) |
 
 ## Key decisions
 
@@ -160,11 +167,11 @@ Deviations and judgement calls:
 | `bash scripts/source-audit.sh` | passed | 1002 checks, 0 failed |
 | `bash scripts/audit-encrypted-vault.sh` | passed | |
 | `python3 scripts/i18n_catalog.py --check` | passed | `ok: 730 message ids, 1 catalog(s)` |
-| `python3 -u guard_probe.py scripts/source-audit.sh dist/cases.iteration-101.json --root .` | passed | 29 cases, 29 non-vacuous, 0 failures |
+| `python3 -u guard_probe.py scripts/source-audit.sh dist/cases.iteration-101.json --root .` | passed | 31 cases, 31 non-vacuous, 0 failures |
 | `bash scripts/plugin-cargo.sh` gates inside `plugins/markdown-cleanup` (`just fmt-check`, `just test`, `just build`) | passed | the plugin crate is outside the workspace |
 | `just deny` / `cargo deny check` | not run | `cargo-deny` is not installed on this host |
 | Official-client interoperability (handbook §1.3, §15.2) | not run | no official Cryptomator client or fixtures on this host |
-| On-screen verification of items 1a–1j, 2, 3, 7 | not run | no way to drive the gpui window from this session; see *Manual verification* |
+| On-screen verification of items 1a–1k, 2, 3, 7 | not run | no way to drive the gpui window from this session; see *Manual verification* |
 
 **Pre-existing errors** (present before this iteration, verified on the base commit `c427d24`):
 
@@ -220,7 +227,10 @@ bash scripts/cargo_toolchain.sh --run run -p inkvault-app --locked
 **Manual verification:**
 
 1. Run `just dev` and open the landing screen. Under **Create protected vault**, press
-   **Set password** (ru: «Задать пароль»).
+   **Set password** (ru: «Задать пароль»). Above the folder field the copy must read
+   **Корневая (вышестоящая) папка — в ней будет создано защищённое хранилище .inkvault** (English:
+   *Parent folder — the protected .inkvault vault is created inside it*), with no second sentence
+   beneath it.
 2. The wizard must appear **centred over the whole window**, with its title, the description, the
    folder row, the three fields and the footer all visible at 700 px height. Nothing may be cut off on
    the right. Click the ordinary-vault rows behind the backdrop: nothing may react.
