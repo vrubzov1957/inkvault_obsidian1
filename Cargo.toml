@@ -58,7 +58,7 @@ regex = "1"
 # `hunspell-rs` (C++ FFI) and `zspell` (no Hunspell affix support). Pinned exactly because 0.4.x is a
 # young release line: see ADR-0089 and `docs/architecture/…-spelling-…-handbook-v1.md` §20.1.
 spellbook = "=0.4.2"
-wasmtime = { version = "=48.0.5", default-features = false, features = ["std", "runtime", "component-model", "cranelift", "pulley"] }
+wasmtime = { version = "=49.0.4", default-features = false, features = ["std", "runtime", "component-model", "cranelift", "pulley"] }
 wasmtime-wasi = { version = "=48.0.5", default-features = false, features = ["p2"] }
 pulldown-cmark = { version = "=0.13.4", default-features = false }
 # Block LaTeX formulas. Pure Rust, MIT/Apache-2.0, and it rasterizes through `tiny-skia`, which the
