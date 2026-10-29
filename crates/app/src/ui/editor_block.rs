@@ -64,6 +64,25 @@ pub struct PreparedFormula {
     pub display: bool,
 }
 
+/// One inline `$…$` formula, as the row sees it (iteration 103, item 6).
+///
+/// A formula **inside** a sentence is not the same subject as a row that is one formula
+/// ([`PreparedFormula`]): the block form replaces the whole row and may be any height, while this one
+/// is drawn over a span of ordinary text and must never change the row's geometry. They are separate
+/// types because they answer different questions — one names a row, this names a span.
+#[derive(Clone, Debug)]
+pub struct PreparedInlineMath {
+    /// The LaTeX between the markers, exactly as the reader typed it. The typesetting worker parses
+    /// this string and nothing else; the markers themselves are never sent, because `$` is not
+    /// LaTeX and `latex-rust` would refuse it.
+    pub latex: String,
+    /// The span of [`PreparedBlock::text`] the picture is drawn over.
+    pub visible: Range<usize>,
+    /// The same span in the **source**, markers excluded. The reveal rule is a source-byte rule:
+    /// it has to agree with the projection about which caret reveals the markers.
+    pub source: Range<SourceOffset>,
+}
+
 #[derive(Clone, Debug)]
 pub struct PreparedImage {
     pub target: Range<SourceOffset>,
@@ -140,6 +159,14 @@ pub struct PreparedBlock {
     /// selection rather than as a hole.
     pub paint: Vec<(Range<usize>, DecorationKind)>,
     pub caret_byte: Option<usize>,
+    /// The caret's byte in the **source**, when it is in this row at all.
+    ///
+    /// A rendered table row needs it: its visible text is its cells concatenated, so one visible
+    /// byte can name two different source bytes — the end of one cell and the start of the next —
+    /// and the renderer has to know which cell to put the caret in. A visible index cannot answer
+    /// that, and the answer decides both where the caret is painted and which cell owns it
+    /// (iteration 103, item 1b).
+    pub caret_source: Option<SourceOffset>,
     /// Whether the caret is in this row **at all**, regardless of the blink.
     ///
     /// [`Self::caret_byte`] is gated on `caret_visible`, which is the blink phase: it goes `None`
@@ -162,6 +189,12 @@ pub struct PreparedBlock {
     /// Present when this row is one collapsed block formula. The runs still describe it as text,
     /// so the normal text path is the fallback while the picture is decoding and on failure.
     pub formula: Option<PreparedFormula>,
+    /// Every inline formula this row carries, in visible-byte order (iteration 103, item 6).
+    ///
+    /// Empty for almost every row, and that is the point: the renderer's only per-row cost when
+    /// there is no formula is an `is_empty` test. A row with one is drawn by the *text* path with a
+    /// picture painted over the span, because a formula inside a sentence must not move a glyph.
+    pub inline_math: Vec<PreparedInlineMath>,
     /// Visible byte index of the Read Aloud estimate inside [`Self::text`], when the estimate lands
     /// in this row. The renderer resolves it to a wrapped-row rectangle; `prepare` is where the
     /// source→visible mapping lives, so it is the only place that can produce this index correctly.
@@ -380,6 +413,7 @@ pub fn prepare_with_document_language(
 
     let mut text = String::new();
     let mut highlights = Vec::new();
+    let mut inline_math: Vec<PreparedInlineMath> = Vec::new();
     let mut paint: Vec<(Range<usize>, DecorationKind)> = Vec::new();
     let mut caret_byte = None;
     let mut read_aloud_byte = None;
@@ -607,6 +641,24 @@ pub fn prepare_with_document_language(
         let base = base_highlight(style);
         push_syntax_highlights(&mut highlights, start, value, base, &syntax_spans);
 
+        // A `Math` run is the content between a formula's markers — the projection never styles the
+        // `$` itself, and it never nests a run inside the content. So this is the whole subject: the
+        // bytes `start..end` of the visible text, and the same bytes of the source, which is what
+        // the reveal rule compares the caret against. A row that is *one* formula is excluded: its
+        // whole-row picture is [`Self::formula`]'s job, and drawing the same LaTeX twice would paint
+        // it over itself (iteration 103, item 6).
+        if style == TextStyleId::Math
+            && !replacement
+            && block.formula.is_none()
+            && let Some(source_range) = source_range.as_ref()
+        {
+            inline_math.push(PreparedInlineMath {
+                latex: value.to_owned(),
+                visible: start..end,
+                source: source_range.clone(),
+            });
+        }
+
         // The decorations the reader causes, as paint layers. The order is the layering order —
         // see `PreparedBlock::paint` — and it is built per run because the source→visible mapping
         // above is per run; the runs are byte-disjoint, so grouping by run cannot reorder two
@@ -680,6 +732,28 @@ pub fn prepare_with_document_language(
         .filter(|prefix| *prefix > 0 && *prefix < text.len());
 
     let trimmed = text.trim();
+    // A rendered table row hides the pipes and the padding between its cells, so a caret that sits
+    // inside one of those hidden spans belongs to no verbatim run and the loop above never claims
+    // it. The cell that owns the caret's **source** byte answers instead — and it is the only
+    // answer that works for an empty cell, whose visible range has zero length and which therefore
+    // has no byte of its own for a run-based search to find (iteration 103, item 1b).
+    let caret_source = decorations
+        .caret
+        .filter(|caret| caret.0 >= block.source.start.0 && caret.0 <= block.source.end.0);
+    if caret_byte.is_none()
+        && let Some(row) = block.table_row.as_ref()
+        && let Some(caret) = caret_source
+        && let Some(cell) = row
+            .cells
+            .iter()
+            .find(|cell| caret.0 >= cell.source.start.0 && caret.0 <= cell.source.end.0)
+    {
+        let local = caret
+            .0
+            .saturating_sub(cell.source.start.0)
+            .min(cell.text.len());
+        caret_byte = Some(cell.visible.start + local);
+    }
     PreparedBlock {
         is_rule: !block.raw_reveal
             && block.block_style != TextStyleId::Frontmatter
@@ -700,6 +774,7 @@ pub fn prepare_with_document_language(
         paint,
         caret_here: caret_byte.is_some(),
         caret_byte: decorations.caret_visible.then_some(caret_byte).flatten(),
+        caret_source,
         hanging_prefix_byte,
         primary_style,
         image: standalone_image,
@@ -707,6 +782,7 @@ pub fn prepare_with_document_language(
             latex: formula.latex.clone(),
             display: formula.display,
         }),
+        inline_math,
         read_aloud_byte,
         find_match_ranges,
         active_find_match,
@@ -1181,6 +1257,152 @@ mod tests {
             vec![(1..4, DecorationKind::Selection)],
             "the selection is a paint layer, not a run"
         );
+    }
+
+    /// A rendered table row hides the pipes and the padding between its cells, so the caret of a
+    /// cell that holds no text belongs to no verbatim run. The cell that owns the caret's **source**
+    /// byte has to answer, or the caret of an empty cell the `+` control just added is nowhere at
+    /// all and nothing is painted (iteration 103, items 1a and 1b).
+    #[test]
+    fn a_caret_in_a_table_cell_lands_in_that_cell() {
+        // The two shapes the `+` controls produce: an empty trailing column and an empty middle one.
+        for (source, empty_cell) in [
+            ("| a | b |  |\n| --- | --- | --- |\n", 2usize),
+            ("| a |  | c |\n| --- | --- | --- |\n", 1usize),
+        ] {
+            let map = inkvault_core::display_map::build_display_map(
+                source,
+                inkvault_core::Revision(1),
+                usize::MAX,
+            );
+            let row = map.blocks[0].table_row.as_ref().expect("rendered header");
+            let cell = &row.cells[empty_cell];
+            assert_eq!(cell.text, "", "the fixture is an empty cell");
+            assert_eq!(
+                cell.visible.end, cell.visible.start,
+                "an empty cell has a zero-length visible range"
+            );
+
+            let decorations = BlockDecorations {
+                caret: Some(cell.source.start),
+                caret_visible: true,
+                ..Default::default()
+            };
+            let prepared = prepare(&map.blocks[0], &decorations);
+            assert_eq!(
+                prepared.caret_byte,
+                Some(cell.visible.start),
+                "the caret of {source:?} must sit at the empty cell's own visible byte"
+            );
+            assert_eq!(prepared.caret_source, Some(cell.source.start));
+            assert!(prepared.caret_here);
+
+            // And a caret in a cell that does have text still resolves inside that cell.
+            let decorations = BlockDecorations {
+                caret: Some(row.cells[0].source.start),
+                caret_visible: true,
+                ..Default::default()
+            };
+            let prepared = prepare(&map.blocks[0], &decorations);
+            assert_eq!(prepared.caret_byte, Some(row.cells[0].visible.start));
+        }
+    }
+
+    /// A formula inside a table cell is a span of **that cell**, in the row's own byte space.
+    ///
+    /// The table arm slices `prepared.text` per cell and hands each slice to its own layout, so the
+    /// only thing the cell needs is a span whose visible range lies inside its own. Without this the
+    /// cell has nothing to draw and keeps painting its LaTeX while the prose around it shows
+    /// pictures — which is exactly what the reader reported.
+    #[test]
+    fn a_formula_inside_a_table_cell_is_a_span_of_that_cell() {
+        let source = "| a | $F = \\frac{1}{2}\\rho C_d A v^2$ |\n| --- | --- |\n";
+        let map = inkvault_core::display_map::build_display_map(
+            source,
+            inkvault_core::Revision(1),
+            usize::MAX,
+        );
+        let row = map.blocks[0].table_row.as_ref().expect("rendered header");
+        let prepared = prepare(&map.blocks[0], &BlockDecorations::default());
+        assert_eq!(
+            prepared.inline_math.len(),
+            1,
+            "the cell formula is not collected: {:?}",
+            prepared.inline_math
+        );
+        let span = &prepared.inline_math[0];
+        let cell = row
+            .cells
+            .iter()
+            .find(|cell| {
+                span.visible.start >= cell.visible.start && span.visible.end <= cell.visible.end
+            })
+            .expect("the span must lie inside one cell");
+        assert_eq!(cell.text.trim(), "F = \\frac{1}{2}\\rho C_d A v^2");
+        assert_eq!(&prepared.text[span.visible.clone()], span.latex);
+        // And the source range is the same bytes without the markers, which is what the reveal rule
+        // and the worker request are built from.
+        assert_eq!(&source[span.source.start.0..span.source.end.0], span.latex);
+    }
+
+    #[test]
+    fn a_formula_inside_a_sentence_names_its_own_span() {
+        // The reader's own sentence: two inline formulas and the prose between them. What matters is
+        // that each one names the **content** bytes — never the `$` markers, which `latex-rust`
+        // would refuse — and that the two spans do not overlap, because the renderer paints one
+        // picture per span and a shared byte would be drawn twice.
+        let source = "где $\\rho \\approx 1.2$ кг/м³, $C_d$ — коэффициент.\n";
+        let map = inkvault_core::display_map::build_display_map(
+            source,
+            inkvault_core::Revision(1),
+            usize::MAX,
+        );
+        let prepared = prepare(&map.blocks[0], &BlockDecorations::default());
+        let spans = &prepared.inline_math;
+        assert_eq!(spans.len(), 2, "{spans:?}");
+        assert_eq!(spans[0].latex, "\\rho \\approx 1.2");
+        assert_eq!(spans[1].latex, "C_d");
+        assert_eq!(
+            &prepared.text[spans[0].visible.clone()],
+            "\\rho \\approx 1.2"
+        );
+        assert_eq!(&prepared.text[spans[1].visible.clone()], "C_d");
+        assert!(spans[0].visible.end <= spans[1].visible.start);
+        // The source span is the same bytes without the markers: `$` sits just outside it on both
+        // sides, which is what the reveal rule compares the caret against.
+        assert_eq!(
+            &source[spans[0].source.start.0..spans[0].source.end.0],
+            "\\rho \\approx 1.2"
+        );
+        assert_eq!(
+            &source[spans[0].source.start.0 - 1..spans[0].source.start.0],
+            "$"
+        );
+        assert_eq!(
+            &source[spans[0].source.end.0..spans[0].source.end.0 + 1],
+            "$"
+        );
+    }
+
+    #[test]
+    fn a_row_that_is_one_formula_is_not_also_an_inline_span() {
+        // The block-formula row already draws a whole-row picture. Naming the same LaTeX as an
+        // inline span as well would paint it twice, once over the other, so `prepare` must leave the
+        // list empty — the exclusion is the only thing that keeps the two paths from overlapping.
+        for source in ["$$L(d) = L_0$$\n", "$x^2$\n"] {
+            let map = inkvault_core::display_map::build_display_map(
+                source,
+                inkvault_core::Revision(1),
+                usize::MAX,
+            );
+            let block = &map.blocks[0];
+            assert!(block.formula.is_some(), "the fixture is a lone formula");
+            let prepared = prepare(block, &BlockDecorations::default());
+            assert!(
+                prepared.inline_math.is_empty(),
+                "{source:?} must not be both a block and an inline formula"
+            );
+        }
     }
 
     /// The invariant the reader's report is about: **a decoration must not change the run set.**

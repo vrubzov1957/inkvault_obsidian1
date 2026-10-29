@@ -1,4 +1,4 @@
-use super::{VisualBlock, VisualRun};
+use super::{MarkdownTableCell, VisualBlock, VisualRun};
 use crate::SourceOffset;
 
 /// Maps a UTF-8 byte offset in a block's visible text back to the nearest source byte.
@@ -41,6 +41,65 @@ pub fn visible_byte_to_source(block: &VisualBlock, visible_byte: usize) -> Sourc
         }
     }
     last
+}
+
+/// Maps a byte of a rendered table row's visible text to a source byte **inside one cell**.
+///
+/// [`visible_byte_to_source`] is the wrong answer for a table, and the reason is structural rather
+/// than a bug in it: a rendered row's visible text is exactly the cells' texts concatenated, so the
+/// pipes and the padding between two cells are `Hidden` runs that occupy **no** visible width. A
+/// byte that falls on a cell boundary — and every byte of an **empty** cell, whose visible range has
+/// zero length — therefore resolves to the end of the run before it, which is the hidden chrome
+/// *ahead* of the cell. Clicking the empty cell a `+` column just added put the caret before the
+/// pipe, so the next keystroke landed in the previous cell; that is the defect this function
+/// answers (iteration 103, item 1a).
+///
+/// The cell's own source span is contiguous and its visible text is exactly `cell.text`, so the
+/// honest answer is the ordinary mapping **clamped into the cell's span**: anything outside it can
+/// only have come from the chrome. An empty cell collapses to its own insertion point, which is
+/// where a reader who clicked it means to type.
+#[must_use]
+pub fn cell_visible_byte_to_source(
+    block: &VisualBlock,
+    cell: &MarkdownTableCell,
+    visible_byte: usize,
+) -> SourceOffset {
+    visible_byte_to_source_in_span(
+        block,
+        cell.visible.clone(),
+        cell.source.clone(),
+        visible_byte,
+    )
+}
+
+/// The same rule as [`cell_visible_byte_to_source`], for a caller that carries the two spans rather
+/// than the whole cell.
+///
+/// The pointer path keeps one small record per painted cell and must not clone the cell's text into
+/// it, so it holds `visible` and `source` and calls this. There is one implementation of the rule
+/// either way, which is the point: the app and the core cannot drift into two clamps.
+#[must_use]
+pub fn visible_byte_to_source_in_span(
+    block: &VisualBlock,
+    visible_span: std::ops::Range<usize>,
+    source_span: std::ops::Range<SourceOffset>,
+    visible_byte: usize,
+) -> SourceOffset {
+    let visible = visible_byte.clamp(visible_span.start, visible_span.end);
+    clamp_source_to_span(visible_byte_to_source(block, visible), source_span)
+}
+
+/// Confine a source byte to one construct's own span.
+///
+/// The second half of [`visible_byte_to_source_in_span`], split out because the pointer path already
+/// has a mapped byte and needs no visible byte to get it: it maps through a cell's own text layout
+/// and only has to reject an answer the hidden chrome produced.
+#[must_use]
+pub fn clamp_source_to_span(
+    offset: SourceOffset,
+    span: std::ops::Range<SourceOffset>,
+) -> SourceOffset {
+    SourceOffset(offset.0.clamp(span.start.0, span.end.0))
 }
 
 #[cfg(test)]

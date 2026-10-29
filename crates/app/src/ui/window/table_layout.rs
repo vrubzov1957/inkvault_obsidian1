@@ -141,6 +141,23 @@ pub(super) fn table_cell_box_widths(
         .collect()
 }
 
+/// The width of a rendered table's own border box, given the text column and the gutter its "add
+/// column" control lives in (iteration 103, item 1c).
+///
+/// The control used to be an absolutely positioned overlay on the row's right edge, which put its
+/// `+` **inside** the last cell: a click there was ambiguous between "add a column" and "put the
+/// caret in this cell". Spending the gutter on chrome instead means the border box ends before the
+/// control starts, so nothing overlaps anything. The two invariants are that the table is strictly
+/// narrower than the column it sits in and that a degenerate column cannot produce a negative
+/// width.
+#[must_use]
+pub(super) fn table_border_box_width(readable_width: f32, gutter: f32) -> f32 {
+    if !readable_width.is_finite() || !gutter.is_finite() {
+        return 1.0;
+    }
+    (readable_width - gutter).max(1.0)
+}
+
 /// The width a table row needs to draw its cells, borders included.
 ///
 /// When the content fits, [`table_cell_box_widths`] has already made this exactly the readable
@@ -149,6 +166,34 @@ pub(super) fn table_cell_box_widths(
 #[must_use]
 pub(super) fn table_row_natural_width(box_widths: &[f32], edge_width: f32) -> f32 {
     box_widths.iter().sum::<f32>() + 2.0 * edge_width
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Iteration 103, item 1c: the table's border box is narrower than the column by exactly the
+    /// gutter, so the add-column control sits outside the border and inside no cell.
+    #[test]
+    fn a_table_spends_its_gutter_outside_the_border_box() {
+        assert_eq!(table_border_box_width(700.0, 16.0), 684.0);
+        // A column narrower than the gutter still yields a drawable table rather than a negative
+        // width, and a non-finite input cannot poison the layout.
+        assert_eq!(table_border_box_width(4.0, 16.0), 1.0);
+        assert_eq!(table_border_box_width(f32::NAN, 16.0), 1.0);
+        assert_eq!(table_border_box_width(700.0, f32::INFINITY), 1.0);
+        // The gutter is the whole difference: the cells are distributed over what is left.
+        let widths = table_cell_box_widths(
+            &[100.0, 100.0],
+            &[100.0, 100.0],
+            table_border_box_width(700.0, 16.0),
+            8.0,
+        );
+        assert!(
+            widths.iter().sum::<f32>() + 2.0 <= 684.0 + 0.01,
+            "the cells must fit the border box, not the column"
+        );
+    }
 }
 
 /// How far a table row can slide sideways, in pixels. Zero when the content fits.

@@ -13,6 +13,13 @@ import tempfile
 import zipfile
 from pathlib import Path
 
+# The release and the iteration live in `Cargo.toml`, not in this file and not in a Rust constant.
+# `project_version` is the one resolver every script and every recipe asks; `crates/app/build.rs`
+# reads the same two keys for the binary, so the number printed here and the number in the status bar
+# cannot drift (ADR-0221). Imported from the sibling module because this script runs as
+# `scripts/package_portable.py`, which puts `scripts/` on `sys.path`.
+import project_version
+
 ROOT = Path(__file__).resolve().parents[1]
 
 # Markdown file association for the portable archives. macOS gets its association from
@@ -85,14 +92,6 @@ def write_association_files(stage: Path, platform: str) -> None:
 
 
 
-def workspace_version() -> str:
-    text = (ROOT / "Cargo.toml").read_text(encoding="utf-8")
-    match = re.search(r"(?ms)^\[workspace\.package\].*?^version\s*=\s*\"([^\"]+)\"", text)
-    if not match:
-        raise SystemExit("workspace.package version not found in Cargo.toml")
-    return match.group(1)
-
-
 def normalize_arch(value: str) -> str:
     value = value.lower()
     if value in {"x86_64", "amd64", "x64"}:
@@ -153,7 +152,7 @@ def main() -> None:
     args = parser.parse_args()
 
     arch = normalize_arch(args.arch)
-    version = workspace_version()
+    version = project_version.version()
     out_dir = args.out_dir.resolve()
     out_dir.mkdir(parents=True, exist_ok=True)
 

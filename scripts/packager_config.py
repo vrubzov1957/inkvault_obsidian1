@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
 """Resolve the effective cargo-packager configuration for InkVault.
 
-The committed ``packager.json`` stays the single source of truth. This helper applies
-the overrides cargo-packager 0.11.x cannot read by itself and prints the merged
-configuration, either as JSON for ``cargo packager --config`` or as one field value for
-shell scripts.
+The committed ``packager.json`` is the base configuration; the two numbers that decide *what this
+build is* come from the workspace manifest through :mod:`project_version`, so the packaged artifact
+is named ``InkVault-0.1.0-103-macos-arm64.dmg`` for the same reason the status bar says
+``v0.1.0-103``: one config file, one answer, for the binary and for the bundle (ADR-0221).
 
 Why a raw JSON string instead of a file: when ``--config`` points at a *file*,
 cargo-packager changes the working directory to that file's parent before resolving the
@@ -19,7 +19,7 @@ Overrides, all optional, all ignored when empty:
   INKVAULT_SIGNING_IDENTITY / APPLE_SIGNING_IDENTITY  macos.signingIdentity
   INKVAULT_ENTITLEMENTS                               macos.entitlements
   INKVAULT_FORMATS                                    formats (comma separated)
-  INKVAULT_VERSION                                    version
+  INKVAULT_VERSION                                    version (replaces the derived one)
   INKVAULT_OUT_DIR                                    outDir
   INKVAULT_BINARIES_DIR                               binariesDir
   INKVAULT_BEFORE_PACKAGING_COMMAND                   beforePackagingCommand
@@ -28,7 +28,7 @@ Usage:
 
   packager_config.py                              merged configuration as JSON
   packager_config.py --field macos.entitlements   one field of the merged configuration
-  packager_config.py --print-version              resolved version, checked against Cargo.toml
+  packager_config.py --print-version              the version this build is packaged as
 """
 
 from __future__ import annotations
@@ -36,9 +36,10 @@ from __future__ import annotations
 import argparse
 import json
 import os
-import re
 import sys
 from pathlib import Path
+
+import project_version
 
 ROOT = Path(__file__).resolve().parents[1]
 BASE_CONFIG = ROOT / "packager.json"
@@ -58,9 +59,6 @@ IDENTITY_VARIABLES = ("INKVAULT_SIGNING_IDENTITY", "APPLE_SIGNING_IDENTITY")
 
 #: Overrides whose value is a comma-separated list rather than a scalar.
 LIST_FIELDS = {"formats"}
-
-#: Matches the ``version`` key of the ``[workspace.package]`` table in Cargo.toml.
-WORKSPACE_VERSION = re.compile(r'(?ms)^\[workspace\.package\].*?^version\s*=\s*"([^"]+)"')
 
 
 def fail(message: str) -> None:
@@ -109,14 +107,8 @@ def load_base() -> dict:
 
 
 def workspace_version() -> str:
-    try:
-        text = (ROOT / "Cargo.toml").read_text(encoding="utf-8")
-    except OSError as error:
-        fail(f"cannot read Cargo.toml: {error}")
-    match = WORKSPACE_VERSION.search(text)
-    if not match:
-        fail("workspace.package version not found in Cargo.toml")
-    return match.group(1)
+    """The release, read from the workspace manifest by the one module that parses it."""
+    return project_version.release()
 
 
 def resolve() -> dict:
@@ -132,6 +124,11 @@ def resolve() -> dict:
             "cargo-packager 0.11.x fails with a misleading "
             '"Not a directory (os error 20)" without it'
         )
+
+    # The version is derived, not read from the base file: `packager.json` carries the release so the
+    # bundler has something valid on its own, and this is what turns it into `0.1.0-103` — the same
+    # string `crates/app/build.rs` put in the binary (ADR-0221).
+    set_path(config, "version", project_version.version())
 
     for variable, dotted in ENV_OVERRIDES.items():
         raw = environment(variable)
@@ -171,11 +168,13 @@ def main() -> None:
         version = str(get_path(config, "version") or "").strip()
         if not version:
             fail("the resolved configuration does not define a version")
-        # Only meaningful when the version was not deliberately overridden.
+        # The base file carries the release, so a drift there is a real error; an explicit
+        # `INKVAULT_VERSION` is a deliberate override and is not compared with anything.
         if not environment("INKVAULT_VERSION"):
             declared = workspace_version()
-            if declared != version:
-                fail(f"version drift: Cargo.toml declares {declared}, packager.json declares {version}")
+            committed = str(get_path(load_base(), "version") or "").strip()
+            if committed != declared:
+                fail(f"version drift: Cargo.toml declares {declared}, packager.json declares {committed}")
         print(version)
         return
 

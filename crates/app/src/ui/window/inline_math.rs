@@ -1,0 +1,409 @@
+//! Inline formulas: a typeset picture drawn **over** the span it replaces (iteration 103, item 6).
+//!
+//! A `$…$` formula in the middle of a sentence cannot be allowed to change the row's layout. The
+//! projection has already decided which bytes are visible and where every glyph sits, the caret is a
+//! **visible** byte index into that text, and re-shaping a row because a picture arrived would move
+//! the caret out from under the reader. So the picture is painted over the source span, inside the
+//! box the source text already occupies, and the source glyphs under it are covered for exactly as
+//! long as the picture is there.
+//!
+//! Three consequences, all deliberate:
+//!
+//! * The row's **height** never changes. [`inline_formula_fit`] caps the picture at one line height,
+//!   so a formula with a two-storey `\frac` is shrunk instead of pushing the paragraph apart.
+//! * The row's **width** never changes. The same rule caps the picture at the width of its own
+//!   source text, so a formula can never overlap the word after it.
+//! * Nothing is ever clipped and nothing is ever enlarged: a formula that does not fit its box is
+//!   scaled down, which is the only one of the three options that cannot produce an artifact.
+//!
+//! What that costs is stated in the iteration report rather than hidden here: a formula whose
+//! typeset form is much narrower than its LaTeX leaves symmetric padding on both sides, and a
+//! formula whose source soft-wraps across two visual rows is drawn as one picture over the widest
+//! row of its own footprint, with the rest of that footprint covered. Both are visible and neither is
+//! broken.
+//!
+//! The reveal rule is the fourth consequence: while the caret touches the formula the picture is not
+//! drawn at all, so the LaTeX is editable in place — the same contract `==highlight==` and
+//! `**bold**` already make with their markers.
+//!
+//! ## Why the source is covered by a rectangle and not by a transparent run
+//!
+//! Hiding the source glyphs in the highlight set and painting the picture in a paint closure are two
+//! decisions in two different phases, and they *disagree*: the run set is built while the element is
+//! built, when the layout has no geometry yet, so it cannot know that a span soft-wrapped across two
+//! rows — which is exactly the case the overlay refuses. The result was the reader's report: an
+//! empty field, with the picture absent **and** the LaTeX gone.
+//!
+//! `color: Some(transparent_black())` is not a way out either; it is a no-op, because
+//! `TextStyle::highlight` folds a run's colour in with `Hsla::blend` and blending an alpha-zero
+//! colour answers the original. `fade_out` does work, but it has the same phase problem.
+//!
+//! So the hiding is painted, in the same loop that paints the picture, after the same geometry test:
+//! a quad of the editor's own ground over the span, then the picture. One decision, one place. A span
+//! the overlay refuses keeps its source glyphs, which is the contract the reader asked for — if a
+//! formula cannot be drawn, show the LaTeX.
+
+use super::*;
+use crate::inline_image::InlineImageState;
+use std::sync::Arc;
+
+/// One formula that has been rasterized and is ready to be painted over its span.
+///
+/// The picture is carried rather than looked up again at paint time: the cache is a `RefCell` owned
+/// by the window, and a paint closure runs while the frame is being drawn — borrowing it there would
+/// make the overlay depend on the cache not being borrowed by the row builder above it.
+#[derive(Clone)]
+pub(super) struct InlineMathPicture {
+    /// The span of [`editor_block::PreparedBlock::text`] the picture replaces.
+    pub visible: Range<usize>,
+    pub image: Arc<gpui::RenderImage>,
+    pub width: u32,
+    pub height: u32,
+}
+
+/// How large to draw a formula inside a span of `span_width` × `line_height`.
+///
+/// Answers `None` for a span with no width (an empty formula, or a byte range that resolved to
+/// nothing) and for any non-finite input, so the caller paints nothing rather than a NaN rectangle.
+///
+/// The natural size is the **raster** size. The worker rasterizes at
+/// [`crate::inline_image::FORMULA_DPI`], so the picture is drawn at [`FORMULA_DISPLAY_SCALE`] of it
+/// before the fit is applied — the same two-thirds the block-formula row uses, which is what makes
+/// an inline formula and a display formula read at the same size.
+#[must_use]
+pub(super) fn inline_formula_fit(
+    natural_width: f32,
+    natural_height: f32,
+    span_width: f32,
+    line_height: f32,
+) -> Option<(f32, f32)> {
+    if !natural_width.is_finite()
+        || !natural_height.is_finite()
+        || !span_width.is_finite()
+        || !line_height.is_finite()
+    {
+        return None;
+    }
+    if natural_width <= 0.0 || natural_height <= 0.0 || span_width <= 0.0 || line_height <= 0.0 {
+        return None;
+    }
+    let width = natural_width * FORMULA_DISPLAY_SCALE;
+    let height = natural_height * FORMULA_DISPLAY_SCALE;
+    // Never enlarged: `1.0` is the ceiling, and the two ratios below are the fit. `min` rather than
+    // two branches because a formula that is both too tall and too wide must be shrunk by whichever
+    // bound bites harder, not by one of them and then the other.
+    let scale = (span_width / width).min(line_height / height).min(1.0);
+    // Every input is finite and positive by the guards above, so the ratio cannot be NaN; `<= 0.0`
+    // is the "no room at all" case and the only one that produces a zero-size rectangle.
+    if scale <= 0.0 {
+        return None;
+    }
+    Some(((width * scale).max(1.0), (height * scale).max(1.0)))
+}
+
+/// Where a `width`-wide picture starts inside a span of `rect_width` at `rect_left`.
+///
+/// **Centred**, because the picture and the source are different widths and the difference has to go
+/// somewhere. Left-aligning it left the whole difference on the right, so `$\rho \approx 1.2$` read
+/// as a short word followed by a suspicious gap — the reader's "ширина отличается" report. Centring
+/// splits the difference, which is what makes a run of formulas in a sentence look spaced rather
+/// than misaligned, and it is the same choice the block-formula row already makes for display math.
+///
+/// A picture wider than its span (only possible when the span was narrower than the raster at the
+/// same scale, which the fit forbids) is pinned to the left rather than centred out of the box.
+#[must_use]
+pub(super) fn inline_formula_left(rect_left: f32, rect_width: f32, width: f32) -> f32 {
+    let slack = rect_width - width;
+    if slack <= 0.0 {
+        rect_left
+    } else {
+        rect_left + slack / 2.0
+    }
+}
+
+/// The length of the `$` marker that opens `span`, read from the document source.
+///
+/// One byte for `$…$`, two for `$$…$$`. It is read from the source rather than assumed because it is
+/// the only thing that says how far **left** of the content a caret still counts as touching the
+/// formula: the projection reveals the opening marker for a caret anywhere in `start - len ..= start`,
+/// and a picture drawn over a formula the reader is editing is the one artifact this feature must not
+/// produce.
+#[must_use]
+pub(super) fn inline_math_delimiter_len(source: &str, span: &Range<SourceOffset>) -> usize {
+    let start = span.start.0;
+    if start >= 2 && source.get(start - 2..start) == Some("$$") {
+        2
+    } else {
+        1
+    }
+}
+
+/// Whether the caret is touching the formula at `span`, which means "show the LaTeX, not the picture".
+///
+/// Touching includes both markers and both edges, exactly like the projection's own reveal rule for
+/// every other Markdown construct: a caret just before the `$` is as much "on the formula" as one
+/// inside it, because the projection has already revealed the marker for that caret.
+#[must_use]
+pub(super) fn inline_math_revealed(
+    caret: Option<SourceOffset>,
+    span: &Range<SourceOffset>,
+    delimiter_len: usize,
+) -> bool {
+    let Some(caret) = caret else {
+        return false;
+    };
+    let start = span.start.0.saturating_sub(delimiter_len);
+    let end = span.end.0.saturating_add(delimiter_len);
+    caret.0 >= start && caret.0 <= end
+}
+
+/// The overlay that covers every ready formula's source and paints its picture, or `None` when there
+/// is nothing to draw.
+///
+/// One canvas for the whole row rather than one per formula: a canvas is a paint callback, and a row
+/// with four formulas would otherwise pay four callbacks and four element allocations for the same
+/// work. The layouts are passed as `(layout, visible offset)` pairs because a row whose Markdown
+/// marker hangs is shaped as **two** layouts, and a span is only drawable in the layout whose byte
+/// space holds it.
+///
+/// ## A formula whose source wraps
+///
+/// The rectangle comes from [`EditorTextLayout::range_row_rects`], the same call the find-match
+/// outline uses, which answers one rectangle per **visual row**. A formula in a narrow table cell
+/// wraps — `F = \frac{1}{2}\rho C_d A v^2` needs more width than a column has — and the first
+/// version of this function refused more than one rectangle, which left the cell showing its LaTeX
+/// forever. It does not refuse any more:
+///
+/// * the picture is drawn **once**, in the **widest** rectangle the span occupies, scaled to that
+///   rectangle's width and to one line height. The widest one because a span that starts near the end
+///   of a row has a narrow first segment, and a picture scaled to it would be unreadably small;
+/// * every rectangle the span occupies is **covered**, so the LaTeX cannot show beside the picture;
+/// * the row's height does not change, because every rectangle already exists — the cover paints over
+///   what is there and the picture is capped at one line.
+///
+/// The cost is that the rest of the span's footprint is empty: a two-row formula shows one typeset
+/// line and one blank line's worth of space. That is the honest trade — the alternative is re-flowing
+/// the line to fit a picture, which would move the caret (ADR-0220).
+///
+/// `mask` is the colour the cover is painted with. It is the editor's own ground, passed in rather
+/// than looked up, because a theme token resolves against the window's theme and this module has no
+/// window.
+pub(super) fn inline_math_overlay(
+    pictures: Vec<InlineMathPicture>,
+    layouts: Vec<(EditorTextLayout, usize)>,
+    line_height: f32,
+    mask: Hsla,
+) -> Option<AnyElement> {
+    if pictures.is_empty() || layouts.is_empty() || line_height <= 0.0 {
+        return None;
+    }
+    Some(
+        canvas(
+            |_, _, _| (),
+            move |_, _, window, _| {
+                let band = px(line_height);
+                for picture in &pictures {
+                    // The layout that owns this span. `len` is read here, inside the paint closure,
+                    // because `TextLayout::len` unwraps its shaped inner and panics before prepaint.
+                    let Some((layout, offset)) = layouts.iter().find(|(layout, offset)| {
+                        picture.visible.start >= *offset
+                            && picture.visible.end <= offset.saturating_add(layout.len())
+                    }) else {
+                        continue;
+                    };
+                    let (Some(start), Some(end)) = (
+                        picture.visible.start.checked_sub(*offset),
+                        picture.visible.end.checked_sub(*offset),
+                    ) else {
+                        continue;
+                    };
+                    let rects = layout.range_row_rects(start..end);
+                    // The widest segment the span occupies is where the picture goes: the segments
+                    // of a wrapped span are never equal, and the narrow one is the one that would
+                    // make the formula unreadable.
+                    let Some(target) = rects
+                        .iter()
+                        .max_by(|left, right| {
+                            f32::from(left.size.width).total_cmp(&f32::from(right.size.width))
+                        })
+                        .copied()
+                    else {
+                        continue;
+                    };
+                    let Some((width, height)) = inline_formula_fit(
+                        picture.width as f32,
+                        picture.height as f32,
+                        f32::from(target.size.width),
+                        line_height,
+                    ) else {
+                        continue;
+                    };
+                    // The cover, then the picture: the same loop, the same geometry, so the two can
+                    // never disagree about whether this span is drawn. One quad per segment, not one
+                    // union box — a union of two rows would paint over the text *beside* the formula
+                    // on both of them.
+                    for rect in &rects {
+                        window.paint_quad(fill(
+                            gpui::Bounds::new(rect.origin, size(rect.size.width, band)),
+                            mask,
+                        ));
+                    }
+                    // Centred in the line box rather than baseline-aligned: the raster carries its
+                    // own padding, so its baseline is not the text's, and centring is the only
+                    // alignment that keeps a tall formula and a short one on the same optical line.
+                    let top = target.top() + (band - px(height)) / 2.0;
+                    let left = px(inline_formula_left(
+                        f32::from(target.left()),
+                        f32::from(target.size.width),
+                        width,
+                    ));
+                    // `paint_image` answers whether the image could be uploaded this frame; a
+                    // picture that is not ready yet simply does not appear, and the next frame tries
+                    // again — the same contract the block-formula row accepts.
+                    let _ = window.paint_image(
+                        gpui::Bounds::new(Point::new(left, top), size(px(width), px(height))),
+                        Default::default(),
+                        picture.image.clone(),
+                        0,
+                        false,
+                    );
+                }
+            },
+        )
+        .absolute()
+        .top(rems(0.0 / 16.0))
+        .left(rems(0.0 / 16.0))
+        .size_full()
+        .into_any_element(),
+    )
+}
+
+/// The pictures for one row: every formula span that is not being edited and is already rasterized.
+///
+/// `Pending` and `Failed` are both "no picture", and both fall back to the source text — which is
+/// what the row already draws, so a formula that cannot be typeset degrades to the LaTeX the reader
+/// typed rather than to a hole. That is the whole fallback contract: `latex-rust` refusing a
+/// construct, the embedded face having no glyph for a character, and a raster that came back with no
+/// ink at all are all the same answer here.
+pub(super) fn inline_math_pictures(
+    spans: &[editor_block::PreparedInlineMath],
+    caret: Option<SourceOffset>,
+    source: &str,
+    font_px: u32,
+    cache: &RefCell<InlineImageCache>,
+    requests: &Sender<InlineImageRequest>,
+    owner: InlineImageOwner,
+) -> Vec<InlineMathPicture> {
+    let mut pictures = Vec::new();
+    for span in spans {
+        if inline_math_revealed(
+            caret,
+            &span.source,
+            inline_math_delimiter_len(source, &span.source),
+        ) {
+            continue;
+        }
+        let state = formula_preview(&span.latex, false, font_px, cache, requests, owner);
+        if let InlineImageState::Ready {
+            image,
+            width,
+            height,
+        } = state
+        {
+            pictures.push(InlineMathPicture {
+                visible: span.visible.clone(),
+                image,
+                width,
+                height,
+            });
+        }
+    }
+    pictures
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn span(range: Range<usize>) -> Range<SourceOffset> {
+        SourceOffset(range.start)..SourceOffset(range.end)
+    }
+
+    #[test]
+    fn a_formula_is_never_drawn_larger_than_its_line() {
+        // A single-line formula at the body raster size is shorter than a 24 px line, so it is drawn
+        // at the display scale and nothing else.
+        let (width, height) = inline_formula_fit(120.0, 30.0, 400.0, 24.0).expect("fits");
+        assert_eq!(height, 20.0);
+        assert_eq!(width, 80.0);
+    }
+
+    #[test]
+    fn a_tall_formula_is_shrunk_to_one_line_instead_of_pushing_the_row_apart() {
+        // Two lines of raster, four times the height of the band: the cap is the line height and the
+        // width shrinks with it, so the picture keeps its aspect ratio.
+        let (width, height) = inline_formula_fit(100.0, 90.0, 400.0, 24.0).expect("fits");
+        assert!((height - 24.0).abs() < 0.001, "{height}");
+        let ratio = width / height;
+        assert!((ratio - 100.0 / 90.0).abs() < 0.001, "{ratio}");
+    }
+
+    #[test]
+    fn a_formula_wider_than_its_source_is_shrunk_to_the_source_width() {
+        let (width, height) = inline_formula_fit(600.0, 20.0, 50.0, 24.0).expect("fits");
+        assert!((width - 50.0).abs() < 0.001, "{width}");
+        assert!(height < 24.0);
+    }
+
+    #[test]
+    fn nothing_is_drawn_for_a_box_with_no_room() {
+        assert!(inline_formula_fit(10.0, 10.0, 0.0, 24.0).is_none());
+        assert!(inline_formula_fit(0.0, 10.0, 10.0, 24.0).is_none());
+        assert!(inline_formula_fit(10.0, 10.0, 10.0, 0.0).is_none());
+        assert!(inline_formula_fit(f32::NAN, 10.0, 10.0, 24.0).is_none());
+    }
+
+    /// The picture sits in the middle of the span, and the two gaps add up to the slack.
+    ///
+    /// This is the reader's width report turned into an assertion: a typeset formula is usually
+    /// narrower than its LaTeX, and the difference has to be split rather than all left on one side.
+    #[test]
+    fn a_narrower_picture_is_centred_in_its_span() {
+        assert_eq!(inline_formula_left(100.0, 80.0, 40.0), 120.0);
+        // Exactly filling the span, and wider than it, both answer the span's own left edge: a
+        // picture must never start left of the box it replaces.
+        assert_eq!(inline_formula_left(100.0, 40.0, 40.0), 100.0);
+        assert_eq!(inline_formula_left(100.0, 40.0, 60.0), 100.0);
+    }
+
+    #[test]
+    fn the_caret_reveals_the_formula_from_its_own_markers_inward() {
+        let formula = span(10..13);
+        // `$x^2$`: the markers are bytes 9 and 13.
+        assert!(!inline_math_revealed(None, &formula, 1));
+        assert!(!inline_math_revealed(Some(SourceOffset(8)), &formula, 1));
+        assert!(inline_math_revealed(Some(SourceOffset(9)), &formula, 1));
+        assert!(inline_math_revealed(Some(SourceOffset(11)), &formula, 1));
+        assert!(inline_math_revealed(Some(SourceOffset(13)), &formula, 1));
+        assert!(inline_math_revealed(Some(SourceOffset(14)), &formula, 1));
+        assert!(!inline_math_revealed(Some(SourceOffset(15)), &formula, 1));
+    }
+
+    #[test]
+    fn a_display_marker_is_two_bytes_of_reveal() {
+        let formula = span(12..13);
+        assert!(inline_math_revealed(Some(SourceOffset(10)), &formula, 2));
+        assert!(!inline_math_revealed(Some(SourceOffset(9)), &formula, 2));
+    }
+
+    #[test]
+    fn the_delimiter_length_is_read_from_the_source() {
+        let source = "a $x$ and $$y$$";
+        // `x` is at 3..4, its `$` at 2; `y` is at 12..13, its `$$` at 10..12.
+        assert_eq!(inline_math_delimiter_len(source, &span(3..4)), 1);
+        assert_eq!(inline_math_delimiter_len(source, &span(12..13)), 2);
+        // A span at the very start of the source has no bytes to its left and cannot panic.
+        assert_eq!(inline_math_delimiter_len("$x$", &span(1..2)), 1);
+        assert_eq!(inline_math_delimiter_len("", &span(0..0)), 1);
+    }
+}

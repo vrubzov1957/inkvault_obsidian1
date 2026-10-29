@@ -1,5 +1,47 @@
 # Changelog
 
+## Iteration 103 — the caret finds its cell, the anchor finds its heading, and a formula fits the line — 2026-10-30
+
+- **A caret in a table cell belongs to that cell.** A row added or column added by the `+` controls
+  could not take the caret: an empty cell has no visible byte of its own, so the run-based search
+  answered the end of the run *before* the cell — the previous cell. The cell that owns the caret's
+  **source** byte claims it now, and a click is clamped into the cell it landed in, so the two agree
+  (ADR-0217).
+- **The caret is visible in every table cell**, painted from the cell that owns it; a cell with no
+  glyphs puts it at its own content origin instead of nowhere.
+- **The table's `+` controls no longer sit on a cell.** The table is 16 px narrower than the column
+  and the add-column control lives in that gutter, revealed on the row's hover; the last row gains a
+  hover-revealed band below its bottom edge that adds a row. Both are chips, so the clickable surface
+  is visible before it is hovered.
+- **`[text](#heading)` links jump to their heading.** A `#fragment` is neither a note nor a URL, so
+  the click used to fall through every branch. The fragment now resolves through GitHub's heading
+  slug in `inkvault-core` and jumps with the outline's own call; a fragment that names no heading
+  says so (ADR-0218).
+- **The version and the iteration are configuration, not source.** `[workspace.package] version` and
+  `[workspace.metadata.inkvault] iteration` in `Cargo.toml` are the only two numbers in the
+  repository. The build script joins them into `0.1.0-103` and hands the binary one string;
+  `scripts/project_version.py` answers the same string to every packaging script and recipe, so
+  `just version`, the status bar and the `.dmg` in `dist/` cannot disagree. Only a **positive**
+  iteration appends a suffix — `0`, a negative value and an absent key are all a release, and no
+  consumer can see a trailing `-` (ADR-0221, superseding ADR-0219).
+- **A formula inside a sentence — and inside a table cell — is typeset in place.** `$…$` is
+  rasterized off the paint path by the existing inline-image worker and painted **over** its own
+  span, capped at one line height and at the width of its source, with the source covered while it is
+  there and the LaTeX revealed as soon as the caret touches it. A table cell draws its own formulas
+  from its own layout, and a formula too wide for its box — a narrow cell, a wrapped sentence — is
+  scaled down to the widest row of its own footprint rather than refused. A formula the engine cannot
+  set, or one whose raster carries no ink at all, shows its original text instead of a blank field.
+  The row's layout never changes, so the caret cannot move and the row cannot grow (ADR-0220).
+- **Two more strings are translated** — the unlock failure and the created-note notice — and the
+  encrypted-vault error sentences are built from the catalog rather than assembled in English. The
+  catalog holds 755 ids and every one has a Russian translation.
+- **Two defects the reader found before the iteration closed are fixed in it.** Clicking into a table
+  cell panicked the whole window: the caret's byte index was clamped with `TextLayout::len` while the
+  element was being built, and that value does not exist until prepaint, so the clamp moved inside
+  the paint closure. And an inline formula drew its picture over LaTeX that was still legible —
+  `color: transparent` is a no-op in gpui, because a run's colour is *blended* and blending an
+  alpha-zero colour answers the original, so the glyphs are hidden with `fade_out` instead.
+
 ## Iteration 102 — the table stays a table, and a formula becomes a picture — 2026-10-29
 
 - **The encrypted-vault dialogs are window-sized overlays.** `render_encrypted_overlays` was a

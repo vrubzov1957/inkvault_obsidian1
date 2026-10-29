@@ -68,9 +68,12 @@ pub(super) fn offset_is_link(block: &VisualBlock, source: &str, offset: SourceOf
     }
     let text = &source[start..end];
     let local = SourceOffset(offset.0 - start);
-    // The two questions `open_link_at` asks, in its order: a vault link, then a URL. A hand that
-    // omitted the URL would refuse to appear over a link the click does follow.
-    openable_link_at(text, local).is_some() || external_link_at(text, local).is_some()
+    // The three questions `open_link_at` asks, in its order: a same-note heading anchor, a vault
+    // link, then a URL. A hand that omitted any of them would refuse to appear over a link the click
+    // does follow (iteration 103, item 2 added the first).
+    anchor_link_at(text, local).is_some()
+        || openable_link_at(text, local).is_some()
+        || external_link_at(text, local).is_some()
 }
 
 pub(super) fn source_offset_for_pointer_row(
@@ -79,13 +82,14 @@ pub(super) fn source_offset_for_pointer_row(
     point: Point<Pixels>,
 ) -> SourceOffset {
     if let Some(cell) = pointer_cell_for_point(&row.cells.borrow(), point) {
-        return source_offset_for_pointer(
+        let mapped = source_offset_for_pointer(
             block,
             Some(&cell.layout),
             cell.visible_offset,
             point,
             PointerScope::Segment,
         );
+        return pointer_cell_source_offset(mapped, cell);
     }
     source_offset_for_pointer(
         block,
@@ -94,6 +98,22 @@ pub(super) fn source_offset_for_pointer_row(
         point,
         PointerScope::WholeRow,
     )
+}
+
+/// Confine a cell's mapped byte to the cell's own source span.
+///
+/// A cell's source span is contiguous and its visible text is exactly its text, so an answer
+/// outside that span can only have come from the hidden chrome between two cells. Without this
+/// clamp an empty cell — the one a `+` column just added — resolves to the end of the cell before
+/// it, and the next keystroke lands there (iteration 103, item 1a).
+///
+/// Split from the geometry above so the rule can be tested without a text system: the hit test
+/// needs one, this decision does not.
+pub(super) fn pointer_cell_source_offset(
+    mapped: SourceOffset,
+    cell: &EditorPointerCellLayout,
+) -> SourceOffset {
+    inkvault_core::display_map::clamp_source_to_span(mapped, cell.source.clone())
 }
 
 /// Which cell of a rendered Markdown table row answers for `point`.

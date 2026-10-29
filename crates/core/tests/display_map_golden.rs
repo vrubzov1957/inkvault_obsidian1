@@ -3,6 +3,7 @@ use inkvault_core::{
     display_map::{
         CodeBlockPart, MarkdownTableAlignment, MarkdownTableRowKind, TextStyleId, VisualRun,
         build_display_map, build_display_map_with_source_mode, build_reading_display_map,
+        cell_visible_byte_to_source, visible_byte_to_source,
     },
 };
 
@@ -821,6 +822,68 @@ fn a_rendered_table_row_visible_text_is_exactly_its_cells() {
             );
         }
     }
+}
+
+/// A click inside a rendered cell must name a byte **inside that cell**.
+///
+/// Iteration 103, item 1a. The row's visible text is the cells concatenated, so the pipes and the
+/// padding between two cells occupy no visible width at all. A byte on a cell boundary — and every
+/// byte of an empty cell — therefore resolved to the end of the run *before* the cell, which is the
+/// hidden chrome ahead of it: clicking the empty column a `+` had just added put the caret before
+/// the pipe, so the next keystroke landed in the previous cell.
+#[test]
+fn a_click_inside_a_table_cell_names_a_byte_inside_that_cell() {
+    // The two shapes the `+` controls produce: an empty trailing column and an empty middle cell.
+    for source in [
+        "| a | b |  |\n| --- | --- | --- |\n| c | d |  |\n",
+        "| a |  | c |\n| --- | --- | --- |\n| x |  | z |\n",
+    ] {
+        let map = build_display_map(source, Revision(72), usize::MAX);
+        for block in &map.blocks {
+            let Some(row) = block.table_row.as_ref() else {
+                continue;
+            };
+            for (index, cell) in row.cells.iter().enumerate() {
+                // Every byte the cell's own visible text can be asked about, plus the one past its
+                // end, which is where a click past the text lands.
+                for visible in cell.visible.start..=cell.visible.end {
+                    let mapped = cell_visible_byte_to_source(block, cell, visible);
+                    assert!(
+                        mapped.0 >= cell.source.start.0 && mapped.0 <= cell.source.end.0,
+                        "cell {index} of {source:?}: visible {visible} mapped to {} outside {:?}",
+                        mapped.0,
+                        cell.source
+                    );
+                }
+            }
+        }
+    }
+
+    // The empty trailing cell of `| a | b |  |`: its own insertion point, not the `a` it sits behind.
+    let source = "| a | b |  |\n| --- | --- | --- |\n";
+    let map = build_display_map(source, Revision(73), usize::MAX);
+    let header = map.blocks[0].table_row.as_ref().expect("rendered header");
+    let empty = &header.cells[2];
+    assert_eq!(empty.text, "");
+    assert_eq!(empty.visible, 2..2);
+    assert_eq!(
+        empty.source.start.0, 11,
+        "the cell sits between the last two pipes"
+    );
+    // The plain mapping cannot answer this cell at all: it resolves the position to the end of the
+    // run *before* it, which is the previous cell — the defect. Pinned as a relationship rather than
+    // as a byte, because which byte it answers is an artifact of how the hidden chrome is split and
+    // has no meaning of its own; what matters is that it never lands in the empty cell.
+    let plain = visible_byte_to_source(&map.blocks[0], 2);
+    assert!(
+        plain.0 < empty.source.start.0,
+        "the plain mapping answered {plain:?}, which is not the empty cell"
+    );
+    assert_eq!(
+        cell_visible_byte_to_source(&map.blocks[0], empty, 2),
+        empty.source.start,
+        "the cell-aware mapping answers the empty cell itself"
+    );
 }
 
 #[test]

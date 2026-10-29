@@ -47,6 +47,8 @@ mod spelling;
 mod spotlight;
 mod theme;
 mod ui;
+// The build's own version, in one place (iteration 103, item 3).
+mod version;
 
 use bootstrap::LaunchOptions;
 use gpui::{App, Application};

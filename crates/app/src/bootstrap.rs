@@ -662,45 +662,70 @@ fn encrypted_vault_name(input: &str) -> Result<String, String> {
         || trimmed == ".."
         || trimmed.contains(['/', '\\', '\0'])
     {
-        return Err("Enter a vault name without path separators.".to_owned());
+        return Err(crate::i18n::tr("Enter a vault name without path separators.").to_owned());
     }
     let name = if trimmed.to_ascii_lowercase().ends_with(".inkvault") {
         trimmed.to_owned()
     } else {
         format!("{trimmed}.inkvault")
     };
-    inkvault_core::vault::storage::validate_export_component(&name)
-        .map_err(|_| "That vault name cannot be used on every supported platform.".to_owned())?;
+    inkvault_core::vault::storage::validate_export_component(&name).map_err(|_| {
+        crate::i18n::tr("That vault name cannot be used on every supported platform.").to_owned()
+    })?;
     Ok(name)
 }
 
 fn encrypted_open_error(error: inkvault_core::vault::storage::StorageError) -> String {
+    use crate::i18n::{tr, tr_args};
     use inkvault_core::vault::storage::StorageError;
     match error {
-        StorageError::AuthenticationFailed => "Could not unlock this vault. The password may be incorrect or the vault may be damaged.".to_owned(),
-        StorageError::LockBusy => "This vault is already open in another InkVault window.".to_owned(),
-        StorageError::UnsupportedKdfParameters => "This vault uses unsupported password-derivation parameters.".to_owned(),
-        StorageError::UnsupportedFormat => "This Cryptomator vault format or cipher suite is not supported.".to_owned(),
-        other => format!("Could not safely open encrypted vault: {other}"),
+        // A wrong password and a damaged container are deliberately one sentence: the engine cannot
+        // tell the reader which it is, and guessing would be a lie about their own vault.
+        StorageError::AuthenticationFailed => tr(
+            "Could not unlock this vault. The password may be incorrect or the vault may be damaged.",
+        )
+        .to_owned(),
+        StorageError::LockBusy => tr("This vault is already open in another InkVault window.").to_owned(),
+        StorageError::UnsupportedKdfParameters => {
+            tr("This vault uses unsupported password-derivation parameters.").to_owned()
+        }
+        StorageError::UnsupportedFormat => {
+            tr("This Cryptomator vault format or cipher suite is not supported.").to_owned()
+        }
+        other => tr_args(
+            "Could not safely open encrypted vault: {detail}",
+            &[("detail", &other.to_string())],
+        ),
     }
 }
 
 fn encrypted_create_error(error: inkvault_core::vault::storage::StorageError) -> String {
+    use crate::i18n::{tr, tr_args};
     use inkvault_core::vault::storage::StorageError;
     match error {
         StorageError::PassphraseTooShort => {
-            "Use at least 20 characters for a new vault password.".to_owned()
+            tr("Use at least 20 characters for a new vault password.").to_owned()
         }
-        StorageError::PassphraseMismatch => "The password and confirmation do not match.".to_owned(),
-        StorageError::Collision => "That folder already exists. Choose another name.".to_owned(),
+        StorageError::PassphraseMismatch => {
+            tr("The password and confirmation do not match.").to_owned()
+        }
+        StorageError::Collision => {
+            tr("That folder already exists. Choose another name.").to_owned()
+        }
         StorageError::InvalidPath => {
-            "That vault name cannot be used on every supported platform.".to_owned()
+            tr("That vault name cannot be used on every supported platform.").to_owned()
         }
-        StorageError::RecoveryRequired => {
-            "The vault was created but its temporary files could not be cleaned up. Check the selected folder and remove any InkVault-Create-Staging directory before trying again.".to_owned()
+        StorageError::RecoveryRequired => tr(
+            "The vault was created but its temporary files could not be cleaned up. Check the selected folder and remove any InkVault-Create-Staging directory before trying again.",
+        )
+        .to_owned(),
+        StorageError::LockBusy => {
+            tr("The new vault is already open in another InkVault window.").to_owned()
         }
-        StorageError::LockBusy => "The new vault is already open in another InkVault window.".to_owned(),
-        other => format!("Could not create the encrypted vault: {other}"),
+        other => tr_args(
+            "Could not create the encrypted vault: {detail}",
+            &[("detail", &other.to_string())],
+        ),
     }
 }
 

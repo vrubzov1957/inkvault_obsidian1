@@ -117,7 +117,10 @@ use inkvault_core::{
         prepare_external_workspace, remove_external_entry_if_safe, reobserve_external_existence,
         save_external_session,
     },
-    links::{LinkResolution, external_link_at, openable_link_at, resolve_wikilink},
+    links::{
+        LinkResolution, anchor_link_at, external_link_at, heading_offset_for_anchor,
+        openable_link_at, resolve_wikilink,
+    },
     markdown::{OutlineHeading, active_outline_index, source_line_index_at},
     quick_open::{PathItem, PathItemKind},
     save::{
@@ -473,6 +476,22 @@ const TABLE_CELL_PADDING_X: f32 = 8.0;
 const TABLE_CELL_RULE_WIDTH: f32 = 1.0;
 /// Width of the border a table row draws along its own left and right edge, in logical pixels.
 const TABLE_ROW_EDGE_WIDTH: f32 = 1.0;
+/// The strip to the right of a rendered table where its "add column" control lives, in logical
+/// pixels at 100% zoom (iteration 103, item 1c).
+///
+/// The control used to be an absolutely positioned overlay on the row's own right edge, which put a
+/// `+` **inside** the last cell and made a click there ambiguous. A table now spends this much of
+/// the text column on a gutter instead, so the control is outside the border box and overlaps
+/// nothing. The number is the width of the glyph plus its padding: narrower and the `+` crowds the
+/// border, wider and the table visibly stops being full width.
+const TABLE_ADD_COLUMN_GUTTER: f32 = 16.0;
+/// Height of the band under a rendered table's last row that carries its "add row" control.
+///
+/// Inside the row's border box, not below it: a strip that painted outside its own box would
+/// desynchronise the virtual list's height arithmetic, and one that appeared only on hover would
+/// make the note jump under the pointer. A table therefore always ends with this much quiet space,
+/// which is also what a table followed immediately by a paragraph needed.
+const TABLE_ADD_ROW_BAND: f32 = 12.0;
 const TRANSFORM_PREVIEW_OVERDRAW_PX: f32 = 96.0;
 const GIT_STATUS_DELAY: Duration = Duration::from_millis(140);
 const GIT_CHANGES_REFRESH_INTERVAL: Duration = Duration::from_secs(2);
@@ -1636,6 +1655,13 @@ struct EditorPointerCellLayout {
     bounds: Bounds<Pixels>,
     layout: EditorTextLayout,
     visible_offset: usize,
+    /// The cell's own bytes in the source.
+    ///
+    /// The pointer clamps its answer into this. A rendered row's visible text is the cells
+    /// concatenated, so the pipes and padding between two cells occupy no visible width and a byte
+    /// on a cell boundary — or any byte of an empty cell — would otherwise resolve to the hidden
+    /// chrome *before* the cell (iteration 103, item 1a).
+    source: Range<SourceOffset>,
 }
 
 /// The edge-autoscroll that keeps a drag-selection growing while the pointer is held at (or past)
@@ -2875,6 +2901,13 @@ enum LinkDestination {
     External(String),
     /// A vault note, resolved against the tree the way a wikilink is.
     Vault(VaultRelativePath, String),
+    /// A heading in the note that is already open: `[…](#heading)` or `[[#heading]]`
+    /// (iteration 103, item 2).
+    ///
+    /// Its own variant rather than a `Vault` with a fragment, because it is answered inside this
+    /// document — no file is opened, no tree is consulted, and the note the reader is reading keeps
+    /// its scroll position's meaning.
+    Anchor(String),
 }
 
 mod plugins;
@@ -4140,7 +4173,7 @@ impl WorkspaceWindow {
                 display_name,
                 begin_rename,
             } => {
-                self.show_notice(format!("Created {display_name}"));
+                self.show_notice(tr_args("Created {name}", &[("name", &display_name)]));
                 let created_id = self.vault.tree.by_path(&relative_path).map(|node| node.id);
                 if let Some(file_id) = created_id
                     && let Some(parent_id) =
@@ -10556,12 +10589,24 @@ impl WorkspaceWindow {
     /// A destination with an openable scheme goes to the system URL handler -- the same call a
     /// browser makes, so the user's default browser and mail client are honoured. Anything else is
     /// a vault path and resolves against the note tree.
-    fn open_link_at(&mut self, offset: SourceOffset, cx: &mut Context<Self>) -> bool {
+    fn open_link_at(
+        &mut self,
+        offset: SourceOffset,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
         let Some(document_id) = self.vault.active_document else {
             return false;
         };
         let destination = self.vault.documents.get(&document_id).and_then(|document| {
             let source = document.editor.source();
+            // A same-note heading anchor is asked first: `[[#heading]]` is a wikilink by syntax, so
+            // `openable_link_at` deliberately refuses it, and the order here is the same order the
+            // pointer's hand uses (`offset_is_link`) — otherwise the hand and the click disagree
+            // (iteration 103, item 2).
+            if let Some(anchor) = anchor_link_at(&source, offset) {
+                return Some(LinkDestination::Anchor(anchor.fragment));
+            }
             // The same question the pointer's hand asks (`offset_is_link`), so the affordance and the
             // click cannot disagree — in particular an `![[picture]]` embed is neither (iteration 98).
             if let Some(link) = openable_link_at(&source, offset) {
@@ -10577,6 +10622,28 @@ impl WorkspaceWindow {
         };
 
         match destination {
+            LinkDestination::Anchor(fragment) => {
+                let heading = self.vault.documents.get(&document_id).and_then(|document| {
+                    heading_offset_for_anchor(&document.editor.source(), &fragment)
+                });
+                match heading {
+                    // The outline's own jump, so an anchor lands exactly where clicking the
+                    // heading in the outline lands: caret placed, row revealed, projection
+                    // invalidated.
+                    Some(offset) => {
+                        self.activate_outline_heading(offset, window, cx);
+                        true
+                    }
+                    None => {
+                        self.show_notice(tr_args(
+                            "No heading matches this link: {anchor}",
+                            &[("anchor", &fragment)],
+                        ));
+                        cx.notify();
+                        true
+                    }
+                }
+            }
             LinkDestination::External(url) => {
                 // `App::open_url` is GPUI's own platform hook: macOS goes through
                 // `NSWorkspace openURL:`, so the destination never passes through a shell.
@@ -10622,7 +10689,7 @@ impl WorkspaceWindow {
         true
     }
 
-    fn on_open_link(&mut self, _: &OpenLink, _: &mut Window, cx: &mut Context<Self>) {
+    fn on_open_link(&mut self, _: &OpenLink, window: &mut Window, cx: &mut Context<Self>) {
         let Some(offset) = self
             .vault
             .active_document
@@ -10631,7 +10698,7 @@ impl WorkspaceWindow {
         else {
             return;
         };
-        if !self.open_link_at(offset, cx) {
+        if !self.open_link_at(offset, window, cx) {
             self.show_notice(tr("No link at caret"));
             cx.notify();
         }
@@ -22887,6 +22954,17 @@ impl WorkspaceWindow {
                                         stats.child(selection)
                                     }),
                             )
+                            // The build's own identity, last in the strip (iteration 103, item 3).
+                            // It is the one readout that never changes while the window is open, so
+                            // it sits furthest from the eye and costs one short string per frame —
+                            // and it is what a bug report needs in order to name a build at all.
+                            .child(
+                                div()
+                                    .id("status-version")
+                                    .flex_none()
+                                    .whitespace_nowrap()
+                                    .child(format!("v{}", crate::version::version())),
+                            )
                     }),
             )
             // The pane toggle closes the bar, outside the readout gate: it is chrome like the rail,
@@ -25988,9 +26066,11 @@ impl Focusable for WorkspaceWindow {
 }
 
 mod formula;
+mod inline_math;
 mod table_edit;
 mod table_layout;
 use formula::*;
+use inline_math::*;
 use table_layout::*;
 
 mod editor_render;
@@ -26743,7 +26823,7 @@ impl Render for EditorSurface {
                             cx.notify();
                             return;
                         }
-                        if open_link && workspace.open_link_at(offset, cx) {
+                        if open_link && workspace.open_link_at(offset, window, cx) {
                             return;
                         }
                         let task_click = event.click_count == 1

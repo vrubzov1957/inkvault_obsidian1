@@ -740,5 +740,18 @@
   "“{word}” is not a word the dictionary can hold": "«{word}» — не слово, которое словарь может принять",
   "“{word}” was already in the dictionary": "«{word}» уже было в словаре",
   "↑/↓ previews revisions · ▶ restores locally": "↑/↓ — просмотр ревизий · ▶ — восстановить локально",
-  "↑↓ select   Enter open   Tab narrow": "↑↓ выбор   Enter открыть   Tab сузить"
+  "↑↓ select   Enter open   Tab narrow": "↑↓ выбор   Enter открыть   Tab сузить",
+  "Could not unlock this vault. The password may be incorrect or the vault may be damaged.": "Не удалось разблокировать хранилище. Возможно, пароль неверен или хранилище повреждено.",
+  "This vault is already open in another InkVault window.": "Это хранилище уже открыто в другом окне InkVault.",
+  "This vault uses unsupported password-derivation parameters.": "Это хранилище использует неподдерживаемые параметры вывода ключа из пароля.",
+  "This Cryptomator vault format or cipher suite is not supported.": "Этот формат хранилища Cryptomator или набор шифров не поддерживается.",
+  "Could not safely open encrypted vault: {detail}": "Не удалось безопасно открыть зашифрованное хранилище: {detail}",
+  "That folder already exists. Choose another name.": "Такая папка уже существует. Выберите другое имя.",
+  "That vault name cannot be used on every supported platform.": "Такое имя хранилища нельзя использовать на всех поддерживаемых платформах.",
+  "The vault was created but its temporary files could not be cleaned up. Check the selected folder and remove any InkVault-Create-Staging directory before trying again.": "Хранилище создано, но временные файлы удалить не удалось. Проверьте выбранную папку и удалите каталог InkVault-Create-Staging, прежде чем повторить попытку.",
+  "The new vault is already open in another InkVault window.": "Новое хранилище уже открыто в другом окне InkVault.",
+  "Could not create the encrypted vault: {detail}": "Не удалось создать зашифрованное хранилище: {detail}",
+  "Enter a vault name without path separators.": "Введите имя хранилища без разделителей пути.",
+  "Created {name}": "Создано: {name}",
+  "No heading matches this link: {anchor}": "Ни один заголовок не соответствует ссылке: {anchor}"
 }

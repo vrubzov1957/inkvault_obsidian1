@@ -9,7 +9,10 @@ pub use builder::{
     build_display_map_with_source_mode, build_plain_display_map, build_reading_display_map,
     inline_reveal_spans_at, lone_embedded_image,
 };
-pub use hit_test::visible_byte_to_source;
+pub use hit_test::{
+    cell_visible_byte_to_source, clamp_source_to_span, visible_byte_to_source,
+    visible_byte_to_source_in_span,
+};
 pub use model::{
     CodeBlockPart, DisplayMap, EmbeddedImageContentKey, LIST_BULLET_LABEL,
     LIST_BULLET_SUBSTITUTION, MarkdownTableAlignment, MarkdownTableCell, MarkdownTableColumn,

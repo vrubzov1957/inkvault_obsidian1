@@ -13427,6 +13427,408 @@ for number in range(206, 215):
     assert "ADR-0%d" % number in report, number
 PY101H'
 
+# Iteration 103 (ADR-0217..0220). The four guards below are the iteration behaviour: the
+# table cell that owns the caret, the anchor that resolves through a slug, the one version
+# string, and the inline formula painted over its own span. The fifth is the bundling guard
+# every iteration carries.
+
+check "Iteration 103 a table row has no layout of its own so the cell owns the caret" bash -c 'python3 -S - <<"PY103A"
+import re
+from pathlib import Path
+
+
+def read(rel):
+    return Path(rel).read_text(encoding="utf-8")
+
+
+def flat(text):
+    return re.sub(r"\s+", " ", text)
+
+
+def body(text, name):
+    start = text.index("fn " + name + "(")
+    start = text.rindex("\n", 0, start) + 1
+    indent = len(text[start:]) - len(text[start:].lstrip())
+    return flat(text[start : text.index("\n" + " " * indent + "}", start)])
+
+
+window = read("crates/app/src/ui/window/mod.rs")
+hit = read("crates/core/src/display_map/hit_test.rs")
+block = read("crates/app/src/ui/editor_block.rs")
+render = read("crates/app/src/ui/window/editor_render.rs")
+pointer = read("crates/app/src/ui/window/editor_pointer.rs")
+table_layout = read("crates/app/src/ui/window/table_layout.rs")
+
+# The mapping that can answer an empty cell, and the clamp that keeps a click in the cell it hit.
+assert "pub fn cell_visible_byte_to_source(" in hit, "the cell-aware mapping is gone"
+assert "pub fn clamp_source_to_span(" in hit, "the span clamp is gone"
+assert "pub fn visible_byte_to_source_in_span(" in hit, "the span mapper is gone"
+
+flat_block = flat(block)
+assert "pub caret_source: Option<SourceOffset>," in block, "the caret source byte is gone"
+assert (
+    "let caret_source = decorations .caret .filter(|caret| caret.0 >= block.source.start.0 "
+    "&& caret.0 <= block.source.end.0);" in flat_block
+), "the caret source byte is no longer filtered to this block"
+assert "caret_byte = Some(cell.visible.start + local);" in flat_block, (
+    "a table cell no longer claims the caret, so an empty cell answers the cell before it"
+)
+
+assert "const TABLE_ADD_COLUMN_GUTTER: f32 = 16.0;" in window, "the column gutter is gone"
+assert "const TABLE_ADD_ROW_BAND: f32 = 12.0;" in window, "the add-row band is gone"
+flat_render = flat(render)
+assert "let table_width = table_border_box_width(readable_width, gutter);" in flat_render, (
+    "the table is not narrowed by its own gutter"
+)
+assert (
+    "pub(super) fn table_border_box_width(readable_width: f32, gutter: f32) -> f32 {" in table_layout
+), "the border-box width helper is gone"
+assert "(readable_width - gutter).max(1.0)" in table_layout, (
+    "the gutter is not spent outside the border box"
+)
+assert ".w(px(table_width))" in flat_render, "the table row is not the narrowed width"
+assert (
+    "div() .relative() .w_full() .group(row_hover.clone()) .child(frame) .child(" in flat_render
+), "the add-column control is not a sibling of the table border box"
+assert "\"table-add-row-{}-{index}\"" in flat_render, "the add-row band is gone"
+assert "caret_layout .caret_position_for_index(index)" in flat_render, (
+    "the caret in a table cell is not painted from the cell that owns it"
+)
+# `TextLayout::len` unwraps the shaped inner, which is `None` until the cell has been prepainted, so
+# the clamp has to be read inside the paint closure. Reading it while the element is built panicked
+# the whole window the first time the caret entered a table cell (iteration 103, item 1b).
+assert "let index = index.min(caret_layout.len());" in flat_render, (
+    "the caret index is no longer clamped inside the paint closure"
+)
+assert flat_render.count("caret_layout.len()") == 1, (
+    "the caret index is clamped somewhere other than the paint closure, which panics before prepaint"
+)
+assert "fn pointer_cell_source_offset(" in pointer, "the pointer cell clamp is gone"
+assert "pointer_cell_source_offset(mapped, cell)" in flat(pointer), (
+    "a click no longer clamps into the cell it landed in"
+)
+print("ok A")
+PY103A'
+
+check "Iteration 103 an anchor link resolves through the heading slug before any other rule" bash -c 'python3 -S - <<"PY103B"
+import re
+from pathlib import Path
+
+
+def read(rel):
+    return Path(rel).read_text(encoding="utf-8")
+
+
+def flat(text):
+    return re.sub(r"\s+", " ", text)
+
+
+def body(text, name):
+    start = text.index("fn " + name + "(")
+    start = text.rindex("\n", 0, start) + 1
+    indent = len(text[start:]) - len(text[start:].lstrip())
+    return flat(text[start : text.index("\n" + " " * indent + "}", start)])
+
+
+links = read("crates/core/src/links.rs")
+window = read("crates/app/src/ui/window/mod.rs")
+
+assert "pub fn heading_anchor(text: &str) -> String {" in links, "the heading slug is gone"
+assert "pub fn heading_offset_for_anchor(source: &str, fragment: &str)" in links, (
+    "the anchor to heading lookup is gone"
+)
+assert "pub fn anchor_link_at(source: &str, offset: SourceOffset) -> Option<AnchorLink> {" in links, (
+    "the anchor link is gone"
+)
+quote = chr(39)
+assert "if link.target.trim_start().starts_with(" + quote + "#" + quote + ") {" in links, (
+    "a note link may still claim a fragment, which is the anchor rule to answer"
+)
+assert (
+    "assert_eq!( heading_anchor(\"Часть 4. Мягкие тела и физика уровня BeamNG\"), "
+    "\"часть-4-мягкие-тела-и-физика-уровня-beamng\" );" in flat(links)
+), "the reader exact anchor pair is no longer pinned"
+
+open_link = body(window, "open_link_at")
+assert open_link.index("anchor_link_at(&source, offset)") < open_link.index(
+    "openable_link_at(&source, offset)"
+), "the anchor rule no longer runs before the note rule"
+assert open_link.index("openable_link_at(&source, offset)") < open_link.index(
+    "external_link_at(&source, offset)"
+), "the note rule no longer runs before the URL rule"
+assert "activate_outline_heading(" in open_link, (
+    "an anchor does not jump with the outline call, so the two destinations can disagree"
+)
+print("ok B")
+PY103B'
+
+check "Iteration 103 the version and the iteration are configuration and every path reads them" bash -c 'python3 -S - <<"PY103C"
+import re
+from pathlib import Path
+
+
+def read(rel):
+    return Path(rel).read_text(encoding="utf-8")
+
+
+def flat(text):
+    return re.sub(r"\s+", " ", text)
+
+
+version = read("crates/app/src/version.rs")
+window = read("crates/app/src/ui/window/mod.rs")
+
+assert "env!(\"INKVAULT_VERSION\")" in version, (
+    "the version module no longer reads the value the build decided"
+)
+assert "pub const ITERATION" not in version, "the iteration is a Rust constant again"
+assert "pub const SEMVER" not in version, "the release is a Rust constant again"
+assert "0.1.0" not in version, "a copy of the release number is back in Rust source"
+assert "= 103;" not in version, "the iteration is spelled in Rust source again"
+assert "mod version;" in read("crates/app/src/main.rs"), "the version module is not compiled"
+assert "crate::version::version()" in window, "nothing in the window shows the version"
+assert "id(\"status-version\")" in flat(window), "the status bar has no version readout"
+
+root = read("Cargo.toml")
+head = root[root.index("[workspace.package]") :].split("\n[")[0]
+assert "version = \"0.1.0\"" in head, "the workspace does not declare the release number"
+assert "iteration = 103" in root[root.index("[workspace.metadata.inkvault]") :], (
+    "the iteration is not a key of its own table"
+)
+assert "\"version\": \"0.1.0\"" in read("packager.json"), "the packager manifest disagrees"
+
+# The build reads the same two keys. Only a **positive** iteration may name a build: a zero, a
+# negative value and an absent key all fall back to the release, because the alternative is a
+# trailing minus in every place the number is displayed.
+build = read("crates/app/build.rs")
+assert "join(\"../../Cargo.toml\")" in build, "the build no longer reads the workspace manifest"
+assert "cargo:rerun-if-changed={}" in build, (
+    "a manifest edit no longer rebuilds the crate, so the binary can report a stale number"
+)
+assert "cargo:rustc-env=INKVAULT_VERSION=" in build, (
+    "the build no longer hands the version to the compiler"
+)
+assert "Ok(number) if number > 0 => number," in build, (
+    "the join no longer requires a positive iteration"
+)
+assert "Ok(_) => 0," in build and "None => 0," in build, (
+    "a zero, negative or absent iteration no longer falls back to a release"
+)
+assert "if iteration > 0 {" in build, (
+    "the suffix is appended without a guard, which can leave a trailing minus"
+)
+assert "format!(\"{release}-{iteration}\")" in build, (
+    "the version no longer carries the iteration"
+)
+assert "the build cannot name itself without it" not in build, (
+    "a missing iteration panics the build again instead of building a release"
+)
+
+# The scripts answer the same question through one resolver, and no packaging path keeps a parser of
+# its own: two parsers are two answers the first time the table moves.
+resolver = read("scripts/project_version.py")
+assert "ITERATION_TABLE = \"[workspace.metadata.inkvault]\"" in resolver, (
+    "the script resolver reads a different table than the build"
+)
+assert "ITERATION_KEY = \"iteration\"" in resolver, (
+    "the script resolver reads a different key than the build"
+)
+assert "if number > 0 else release()" in resolver, (
+    "the script resolver can append an empty iteration"
+)
+assert "return 0" in resolver, "the script resolver refuses a tree with no iteration"
+
+portable = read("scripts/package_portable.py")
+assert "import project_version" in portable, "the portable packager parses the version itself"
+assert "project_version.version()" in portable, "the portable packager ignores the resolver"
+assert "workspace_version" not in portable, "a second parser is back in the portable packager"
+
+config = read("scripts/packager_config.py")
+assert "project_version.release()" in config, "the packager config parses the release itself"
+assert "project_version.version()" in config, "the packager config ignores the resolver"
+assert "WORKSPACE_VERSION" not in config, "a second parser is back in the packager config"
+
+# And the recipes: `just version` is how a human asks, and every dev run says which build it is.
+justfile = read("Justfile")
+assert "scripts/project_version.py" in justfile, "no recipe can ask for the version"
+assert "\nversion:\n" in justfile, "the version recipe is gone"
+assert "\nversion-check:\n" in justfile, "the drift check recipe is gone"
+assert "project_version.py --check" in justfile, "the drift check does not run the resolver"
+assert "InkVault %s" in justfile, "a dev run no longer says which build it is"
+
+# The literal exists in exactly one module. A plugin manifest spells a plugin own version in its
+# fixtures, which is a different number about a different thing, so the scan is the app surface.
+surface = list(Path("crates/app/src/ui").rglob("*.rs")) + [
+    Path("crates/app/src/bootstrap.rs"),
+    Path("crates/app/src/main.rs"),
+]
+copies = [str(path) for path in surface if "0.1.0" in path.read_text(encoding="utf-8")]
+assert copies == [], "a second copy of the release number is back: %s" % copies
+print("ok C")
+PY103C'
+
+check "Iteration 103 an inline formula is painted over its own span and never moves the text" bash -c 'python3 -S - <<"PY103D"
+import re
+from pathlib import Path
+
+
+def read(rel):
+    return Path(rel).read_text(encoding="utf-8")
+
+
+def flat(text):
+    return re.sub(r"\s+", " ", text)
+
+
+inline = read("crates/app/src/ui/window/inline_math.rs")
+block = read("crates/app/src/ui/editor_block.rs")
+render = read("crates/app/src/ui/window/editor_render.rs")
+worker = read("crates/app/src/inline_image.rs")
+
+assert "pub(super) fn inline_formula_fit(" in inline, "the fit rule is gone"
+assert "(span_width / width).min(line_height / height).min(1.0)" in inline, (
+    "the picture is no longer capped by both the line height and the source width"
+)
+assert "pub(super) fn inline_formula_left(" in inline, "the picture is no longer centred"
+assert "pub(super) fn inline_math_revealed(" in inline, "the caret no longer reveals the source"
+assert "pub(super) fn inline_math_overlay(" in inline, "the overlay is gone"
+assert "window.paint_image(" in inline, "the overlay does not paint the picture"
+assert "range_row_rects(" in inline, "the overlay does not use the row rect geometry"
+
+# The cover and the picture are one decision: same loop, after the same geometry test. Hiding the
+# source in the run set instead is the reader empty field -- the run set is built before the layout
+# has geometry, so it cannot know what the overlay will refuse.
+assert "window.paint_quad(" in inline, "nothing covers the source under the picture"
+cover = inline.index("window.paint_quad(")
+picture = inline.index("window.paint_image(")
+assert cover < picture, "the cover is painted after the picture, so the LaTeX shows through"
+# A formula that wraps in a narrow cell used to be refused outright, which left the cell showing its
+# LaTeX forever. It is drawn now, in the widest row of its own footprint, over one cover per row.
+assert "max_by(|left, right| {" in inline, (
+    "a wrapped formula is no longer drawn, so a narrow cell keeps its LaTeX"
+)
+assert inline.index("for rect in &rects {") < cover or "for rect in &rects" in inline, (
+    "the cover is not one quad per row, so it can paint over text beside the formula"
+)
+assert "inline_math_highlights" not in inline and "inline_math_highlights" not in render, (
+    "the source is hidden in the run set again, which cannot agree with the paint"
+)
+assert "fade_out = Some(1.0)" not in inline, "a faded run is back where the cover belongs"
+
+flat_block = flat(block)
+assert "pub inline_math: Vec<PreparedInlineMath>," in block, (
+    "the row no longer carries its formula spans"
+)
+assert "if style == TextStyleId::Math && !replacement && block.formula.is_none()" in flat_block, (
+    "the Math run is not collected, or a one formula row would be painted twice"
+)
+assert "a_formula_inside_a_table_cell_is_a_span_of_that_cell" in block, (
+    "a formula in a table cell is not pinned to its own cell"
+)
+
+flat_render = flat(render)
+assert ".filter(|_| prepared.inline_math.is_empty())" in flat_render, (
+    "a row with a formula takes the shaped fast path, which has no per run geometry"
+)
+assert "let highlights = prepared.highlights.clone();" in flat_render, (
+    "the row rewrites its run set to hide a formula again"
+)
+assert flat_render.count("inline_math_overlay(") == 3, (
+    "the overlay is not built for the prose row, its hanging prefix half and the table cell"
+)
+assert "fn formula_mask() -> gpui::Hsla {" in render, (
+    "the cover is not painted in the editor own ground, so it shows as a box"
+)
+assert "formula_band_px(reading_mode, font_scale)" in flat_render, (
+    "a block formula can grow its row outside reading mode"
+)
+assert "fn formula_raster_has_ink(" in worker, (
+    "a formula that typesets to nothing is painted as an empty field instead of falling back"
+)
+
+for path in ("crates/app/src/ui/window/editor_render.rs", "crates/app/src/ui/window/inline_math.rs"):
+    assert "latex_to_png" not in read(path), "LaTeX is typeset on the paint path in %s" % path
+print("ok D")
+
+PY103D'
+
+check "Iteration 103 the unlock failure and the created notice are translated" bash -c 'python3 -S - <<"PY103E"
+import json
+import re
+from pathlib import Path
+
+
+def read(rel):
+    return Path(rel).read_text(encoding="utf-8")
+
+
+def flat(text):
+    return re.sub(r"\s+", " ", text)
+
+
+catalog = json.loads(read("crates/app/assets/locales/ru.json"))
+messages = catalog["messages"] if isinstance(catalog, dict) and "messages" in catalog else catalog
+for message in (
+    "Could not unlock this vault. The password may be incorrect or the vault may be damaged.",
+    "Created {name}",
+    "No heading matches this link: {anchor}",
+):
+    assert message in messages, "the catalog is missing %r" % message
+    assert isinstance(messages[message], str) and messages[message].strip() != "", (
+        "%r has no translation" % message
+    )
+
+bootstrap = flat(read("crates/app/src/bootstrap.rs"))
+assert "fn encrypted_open_error(" in bootstrap, "the unlock error builder is gone"
+assert "tr_args(" in bootstrap or "crate::i18n::tr(" in bootstrap, (
+    "the bootstrap errors are not translated"
+)
+assert "Could not unlock this vault" in bootstrap, (
+    "the unlock sentence is no longer the id the builder asks for"
+)
+print("ok E")
+PY103E'
+
+check "Iteration 103 the decision records, worklog and report are bundled" bash -c 'python3 -S - <<"PY103F"
+from pathlib import Path
+
+
+def read(rel):
+    return Path(rel).read_text(encoding="utf-8")
+
+
+adrs = [
+    "0217-iteration-103-a-table-row-has-no-layout-of-its-own.md",
+    "0218-iteration-103-an-anchor-link-resolves-through-the-heading-slug.md",
+    "0219-iteration-103-the-version-is-one-string-with-the-iteration.md",
+    "0220-iteration-103-an-inline-formula-is-painted-over-its-own-span.md",
+    "0221-iteration-103-correction-the-version-is-configuration.md",
+]
+index = read("docs/adr/README.md")
+for name in adrs:
+    text = read("docs/adr/" + name)
+    assert "- Status: Accepted" in text, name
+    assert "- Date: 2026-10-30" in text, name
+    assert name in index, name + " is not indexed"
+    assert "## Decision" in text and "## Consequences" in text, name
+# The correction names the decision it replaces, and quotes the clause it replaces: a superseding
+# record that only says "changed" leaves the reader to find what changed.
+correction = read("docs/adr/" + adrs[4])
+assert "- Supersedes: ADR-0219" in correction, "the correction does not name what it supersedes"
+assert "a `u32` constant in that module" in correction, (
+    "the correction does not quote the clause it replaces"
+)
+assert "## Iteration 103 " in read("CHANGELOG.md"), "the changelog does not carry the iteration"
+assert Path("docs/working/inkvault-iteration-103-worklog.md").is_file(), "the worklog is missing"
+report = read("docs/iteration_reports/inkvault-iteration-103-report.md")
+assert "## Status" in report, "the report has no Status section"
+assert any(verdict in report for verdict in ("**SUCCESS**", "**PARTIAL**", "**BLOCKED**")), (
+    "the report does not state a verdict"
+)
+for number in range(217, 222):
+    assert "ADR-0%d" % number in report, number
+PY103F'
+
 # --- Worker: report and stop -------------------------------------------------
 #
 # A worker has run its stripe and printed nothing. The sentinel carries the number of guards

@@ -16,8 +16,25 @@ export GPUI_FXC_PATH := `bash ./scripts/windows_fxc.sh`
 cargo := "bash ./scripts/cargo_toolchain.sh --run"
 export INKVAULT_RUSTC_BIN := `bash ./scripts/cargo_toolchain.sh --rustc`
 
+# The version is configuration, not source (ADR-0221). `Cargo.toml`'s `[workspace.package] version`
+# and `[workspace.metadata.inkvault] iteration` are the only two numbers in the repository, and
+# `scripts/project_version.py` is the one thing a recipe asks. `crates/app/build.rs` reads the same
+# two keys for the binary, so `just version`, the status bar and the `.dmg` in `dist/` are the same
+# string by construction rather than by discipline. No recipe below spells a number.
+python := "bash ./scripts/run-python.sh"
+
 default:
     @just --list
+
+# The version this tree is: `0.1.0-103`, or `0.1.0` when the manifest names no positive iteration.
+version:
+    @{{python}} ./scripts/project_version.py
+
+# Fail when a copy of the release disagrees with the manifest. `packager.json` is the one copy that
+# cannot be derived, so it is the one a drift check can catch; the packager itself is handed the full
+# `release-iteration` at package time and never reads the committed file's number.
+version-check:
+    @{{python}} ./scripts/project_version.py --check
 
 bootstrap:
     rustup show
@@ -29,7 +46,11 @@ bootstrap:
 
 # `cargo` and INKVAULT_RUSTC_BIN are resolved once at the top of this file, for every recipe: the
 # dev recipes used to be the only four that did it, which is the gap iteration 92 closed.
+#
+# The banner is not decoration: a dev run and a package run have to be able to prove they are the same
+# build, and the number they print comes from the manifest rather than from this file (ADR-0221).
 dev *args:
+    @printf 'InkVault %s\n' "$({{python}} ./scripts/project_version.py)"
     {{cargo}} run -p inkvault-app --locked -- {{args}}
 
 # Target-only render profiling path. Telemetry is dormant in normal `just dev` and becomes active

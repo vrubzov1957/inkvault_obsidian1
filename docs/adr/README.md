@@ -327,3 +327,21 @@ Changes to the architectural rules in the implementation handbook require an ADR
 - [ADR-0216](0216-iteration-102-a-table-stays-rendered-and-edits-its-source.md) — iteration 102: a
   table stays rendered under the caret, its delimiter row accepts every GFM dash count, and its edge
   `+` controls apply one guarded source edit.
+- [ADR-0217](0217-iteration-103-a-table-row-has-no-layout-of-its-own.md) — iteration 103: a table
+  row has no layout of its own, so the caret belongs to the cell that owns the byte and the `+`
+  controls live in a gutter outside the border box.
+- [ADR-0218](0218-iteration-103-an-anchor-link-resolves-through-the-heading-slug.md) — iteration
+  103: a `#fragment` link resolves through the GitHub heading slug in `inkvault-core`, asked before
+  the note and URL rules, and jumps with the outline's own call.
+- [ADR-0219](0219-iteration-103-the-version-is-one-string-with-the-iteration.md) — iteration 103:
+  the version is `CARGO_PKG_VERSION` plus one iteration constant, `packager.json` is the checked
+  duplicate, and the status bar shows it.
+- [ADR-0220](0220-iteration-103-an-inline-formula-is-painted-over-its-own-span.md) — iteration 103:
+  an inline `$…$` formula is typeset off the paint path and painted **over** its own span, capped at
+  one line height and its source width, with its glyphs made transparent and the source revealed by
+  the caret.
+- [ADR-0221](0221-iteration-103-correction-the-version-is-configuration.md) — iteration 103
+  correction, supersedes ADR-0219: the version and the iteration are two keys in `Cargo.toml`, the
+  build script joins them into one `INKVAULT_VERSION`, `scripts/project_version.py` is the one
+  resolver every recipe and packaging script asks, and only a **positive** iteration appends a
+  suffix.

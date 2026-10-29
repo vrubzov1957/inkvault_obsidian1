@@ -20,6 +20,19 @@ rust-version = "1.99"
 license = "LicenseRef-Proprietary"
 authors = ["InkVault contributors"]
 
+# The iteration this tree is (iteration 103, ADR-0221).
+#
+# This table and `[workspace.package] version` above are the **only** two numbers in the repository:
+# `crates/app/build.rs` joins them into `0.1.0-103` and injects that into the binary, and
+# `scripts/project_version.py` answers the same string to every packaging script and recipe. No Rust
+# file, and no script, spells either number a second time.
+#
+# Only a **positive** iteration names a build. `0`, a negative number and deleting the key are all
+# "this is a release": the suffix is dropped, the binary reports `0.1.0`, and no consumer can ever
+# see a trailing `-`.
+[workspace.metadata.inkvault]
+iteration = 103
+
 [workspace.dependencies]
 gpui = "=0.2.2"
 floem-editor-core = "=0.2.0"

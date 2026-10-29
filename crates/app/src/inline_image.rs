@@ -510,7 +510,31 @@ fn load_and_decode(source: &InlineImageSource) -> Result<DecodedInlineImage, Str
             color,
         } => render_formula_png(latex, *font_px, *display, *color)?,
     };
-    decode_image_bytes(&bytes)
+    let decoded = decode_image_bytes(&bytes)?;
+    // A formula that typeset to **nothing** is a failure, not a picture. `latex-rust` answers `Ok`
+    // for a construct it parsed but could not set — a `\text{…}` whose characters the embedded face
+    // has no glyph for is the case that produced this check — and the reader then saw an empty field
+    // where the LaTeX used to be. The pixels are already decoded here, so the test is one pass over
+    // the alpha channel on the worker thread and costs the UI nothing. The row's fallback for
+    // `Failed` is the source text, which is exactly what the reader asked for: if it cannot be
+    // drawn, show the formula.
+    if matches!(source, InlineImageSource::Formula { .. }) && !formula_raster_has_ink(&decoded) {
+        return Err("the typeset formula has no visible glyphs".into());
+    }
+    Ok(decoded)
+}
+
+/// Whether a formula raster carries any visible glyph.
+///
+/// Alpha is the fourth byte of the BGRA frame [`decode_image_bytes`] produces, so "no ink" is "every
+/// alpha is zero" — the answer `latex-rust` gives for a construct it parsed but could not set.
+fn formula_raster_has_ink(decoded: &DecodedInlineImage) -> bool {
+    decoded
+        .pixels
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .any(|pixel| pixel[3] != 0)
 }
 
 /// The resolution a formula is rasterized at. The row draws it at `96 / 144` of its pixel size,
@@ -1002,6 +1026,30 @@ mod tests {
         assert!(
             render_formula_png("\\notacommand{x}", 16, true, (255, 255, 255)).is_err(),
             "an unsupported construct must be an error, never a fake render"
+        );
+    }
+
+    /// A formula whose raster has no ink is reported as a failure, so the row shows the source.
+    ///
+    /// This is the contract the reader asked for in as many words: if a formula cannot be drawn, the
+    /// original text is what has to be on screen. The check lives on the worker, after the decode it
+    /// already performs, so it costs one pass over the alpha channel and nothing on the UI thread.
+    #[test]
+    fn a_formula_that_typesets_to_nothing_is_a_failure_not_a_picture() {
+        let blank = DecodedInlineImage {
+            width: 8,
+            height: 8,
+            pixels: vec![0; 8 * 8 * 4],
+        };
+        assert!(
+            !formula_raster_has_ink(&blank),
+            "an all-zero buffer has no ink"
+        );
+        let png = render_formula_png("x^2", 16, false, (0, 0, 0)).expect("renders");
+        let inked = decode_image_bytes(&png).expect("decodes");
+        assert!(
+            formula_raster_has_ink(&inked),
+            "a real formula must carry ink, or the blank check would reject every formula"
         );
     }
 

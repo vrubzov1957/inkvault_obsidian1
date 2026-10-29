@@ -693,6 +693,42 @@ fn image_ceiling_px(reading_mode: bool, font_scale: f32) -> f32 {
         * IMAGE_MAX_HEIGHT_LINES
 }
 
+/// How many text lines a **display** formula may occupy in reading mode.
+const FORMULA_READING_HEIGHT_LINES: f32 = 4.0;
+
+/// The height a **block** formula's row may take, by mode.
+///
+/// The two modes want opposite things and the reader said so. Non-reading mode is a source view where
+/// every row is one text line; a `$$…$$` row that grew because its raster was 40 px tall broke that
+/// rhythm, so the ceiling there is **exactly one line** and the picture is shrunk to fit — a
+/// two-storey `\frac` or a matrix gets smaller instead of pushing the paragraph apart.
+///
+/// Reading mode is the finished document, where a display formula is meant to be *displayed*: the
+/// ceiling is a few lines of the reading size, bounded so that a pathological raster cannot take the
+/// viewport, and never enlarged past its raster scale.
+fn formula_band_px(reading_mode: bool, font_scale: f32) -> f32 {
+    let line = editor_block::line_height_px_for_mode(
+        inkvault_core::display_map::TextStyleId::Body,
+        reading_mode,
+    ) * font_scale;
+    if reading_mode {
+        line * FORMULA_READING_HEIGHT_LINES
+    } else {
+        line
+    }
+}
+
+/// The colour an inline formula's source is covered with: the editor's own ground.
+///
+/// The overlay paints a rectangle over the span *before* the picture, so the LaTeX underneath cannot
+/// show through the raster's own padding. Painting that rectangle in the editor's background is what
+/// makes it invisible; a literal would draw a visible box on every theme but the default one. The
+/// editor body is `bg(BG_EDITOR)` in both modes, and a table cell has no ground of its own, so one
+/// colour is right for every surface a formula can sit on.
+fn formula_mask() -> gpui::Hsla {
+    gpui::Hsla::from(BG_EDITOR.rgba())
+}
+
 /// The scale one picture is drawn at inside the readable column.
 ///
 /// Split out from the row so the ceiling can be tested without a text system, because the rule
@@ -879,6 +915,37 @@ pub(super) fn render_editor_block(
         })
     } else {
         None
+    };
+
+    // The inline formulas this row draws **over** its own text (iteration 103, item 6). Asked for
+    // here rather than inside the text branch because the answer decides two things: which spans are
+    // painted over, and — from the same list — which spans' glyphs are made transparent underneath.
+    // Asking twice would be a second source→visible map, and the two would disagree the first time a
+    // formula failed to rasterize.
+    //
+    // A row that is one block formula is excluded by `prepare` itself (`inline_math` is empty for
+    // it), so there is no overlap between the two picture paths.
+    let inline_math_pictures = if prepared.inline_math.is_empty() {
+        Vec::new()
+    } else {
+        inline_math_pictures(
+            &prepared.inline_math,
+            prepared.caret_source,
+            source,
+            formula_raster_px(
+                editor_block::font_px_for_mode(
+                    inkvault_core::display_map::TextStyleId::Body,
+                    reading_mode,
+                ) * font_scale,
+            ),
+            inline_image_cache,
+            inline_image_requests,
+            InlineImageOwner {
+                document_id,
+                revision,
+                line_index: block.line_index,
+            },
+        )
     };
 
     // Indentation guides represent source indentation, not presentation wrapping. Derive the
@@ -1134,13 +1201,18 @@ pub(super) fn render_editor_block(
                 let natural_width = width.max(1) as f32;
                 let natural_height = height.max(1) as f32;
                 let max_width = (readable_width - image_indent).max(32.0);
-                let max_height = image_ceiling_px(reading_mode, font_scale);
+                let band = formula_band_px(reading_mode, font_scale);
                 let scale = (max_width / natural_width)
-                    .min(max_height / natural_height)
+                    .min(band / natural_height)
                     .min(FORMULA_DISPLAY_SCALE)
                     .clamp(0.01, 1.0);
                 let display_width = (natural_width * scale).max(1.0);
                 let display_height = (natural_height * scale).max(1.0);
+                // Outside reading mode the row is one text line whatever the raster is: the picture
+                // is centred inside that band, so the document keeps its vertical rhythm while the
+                // formula is being written. In reading mode the row takes the picture's own height,
+                // already capped at [`FORMULA_READING_HEIGHT_LINES`].
+                let row_height = if reading_mode { display_height } else { band };
                 let render_image = image.clone();
                 let group =
                     SharedString::from(format!("formula-controls-{}-{index}", document_id.0));
@@ -1188,8 +1260,9 @@ pub(super) fn render_editor_block(
                 });
                 div()
                     .w_full()
-                    .min_h(px(display_height))
+                    .h(px(row_height))
                     .flex()
+                    .items_center()
                     .justify_center()
                     .cursor(text_cursor)
                     .child(
@@ -1261,6 +1334,10 @@ pub(super) fn render_editor_block(
                 .cursor(text_cursor)
         } else {
             let is_header = table.kind == MarkdownTableRowKind::Header;
+            let table_line_height = editor_block::line_height_px_for_mode(
+                inkvault_core::display_map::TextStyleId::Body,
+                reading_mode,
+            ) * font_scale;
             let mut row = div()
                 .w_full()
                 .min_w(rems(0.0 / 16.0))
@@ -1307,21 +1384,24 @@ pub(super) fn render_editor_block(
                 window,
             );
             let cell_padding = TABLE_CELL_PADDING_X * ui_zoom;
+            // The table's own border box, which is the text column less the gutter its "add column"
+            // control lives in. The control is therefore outside the border and overlaps no cell
+            // (iteration 103, item 1c); the price is that every table is this much narrower than
+            // the prose around it, which is one constant away from being undone.
+            let gutter = TABLE_ADD_COLUMN_GUTTER * ui_zoom;
+            let table_width = table_border_box_width(readable_width, gutter);
             // Only what is left of the row after its own edge and every cell's chrome can hold text.
             let box_widths =
-                table_cell_box_widths(&metrics.min, &metrics.max, readable_width, cell_padding);
+                table_cell_box_widths(&metrics.min, &metrics.max, table_width, cell_padding);
             // The width the cells actually need: their border boxes plus the row's own two edges.
             // When the content fits, `table_cell_box_widths` has already made this exactly
-            // `readable_width`, so the two agree and nothing scrolls; when it does not, this is
+            // `table_width`, so the two agree and nothing scrolls; when it does not, this is
             // *wider*, and that surplus is what the row is allowed to slide.
             let natural_width =
                 table_row_natural_width(&box_widths, TABLE_ROW_EDGE_WIDTH * ui_zoom);
-            let strip_width = natural_width.max(readable_width);
-            let table_overflow = table_horizontal_overflow(
-                &box_widths,
-                readable_width,
-                TABLE_ROW_EDGE_WIDTH * ui_zoom,
-            );
+            let strip_width = natural_width.max(table_width);
+            let table_overflow =
+                table_horizontal_overflow(&box_widths, table_width, TABLE_ROW_EDGE_WIDTH * ui_zoom);
             // Read through the clamp rather than trusting the stored number: a table that used to
             // overflow and now fits must draw at zero, not at a stale offset only its own content
             // can explain.
@@ -1336,6 +1416,13 @@ pub(super) fn render_editor_block(
             // rather than a layout of its own, because the table places the cells and there is no
             // single layout whose x-coordinates describe the row.
             let cell_geometries = Rc::new(RefCell::new(Vec::new()));
+            // The one cell that owns the caret, if this row holds it. A table row has no layout of
+            // its own, so the caret cannot be painted from `text_layout` the way every other row
+            // paints it — the cell that owns the caret's **source** byte paints it instead
+            // (iteration 103, item 1b). The choice is made by source byte rather than by visible
+            // byte because one visible byte can name two source bytes: the end of one cell and the
+            // start of the next are the same visible offset.
+            let mut caret_cell: Option<(EditorTextLayout, usize)> = None;
             let mut strip = div()
                 .relative()
                 .left(px(-table_offset))
@@ -1387,15 +1474,45 @@ pub(super) fn render_editor_block(
                 let content = StyledText::new(slice.to_owned()).with_highlights(highlights);
                 let layout = EditorTextLayout::Rich(content.layout().clone());
                 let visible_offset = cell.visible.start;
+                // The cell's own inline formulas. A table row has no layout to borrow, so a formula
+                // inside a cell is drawn from **the cell's** layout and byte offset — and the cell is
+                // `overflow_hidden`, so a picture can never spill into its neighbour. Without this
+                // the cell kept painting its LaTeX and the reader saw the source in a table and the
+                // typeset form everywhere else (iteration 103, item 6).
+                let cell_pictures = inline_math_pictures
+                    .iter()
+                    .filter(|picture| {
+                        picture.visible.start >= cell.visible.start
+                            && picture.visible.end <= cell.visible.end
+                    })
+                    .cloned()
+                    .collect::<Vec<_>>();
+                let cell_formula_overlay = inline_math_overlay(
+                    cell_pictures,
+                    vec![(layout.clone(), visible_offset)],
+                    table_line_height,
+                    formula_mask(),
+                );
+                if caret_cell.is_none()
+                    && let Some(caret) = prepared.caret_source
+                    && caret.0 >= cell.source.start.0
+                    && caret.0 <= cell.source.end.0
+                {
+                    caret_cell = Some((layout.clone(), visible_offset));
+                }
                 // The row's own paint ranges, against this cell's layout. The ranges are
                 // row-relative and each overlay clamps to its own byte space, so the cell never has
                 // to clip them -- it only has to say where its slice begins.
                 let (behind, front) = decoration_layers(&layout, visible_offset, &prepared.paint);
                 let cell_capture = cell_geometries.clone();
+                let cell_source = cell.source.clone();
                 cell_view = cell_view
                     .when_some(behind, |cell, layer| cell.child(layer))
                     .child(content)
                     .when_some(front, |cell, layer| cell.child(layer))
+                    // Over the glyphs, under the pointer capture below: the cover has to paint
+                    // *after* the text it hides, and the capture canvas paints nothing.
+                    .when_some(cell_formula_overlay, |cell, layer| cell.child(layer))
                     .child(
                         canvas(
                             move |bounds, _, _| {
@@ -1403,6 +1520,7 @@ pub(super) fn render_editor_block(
                                     bounds,
                                     layout: layout.clone(),
                                     visible_offset,
+                                    source: cell_source.clone(),
                                 });
                             },
                             |_, _, _, _| {},
@@ -1489,58 +1607,29 @@ pub(super) fn render_editor_block(
             } else {
                 strip.into_any_element()
             };
-            let mut row = row.group(table_hover_group.clone()).child(strip);
-            // The two narrow plus strips are the pointer's way into the table's source without
-            // revealing it. They are zero-opacity until the table row group is hovered, so a table
-            // at rest looks exactly as it did before, and a press never moves the caret into the
-            // row (iteration 102, item 4c).
-            let column_weak = gpui::WeakEntity::clone(weak);
-            let column_group = table.group;
-            row = row.child(
-                div()
-                    .id(SharedString::from(format!(
-                        "table-add-column-{}-{index}",
-                        document_id.0
-                    )))
-                    .absolute()
-                    .top_0()
-                    .right_0()
-                    .bottom_0()
-                    .w(rems(14.0 / 16.0))
-                    .opacity(0.0)
-                    .group_hover(table_hover_group.clone(), |style| style.opacity(1.0))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .cursor_pointer()
-                    .on_mouse_down(MouseButton::Left, |_, _, app| app.stop_propagation())
-                    .on_click(move |_, _, app| {
-                        app.stop_propagation();
-                        let _ = column_weak.update(app, |this, cx| {
-                            this.add_table_column(document_id, column_group, cx);
-                        });
-                    })
-                    .child(
-                        div()
-                            .text_size(rems(13.0 / 16.0))
-                            .text_color(TEXT_MUTED)
-                            .child("+"),
-                    ),
-            );
+            // The row's own box: the cells, and — on the table's last row — the band its "add row"
+            // control lives in. A **column**, so the band is inside the border box and adds height
+            // the virtual list can measure; a strip that painted outside its own box would
+            // desynchronise the scrollbar (see the pinned-image note below), and one that appeared
+            // only on hover would make the note jump under the pointer.
+            let mut frame = row
+                .w(px(table_width))
+                .flex()
+                .flex_col()
+                .group(table_hover_group.clone())
+                .child(strip);
             if table_last_row {
                 let row_weak = gpui::WeakEntity::clone(weak);
                 let row_group = table.group;
-                row = row.child(
+                frame = frame.child(
                     div()
                         .id(SharedString::from(format!(
                             "table-add-row-{}-{index}",
                             document_id.0
                         )))
-                        .absolute()
-                        .left_0()
-                        .right_0()
-                        .bottom_0()
-                        .h(rems(13.0 / 16.0))
+                        .w_full()
+                        .h(px(TABLE_ADD_ROW_BAND * ui_zoom))
+                        .flex_none()
                         .opacity(0.0)
                         .group_hover(table_hover_group, |style| style.opacity(1.0))
                         .flex()
@@ -1555,14 +1644,109 @@ pub(super) fn render_editor_block(
                             });
                         })
                         .child(
+                            // A chip rather than a bare glyph: the band is the clickable surface and
+                            // a `+` floating in the middle of it says nothing about that. The chip
+                            // is the band's background made visible (iteration 103, item 1d).
                             div()
-                                .text_size(rems(13.0 / 16.0))
+                                .px(rems(6.0 / 16.0))
+                                .rounded_sm()
+                                .bg(BG_HOVER)
+                                .text_size(rems(11.0 / 16.0))
                                 .text_color(TEXT_MUTED)
                                 .child("+"),
                         ),
                 );
             }
-            row
+            // The caret, painted from the cell that owns it. A table row has no layout of its own,
+            // so this is the one row whose caret cannot come from `text_layout`; without it a cell
+            // holding the caret looked exactly like a cell that did not (iteration 103, item 1b).
+            if let Some(caret_byte) = caret_byte
+                && let Some((caret_layout, caret_offset)) = caret_cell
+            {
+                let index = caret_byte.saturating_sub(caret_offset);
+                frame = frame.child(
+                    canvas(
+                        |_, _, _| (),
+                        move |_, _, window, _| {
+                            // The clamp is read **here**, inside the paint closure, and not while
+                            // the element is built: `TextLayout::len` unwraps the shaped inner,
+                            // which is `None` until the cell's own text element has been
+                            // prepainted — asking earlier panicked the whole window the first time
+                            // the caret entered a table cell (iteration 103, item 1b).
+                            let index = index.min(caret_layout.len());
+                            // An **empty** cell has no glyph for the layout to name a position for,
+                            // so the fallback is the cell's own content origin — which is exactly
+                            // where a caret in an empty cell belongs.
+                            let position = caret_layout
+                                .caret_position_for_index(index)
+                                .unwrap_or_else(|| caret_layout.bounds().origin);
+                            window.paint_quad(fill(
+                                gpui::Bounds::new(
+                                    position,
+                                    size(px(1.0), caret_layout.line_height()),
+                                ),
+                                TEXT.rgba(),
+                            ));
+                        },
+                    )
+                    .absolute()
+                    .top(rems(0.0 / 16.0))
+                    .right(rems(0.0 / 16.0))
+                    .bottom(rems(0.0 / 16.0))
+                    .left(rems(0.0 / 16.0)),
+                );
+            }
+            // The gutter: outside the frame's border box, so the `+` cannot land inside a cell.
+            // It reveals on **this row's** hover rather than the table's, or hovering any row of a
+            // ten-row table would light ten pluses at once (iteration 103, item 1c).
+            let column_weak = gpui::WeakEntity::clone(weak);
+            let column_group = table.group;
+            let row_hover = SharedString::from(format!(
+                "table-row-hover-{}-{}-{index}",
+                document_id.0, table.group
+            ));
+            div()
+                .relative()
+                .w_full()
+                .group(row_hover.clone())
+                .child(frame)
+                .child(
+                    div()
+                        .id(SharedString::from(format!(
+                            "table-add-column-{}-{index}",
+                            document_id.0
+                        )))
+                        .absolute()
+                        .top_0()
+                        .right_0()
+                        .bottom_0()
+                        .w(px(gutter))
+                        .opacity(0.0)
+                        .group_hover(row_hover, |style| style.opacity(1.0))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .cursor_pointer()
+                        .on_mouse_down(MouseButton::Left, |_, _, app| app.stop_propagation())
+                        .on_click(move |_, _, app| {
+                            app.stop_propagation();
+                            let _ = column_weak.update(app, |this, cx| {
+                                this.add_table_column(document_id, column_group, cx);
+                            });
+                        })
+                        .child(
+                            div()
+                                .size(px((gutter - 4.0 * ui_zoom).max(8.0)))
+                                .rounded_sm()
+                                .bg(BG_HOVER)
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .text_size(rems(11.0 / 16.0))
+                                .text_color(TEXT_MUTED)
+                                .child("+"),
+                        ),
+                )
         }
     } else if is_code {
         let line_height =
@@ -1888,17 +2072,25 @@ pub(super) fn render_editor_block(
         }
         blank
     } else {
+        let line_height =
+            px(editor_block::line_height_px_for_mode(style, reading_mode) * font_scale);
+        // The row's highlight runs, untouched. The bytes of a typeset formula are covered by the
+        // overlay itself rather than by a rewritten run: hiding them here would be a decision taken
+        // before the layout has any geometry, and the overlay can refuse a span it cannot draw — the
+        // two then disagree, and the reader sees an empty field where the LaTeX used to be
+        // (iteration 103, item 6).
+        let highlights = prepared.highlights.clone();
         let split_prefix = hanging_prefix_byte
             .map(|prefix| clamp_char_boundary(&prepared.text, prefix))
             .filter(|prefix| *prefix > 0 && *prefix < prepared.text.len());
 
         if let Some(prefix_byte) = split_prefix {
             let prefix = StyledText::new(prepared.text[..prefix_byte].to_owned())
-                .with_highlights(clip_highlights(&prepared.highlights, 0..prefix_byte));
+                .with_highlights(clip_highlights(&highlights, 0..prefix_byte));
             let prefix_layout = EditorTextLayout::Rich(prefix.layout().clone());
             let body_text =
                 StyledText::new(prepared.text[prefix_byte..].to_owned()).with_highlights(
-                    clip_highlights(&prepared.highlights, prefix_byte..prepared.text.len()),
+                    clip_highlights(&highlights, prefix_byte..prepared.text.len()),
                 );
             let layout = EditorTextLayout::Rich(body_text.layout().clone());
             text_layout = Some(PendingEditorBlockLayout::text(layout.clone(), prefix_byte));
@@ -1951,6 +2143,18 @@ pub(super) fn render_editor_block(
                 )
                 .when_some(prefix_front, |row, layer| row.child(layer))
                 .when_some(body_front, |row, layer| row.child(layer));
+            // The formula pictures, over the glyphs they replace and under the find outline and the
+            // caret: an outline is a stroke over the text, and the caret has to stay visible on the
+            // formula's own marker. Both halves are named because a hanging marker means the row is
+            // two layouts, and a span is only drawable in the one whose byte space holds it.
+            if let Some(overlay) = inline_math_overlay(
+                inline_math_pictures.clone(),
+                vec![(prefix_layout.clone(), 0), (layout.clone(), prefix_byte)],
+                f32::from(line_height),
+                formula_mask(),
+            ) {
+                row = row.child(overlay);
+            }
             if let Some(outlines) = prefix_outlines {
                 row = row.child(outlines);
             }
@@ -1989,11 +2193,15 @@ pub(super) fn render_editor_block(
             }
             row
         } else {
-            let line_height =
-                px(editor_block::line_height_px_for_mode(style, reading_mode) * font_scale);
+            // The shaped-line fast path is skipped for a row that carries a formula. That path has
+            // no per-run geometry at all — it is one pre-shaped line painted as a placeholder — so
+            // the span a picture has to cover cannot be found on it (iteration 103, item 6). The
+            // row is re-shaped instead, which is what the caret, the selection and every other
+            // dynamic decoration already cost.
             let cached_line = shaped_line
                 .as_ref()
                 .filter(|line| f32::from(line.width) <= fast_path_width)
+                .filter(|_| prepared.inline_math.is_empty())
                 .cloned();
             let mut row = div()
                 .relative()
@@ -2029,8 +2237,8 @@ pub(super) fn render_editor_block(
                 row = row.when_some(front, |row, layer| row.child(layer));
                 text_layout = Some(PendingEditorBlockLayout::text(shaped_layout, 0));
             } else {
-                let text = StyledText::new(prepared.text.clone())
-                    .with_highlights(prepared.highlights.clone());
+                let text =
+                    StyledText::new(prepared.text.clone()).with_highlights(highlights.clone());
                 let layout = text.layout().clone();
                 let (behind, front) =
                     decoration_layers(&EditorTextLayout::Rich(layout.clone()), 0, &prepared.paint);
@@ -2079,6 +2287,15 @@ pub(super) fn render_editor_block(
                     &prepared.find_match_ranges,
                     prepared.active_find_match.as_ref(),
                 );
+                // Built here, while `layout` is still owned, and added to the row below in paint
+                // order: the picture must go over the glyphs it replaces and under the find
+                // outline, which is a stroke over the text.
+                let formula_overlay = inline_math_overlay(
+                    inline_math_pictures.clone(),
+                    vec![(EditorTextLayout::Rich(layout.clone()), 0)],
+                    f32::from(line_height),
+                    formula_mask(),
+                );
                 text_layout = Some(PendingEditorBlockLayout::text(
                     EditorTextLayout::Rich(layout),
                     0,
@@ -2101,6 +2318,12 @@ pub(super) fn render_editor_block(
                 // The underline layer goes after the band: a wave is a line *under* the glyphs, and
                 // the band is a rectangle behind them, so the wave has to be the later of the two.
                 row = row.when_some(front, |row, layer| row.child(layer));
+                // The formula pictures, over the glyphs they replace and under the find outline.
+                // The caret is added by the caller below and therefore paints last, which is what
+                // keeps it visible on a formula's own marker.
+                if let Some(overlay) = formula_overlay {
+                    row = row.child(overlay);
+                }
                 // The outline goes last: it is a stroke *over* the glyphs, so anything painted after
                 // it would cut the box apart.
                 if let Some(outlines) = match_outlines {

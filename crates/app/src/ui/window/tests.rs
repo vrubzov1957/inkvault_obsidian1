@@ -1897,6 +1897,9 @@ fn pointer_cell(left: f32, width: f32, visible_offset: usize) -> EditorPointerCe
         ),
         layout: EditorTextLayout::Rich(TextLayout::default()),
         visible_offset,
+        // A one-byte cell whose text sits at `visible_offset` in the row and at byte 0 of a
+        // one-line source. The tests that need a different span set it explicitly.
+        source: SourceOffset(0)..SourceOffset(1),
     }
 }
 
@@ -1986,6 +1989,40 @@ fn a_table_row_answers_with_the_cell_under_the_pointer() {
     // No cells is no cell answer, so the caller falls back to the row's own layout instead of
     // being handed a cell that does not exist.
     assert!(pointer_cell_for_point(&[], at(10.0)).is_none());
+}
+
+/// Iteration 103, item 1a: a click inside an **empty** cell names a byte inside that cell.
+///
+/// The row's visible text is its cells concatenated, so the pipes and the padding between two cells
+/// occupy no visible width. An empty cell's visible range has zero length, so the ordinary mapping
+/// answers the end of the run before it — the hidden chrome *ahead* of the cell — and the next
+/// keystroke landed in the previous cell. The reader's `+` column produced exactly this: a cell that
+/// looked clickable and typed into its neighbour.
+///
+/// The mapped bytes below are the ones the projection really produces, measured in
+/// `a_click_inside_a_table_cell_names_a_byte_inside_that_cell` (`crates/core/tests`): for
+/// `| a | b |  |` the empty third cell sits at 11, and the plain mapping answers 3.
+#[test]
+fn a_click_in_an_empty_table_cell_puts_the_caret_inside_it() {
+    let mut cell = pointer_cell(202.0, 100.0, 2);
+    cell.source = SourceOffset(11)..SourceOffset(11);
+    assert_eq!(
+        pointer_cell_source_offset(SourceOffset(3), &cell),
+        SourceOffset(11),
+        "the empty cell answers its own insertion point, not the previous cell's end"
+    );
+    // A cell that does hold text still answers inside itself: a mapped byte past its end is pulled
+    // back to the end rather than left in the next cell's chrome.
+    let mut filled = pointer_cell(101.0, 100.0, 1);
+    filled.source = SourceOffset(6)..SourceOffset(7);
+    assert_eq!(
+        pointer_cell_source_offset(SourceOffset(6), &filled),
+        SourceOffset(6)
+    );
+    assert_eq!(
+        pointer_cell_source_offset(SourceOffset(9), &filled),
+        SourceOffset(7)
+    );
 }
 
 /// Iteration 47: autoscroll has to ramp in from the band's inner edge, stay off in the middle of
