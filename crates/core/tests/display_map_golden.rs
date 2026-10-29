@@ -672,17 +672,91 @@ fn inactive_markdown_table_projects_cells_and_alignment_metadata() {
 }
 
 #[test]
-fn caret_inside_table_reveals_the_whole_semantic_table_source() {
+fn a_caret_inside_a_table_keeps_the_rendered_table() {
+    // Iteration 102, item 4b: the whole-table reveal on a caret was the field defect. The source is
+    // still one explicit switch away (`show_markdown_source`), but a click in a cell must not move
+    // the row out from under the pointer.
     let source = "before\n| A | B |\n| --- | --- |\n| one | two |\nafter\n";
     let map = build_display_map(source, Revision(41), 3);
 
     for block in &map.blocks[1..=3] {
-        assert!(block.raw_reveal);
-        assert!(block.table_row.is_none());
-        assert!(block.visible_text().contains('|'));
+        assert!(!block.raw_reveal);
+        assert!(block.table_row.is_some());
+        assert!(!block.visible_text().contains('|'));
     }
     assert!(!map.blocks[0].raw_reveal);
     assert!(!map.blocks[4].raw_reveal);
+
+    let source_map = build_display_map_with_source_mode(source, Revision(42), 3, None, true);
+    for block in &source_map.blocks[1..=3] {
+        assert!(
+            block.raw_reveal,
+            "the global source switch still reveals it"
+        );
+        assert!(block.visible_text().contains('|'));
+    }
+}
+
+#[test]
+fn every_gfm_delimiter_row_makes_a_table() {
+    // GFM's delimiter cell is `:?-+:?`, so one hyphen is as valid as three (iteration 102, item 4a).
+    for (cell, alignment) in [
+        ("-", MarkdownTableAlignment::Default),
+        (":-", MarkdownTableAlignment::Left),
+        ("-:", MarkdownTableAlignment::Right),
+        (":-:", MarkdownTableAlignment::Center),
+        ("---", MarkdownTableAlignment::Default),
+        (":---", MarkdownTableAlignment::Left),
+        ("---:", MarkdownTableAlignment::Right),
+        (":---:", MarkdownTableAlignment::Center),
+    ] {
+        let source = format!("| a |\n| {cell} |\n| b |\n");
+        let map = build_display_map(&source, Revision(43), usize::MAX);
+        let header = map.blocks[0]
+            .table_row
+            .as_ref()
+            .unwrap_or_else(|| panic!("{cell:?} must make the first line a header"));
+        assert_eq!(header.cells[0].alignment, alignment, "cell {cell:?}");
+        assert_eq!(
+            map.blocks[1].table_row.as_ref().map(|row| row.kind),
+            Some(MarkdownTableRowKind::Separator),
+            "cell {cell:?}"
+        );
+    }
+}
+
+#[test]
+fn a_lone_formula_line_is_named_by_the_projection() {
+    let source = "before\n$$x^2 + y^2$$\nafter\n";
+    let map = build_display_map(source, Revision(44), usize::MAX);
+    let formula = map.blocks[1].formula.as_ref().expect("block formula");
+    assert_eq!(formula.latex, "x^2 + y^2");
+    assert!(formula.display);
+
+    let inline = "$a+b$\n";
+    let inline_map = build_display_map(inline, Revision(45), usize::MAX);
+    let formula = inline_map.blocks[0].formula.as_ref().expect("inline block");
+    assert_eq!(formula.latex, "a+b");
+    assert!(!formula.display);
+
+    // Prose, prices and two formulas on one line are not one block formula.
+    for not_a_formula in [
+        "cost $5 and $6 total\n",
+        "$a$ and $b$\n",
+        "text $x$\n",
+        "$$ not a formula $$\n",
+    ] {
+        let map = build_display_map(not_a_formula, Revision(46), usize::MAX);
+        assert!(
+            map.blocks.iter().all(|block| block.formula.is_none()),
+            "{not_a_formula:?} must stay text"
+        );
+    }
+
+    // A caret on the line reveals the source, so the projection stops naming a formula.
+    let revealed = build_display_map("$$x$$\n", Revision(47), 0);
+    assert!(revealed.blocks[0].formula.is_none());
+    assert!(revealed.blocks[0].visible_text().contains("$$"));
 }
 
 #[test]

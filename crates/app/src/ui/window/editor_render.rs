@@ -680,6 +680,19 @@ fn image_source_strip(
         .child(text.to_owned())
 }
 
+/// The height ceiling a picture in the editor is allowed, in pixels.
+///
+/// Expressed as a number of **text lines**, not a pixel constant (iteration 97, item 3b): the
+/// ceiling has to follow the reader's zoom and typography. Both the image row and the formula row
+/// ask this one function, so a second hand-written ceiling cannot appear beside it.
+fn image_ceiling_px(reading_mode: bool, font_scale: f32) -> f32 {
+    editor_block::line_height_px_for_mode(
+        inkvault_core::display_map::TextStyleId::Body,
+        reading_mode,
+    ) * font_scale
+        * IMAGE_MAX_HEIGHT_LINES
+}
+
 /// The scale one picture is drawn at inside the readable column.
 ///
 /// Split out from the row so the ceiling can be tested without a text system, because the rule
@@ -719,6 +732,10 @@ pub(super) fn render_editor_block(
     // projection never replaced an image with its source and there is nothing for the image row to
     // add. Read by the image branch alone (iteration 97, item 7).
     show_source: bool,
+    // Whether this is the last row of its rendered table. The bottom-edge "add row" strip is drawn
+    // only there, so it means "after the table" rather than "after this row" (iteration 102,
+    // item 4c).
+    table_last_row: bool,
     // The reader pinned this row's source strip with the `</>` control (iteration 97, item 7b).
     // The caller resolves it, because the pin lives on the window and a row must not borrow one.
     source_pinned: bool,
@@ -835,6 +852,34 @@ pub(super) fn render_editor_block(
         }
         Some(InlineImageState::Pending)
     });
+    // The block formula this row draws, if any (iteration 102, item 9). The projection only names a
+    // formula while its source is collapsed, so a caret on the line turns this back into ordinary
+    // text with both `$` markers visible — editing the LaTeX is the point of putting the caret there.
+    let formula_subject = prepared.formula.as_ref();
+    let formula_state = if !show_source && formula_subject.is_some() {
+        let font_px = formula_raster_px(
+            editor_block::font_px_for_mode(
+                inkvault_core::display_map::TextStyleId::Body,
+                reading_mode,
+            ) * font_scale,
+        );
+        formula_subject.map(|formula| {
+            formula_preview(
+                &formula.latex,
+                formula.display,
+                font_px,
+                inline_image_cache,
+                inline_image_requests,
+                InlineImageOwner {
+                    document_id,
+                    revision,
+                    line_index: block.line_index,
+                },
+            )
+        })
+    } else {
+        None
+    };
 
     // Indentation guides represent source indentation, not presentation wrapping. Derive the
     // levels from the Markdown source line so hidden markers/replacements cannot invent guides.
@@ -874,11 +919,7 @@ pub(super) fn render_editor_block(
                 // 24 lines is a little over one screenful of text: enough that a 500x643 portrait
                 // draws at its natural size in a normal column, and small enough that a 4000 px tall
                 // scan still arrives as a picture rather than as a wall.
-                let max_height = editor_block::line_height_px_for_mode(
-                    inkvault_core::display_map::TextStyleId::Body,
-                    reading_mode,
-                ) * font_scale
-                    * IMAGE_MAX_HEIGHT_LINES;
+                let max_height = image_ceiling_px(reading_mode, font_scale);
                 let image_scale =
                     image_display_scale(natural_width, natural_height, max_width, max_height);
                 let display_width = (natural_width * image_scale).max(1.0);
@@ -1074,6 +1115,138 @@ pub(super) fn render_editor_block(
             }
         })
     };
+    // A typeset formula, or `None` while the worker is still rasterizing it (the row then keeps
+    // drawing its plain text, so nothing disappears) and when the reader pinned its source.
+    //
+    // The picture is centred like Obsidian's display math. It is never enlarged past its raster
+    // scale, and a formula wider than the column is shrunk to fit rather than clipped.
+    let formula_picture = |with_controls: bool| -> Option<gpui::Div> {
+        let formula = formula_subject?;
+        if source_pinned {
+            return None;
+        }
+        Some(match formula_state.clone()? {
+            InlineImageState::Ready {
+                image,
+                width,
+                height,
+            } => {
+                let natural_width = width.max(1) as f32;
+                let natural_height = height.max(1) as f32;
+                let max_width = (readable_width - image_indent).max(32.0);
+                let max_height = image_ceiling_px(reading_mode, font_scale);
+                let scale = (max_width / natural_width)
+                    .min(max_height / natural_height)
+                    .min(FORMULA_DISPLAY_SCALE)
+                    .clamp(0.01, 1.0);
+                let display_width = (natural_width * scale).max(1.0);
+                let display_height = (natural_height * scale).max(1.0);
+                let render_image = image.clone();
+                let group =
+                    SharedString::from(format!("formula-controls-{}-{index}", document_id.0));
+                let controls = with_controls.then(|| {
+                    let control_weak = gpui::WeakEntity::clone(weak);
+                    let source_label = SharedString::from(tr("Show source"));
+                    div()
+                        .absolute()
+                        .top(rems(2.0 / 16.0))
+                        .right(rems(4.0 / 16.0))
+                        .flex()
+                        .items_center()
+                        .p(rems(2.0 / 16.0))
+                        .rounded_md()
+                        .bg(IMAGE_CONTROL_SCRIM)
+                        .group_hover(group.clone(), |style| style.bg(IMAGE_CONTROL_SCRIM_HOVER))
+                        .on_mouse_down(MouseButton::Left, |_, _, app| app.stop_propagation())
+                        .child(
+                            div()
+                                .id(SharedString::from(format!(
+                                    "formula-source-{}-{index}",
+                                    document_id.0
+                                )))
+                                .size(rems(20.0 / 16.0))
+                                .rounded_sm()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .cursor_pointer()
+                                .hover(|style| style.bg(BG_HOVER))
+                                .tooltip(move |_, app| {
+                                    app.new(|_| ControlTooltip {
+                                        text: source_label.clone(),
+                                    })
+                                    .into()
+                                })
+                                .on_click(move |_, _, app| {
+                                    app.stop_propagation();
+                                    let _ = control_weak.update(app, |this, cx| {
+                                        this.toggle_image_source_pin(document_id, index, cx);
+                                    });
+                                })
+                                .child(icons::icon(icons::CODE, 13.0, IMAGE_CONTROL_GLYPH)),
+                        )
+                });
+                div()
+                    .w_full()
+                    .min_h(px(display_height))
+                    .flex()
+                    .justify_center()
+                    .cursor(text_cursor)
+                    .child(
+                        div()
+                            .relative()
+                            .flex_none()
+                            .group(group)
+                            .w(px(display_width))
+                            .h(px(display_height))
+                            .child(
+                                canvas(
+                                    |_, _, _| (),
+                                    move |bounds, _, window, _| {
+                                        let _ = window.paint_image(
+                                            bounds,
+                                            Default::default(),
+                                            render_image.clone(),
+                                            0,
+                                            false,
+                                        );
+                                    },
+                                )
+                                .w(px(display_width))
+                                .h(px(display_height)),
+                            )
+                            .when_some(controls, |picture_box, controls| {
+                                picture_box.child(controls)
+                            }),
+                    )
+            }
+            InlineImageState::Pending => return None,
+            InlineImageState::Failed => {
+                // An unsupported construct is said out loud, not replaced by a guess: the worker
+                // parsed the formula and `latex-rust` refused it, so the row names the fact and
+                // keeps the source visible for the reader to correct.
+                div()
+                    .w_full()
+                    .flex()
+                    .items_baseline()
+                    .gap_2()
+                    .pl(px(image_indent))
+                    .font_family(code_font_family.to_owned())
+                    .text_size(px(
+                        editor_block::font_px_for_mode(style, reading_mode) * font_scale
+                    ))
+                    .line_height(px(editor_block::line_height_px_for_mode(
+                        style,
+                        reading_mode,
+                    ) * font_scale))
+                    .text_color(TEXT_MUTED)
+                    .cursor(text_cursor)
+                    .child(tr("FORMULA · this formula cannot be rendered"))
+                    .child(div().child(formula.latex.clone()))
+            }
+        })
+    };
+    let mut collapsed_formula = formula_picture(true);
     // The collapsed row's picture. Taken by the image branch below rather than rebuilt there: a row
     // is built once, and `Div` has no `Clone`.
     let mut collapsed_picture = (!revealed_image).then(|| picture(true)).flatten();
@@ -1261,6 +1434,8 @@ pub(super) fn render_editor_block(
             // bubble phase begins, and a capture handler that stops propagation prevents the bubble
             // phase from running at all. That is the only phase in which a list row can outrank the
             // list that contains it.
+            let table_hover_group =
+                SharedString::from(format!("table-hover-{}-{}", document_id.0, table.group));
             let strip: AnyElement = if table_overflow > 0.0 {
                 let scroll_weak = (*weak).clone();
                 let scroll_key = (document_id, table.group);
@@ -1314,7 +1489,80 @@ pub(super) fn render_editor_block(
             } else {
                 strip.into_any_element()
             };
-            row.child(strip)
+            let mut row = row.group(table_hover_group.clone()).child(strip);
+            // The two narrow plus strips are the pointer's way into the table's source without
+            // revealing it. They are zero-opacity until the table row group is hovered, so a table
+            // at rest looks exactly as it did before, and a press never moves the caret into the
+            // row (iteration 102, item 4c).
+            let column_weak = gpui::WeakEntity::clone(weak);
+            let column_group = table.group;
+            row = row.child(
+                div()
+                    .id(SharedString::from(format!(
+                        "table-add-column-{}-{index}",
+                        document_id.0
+                    )))
+                    .absolute()
+                    .top_0()
+                    .right_0()
+                    .bottom_0()
+                    .w(rems(14.0 / 16.0))
+                    .opacity(0.0)
+                    .group_hover(table_hover_group.clone(), |style| style.opacity(1.0))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .cursor_pointer()
+                    .on_mouse_down(MouseButton::Left, |_, _, app| app.stop_propagation())
+                    .on_click(move |_, _, app| {
+                        app.stop_propagation();
+                        let _ = column_weak.update(app, |this, cx| {
+                            this.add_table_column(document_id, column_group, cx);
+                        });
+                    })
+                    .child(
+                        div()
+                            .text_size(rems(13.0 / 16.0))
+                            .text_color(TEXT_MUTED)
+                            .child("+"),
+                    ),
+            );
+            if table_last_row {
+                let row_weak = gpui::WeakEntity::clone(weak);
+                let row_group = table.group;
+                row = row.child(
+                    div()
+                        .id(SharedString::from(format!(
+                            "table-add-row-{}-{index}",
+                            document_id.0
+                        )))
+                        .absolute()
+                        .left_0()
+                        .right_0()
+                        .bottom_0()
+                        .h(rems(13.0 / 16.0))
+                        .opacity(0.0)
+                        .group_hover(table_hover_group, |style| style.opacity(1.0))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .cursor_pointer()
+                        .on_mouse_down(MouseButton::Left, |_, _, app| app.stop_propagation())
+                        .on_click(move |_, _, app| {
+                            app.stop_propagation();
+                            let _ = row_weak.update(app, |this, cx| {
+                                this.add_table_row(document_id, row_group, cx);
+                            });
+                        })
+                        .child(
+                            div()
+                                .text_size(rems(13.0 / 16.0))
+                                .text_color(TEXT_MUTED)
+                                .child("+"),
+                        ),
+                );
+            }
+            row
         }
     } else if is_code {
         let line_height =
@@ -1543,6 +1791,13 @@ pub(super) fn render_editor_block(
             );
         }
         row
+    } else if formula_subject.is_some() && source_pinned {
+        // `</>` on a formula is the same promise it makes on an image: the row becomes its source,
+        // in the code font, and the picture disappears. Unlike a caret this is pinned, so moving
+        // the caret away does not hide the LaTeX again.
+        image_source_strip(source_line, code_font_family, font_scale, image_indent)
+    } else if let Some(picture) = collapsed_formula.take() {
+        picture
     } else if let Some(picture) = collapsed_picture.take() {
         // The collapsed image row: the picture, and — when the reader pinned it — the raw source
         // line above it (iteration 97, item 7b). The strip is drawn here rather than by the text

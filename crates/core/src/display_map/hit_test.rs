@@ -59,6 +59,7 @@ mod tests {
             list_content_start: None,
             task_marker: None,
             table_row: None,
+            formula: None,
             block_style: TextStyleId::Body,
             runs,
         }

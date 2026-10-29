@@ -1,7 +1,8 @@
 use super::{
     CodeBlockPart, DisplayMap, EmbeddedImageContentKey, MarkdownTableAlignment, MarkdownTableCell,
     MarkdownTableColumn, MarkdownTableColumns, MarkdownTableRow, MarkdownTableRowKind, TextStyleId,
-    VisualBlock, VisualRun, display_width_proxy, image_content_key, longest_unbreakable_token,
+    VisualBlock, VisualFormula, VisualRun, display_width_proxy, image_content_key,
+    longest_unbreakable_token,
 };
 use crate::{
     Revision, SourceOffset,
@@ -53,7 +54,6 @@ struct VisualBlockContext {
     reveal_line: usize,
     reveal_cursor: Option<SourceOffset>,
     active_code_group: Option<usize>,
-    active_table_group: Option<usize>,
     show_source: bool,
 }
 
@@ -91,16 +91,11 @@ pub fn build_display_map_with_source_mode(
     let active_code_group = lines
         .get(reveal_line)
         .and_then(|line| line.code_block.map(|(group, _)| group));
-    let active_table_group = table_lines
-        .get(reveal_line)
-        .and_then(|info| info.as_ref().map(|info| info.group));
-
     let mut blocks = Vec::with_capacity(lines.len().max(1));
     let context = VisualBlockContext {
         reveal_line,
         reveal_cursor,
         active_code_group,
-        active_table_group,
         show_source,
     };
     for (line_index, line) in lines.iter().enumerate() {
@@ -123,6 +118,7 @@ pub fn build_display_map_with_source_mode(
             list_content_start: None,
             task_marker: None,
             table_row: None,
+            formula: None,
             block_style: TextStyleId::Body,
             runs: Vec::new(),
         });
@@ -158,6 +154,7 @@ pub fn build_plain_display_map(source: &str, revision: Revision) -> DisplayMap {
             list_content_start: None,
             task_marker: None,
             table_row: None,
+            formula: None,
             block_style: TextStyleId::Body,
             runs: if line.raw.is_empty() {
                 Vec::new()
@@ -181,6 +178,7 @@ pub fn build_plain_display_map(source: &str, revision: Revision) -> DisplayMap {
             list_content_start: None,
             task_marker: None,
             table_row: None,
+            formula: None,
             block_style: TextStyleId::Body,
             runs: Vec::new(),
         });
@@ -224,6 +222,7 @@ pub fn build_reading_display_map(source: &str, revision: Revision) -> DisplayMap
                 list_content_start: None,
                 task_marker: None,
                 table_row: None,
+                formula: None,
                 block_style: TextStyleId::Body,
                 runs: Vec::new(),
             }],
@@ -248,7 +247,6 @@ pub fn build_reading_display_map(source: &str, revision: Revision) -> DisplayMap
                     reveal_line: usize::MAX,
                     reveal_cursor: None,
                     active_code_group: None,
-                    active_table_group: None,
                     show_source: false,
                 },
             ));
@@ -268,7 +266,6 @@ pub fn build_reading_display_map(source: &str, revision: Revision) -> DisplayMap
                     reveal_line: usize::MAX,
                     reveal_cursor: None,
                     active_code_group: None,
-                    active_table_group: None,
                     show_source: false,
                 },
             ));
@@ -289,7 +286,6 @@ pub fn build_reading_display_map(source: &str, revision: Revision) -> DisplayMap
                     reveal_line: usize::MAX,
                     reveal_cursor: None,
                     active_code_group: None,
-                    active_table_group: None,
                     show_source: false,
                 },
             ));
@@ -366,6 +362,10 @@ pub fn build_reading_display_map(source: &str, revision: Revision) -> DisplayMap
             list_content_start,
             task_marker,
             table_row: None,
+            // A paragraph whose whole source is one formula is the same picture Reading mode draws
+            // in the editor. A multi-line paragraph cannot pass `lone_formula` (its body starts or
+            // ends with whitespace), so a paragraph that merely *contains* a formula stays prose.
+            formula: lone_formula(&source[block_start..block_end]),
             block_style,
             runs,
         });
@@ -391,14 +391,14 @@ fn build_visual_block(
         reveal_line,
         reveal_cursor,
         active_code_group,
-        active_table_group,
         show_source,
     } = context;
-    // Obsidian Live Preview treats a Markdown table as one semantic source block: when the caret
-    // enters any table row the complete table source is exposed. Outside it, rows are projected.
-    let raw_reveal = show_source
-        || line_index == reveal_line
-        || table_info.is_some_and(|info| active_table_group == Some(info.group));
+    // A table row is never revealed by the caret or the pointer (iteration 102, item 4b). New
+    // Obsidian keeps the rendered table while the reader works in a cell, and the source is one
+    // explicit switch away (`show_markdown_source`). Revealing the whole table on a click made
+    // every cell edit a source edit and moved the row under the pointer, which is the opposite of
+    // what the reader asked for. The global source mode still wins for every line, table included.
+    let raw_reveal = show_source || (table_info.is_none() && line_index == reveal_line);
     let code_block = line.code_block.map(|(_, part)| part);
     let code_language = line.code_language.clone();
     let is_frontmatter = line.frontmatter.is_some();
@@ -444,33 +444,50 @@ fn build_visual_block(
         let projection = project_table_row(line, info);
         (Some(projection.row), projection.runs)
     } else {
-        let runs = match line.code_block {
-            Some((group, CodeBlockPart::OpeningFence | CodeBlockPart::ClosingFence)) => {
-                if show_source || active_code_group == Some(group) {
-                    vec![VisualRun::Text {
-                        source: SourceOffset(line.start)..SourceOffset(line.end),
-                        text: line.raw.to_owned(),
-                        style: TextStyleId::Code,
-                    }]
-                } else {
-                    vec![VisualRun::Hidden {
-                        source: SourceOffset(line.start)..SourceOffset(line.end),
-                    }]
+        // A revealed table line keeps its Markdown, but its structural characters are chrome: the
+        // pipes and the delimiter row are drawn in the muted marker colour instead of reading as
+        // prose (iteration 102, item 4d). A header/body row still gets its inline projection, so
+        // `**bold**` in a cell is bold; only the pipes are re-coloured.
+        let table_source = table_info.is_some() && raw_reveal && code_block.is_none();
+        let runs = if table_source {
+            project_table_source_line(line.raw, line.start, table_info.map(|info| info.kind))
+        } else {
+            match line.code_block {
+                Some((group, CodeBlockPart::OpeningFence | CodeBlockPart::ClosingFence)) => {
+                    if show_source || active_code_group == Some(group) {
+                        vec![VisualRun::Text {
+                            source: SourceOffset(line.start)..SourceOffset(line.end),
+                            text: line.raw.to_owned(),
+                            style: TextStyleId::Code,
+                        }]
+                    } else {
+                        vec![VisualRun::Hidden {
+                            source: SourceOffset(line.start)..SourceOffset(line.end),
+                        }]
+                    }
                 }
+                Some((_, CodeBlockPart::Body)) => vec![VisualRun::Text {
+                    source: SourceOffset(line.start)..SourceOffset(line.end),
+                    text: line.raw.to_owned(),
+                    style: TextStyleId::Code,
+                }],
+                None if raw_reveal => project_line_revealed(
+                    line.raw,
+                    line.start,
+                    if show_source { None } else { reveal_cursor },
+                ),
+                None => project_line(line.raw, line.start),
             }
-            Some((_, CodeBlockPart::Body)) => vec![VisualRun::Text {
-                source: SourceOffset(line.start)..SourceOffset(line.end),
-                text: line.raw.to_owned(),
-                style: TextStyleId::Code,
-            }],
-            None if raw_reveal => project_line_revealed(
-                line.raw,
-                line.start,
-                if show_source { None } else { reveal_cursor },
-            ),
-            None => project_line(line.raw, line.start),
         };
         (None, runs)
+    };
+    // A formula is only a picture while its source is collapsed. With the caret on the line (or
+    // the global source mode on) the row is ordinary revealed Markdown, so the reader can edit the
+    // LaTeX with its `$` delimiters in front of them.
+    let formula = if raw_reveal || table_row.is_some() || code_block.is_some() || is_frontmatter {
+        None
+    } else {
+        lone_formula(line.raw)
     };
     VisualBlock {
         source: SourceOffset(line.start)..SourceOffset(line.end),
@@ -482,6 +499,7 @@ fn build_visual_block(
         list_content_start,
         task_marker,
         table_row,
+        formula,
         block_style,
         runs,
     }
@@ -658,8 +676,11 @@ fn table_separator_alignment(cell: &str) -> Option<MarkdownTableAlignment> {
     let cell = cell.trim();
     let left = cell.starts_with(':');
     let right = cell.ends_with(':');
+    // GFM's delimiter cell is `:?-+:?` — **one or more** hyphens, not the three a hand-written
+    // table usually has. Requiring three made `|:-|--:|` a paragraph instead of a table, which is
+    // the field report: only `---` appeared to work (iteration 102, item 4a).
     let core = cell.trim_matches(':');
-    if core.len() < 3 || !core.bytes().all(|byte| byte == b'-') {
+    if core.is_empty() || !core.bytes().all(|byte| byte == b'-') {
         return None;
     }
     Some(match (left, right) {
@@ -792,6 +813,73 @@ fn project_table_cell(text: &str, start: usize) -> Vec<VisualRun> {
         }
     }
     runs
+}
+
+/// Project one table line while its source is visible.
+///
+/// The delimiter row (`| --- | :---: |`) is pure structure: every byte of it is the muted marker
+/// style. A header or body row keeps its inline projection, so `**bold**` inside a cell is still
+/// bold, and only the `|` bytes are re-coloured — a table read as source should look like Markdown
+/// whose table chrome is quiet, not like a paragraph of pipes (iteration 102, item 4d).
+fn project_table_source_line(
+    text: &str,
+    start: usize,
+    kind: Option<MarkdownTableRowKind>,
+) -> Vec<VisualRun> {
+    if kind == Some(MarkdownTableRowKind::Separator) {
+        return vec![VisualRun::Text {
+            source: SourceOffset(start)..SourceOffset(start + text.len()),
+            text: text.to_owned(),
+            style: TextStyleId::Dim,
+        }];
+    }
+    let mut out = Vec::new();
+    for run in project_line_revealed(text, start, None) {
+        let VisualRun::Text {
+            source,
+            text,
+            style,
+        } = run
+        else {
+            out.push(run);
+            continue;
+        };
+        // Only a run whose text is its source verbatim can be split by byte. A run that already
+        // collapsed a marker has no per-byte rendering to split; it keeps its style.
+        if source.end.0.saturating_sub(source.start.0) != text.len() || !text.contains('|') {
+            out.push(VisualRun::Text {
+                source,
+                text,
+                style,
+            });
+            continue;
+        }
+        let mut cursor = 0usize;
+        for (at, _) in text.match_indices('|') {
+            if at > cursor {
+                out.push(VisualRun::Text {
+                    source: SourceOffset(source.start.0 + cursor)
+                        ..SourceOffset(source.start.0 + at),
+                    text: text[cursor..at].to_owned(),
+                    style,
+                });
+            }
+            out.push(VisualRun::Text {
+                source: SourceOffset(source.start.0 + at)..SourceOffset(source.start.0 + at + 1),
+                text: "|".to_owned(),
+                style: TextStyleId::Dim,
+            });
+            cursor = at + 1;
+        }
+        if cursor < text.len() {
+            out.push(VisualRun::Text {
+                source: SourceOffset(source.start.0 + cursor)..source.end,
+                text: text[cursor..].to_owned(),
+                style,
+            });
+        }
+    }
+    out
 }
 
 /// Resolve table-level column metrics and share them across the rows of each table.
@@ -1780,6 +1868,41 @@ fn project_comment(
 /// A `$` only opens when the content does not begin or end with whitespace, which is what keeps
 /// `costs $5 and $6 total` from becoming one long formula: the first candidate's close has a space
 /// before it, and a space next to a delimiter means "not math".
+/// A line that is **only** a formula: `$x$` or `$$x$$`, with optional surrounding whitespace.
+///
+/// This is deliberately stricter than the inline `project_math`, which may find a formula inside a
+/// sentence. A block formula has to be set on its own line or typesetting it would silently swallow
+/// the prose around it; Obsidian draws the same distinction by centring a lone formula.
+///
+/// `$$` is the display marker and `$` the text marker. The content must not begin or end with
+/// whitespace (the same rule that keeps `costs $5 and $6` prose), and it must not contain its own
+/// closing marker, so `$a$ and $b$` is not one formula.
+#[must_use]
+pub fn lone_formula(text: &str) -> Option<VisualFormula> {
+    let trimmed = text.trim();
+    let (marker, display) = if trimmed.starts_with("$$") {
+        ("$$", true)
+    } else if trimmed.starts_with('$') {
+        ("$", false)
+    } else {
+        return None;
+    };
+    let body = trimmed.strip_prefix(marker)?.strip_suffix(marker)?;
+    if body.is_empty()
+        || body.starts_with(char::is_whitespace)
+        || body.ends_with(char::is_whitespace)
+    {
+        return None;
+    }
+    if body.contains(marker) || (!display && body.contains('$')) {
+        return None;
+    }
+    Some(VisualFormula {
+        latex: body.to_owned(),
+        display,
+    })
+}
+
 fn project_math(
     text: &str,
     base: usize,

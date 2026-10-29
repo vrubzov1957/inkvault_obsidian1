@@ -446,7 +446,7 @@ export -f search_q grep_q not_grep tree_grep_q tree_not_grep_q gq count_lines
 export git_grep_ok
 
 check "workspace manifest exists" test -f Cargo.toml
-check "toolchain pinned" grep_q 'channel = "1\.98\.0"' rust-toolchain.toml
+check "toolchain pinned" grep_q 'channel = "1\.99"' rust-toolchain.toml
 check "Cargo.lock committed (handbook Gate 0)" test -f Cargo.lock
 check "generated target artifacts are ignored source, not repository content" bash -c '
   gq -Eq "^/?target/?$|^target/" .gitignore &&
@@ -1733,7 +1733,7 @@ check "Iteration 14 report is bundled" test -f docs/iteration_reports/inkvault-i
 check "inline Live Preview reveal is scoped to exact source ranges" bash -c 'gq -q "build_display_map_with_cursor" crates/core/src/display_map/builder.rs && gq -q "inline_reveal_spans_at" crates/core/src/display_map/builder.rs && gq -q "cursor_reveals_only_the_inline_construct_it_is_inside" crates/core/tests/display_map_golden.rs && gq -q "cursor_reveal_cache_signature_changes_only_at_inline_boundaries" crates/core/tests/display_map_golden.rs'
 check "Markdown highlight survives collapsed delimiters as semantic boundaries" bash -c 'gq -q "HiddenHighlight" crates/core/src/display_map/model.rs && gq -q "project_highlight" crates/core/src/display_map/builder.rs && gq -q "MARKDOWN_HIGHLIGHT_BG" crates/app/src/ui/editor_block.rs && gq -q "highlight_delimiters_hide_without_destroying_nested_strong_projection" crates/core/tests/display_map_golden.rs'
 check "rich clipboard preserves Obsidian-style marks brackets and list continuation" bash -c 'gq -q "preserves_browser_citation_brackets_and_literal_stars" crates/app/src/rich_clipboard.rs && gq -q "generic_block_css_does_not_invent_semantic_bold_but_span_css_does" crates/app/src/rich_clipboard.rs && gq -q "list_line_breaks_keep_obsidian_style_continuation_indent" crates/app/src/rich_clipboard.rs && gq -q "block_content_inside_list_stays_under_the_list_item" crates/app/src/rich_clipboard.rs && gq -q "mark_tag_maps_to_obsidian_highlight_syntax" crates/app/src/rich_clipboard.rs'
-check "embedded image cache identity is computed during DisplayMap projection" bash -c 'gq -q "EmbeddedImageContentKey" crates/core/src/display_map/model.rs && gq -q "content_key: embedded_image_content_key(target)" crates/core/src/display_map/builder.rs && gq -q "let key = source_of_bytes.cache_key(image.content_key)" crates/app/src/ui/window && ! gq -q "fn inline_image_key" crates/app/src/inline_image.rs && gq -q "Self::DataUri(_) => projected.unwrap_or_else(|| self.hash_identity())" crates/app/src/inline_image.rs'
+check "embedded image cache identity is computed during DisplayMap projection" bash -c 'gq -q "EmbeddedImageContentKey" crates/core/src/display_map/model.rs && gq -q "content_key: embedded_image_content_key(target)" crates/core/src/display_map/builder.rs && gq -q "let key = source_of_bytes.cache_key(image.content_key)" crates/app/src/ui/window && ! gq -q "fn inline_image_key" crates/app/src/inline_image.rs && gq -q "Self::DataUri(_) | Self::Formula { .. } =>" crates/app/src/inline_image.rs && gq -q "projected.unwrap_or_else(|| self.hash_identity())" crates/app/src/inline_image.rs'
 check "embedded data-image decoding is bounded coalesced and non-networked" bash -c 'gq -q "inkvault-inline-image" crates/app/src/inline_image.rs && gq -q "MAX_IMAGE_DIMENSION: u32 = 8192" crates/app/src/inline_image.rs && gq -q "MAX_DECODED_IMAGE_BYTES: usize = 64 \* 1024 \* 1024" crates/app/src/inline_image.rs && gq -q "INLINE_IMAGE_CACHE_MAX_BYTES: usize = 128 \* 1024 \* 1024" crates/app/src/inline_image.rs && gq -q "last_access" crates/app/src/inline_image.rs && gq -q "evict_ready_to_fit" crates/app/src/inline_image.rs && gq -q "one_content_key_coalesces_waiters_across_document_revisions" crates/app/src/inline_image.rs && gq -q "https://example.com/image.png" crates/app/src/inline_image.rs && gq -q "window.drop_image" crates/app/src/ui/window'
 check "minimap owns exact source-to-visual prefix and fixed-pitch sticky window" bash -c 'gq -q "source_visual_starts" crates/app/src/minimap/model.rs && gq -q "MINIMAP_VISUAL_ROW_PITCH_PX: u32 = 2" crates/app/src/minimap/model.rs && gq -q "minimap_scroll_geometry" crates/app/src/ui/minimap.rs && gq -q "minimap_map_offset" crates/app/src/ui/minimap.rs && gq -q "source_to_visual_mapping_remains_exact_when_raster_rows_are_sampled" crates/app/src/minimap/worker.rs'
 check "scrollbar extent is measured from the painted rows and no wrap model sizes it" bash -c 'python3 -S - <<"PY2"
@@ -1913,7 +1913,7 @@ check "Iteration 22 font-catalog contract survives the Iteration 25 PT default r
 check "Iteration 22 standalone Settings has clickable virtualized font selector and default resets" bash -c 'gq -q "fn render_standalone_font_picker" crates/app/src/ui/window && gq -q "settings-font-open-" crates/app/src/ui/window && gq -q "font_picker_list: ListState" crates/app/src/ui/window && gq -q "reset_font_family" crates/app/src/ui/window && gq -q "reset_font_size" crates/app/src/ui/window && gq -q "settings-font-reset-" crates/app/src/ui/window && gq -q "settings-size-reset-" crates/app/src/ui/window'
 check "Iteration 22 Settings remembers its last category across windows" bash -c 'gq -q "pub last_settings_section: SettingsSectionPreference" crates/core/src/session.rs && gq -q "SettingsSection::from_preference(settings.last_settings_section)" crates/app/src/ui/window && gq -q "fn remember_section" crates/app/src/ui/window && gq -q "this.app.settings.last_settings_section = section.preference()" crates/app/src/ui/window'
 check "Iteration 22 implementation note and report are bundled" bash -c 'test -f docs/architecture/inkvault-iteration-22-performance-settings-note.md && test -f docs/iteration_reports/inkvault-iteration-22-report.md && gq -q "35.2. Iteration 22" docs/architecture/inkvault-implementation-foundation-handbook-v1.md'
-check "Iteration 22 compile correction preserves weak handle after row closure and stateful picker scrolling" bash -c 'gq -q "let row_workspace_weak = workspace_weak.clone();" crates/app/src/ui/window && gq -A180 "let row_workspace_weak = workspace_weak.clone();" crates/app/src/ui/window | grep -q "row_workspace_weak.clone()" && gq -q "render_editor_surface_scrollbar(workspace, workspace_weak.clone())" crates/app/src/ui/window && gq -A8 "let mut commands = div()" crates/app/src/ui/window | grep -q "id(\"plugin-command-picker-scroll\")"'
+check "Iteration 22 compile correction preserves weak handle after row closure and stateful picker scrolling" bash -c 'gq -q "let row_workspace_weak = workspace_weak.clone();" crates/app/src/ui/window && gq -A300 "let row_workspace_weak = workspace_weak.clone();" crates/app/src/ui/window | grep -q "row_workspace_weak.clone()" && gq -q "render_editor_surface_scrollbar(workspace, workspace_weak.clone())" crates/app/src/ui/window && gq -A8 "let mut commands = div()" crates/app/src/ui/window | grep -q "id(\"plugin-command-picker-scroll\")"'
 
 check "Iteration 25 bundled font payloads restore PT while retaining Inter/JetBrains alternatives" bash -c 'python3 -S - <<"PY2"
 from pathlib import Path
@@ -2046,7 +2046,7 @@ assert "association was deferred" in research, "the research doc must record the
 assert "the deferral is resolved" in research, "and that Iteration 51 resolved it"
 assert "association disabled" not in research, "the stale Iteration 23 claim must be gone"
 PY2'
-check "Iteration 23 plugin authoring preflight pins rustup toolchain and WASI target" bash -c 'gq -q "TOOLCHAIN=\"1.98.0\"" scripts/plugin-preflight.sh && gq -q "TARGET=\"wasm32-wasip2\"" scripts/plugin-preflight.sh && gq -q "PLUGIN_TOOLCHAIN={{toolchain}} bash.*scripts/plugin-cargo.sh" plugins/markdown-cleanup/Justfile && gq -q "just cargo build.*--target wasm32-wasip2" plugins/markdown-cleanup/Justfile && gq -q "plugin-sample-preflight" Justfile && gq -q "wasm32-wasip2" docs/plugins/quickstart.md'
+check "Iteration 23 plugin authoring preflight pins rustup toolchain and WASI target" bash -c 'gq -q "TOOLCHAIN=\"1.99\"" scripts/plugin-preflight.sh && gq -q "TARGET=\"wasm32-wasip2\"" scripts/plugin-preflight.sh && gq -q "PLUGIN_TOOLCHAIN={{toolchain}} bash.*scripts/plugin-cargo.sh" plugins/markdown-cleanup/Justfile && gq -q "just cargo build.*--target wasm32-wasip2" plugins/markdown-cleanup/Justfile && gq -q "plugin-sample-preflight" Justfile && gq -q "wasm32-wasip2" docs/plugins/quickstart.md'
 check "Iteration 23 cleanup keeps localhost and non-routable HTTP links inline as code" bash -c 'gq -q "fn is_local_or_non_routable_url" crates/markdown-cleanup/src/lib.rs && gq -q "fn local_link_replacement" crates/markdown-cleanup/src/lib.rs && gq -q "localhost_and_private_links_stay_inline_as_code_instead_of_annotations" crates/markdown-cleanup/src/lib.rs && gq -q "special_non_routable_ranges_are_not_moved_to_links_appendix" crates/markdown-cleanup/src/lib.rs && gq -q "public_links_keep_existing_numbered_annotation_behavior" crates/markdown-cleanup/src/lib.rs'
 check "Iteration 23 external workspace is marked private cached bounded and conflict checked" bash -c 'gq -q "EXTERNAL_FILE_MAX_BYTES: u64 = 64 \* 1024 \* 1024" crates/core/src/external_workspace.rs && gq -q "EXTERNAL_WORKSPACE_MARKER" crates/core/src/external_workspace.rs && gq -q "export_external_entry" crates/core/src/external_workspace.rs && gq -q "external file changed since it was imported; refusing to overwrite" crates/core/src/external_workspace.rs && gq -q "empty_dirty_cache_is_not_replaced_on_reimport" crates/core/src/external_workspace.rs && gq -q "is_external_workspace_root" crates/app/src/bootstrap.rs'
 check "Iteration 23 external workspace autosaves mirrors and explicit save alone exports original" bash -c 'gq -q "mark_cache_saved" crates/app/src/ui/window && gq -q "pending_external_exports" crates/app/src/ui/window && gq -q "pending_external_save_targets" crates/app/src/ui/window && gq -q "fn spawn_external_export" crates/app/src/ui/window && gq -q "export_external_entry_to" crates/app/src/ui/window && gq -q "SaveIntent::Explicit" crates/app/src/ui/window && gq -q "create_unsourced_mirror" crates/app/src/ui/window && gq -q "FileOperationKind::Move" crates/app/src/ui/window'
@@ -2350,7 +2350,7 @@ check "Iteration 31 report is bundled" test -f docs/iteration_reports/inkvault-i
 
 # Iteration 32: semantic Markdown tables, caret reveal, occurrence-aware Spotlight, playback-ready
 # TTS preparation, title drag selection and corrected editor-scroll progress.
-check "Iteration 32 renders inactive Markdown tables and reveals the whole semantic table on caret entry" bash -c 'gq -q "pub enum MarkdownTableRowKind" crates/core/src/display_map/model.rs && gq -q "classify_markdown_tables" crates/core/src/display_map/builder.rs && gq -q "active_table_group" crates/core/src/display_map/builder.rs && gq -q "inactive_markdown_table_projects_cells_and_alignment" crates/core/tests/display_map_golden.rs && gq -q "caret_inside_table_reveals_the_whole_semantic_table_source" crates/core/tests/display_map_golden.rs'
+check "Iteration 32 renders inactive Markdown tables and keeps them rendered under the caret" bash -c 'gq -q "pub enum MarkdownTableRowKind" crates/core/src/display_map/model.rs && gq -q "classify_markdown_tables" crates/core/src/display_map/builder.rs && gq -q "inactive_markdown_table_projects_cells_and_alignment" crates/core/tests/display_map_golden.rs && gq -q "a_caret_inside_a_table_keeps_the_rendered_table" crates/core/tests/display_map_golden.rs && gq -q "every_gfm_delimiter_row_makes_a_table" crates/core/tests/display_map_golden.rs'
 check "Iteration 32 defers Enter caret reveal until the updated projection/list is synchronized" bash -c 'gq -q "pending_caret_reveal_source_line" crates/app/src/models/editor_view_state.rs && gq -q "queue_active_caret_reveal_after_layout" crates/app/src/ui/window && gq -q "scroll_to_reveal_item" crates/app/src/ui/window'
 check "Iteration 41 search is occurrence-granular while preserving exact jump ranges" bash -c 'gq -q "pub match_range: Option<Range<usize>>" crates/search-index/src/model.rs && gq -q "expand_literal_candidates" crates/search-index/src/lib.rs && gq -q "literal_match_ranges" crates/search-index/src/lib.rs && gq -q "global_search_is_occurrence_granular_beyond_old_fifty_row_limit" crates/search-index/src/lib.rs && gq -q "match_start: Option<usize>" crates/app/src/spotlight/model.rs'
 # The field anchor and result-surface animation are Iteration-33 invariants (see below). This guard
@@ -2684,7 +2684,7 @@ check "Iteration 46 local HTTP keeps a bounded budget under the host policy ceil
 # control-file cleanup, which is what the iteration-45 guard below pins.
 check "Iteration 44 pause cannot advance a completed chunk until explicit resume" bash -c 'gq -q "deferred_finished: Option<SpeakEvent>" crates/app/src/plugins/read_aloud.rs && gq -A18 "fn poll_playback" crates/app/src/plugins/read_aloud.rs | grep -q "state.paused" && gq -A12 "fn launch_synthesis" crates/app/src/plugins/read_aloud.rs | grep -q "state.paused" && gq -q "paused_worker_does_not_admit_another_synthesis" crates/app/src/plugins/read_aloud.rs && gq -q "finished_race_during_pause_does_not_advance_until_resume" crates/app/src/plugins/read_aloud.rs && gq -q "state.paused_chunk = Some(PausedChunk" crates/app/src/plugins/read_aloud.rs && gq -q "cleanup_prepared_audio_control" crates/app/src/plugins/tts_host.rs && ! gq -q "pause_prepared_audio" crates/app/src/plugins/tts_host.rs'
 check "Iteration 44 edited spoken documents require an explicit continuity choice" bash -c 'gq -q "PendingReadAloudDocumentChange" crates/app/src/ui/window && gq -q "render_read_aloud_document_change_prompt" crates/app/src/ui/window && gq -q "Update & Continue" crates/app/src/ui/window && gq -q "Keep Old Text" crates/app/src/ui/window && gq -q "refresh_read_aloud_after_document_change" crates/app/src/ui/window && gq -q "keep_read_aloud_plan_after_document_change" crates/app/src/ui/window'
-check "Iteration 44 docs describe the local Vox handoff and preserve the TTS ABI" bash -c 'gq -q "Нативный Markdown-заметочник" README.md && gq -q "Request Mode" plugins/read-aloud/README.md && cmp wit/tts-provider.wit sdk/wit/tts-provider.wit && cmp wit/tts-provider.wit plugins/read-aloud/wit/tts-provider.wit && test -f docs/adr/0035-iteration-44-provider-aware-read-aloud-and-edit-continuity.md && gq -q "ADR-0035" docs/adr/README.md && gq -q "35.23. Iteration 44" docs/architecture/inkvault-implementation-foundation-handbook-v1.md && test -f docs/iteration_reports/inkvault-iteration-44-report.md'
+check "Iteration 44 docs describe the local Vox handoff and preserve the TTS ABI" bash -c 'gq -q "Нативный заметочник на Rust" README.md && gq -q "Request Mode" plugins/read-aloud/README.md && cmp wit/tts-provider.wit sdk/wit/tts-provider.wit && cmp wit/tts-provider.wit plugins/read-aloud/wit/tts-provider.wit && test -f docs/adr/0035-iteration-44-provider-aware-read-aloud-and-edit-continuity.md && gq -q "ADR-0035" docs/adr/README.md && gq -q "35.23. Iteration 44" docs/architecture/inkvault-implementation-foundation-handbook-v1.md && test -f docs/iteration_reports/inkvault-iteration-44-report.md'
 
 # Iteration 45: reviewed OmniVoice ownership, provider-neutral spoken cleanup, explicit busy UI and
 # a bounded post-download player process.
@@ -8016,7 +8016,7 @@ for call in (
 for call in (
     "show_notice(format!(\"Git status: {message}\"))",
     "show_notice(format!(\"Git commit failed: {message}\"))",
-    "show_notice(format!(\"Git changes: {message}\"))",
+    "tr_args(\"Git changes: {message}\"",
     "show_notice(format!(\"Git history: {message}\"))",
     "show_notice(format!(\"Git preview: {message}\"))",
 ):
@@ -9433,7 +9433,12 @@ assert "fn the_preview_owner_never_names_a_real_document" in text, (
     "the keeper test must stay"
 )
 start = text.index("pub fn preview_image_state(")
-body = text[start : text.index("\n///", start + 10)]
+body = text[start : text.index("\n}", start)]
+assert "image_state_for_owner(cache, requests, key, source, image_preview_owner())" in body, (
+    "the preview path must use the shared owner-aware helper"
+)
+start = text.index("pub fn image_state_for_owner(")
+body = text[start : text.index("\n}", start)]
 # The helper exists because the inline spelling held the RefMut across the match and
 # re-borrowed inside the mark_pending arm, aborting the app on the first image click.
 assert body.count("borrow_mut") == 1, (
@@ -9714,7 +9719,10 @@ body = text[start : text.index("\n}\n", start)]
 assert "\"lfs\", \"install\", \"--local\"" in body, (
     "LFS must be configured per repository, never globally"
 )
-assert "media_lfs_configured(root)" in body and "return Ok(false)" in body, (
+assert "let missing = missing_media_lfs_extensions(root)" in body, (
+    "only the extensions the repository does not cover may be appended"
+)
+assert "if missing.is_empty()" in body and "return Ok(false)" in body, (
     "a configured repository must not be rewritten"
 )
 assert "MEDIA_LFS_MARKER" in body, "the managed block must be recognisable"

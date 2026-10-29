@@ -1,6 +1,36 @@
 use super::spelling::inserted_text_closes_a_word;
 use super::*;
 
+/// Iteration 102, item 4e: a selection over a rendered table copies the **source** pipe table.
+///
+/// The renderer draws the cells and hides the pipes, but the selection is recorded in source bytes
+/// (that is what the editor's caret model is), and the clipboard slices those bytes directly. This
+/// pins the rule before someone "helpfully" switches copy to the projected text: dragging across a
+/// table must yield Markdown that pastes back as a table.
+#[test]
+fn copying_a_selection_over_a_rendered_table_yields_markdown() {
+    let source = "| Name | Count |\n| --- | --- |\n| Vault | 2 |";
+    let range = editor_selection_source_range(Some((SourceOffset(0), SourceOffset(source.len()))))
+        .expect("a dragged selection has a range");
+    assert_eq!(&source[range.clone()], source);
+    assert!(source[range].contains("| --- | --- |"));
+
+    // Selecting one cell copies the cell's text and nothing invented around it.
+    let name = source.find("Name").expect("cell");
+    let range = editor_selection_source_range(Some((
+        SourceOffset(name),
+        SourceOffset(name + "Name".len()),
+    )))
+    .expect("a word selection has a range");
+    assert_eq!(&source[range], "Name");
+
+    assert_eq!(
+        editor_selection_source_range(Some((SourceOffset(3), SourceOffset(3)))),
+        None
+    );
+    assert_eq!(editor_selection_source_range(None), None);
+}
+
 /// A word is closed by a separator, and Enter inside a list is one.
 ///
 /// The defect this asserts against: `insert_markdown_newline` writes the newline **and the next

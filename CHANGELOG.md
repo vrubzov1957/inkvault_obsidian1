@@ -1,5 +1,53 @@
 # Changelog
 
+## Iteration 102 — the table stays a table, and a formula becomes a picture — 2026-10-29
+
+- **The encrypted-vault dialogs are window-sized overlays.** `render_encrypted_overlays` was a
+  zero-height flex item after the full-height shell, so its absolute backdrop resolved against a
+  0 × 0 box at the window's bottom edge and the unlock prompt was centred there — the reader saw its
+  lower half clipped. The layer now takes the window only while a dialog is open (ADR-0206's
+  workspace half).
+- **The unlock field paints its caret at the insertion point.** The mask and its caret share
+  `MASKED_GLYPH`; the UTF-16 selection is converted to a character offset before slicing, so a
+  non-empty password line cannot slice a bullet in half.
+- **A protected folder says one sentence on the landing.** The Cryptomator detection returned three
+  clauses of engine/format/metadata prose, in English, in the red block. It now says *This is a
+  protected vault — open it with its password.*, translated.
+- **`Escape` and the plan agree about a hyphenated word.** One word rule (alphanumerics plus `'`,
+  `’`, `-`) feeds the dismissal and the suppression key, so `ии-агент` can be cancelled and stays
+  cancelled; a lone `-` is still punctuation, not a word.
+- **A table no longer turns into its source when clicked.** The caret reveal was removed from the
+  projection; `show_markdown_source` is the one explicit switch. Its edge gains hover-revealed `+`
+  controls that add a row or column through one guarded, undoable source edit, and source view mutes
+  the pipes and delimiter row instead of colouring them as prose (ADR-0216).
+- **Every GFM delimiter cell is a table.** One hyphen, with or without alignment colons, now parses
+  exactly like three; only the three-hyphen spelling used to work.
+- **A selection over a rendered table copies Markdown.** Copy and cut slice the source range, so the
+  pipes and the delimiter row arrive on the clipboard; pinned by a test.
+- **The sidebar restores the file view the reader chose.** `tree` vs `flat` is persisted
+  (`sidebar_flat_files`); Git changes, the trash and plugin views are detours and are never stored.
+- **The Git rename notice is translated**, including the fallback reason (`Dirty`, `Untracked`,
+  `NoCommits`, `GitFailed`); the filesystem-rename path uses the same ids rather than assembling an
+  English sentence.
+- **GDScript fences highlight.** `gd` / `gdscript` gets `#` comments, strings, numbers and its own
+  keyword list; `//` stays integer division rather than becoming a comment. Unsupported fences stay
+  plain.
+- **Staging media configures Git LFS.** Manual staging now writes only the missing LFS patterns and
+  stages `.gitattributes` with the file; a repository whose attributes require LFS but whose
+  `git-lfs` is missing is refused with one translated, actionable sentence instead of a raw
+  `filter-process` error.
+- **A block formula is a cached picture.** A lone `$…$` / `$$…$$` line is named by the projection,
+  typeset by the inline-image worker with `latex-rust`, and drawn from the content-keyed cache;
+  `</>` shows its source, and an unsupported construct says so rather than drawing a guess
+  (ADR-0215). Reading mode draws the same picture for a paragraph that is exactly one formula.
+- **The pinned toolchain is 1.99**, which `latex-rust 3.0.1` requires; README and the plugin
+  quickstart say so too.
+- **The gates run.** `cargo fmt --check`, `clippy -D warnings`, `cargo test --workspace` (746 app
+  unit tests, 248 core unit tests, every integration suite) and the source audit (1002 guards, 0
+  failures) pass on macOS. The guards that pinned the old caret reveal, the old toolchain and the
+  old LFS block were updated to the decisions above; `cargo deny` is not installed here and is
+  reported as not run.
+
 ## Iteration 101 — the wizard fits the window, and every surface knows who owns the keyboard — 2026-10-28
 
 - **The create-protected-vault wizard is a window-sized modal.** Its root was a zero-width flex item

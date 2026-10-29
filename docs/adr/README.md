@@ -321,3 +321,9 @@ Changes to the architectural rules in the implementation handbook require an ADR
 - [ADR-0214](0214-iteration-101-correction-a-rename-names-its-destination.md) — iteration 101
   correction: the rename commit is `Rename > <to>`, and the dirty prompt says the one consequence in
   one short line instead of explaining Git.
+- [ADR-0215](0215-iteration-102-a-formula-is-typeset-off-the-paint-path.md) — iteration 102: a
+  block formula is named by the projection, typeset by the inline-image worker, cached by every
+  input that changes a pixel, and never parsed on the paint path.
+- [ADR-0216](0216-iteration-102-a-table-stays-rendered-and-edits-its-source.md) — iteration 102: a
+  table stays rendered under the caret, its delimiter row accepts every GFM dash count, and its edge
+  `+` controls apply one guarded source edit.

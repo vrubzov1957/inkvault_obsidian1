@@ -102,6 +102,18 @@ pub fn image_content_key(target: &str) -> EmbeddedImageContentKey {
     }
 }
 
+/// One line that is nothing but a LaTeX formula (`$…$` or `$$…$$`).
+///
+/// The projection records the formula rather than its rendered pixels because typesetting belongs
+/// to the presentation layer: the map stays a pure text projection, and the app can cache one
+/// picture per formula without giving the core a raster dependency (iteration 102, item 9).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VisualFormula {
+    pub latex: String,
+    /// `$$…$$` — the display style TeX uses for a formula set on its own line.
+    pub display: bool,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum VisualRun {
     Text {
@@ -221,6 +233,10 @@ pub struct VisualBlock {
     /// Parsed table-row metadata for rendered Markdown tables. Editing mode exposes this only
     /// while the caret is outside the table; entering any row reveals the whole table as source.
     pub table_row: Option<MarkdownTableRow>,
+    /// Present when the line is exactly one formula and the source is collapsed. The runs still
+    /// describe the formula as text, so the caret, selection, hit-testing and clipboard keep working;
+    /// this field only tells the renderer that the row may draw a typeset picture instead.
+    pub formula: Option<VisualFormula>,
     pub block_style: TextStyleId,
     pub runs: Vec<VisualRun>,
 }

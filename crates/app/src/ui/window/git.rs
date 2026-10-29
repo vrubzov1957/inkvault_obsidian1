@@ -8,7 +8,9 @@ use crate::git::AutoCommitScope;
 use crate::git::GitChange;
 use crate::git::GitHistoryEntry;
 use crate::git::GitNotice;
+use crate::git::PlainRenameReason;
 use crate::git::TrashAction;
+use crate::git::is_git_lfs_missing_error;
 use crate::i18n::{tr, tr_args};
 
 impl WorkspaceWindow {
@@ -506,7 +508,7 @@ impl WorkspaceWindow {
                         self.show_notice(tr("Git repository ready"));
                     }
                 } else if self.sidebar_panel_mode == SidebarPanelMode::GitChanges {
-                    self.sidebar_panel_mode = SidebarPanelMode::Tree;
+                    self.sidebar_panel_mode = self.sidebar_file_panel_mode();
                 }
             }
             GitResult::Status {
@@ -628,8 +630,19 @@ impl WorkspaceWindow {
                         }
                     }
                     Err(message) => {
-                        self.git.error = Some(message.clone());
-                        self.show_notice(format!("Git changes: {message}"));
+                        // Git LFS has its own sentence: the raw filter-process error names neither
+                        // the file nor the fix (iteration 102, item 8). Every other failure keeps
+                        // the "Git changes: …" shape, now translated as one message id.
+                        let sentence = if is_git_lfs_missing_error(&message) {
+                            tr(
+                                "Git LFS is required for this vault, but git-lfs is not installed. Install Git LFS and stage the file again.",
+                            )
+                            .to_owned()
+                        } else {
+                            tr_args("Git changes: {message}", &[("message", &message)])
+                        };
+                        self.git.error = Some(sentence.clone());
+                        self.show_notice(sentence);
                         self.git.changes_refresh_due =
                             Some(Instant::now() + GIT_CHANGES_REFRESH_INTERVAL);
                     }
@@ -883,25 +896,29 @@ impl WorkspaceWindow {
                                         .send_blocking(AppEvent::VaultReconciled { tree, deltas });
                                     let name = in_flight.to.file_name();
                                     let message = match &outcome {
-                                        RenameOutcome::Committed => {
-                                            format!(
-                                                "Renamed to {name} and committed the rename to Git"
-                                            )
-                                        }
+                                        RenameOutcome::Committed => tr_args(
+                                            "Renamed to {name} and committed the rename to Git",
+                                            &[("name", name)],
+                                        ),
                                         // The Git half failed and the command fell back to the
                                         // filesystem move: the rename the reader asked for happened,
                                         // so the message says so and names the cost.
                                         RenameOutcome::Plain { reason, detail } => {
+                                            let reason = plain_rename_reason_label(*reason);
                                             let detail = detail.trim();
                                             if detail.is_empty() {
-                                                format!(
-                                                    "Renamed to {name} without Git history: {}",
-                                                    reason.message()
+                                                tr_args(
+                                                    "Renamed to {name} without Git history: {reason}",
+                                                    &[("name", name), ("reason", reason)],
                                                 )
                                             } else {
-                                                format!(
-                                                    "Renamed to {name} without Git history: {} ({detail})",
-                                                    reason.message()
+                                                tr_args(
+                                                    "Renamed to {name} without Git history: {reason} ({detail})",
+                                                    &[
+                                                        ("name", name),
+                                                        ("reason", reason),
+                                                        ("detail", detail),
+                                                    ],
                                                 )
                                             }
                                         }
@@ -2623,6 +2640,20 @@ impl WorkspaceWindow {
                             ),
                     ),
             )
+    }
+}
+
+/// The reason a Git rename fell back to a filesystem move, in the reader's language.
+///
+/// The command layer returns a typed reason and a `message()` that is interface text; iteration 97
+/// moved that kind of sentence out of `command.rs`, and iteration 102 item 6 finishes the job for
+/// the rename toast, which used to append the English reason to an English prefix.
+fn plain_rename_reason_label(reason: PlainRenameReason) -> &'static str {
+    match reason {
+        PlainRenameReason::Dirty => tr("it has uncommitted Git changes"),
+        PlainRenameReason::Untracked => tr("it is not committed to Git yet"),
+        PlainRenameReason::NoCommits => tr("Git has no commit that holds it"),
+        PlainRenameReason::GitFailed => tr("Git could not complete the move"),
     }
 }
 

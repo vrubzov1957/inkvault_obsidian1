@@ -17,6 +17,10 @@ use super::*;
 use inkvault_core::vault::storage::{DetectedVaultFormat, VaultStorageKind, detect_vault_format};
 use zeroize::Zeroizing;
 
+/// One masked character. Shared by the mask and its caret, so the byte length cannot drift from
+/// the glyph that is painted (the same rule ADR-0213 fixed in the landing wizard).
+const MASKED_GLYPH: &str = "•";
+
 /// One line of text the reader types into a vault dialog, held in a zeroizing buffer.
 ///
 /// The contract is the one every other single-line field in the shell keeps — a selection in UTF-16
@@ -668,7 +672,21 @@ impl WorkspaceWindow {
         &mut self,
         cx: &mut Context<Self>,
     ) -> gpui::Stateful<gpui::Div> {
+        // A dialog layer is a **window-sized overlay**, not a flex row after the shell.
+        //
+        // `modal_backdrop()` positions itself absolutely, and an absolute child resolves against its
+        // nearest positioned ancestor. A plain `div()` is `position: relative` in gpui, so this layer
+        // used to be a zero-height flex item after the full-height shell: the backdrop covered a
+        // 0 × 0 box at the window's bottom edge, the panel was centred on that edge, and the reader
+        // saw the lower half of the unlock prompt cut off by the window (iteration 102, item 1). The
+        // landing wizard had the same defect and was fixed in iteration 101; this is the workspace
+        // half of that correction. Only a layer with an open dialog takes the size, so a frame with
+        // no dialog adds no full-window hitbox behind the editor.
+        let modal_open = self.unlock_prompt.is_some() || self.move_picker.is_some();
         let mut root = div().id("encrypted-overlays");
+        if modal_open {
+            root = root.absolute().top_0().left_0().size_full();
+        }
         if let Some(prompt) = self.unlock_prompt.as_ref() {
             let name = prompt
                 .path
@@ -713,6 +731,7 @@ impl WorkspaceWindow {
                                     &self.app.settings,
                                     "workspace-unlock-password",
                                     prompt.passphrase.as_str(),
+                                    unlock_caret_chars(prompt),
                                     busy,
                                 )).child(
                                     canvas(
@@ -920,13 +939,42 @@ pub(super) fn modal_panel(id: &'static str, title: &'static str) -> gpui::Statef
         )
 }
 
+/// The caret the unlock field paints, as a character offset into the password.
+///
+/// `SecretLine` stores its selection in UTF-16 code units, while the mask is one `•` per character;
+/// the two spaces differ for an astral character. Converting here keeps the field a display
+/// function and keeps the byte/character conversion in one place.
+fn unlock_caret_chars(prompt: &WorkspaceUnlockPrompt) -> usize {
+    let selection = prompt.passphrase.selection();
+    let caret_utf16 = if prompt.passphrase.selection_reversed() {
+        selection.start
+    } else {
+        selection.end
+    };
+    let byte = utf8_offset_for_utf16_in_str(prompt.passphrase.as_str(), caret_utf16, false);
+    prompt.passphrase.as_str()[..byte].chars().count()
+}
+
+/// One masked password line with a caret at `caret_chars`.
+///
+/// The mask is split around the caret rather than appended as one run, so the caret stands where the
+/// insertion point is (iteration 102, item 1). The byte offset is the character count times
+/// [`MASKED_GLYPH`]'s length: a bullet is three UTF-8 bytes, so slicing the mask by the character
+/// count is the iteration-101 panic in a new place, and one constant keeps the two in step.
 pub(super) fn password_field(
     settings: &AppSettings,
     id: &'static str,
     value: &str,
+    caret_chars: usize,
     disabled: bool,
 ) -> gpui::Stateful<gpui::Div> {
-    let masked = "•".repeat(value.chars().count());
+    let masked = MASKED_GLYPH.repeat(value.chars().count());
+    let caret = (caret_chars.min(value.chars().count()) * MASKED_GLYPH.len()).min(masked.len());
+    let (before, after) = if value.is_empty() {
+        ("", tr("Password"))
+    } else {
+        (&masked[..caret], &masked[caret..])
+    };
     div()
         .id(id)
         .h(rems(38.0 / 16.0))
@@ -940,11 +988,9 @@ pub(super) fn password_field(
         .items_center()
         .text_size(ui_text_px(settings, 13.0))
         .text_color(if value.is_empty() { TEXT_MUTED } else { TEXT })
-        .child(if value.is_empty() {
-            SharedString::from(tr("Password"))
-        } else {
-            SharedString::from(masked)
-        })
+        .child(SharedString::from(before.to_owned()))
+        .child(caret_slot(!disabled, rems(CARET_SLOT_HEIGHT / 16.0)))
+        .child(SharedString::from(after.to_owned()))
 }
 
 #[allow(clippy::too_many_arguments)]

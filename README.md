@@ -5,7 +5,7 @@ Live Preview с сохранением исходника, Git-версиони�
 
 <br/>
 
-[![Rust 2024](https://img.shields.io/badge/Rust-1.98%2B_(2024)-E43716?style=for-the-badge&logo=rust&logoColor=white)](https://www.rust-lang.org)
+[![Rust 2024](https://img.shields.io/badge/Rust-1.99%2B_(2024)-E43716?style=for-the-badge&logo=rust&logoColor=white)](https://www.rust-lang.org)
 [![GPU UI](https://img.shields.io/badge/UI-GPUI_0.2.2-000000?style=for-the-badge&logo=zed&logoColor=white)](https://zed.dev)
 [![WASM Sandbox](https://img.shields.io/badge/Plugins-Wasmtime_48-654FF0?style=for-the-badge&logo=webassembly&logoColor=white)](https://wasmtime.dev)
 [![Encryption](https://img.shields.io/badge/Vaults-Cryptomator_Fmt_8-6366F1?style=for-the-badge&logo=keepassxc&logoColor=white)](#-приватность-без-облака)
@@ -161,7 +161,7 @@ flowchart LR
 
 | Область | Решение | Преимущество |
 | :--- | :--- | :--- |
-| **Язык** | Rust 2024 (1.98.0 pinned) | Безопасность памяти, `unsafe_code = "deny"` (3 audited исключения, bounded по пути) |
+| **Язык** | Rust 2024 (1.99 pinned) | Безопасность памяти, `unsafe_code = "deny"` (3 audited исключения, bounded по пути) |
 | **Графический стек** | GPUI 0.2.2 | Аппаратный GPU-рендеринг окон, шейдеры на лету, 120 FPS |
 | **Парсер разметки** | Tree-sitter Markdown | Честное AST без потерь оригинального форматирования |
 | **Текстовый движок** | `floem-editor-core` + Rope | Виртуализированный рендеринг, мгновенная обработка больших текстов |
@@ -179,7 +179,7 @@ flowchart LR
 ## 🚀 Быстрый старт
 
 ### Требования
-- **Rust 1.98.0** — управляется через `rust-toolchain.toml`
+- **Rust 1.99** — управляется через `rust-toolchain.toml`
 - **`just`** — `cargo install just`
 - **Windows:** Visual Studio Build Tools (C++ и Windows SDK для `fxc.exe`)
 

@@ -9,8 +9,8 @@ use crate::{
     find_in_file::{FindRequest, FindResult, FindWorker, replacement_edits},
     font_catalog::{FontCatalogWorker, with_recommended_fonts},
     git::{
-        GitRepoState, GitRequest, GitResult, GitWorker, PlainRenameReason, RenameOutcome,
-        now_unix_ms, remove_empty_directories, trash_members, trash_paths_with_commit,
+        GitRepoState, GitRequest, GitResult, GitWorker, RenameOutcome, now_unix_ms,
+        remove_empty_directories, trash_members, trash_paths_with_commit,
     },
     image_media::LocaliseWorker,
     inline_image::{
@@ -107,8 +107,8 @@ use inkvault_core::{
         visible_byte_to_source,
     },
     document::{
-        CoordinateMapper, Document, EditOutcome, EditorAdapter, SourceTextEdit, encode_utf8,
-        load_note_from_storage,
+        CoordinateMapper, Document, EditOutcome, EditorAdapter, GuardedEdit, SourceTextEdit,
+        encode_utf8, load_note_from_storage,
     },
     external_workspace::{
         DocumentLanguage, ExternalEntry, ExternalFileStatus, ExternalWorkspaceSession,
@@ -3058,6 +3058,8 @@ impl WorkspaceWindow {
         })
         .detach();
 
+        // Read before `app` is moved into the struct: the sidebar mode is built in the same literal.
+        let restore_flat_files = app.settings.sidebar_flat_files;
         let last_persisted_session = init.session.clone();
         let initial_tree_scroll_restore = init.session.sidebar_tree_top_path.clone();
         let initial_flat_scroll_restore = init.session.sidebar_flat_top_path.clone();
@@ -3210,7 +3212,12 @@ impl WorkspaceWindow {
             // The managed Temporary-files workspace opens on the flat name list: its hierarchy is
             // identity-managed and its tree view is unavailable, so the flat list is the view that
             // actually maps the reader's virtual file names. Every ordinary vault keeps the tree.
-            sidebar_panel_mode: if external_workspace.is_some() {
+            // The managed Temporary-files workspace opens on the flat list because its tree is
+            // unavailable. Every ordinary vault restores the *file* view the reader last used
+            // (iteration 102, item 5); the Git and trash detours are deliberately not stored, so
+            // they can never reopen here. An older settings file has `false` and gets the tree,
+            // which is also the default.
+            sidebar_panel_mode: if external_workspace.is_some() || restore_flat_files {
                 SidebarPanelMode::FlatFiles
             } else {
                 SidebarPanelMode::Tree
@@ -7746,12 +7753,13 @@ impl WorkspaceWindow {
                 match result {
                     Ok((tree, deltas, to)) => {
                         let _ = tx.send_blocking(AppEvent::VaultReconciled { tree, deltas });
+                        let name = to.file_name();
                         let message = match note {
-                            Some(reason) => format!(
-                                "Renamed to {} without Git history: {reason}",
-                                to.file_name()
+                            Some(reason) => tr_args(
+                                "Renamed to {name} without Git history: {reason}",
+                                &[("name", name), ("reason", reason)],
                             ),
-                            None => format!("Renamed to {}", to.file_name()),
+                            None => tr_args("Renamed to {name}", &[("name", name)]),
                         };
                         let _ = tx.send_blocking(AppEvent::OperationSucceeded { message });
                     }
@@ -13362,6 +13370,7 @@ impl WorkspaceWindow {
         self.search.mode = SearchMode::None;
         self.read_aloud_settings_open = false;
         self.sidebar_panel_mode = SidebarPanelMode::Tree;
+        self.remember_sidebar_file_view(false, cx);
         self.enter_sidebar_file_view(SidebarFileView::Tree);
         self.set_sidebar_visible(true, cx);
     }
@@ -13370,8 +13379,40 @@ impl WorkspaceWindow {
         self.search.mode = SearchMode::None;
         self.read_aloud_settings_open = false;
         self.sidebar_panel_mode = SidebarPanelMode::FlatFiles;
+        self.remember_sidebar_file_view(true, cx);
         self.enter_sidebar_file_view(SidebarFileView::Flat);
         self.set_sidebar_visible(true, cx);
+    }
+
+    /// The file view a detour returns to: the reader's last explicit choice between the tree and
+    /// the flat list.
+    ///
+    /// Git changes and the trash are modes over the sidebar, not file views, so leaving either one
+    /// asks this instead of assuming the tree (iteration 102, item 5). The answer is the persisted
+    /// preference, which only [`Self::show_file_tree`] and [`Self::show_flat_files`] write.
+    #[must_use]
+    fn sidebar_file_panel_mode(&self) -> SidebarPanelMode {
+        if self.app.settings.sidebar_flat_files {
+            SidebarPanelMode::FlatFiles
+        } else {
+            SidebarPanelMode::Tree
+        }
+    }
+
+    /// Store which **file** view the reader chose, for the next launch (iteration 102, item 5).
+    ///
+    /// Only `show_file_tree` and `show_flat_files` call this. Git changes, the trash and a plugin
+    /// view are detours with their own entry points; writing them here is what would make a window
+    /// reopen on the Git panel, which the reader explicitly did not want remembered. The write is
+    /// skipped when the value did not change, so a click on the already-active view does not touch
+    /// the settings file.
+    fn remember_sidebar_file_view(&mut self, flat: bool, cx: &mut Context<Self>) {
+        if self.app.settings.sidebar_flat_files == flat {
+            return;
+        }
+        self.app.settings.sidebar_flat_files = flat;
+        self.persist_app_settings();
+        cx.notify();
     }
 
     /// What showing a file panel means for the list's scroll: follow centres, otherwise the reader's
@@ -14856,6 +14897,100 @@ impl WorkspaceWindow {
         }
     }
 
+    /// The source lines the projection named for one rendered table.
+    ///
+    /// The block's `source` range is the line without its newline, which is exactly the range a
+    /// zero-length insertion at the line's end needs. A group with no blocks is `None`: the table
+    /// was re-projected or the document changed since the click, and the caller must do nothing.
+    fn table_group_lines(
+        &self,
+        document_id: DocumentId,
+        group: usize,
+    ) -> Option<(String, Vec<table_edit::TableLine>)> {
+        let document = self.vault.documents.get(&document_id)?;
+        let revision = document.editor.revision();
+        let source = document.editor.source();
+        let map = self
+            .editor
+            .current_projection_snapshot(document_id, revision)?;
+        let mut lines = Vec::new();
+        for block in &map.blocks {
+            let Some(row) = block.table_row.as_ref() else {
+                continue;
+            };
+            if row.group != group {
+                continue;
+            }
+            lines.push(table_edit::TableLine {
+                range: block.source.start.0..block.source.end.0,
+                kind: row.kind,
+                columns: row.cells.len(),
+            });
+        }
+        (!lines.is_empty()).then_some((source, lines))
+    }
+
+    /// Apply one table edit as one guarded, undoable replacement.
+    fn apply_table_edits(
+        &mut self,
+        document_id: DocumentId,
+        edits: &[GuardedEdit],
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if edits.is_empty() || self.editor_is_read_only() || self.editor_is_historical_preview() {
+            return false;
+        }
+        let edited = self
+            .vault
+            .documents
+            .get_mut(&document_id)
+            .is_some_and(|document| {
+                let edited = matches!(
+                    document.editor.apply_ranged_edits_as_transaction(edits),
+                    Ok(Some(_))
+                );
+                if edited {
+                    document.mark_edited();
+                }
+                edited
+            });
+        if edited {
+            self.editor.dirty_since.insert(document_id, Instant::now());
+            self.editor.invalidate_projection();
+            self.sync_reveal_to_active_cursor();
+            cx.notify();
+        }
+        edited
+    }
+
+    /// Append an empty column to the rendered table `group` owns (iteration 102, item 4c).
+    pub(super) fn add_table_column(
+        &mut self,
+        document_id: DocumentId,
+        group: usize,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some((source, lines)) = self.table_group_lines(document_id, group) else {
+            return false;
+        };
+        let edits = table_edit::add_column_edits(&source, &lines);
+        self.apply_table_edits(document_id, &edits, cx)
+    }
+
+    /// Append an empty row after the rendered table `group` owns (iteration 102, item 4c).
+    pub(super) fn add_table_row(
+        &mut self,
+        document_id: DocumentId,
+        group: usize,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some((source, lines)) = self.table_group_lines(document_id, group) else {
+            return false;
+        };
+        let edits = table_edit::add_row_edits(&source, &lines);
+        self.apply_table_edits(document_id, &edits, cx)
+    }
+
     fn apply_markdown_heading(&mut self, level: usize, cx: &mut Context<Self>) {
         let Some(document_id) = self.markdown_formatting_document() else {
             return;
@@ -14967,12 +15102,14 @@ impl WorkspaceWindow {
         let Some(document) = self.vault.documents.get(&id) else {
             return false;
         };
-        let Some((a, b)) = document.editor.selection().filter(|(a, b)| a != b) else {
+        let Some(range) = editor_selection_source_range(document.editor.selection()) else {
             return false;
         };
         let source = document.editor.source();
-        let range = a.0.min(b.0)..a.0.max(b.0);
-        cx.write_to_clipboard(ClipboardItem::new_string(source[range].to_owned()));
+        let Some(text) = source.get(range) else {
+            return false;
+        };
+        cx.write_to_clipboard(ClipboardItem::new_string(text.to_owned()));
         true
     }
 
@@ -14988,12 +15125,14 @@ impl WorkspaceWindow {
         let Some(document) = self.vault.documents.get_mut(&id) else {
             return false;
         };
-        let Some((a, b)) = document.editor.selection().filter(|(a, b)| a != b) else {
+        let Some(range) = editor_selection_source_range(document.editor.selection()) else {
             return false;
         };
         let source = document.editor.source();
-        let range = a.0.min(b.0)..a.0.max(b.0);
-        cx.write_to_clipboard(ClipboardItem::new_string(source[range.clone()].to_owned()));
+        let Some(text) = source.get(range.clone()) else {
+            return false;
+        };
+        cx.write_to_clipboard(ClipboardItem::new_string(text.to_owned()));
         if document.editor.replace(range, "").is_err() {
             return false;
         }
@@ -25848,7 +25987,10 @@ impl Focusable for WorkspaceWindow {
     }
 }
 
+mod formula;
+mod table_edit;
 mod table_layout;
+use formula::*;
 use table_layout::*;
 
 mod editor_render;
@@ -26300,6 +26442,16 @@ impl Render for EditorSurface {
             // during prepaint: the flag is a plain `(document, block)` pair, and the list closure is
             // rebuilt on every render, so it is current whenever the row is.
             let code_copy_confirmed = copied_block == Some((document_id, index));
+            // The bottom-edge "add row" strip belongs to the table's last row only. The next block
+            // is the next source line, so a table row followed by another row of the same group is
+            // not the last one.
+            let table_last_row = block.table_row.as_ref().is_some_and(|row| {
+                map_for_list
+                    .blocks
+                    .get(index + 1)
+                    .and_then(|next| next.table_row.as_ref())
+                    .is_none_or(|next| next.group != row.group)
+            });
             let inline_title = (index == 0).then(|| {
                 render_inline_title_block(
                     row_workspace_entity.read(app),
@@ -26323,6 +26475,7 @@ impl Render for EditorSurface {
                 &code_font_family,
                 reading_mode,
                 show_source,
+                table_last_row,
                 image_source_pin == Some((document_id, index)),
                 show_line_numbers,
                 line_number_gutter_width,
@@ -27177,6 +27330,20 @@ enum RenameWordClass {
     Word,
     Space,
     Punctuation,
+}
+
+/// The source byte range a selection copies or cuts.
+///
+/// The clipboard is the **source**, not the projection (iteration 102, item 4e): a selection over a
+/// rendered table must arrive as a pipe table and not as the cells' visible text, so the range is
+/// computed in source coordinates and sliced out of the document. A collapsed selection is not a
+/// copy. The range is clamped to nothing rather than panicking when a stale selection outlives an
+/// edit; the caller answers `false` and the platform keeps the old clipboard.
+fn editor_selection_source_range(
+    selection: Option<(inkvault_core::SourceOffset, inkvault_core::SourceOffset)>,
+) -> Option<Range<usize>> {
+    let (a, b) = selection.filter(|(a, b)| a != b)?;
+    Some(a.0.min(b.0)..a.0.max(b.0))
 }
 
 #[cfg(test)]

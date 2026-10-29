@@ -28,6 +28,7 @@ tracing-appender.workspace = true
 directories.workspace = true
 regex.workspace = true
 image.workspace = true
+latex-rust.workspace = true
 thiserror.workspace = true
 serde.workspace = true
 serde_json.workspace = true

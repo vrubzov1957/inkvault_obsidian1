@@ -30,7 +30,7 @@ impl WorkspaceWindow {
             return;
         }
         if self.sidebar_panel_mode == SidebarPanelMode::Trash {
-            self.sidebar_panel_mode = SidebarPanelMode::Tree;
+            self.sidebar_panel_mode = self.sidebar_file_panel_mode();
         } else {
             self.sidebar_panel_mode = SidebarPanelMode::Trash;
             self.load_trash(cx);
@@ -242,7 +242,7 @@ impl WorkspaceWindow {
                     .cursor_pointer()
                     .hover(|style| style.bg(BG_SELECTED).text_color(TEXT))
                     .on_click(cx.listener(|this, _, _, cx| {
-                        this.sidebar_panel_mode = SidebarPanelMode::Tree;
+                        this.sidebar_panel_mode = this.sidebar_file_panel_mode();
                         cx.notify();
                     }))
                     .child(tr("Done")),

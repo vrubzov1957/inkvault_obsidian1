@@ -59,6 +59,12 @@ pub struct BlockDecorations {
 }
 
 #[derive(Clone, Debug)]
+pub struct PreparedFormula {
+    pub latex: String,
+    pub display: bool,
+}
+
+#[derive(Clone, Debug)]
 pub struct PreparedImage {
     pub target: Range<SourceOffset>,
     pub label: String,
@@ -153,6 +159,9 @@ pub struct PreparedBlock {
     /// Present only when the projected row contains one collapsed image plus whitespace/hidden
     /// runs. Inline images embedded in prose remain a lightweight text replacement for now.
     pub image: Option<PreparedImage>,
+    /// Present when this row is one collapsed block formula. The runs still describe it as text,
+    /// so the normal text path is the fallback while the picture is decoding and on failure.
+    pub formula: Option<PreparedFormula>,
     /// Visible byte index of the Read Aloud estimate inside [`Self::text`], when the estimate lands
     /// in this row. The renderer resolves it to a wrapped-row rectangle; `prepare` is where the
     /// source→visible mapping lives, so it is the only place that can produce this index correctly.
@@ -694,6 +703,10 @@ pub fn prepare_with_document_language(
         hanging_prefix_byte,
         primary_style,
         image: standalone_image,
+        formula: block.formula.as_ref().map(|formula| PreparedFormula {
+            latex: formula.latex.clone(),
+            display: formula.display,
+        }),
         read_aloud_byte,
         find_match_ranges,
         active_find_match,
@@ -1028,6 +1041,7 @@ mod tests {
             list_content_start: None,
             task_marker: None,
             table_row: None,
+            formula: None,
             block_style: TextStyleId::Body,
             runs: vec![
                 VisualRun::Text {
@@ -1082,6 +1096,7 @@ mod tests {
             list_content_start: None,
             task_marker: None,
             table_row: None,
+            formula: None,
             block_style: TextStyleId::Code,
             runs: vec![VisualRun::Text {
                 source: SourceOffset(0)..SourceOffset(9),
@@ -1107,6 +1122,7 @@ mod tests {
             list_content_start: None,
             task_marker: None,
             table_row: None,
+            formula: None,
             block_style: TextStyleId::Heading1,
             runs: vec![
                 VisualRun::Text {
@@ -1138,6 +1154,7 @@ mod tests {
             list_content_start: None,
             task_marker: None,
             table_row: None,
+            formula: None,
             block_style: TextStyleId::Body,
             runs: vec![VisualRun::Text {
                 source: SourceOffset(0)..SourceOffset(5),
@@ -1243,6 +1260,7 @@ mod tests {
             list_content_start: None,
             task_marker: None,
             table_row: None,
+            formula: None,
             block_style: TextStyleId::Body,
             runs: vec![VisualRun::Text {
                 source: SourceOffset(0)..SourceOffset(12),
@@ -1288,6 +1306,7 @@ mod tests {
             list_content_start: None,
             task_marker: None,
             table_row: None,
+            formula: None,
             block_style: TextStyleId::Body,
             runs: vec![VisualRun::Text {
                 source: SourceOffset(0)..SourceOffset(11),
@@ -1318,6 +1337,7 @@ mod tests {
             list_content_start: None,
             task_marker: None,
             table_row: None,
+            formula: None,
             block_style: TextStyleId::Code,
             runs: vec![VisualRun::Text {
                 source: SourceOffset(0)..SourceOffset(11),
@@ -1346,6 +1366,7 @@ mod tests {
             list_content_start: None,
             task_marker: None,
             table_row: None,
+            formula: None,
             block_style: TextStyleId::Code,
             runs: vec![VisualRun::Text {
                 source: SourceOffset(0)..SourceOffset(19),
@@ -1393,6 +1414,7 @@ mod tests {
             list_content_start: None,
             task_marker: None,
             table_row: None,
+            formula: None,
             block_style: TextStyleId::Body,
             runs: vec![VisualRun::Text {
                 source: SourceOffset(0)..SourceOffset(11),
@@ -1442,6 +1464,7 @@ mod tests {
             list_content_start: Some(SourceOffset(2)),
             task_marker: None,
             table_row: None,
+            formula: None,
             block_style: TextStyleId::Body,
             runs: vec![
                 VisualRun::Replacement {
@@ -1514,6 +1537,7 @@ mod tests {
             list_content_start: None,
             task_marker: None,
             table_row: None,
+            formula: None,
             block_style: TextStyleId::Body,
             runs: vec![VisualRun::Text {
                 source: SourceOffset(0)..SourceOffset(11),
@@ -1569,6 +1593,7 @@ mod tests {
             list_content_start: None,
             task_marker: None,
             table_row: None,
+            formula: None,
             block_style: TextStyleId::Body,
             runs: vec![VisualRun::Text {
                 source: SourceOffset(0)..SourceOffset(13),
@@ -1623,6 +1648,7 @@ mod tests {
             list_content_start: None,
             task_marker: None,
             table_row: None,
+            formula: None,
             block_style: TextStyleId::Body,
             runs: vec![VisualRun::Text {
                 source: SourceOffset(0)..SourceOffset(13),
@@ -1671,6 +1697,7 @@ mod tests {
             list_content_start: None,
             task_marker: None,
             table_row: None,
+            formula: None,
             block_style: TextStyleId::Body,
             runs: vec![VisualRun::Text {
                 source: SourceOffset(0)..SourceOffset(21),
@@ -1722,6 +1749,7 @@ mod tests {
             list_content_start: None,
             task_marker: None,
             table_row: None,
+            formula: None,
             block_style: TextStyleId::Body,
             runs: vec![VisualRun::Text {
                 source: SourceOffset(0)..SourceOffset(17),

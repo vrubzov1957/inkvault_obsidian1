@@ -14,7 +14,9 @@ mod worker;
 pub use command::head_commit;
 /// The rename decision, re-exported because `GitResult` carries it: a public enum may not name a
 /// type that only a private module can see.
-pub use command::{AutoCommitScope, PlainRenameReason, RenameHistory, RenameOutcome};
+pub use command::{
+    AutoCommitScope, PlainRenameReason, RenameHistory, RenameOutcome, is_git_lfs_missing_error,
+};
 /// Whether Git can be launched at all, and what to tell a reader who has none (iteration 92, item
 /// 1). The first is asked before the window paints the sidebar notice; the second is the one
 /// sentence every Git surface uses.

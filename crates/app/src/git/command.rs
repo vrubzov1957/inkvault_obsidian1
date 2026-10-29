@@ -613,7 +613,7 @@ fn parse_status_changes(bytes: &[u8]) -> Result<Vec<GitChange>, String> {
 }
 
 pub fn set_staged(root: &Path, path: &str, staged: bool) -> Result<(), String> {
-    let status_paths = status_all(root)?
+    let mut status_paths = status_all(root)?
         .into_iter()
         .find(|change| change.path == path)
         .map(|change| {
@@ -624,6 +624,12 @@ pub fn set_staged(root: &Path, path: &str, staged: bool) -> Result<(), String> {
             paths
         })
         .unwrap_or_else(|| vec![path.to_owned()]);
+    // A staged media file must go through the LFS mapping even when the reader never enabled
+    // media auto-commits (iteration 102, item 8). The mapping is repository state, so it is written
+    // *before* `git add`, and the file that carries it is staged with the media.
+    if staged && ensure_media_lfs_for_paths(root, &status_paths)? {
+        status_paths.push(GIT_ATTRIBUTES_PATH.to_owned());
+    }
     let mut command = git_command(root);
     if staged {
         command.args(["add", "-A", "--"]);
@@ -660,13 +666,18 @@ pub fn set_all_staged(root: &Path, paths: &[String], staged: bool) -> Result<(),
     if paths.is_empty() {
         return Ok(());
     }
+    let mut paths = paths.to_vec();
+    if staged && ensure_media_lfs_for_paths(root, &paths)? {
+        paths.push(GIT_ATTRIBUTES_PATH.to_owned());
+    }
     let mut command = git_command(root);
     if staged {
         command.args(["add", "-A", "--"]);
     } else {
         command.args(["reset", "--"]);
     }
-    command.args(paths);
+    // Borrowed: the `!staged` fallback below needs the same list after this process has run.
+    command.args(&paths);
     let output = run(command)?;
     if output.status.success() {
         return Ok(());
@@ -735,6 +746,24 @@ pub const GIT_ATTRIBUTES_PATH: &str = ".gitattributes";
 
 /// The line that marks the block InkVault wrote, so a second pass never duplicates it.
 const MEDIA_LFS_MARKER: &str = "# InkVault: media through Git LFS";
+
+/// The sentence a caller gets when the repository requires Git LFS but the executable is absent.
+///
+/// It is a sentinel, not prose: the window owns the reader-facing sentence (iteration 97's rule,
+/// finished here for staging). A raw `git add` failure would otherwise reach the toast as
+/// `git-lfs filter-process: git-lfs: command not found`, which names neither the file nor the fix.
+pub const GIT_LFS_MISSING_ERROR: &str = "GIT_LFS_MISSING";
+
+/// Whether a Git error is the missing-`git-lfs` filter failure.
+///
+/// Git prints the message on stderr and exits non-zero; the exact wording is not stable across
+/// versions, so the two stable parts are matched: the missing executable and the filter process.
+#[must_use]
+pub fn is_git_lfs_missing_error(message: &str) -> bool {
+    message == GIT_LFS_MISSING_ERROR
+        || (message.contains("git-lfs") && message.contains("command not found"))
+        || message.contains("git-lfs filter-process")
+}
 
 /// The extensions routed to Git LFS when the reader asks for media in history.
 ///
@@ -915,6 +944,11 @@ pub fn commit_all(
     // because some other attachment (a script, an imported settings file) happens to be in scope.
     let media = scope == AutoCommitScope::NotesConfigAndMedia
         && changes.iter().any(|change| is_media_path(&change.path));
+    // A repository that already routes media to LFS cannot stage without the executable; refusing
+    // here names the cause instead of letting `git add` print the filter-process error into a toast.
+    if media && !git_lfs_available() && media_lfs_attributes_present(root) {
+        return Err(GIT_LFS_MISSING_ERROR.into());
+    }
     let mut extra_paths: Vec<&str> = Vec::new();
     let mut media_via_lfs = false;
     if media && git_lfs_available() {
@@ -962,15 +996,54 @@ pub fn commit_all(
     })
 }
 
-/// Whether the repository already maps media through Git LFS.
+/// Whether the repository already routes media through Git LFS.
 ///
 /// The authority is `.gitattributes`, because that is what Git itself reads: a filter configured in
 /// `.git/config` without the attribute does nothing, and an attribute without the filter makes every
-/// `git add` fail. The marker line is the app's own, so a `.gitattributes` the reader wrote for their
-/// own patterns is never rewritten or duplicated.
+/// `git add` fail. The answer is "every extension the app cares about has a pattern", so a file the
+/// reader wrote by hand (`*.png filter=lfs …`) never makes the app append a duplicate block, and a
+/// repository migrated by `git lfs migrate import --include="*.png"` still gets `webp`/`jpeg`
+/// patterns appended when the reader stages one.
+#[cfg(test)]
 fn media_lfs_configured(root: &Path) -> bool {
-    std::fs::read_to_string(root.join(GIT_ATTRIBUTES_PATH))
-        .is_ok_and(|text| text.contains(MEDIA_LFS_MARKER))
+    missing_media_lfs_extensions(root).is_empty()
+}
+
+/// Whether **some** line of `.gitattributes` routes a path to LFS.
+///
+/// This is the question a missing `git-lfs` turns on: a repository with any `filter=lfs` attribute
+/// cannot stage without the executable, while a repository with none can stage media into ordinary
+/// Git storage.
+fn media_lfs_attributes_present(root: &Path) -> bool {
+    std::fs::read_to_string(root.join(GIT_ATTRIBUTES_PATH)).is_ok_and(|text| {
+        text.lines().any(|line| {
+            let line = line.trim();
+            !line.starts_with('#') && line.contains("filter=lfs")
+        })
+    })
+}
+
+/// The extensions of [`MEDIA_LFS_EXTENSIONS`] the repository's `.gitattributes` does not cover.
+fn missing_media_lfs_extensions(root: &Path) -> Vec<&'static str> {
+    let Ok(text) = std::fs::read_to_string(root.join(GIT_ATTRIBUTES_PATH)) else {
+        return MEDIA_LFS_EXTENSIONS.to_vec();
+    };
+    let patterns = text
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty() && !line.starts_with('#'))
+        .filter_map(|line| line.split_whitespace().next())
+        .collect::<Vec<_>>();
+    MEDIA_LFS_EXTENSIONS
+        .iter()
+        .copied()
+        .filter(|extension| {
+            let wanted = format!("*.{extension}");
+            !patterns
+                .iter()
+                .any(|pattern| pattern.eq_ignore_ascii_case(&wanted))
+        })
+        .collect()
 }
 
 /// Whether `git-lfs` is installed and answers.
@@ -986,18 +1059,21 @@ pub fn git_lfs_available() -> bool {
 /// Makes the repository store media through Git LFS, once.
 ///
 /// `git lfs install --local` writes the clean/smudge filters into the repository's own config (never
-/// the reader's global one), and the managed block in `.gitattributes` is what makes Git route those
-/// extensions to the filter. Returns whether anything was written: `false` means the repository was
-/// already configured, which is the ordinary answer on the second media commit.
+/// the reader's global one), and the managed patterns in `.gitattributes` are what makes Git route
+/// those extensions to the filter. Only the missing extensions are appended, so a repository already
+/// migrated by `git lfs migrate` keeps its own block and gains the formats the app knows about
+/// without a second `*.png` line. Returns whether anything was written: `false` means the repository
+/// was already configured, which is the ordinary answer on the second media commit.
 fn ensure_media_lfs(root: &Path) -> Result<bool, String> {
-    if media_lfs_configured(root) {
-        return Ok(false);
-    }
+    let missing = missing_media_lfs_extensions(root);
     let mut install = git_command(root);
     install.args(["lfs", "install", "--local"]);
     let output = run(install)?;
     if !output.status.success() {
         return Err(stderr_message(&output));
+    }
+    if missing.is_empty() {
+        return Ok(false);
     }
     let mut block = String::new();
     if std::fs::read_to_string(root.join(GIT_ATTRIBUTES_PATH))
@@ -1007,7 +1083,7 @@ fn ensure_media_lfs(root: &Path) -> Result<bool, String> {
     }
     block.push_str(MEDIA_LFS_MARKER);
     block.push('\n');
-    for extension in MEDIA_LFS_EXTENSIONS {
+    for extension in missing {
         block.push_str(&format!(
             "*.{extension} filter=lfs diff=lfs merge=lfs -text\n"
         ));
@@ -1020,6 +1096,28 @@ fn ensure_media_lfs(root: &Path) -> Result<bool, String> {
     std::io::Write::write_all(&mut attributes, block.as_bytes())
         .map_err(|error| error.to_string())?;
     Ok(true)
+}
+
+/// Prepare the LFS mapping for a staging operation.
+///
+/// Returns whether `.gitattributes` was written, so the caller can stage it with the media. A
+/// repository without LFS attributes is left alone: storing a picture as a blob is the old
+/// behaviour, and it cannot break a clone. A repository whose attributes already require LFS but
+/// whose executable is missing is refused with [`GIT_LFS_MISSING_ERROR`] — that is the field report's
+/// `git-lfs filter-process: git-lfs: command not found`, and the window turns the sentinel into one
+/// actionable sentence.
+fn ensure_media_lfs_for_paths(root: &Path, paths: &[String]) -> Result<bool, String> {
+    if !paths.iter().any(|path| is_media_path(path)) {
+        return Ok(false);
+    }
+    if !git_lfs_available() {
+        return if media_lfs_attributes_present(root) {
+            Err(GIT_LFS_MISSING_ERROR.into())
+        } else {
+            Ok(false)
+        };
+    }
+    ensure_media_lfs(root)
 }
 
 pub fn commit_file(root: &Path, path: &str, message: &str) -> Result<FileStatus, String> {

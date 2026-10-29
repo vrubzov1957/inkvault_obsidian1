@@ -48,7 +48,7 @@ InkVault — desktop-приложение на Rust вокруг обычной 
 
 | Область | Решение |
 |---|---|
-| Язык/toolchain | Rust `1.98.0`, edition `2024`, committed `rust-toolchain.toml` |
+| Язык/toolchain | Rust `1.99`, edition `2024`, committed `rust-toolchain.toml` |
 | UI | `gpui = =0.2.2` из crates.io |
 | Theme runtime | app-owned semantic `ThemeRegistry` / `GlobalTheme`; versioned JSON via `serde`/`serde_json`; no CSS runtime |
 | Editor semantics | `floem-editor-core = =0.2.0` за InkVault adapter |
@@ -68,7 +68,7 @@ InkVault — desktop-приложение на Rust вокруг обычной 
 | Dependency policy | `cargo-deny 0.20.2`, `cargo-about 0.9.2`, committed lockfile |
 | Updater | отсутствует в MVP; нет background update network traffic |
 
-Rust `1.98.0` — pinned bootstrap toolchain. Toolchain bump — отдельный PR с полной CI matrix, tests и benchmark smoke.
+Rust `1.99` — pinned bootstrap toolchain. Toolchain bump — отдельный PR с полной CI matrix, tests и benchmark smoke.
 
 ## 1.2. Остаточные research-развилки закрыты так
 
@@ -292,7 +292,7 @@ resolver = "3"
 
 [workspace.package]
 edition = "2024"
-rust-version = "1.98.0"
+rust-version = "1.99"
 
 [workspace.dependencies]
 gpui = "=0.2.2"
@@ -359,7 +359,7 @@ The final license of InkVault itself is a business/legal decision and is outside
 
 Bootstrap developer tools:
 
-- Rust `1.98.0`;
+- Rust `1.99`;
 - `cargo-deny 0.20.2`;
 - `cargo-packager 0.11.8`;
 - `cargo-about 0.9.2`;
@@ -573,7 +573,7 @@ Bootstrap is deliberately risk-first. Do not begin with visual polish or file-tr
 Create:
 
 - workspace tree above;
-- `rust-toolchain.toml` pinned to `1.98.0` with `rustfmt` and `clippy`;
+- `rust-toolchain.toml` pinned to `1.99` with `rustfmt` and `clippy`;
 - root dependencies;
 - `Cargo.lock`;
 - `deny.toml`;
@@ -2872,7 +2872,7 @@ Release builds expose `Help → Copy Diagnostics`. The copied report contains ap
 
 ```toml
 [toolchain]
-channel = "1.98.0"
+channel = "1.99"
 profile = "minimal"
 components = ["rustfmt", "clippy"]
 ```
@@ -3270,7 +3270,7 @@ Runs on `ubuntu-24.04`:
 
 ```text
 checkout
-install Rust 1.98.0 + rustfmt + clippy
+install Rust 1.99 + rustfmt + clippy
 cargo fmt --all --check
 cargo install cargo-deny 0.20.2 --locked
 cargo deny check
@@ -3299,7 +3299,7 @@ sudo apt-get install -y \
 Then every OS runs:
 
 ```text
-install Rust 1.98.0 + clippy
+install Rust 1.99 + clippy
 cargo test --workspace --locked
 cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo build -p inkvault-app --release --locked
@@ -3408,7 +3408,7 @@ Steps:
 
 1. checkout tagged commit;
 2. verify tag version equals Cargo package version;
-3. install Rust 1.98.0;
+3. install Rust 1.99;
 4. run `just release-check` equivalent commands;
 5. install `cargo-packager = 0.11.8` and `cargo-about = 0.9.2` with `--locked`;
 6. generate `THIRD_PARTY_NOTICES.html`;
@@ -3667,7 +3667,7 @@ The repository is not ready for ordinary feature iteration until the following g
 
 Evidence committed or linked from CI:
 
-- Rust 1.98.0 builds the minimal workspace;
+- Rust 1.99 builds the minimal workspace;
 - exact foundation dependencies resolve;
 - `Cargo.lock` committed;
 - `cargo tree -d` inspected;
@@ -3937,7 +3937,7 @@ Iteration 26 fixes shell behavior exposed by host testing without changing the e
 - Repeated same-process vault switches may use a bounded process-local warm `VaultTreeSnapshot` to avoid a second synchronous full-directory scan before first frame. Warm trees are latency hints only: they are never persisted into the vault, never bypass `VaultInstanceLock`, and the new watcher must immediately schedule a background `full_reconcile` so filesystem truth wins after open. Cold opens and explicit derived-cache clears still scan normally.
 - Multi-window is opt-in from the vault manager. Ordinary vault switches continue to replace the current workspace. “Open in New Window” constructs an independent workspace through the normal bootstrap path; the existing per-vault writable-instance lock still rejects duplicate writable windows for the same vault. The global theme registry remains app-owned, but each committed workspace resolves semantic color tokens from its own vault-owned theme selection during render. Auxiliary windows start windowed and neither consume nor persist the primary app-system fullscreen snapshot. The manager may reveal a vault in the platform file manager and remove it from launcher history without deleting vault data.
 - Managed-file status UI separates status from close intent: a 6 px colored dot sits in an 18 px hit target and hover exposes a larger neutral-gray close `×`.
-- Rust 1.98 warning/Clippy fixes must change source to the idiomatic form rather than add lint suppressions. Source audit checks should enforce architecture/behavior and avoid brittle exact formatting where no source spelling is architecturally required. Generated `target/` remains forbidden in result artifacts.
+- Rust 1.99 warning/Clippy fixes must change source to the idiomatic form rather than add lint suppressions. Source audit checks should enforce architecture/behavior and avoid brittle exact formatting where no source spelling is architecturally required. Generated `target/` remains forbidden in result artifacts.
 
 These refinements do not authorize a second editor model, a second scroll authority, autosave export to external originals, implicit new windows for every vault switch, or deletion of vault directories from launcher-history controls.
 
@@ -4245,7 +4245,7 @@ This handbook treats these v2 conclusions as its research authority:
 
 The research intentionally left some implementation-level latitude. Handbook v1 resolves it as follows:
 
-- Rust toolchain fixed to 1.98.0 / edition 2024 at bootstrap;
+- Rust toolchain fixed to 1.99 / edition 2024 at bootstrap;
 - MPL-2.0 accepted for Nucleo;
 - UTF-16 conversion uses rope metrics rather than a duplicate synchronized UTF-16 tree;
 - parser lag collapses to latest full parse after 64 queued edits or 64 KiB accumulated changed bytes;
@@ -4288,7 +4288,7 @@ The implementation pass rechecked time-sensitive library/tool facts against upst
 
 ### Toolchain / CI / packaging
 
-- Rust 1.98.0 release: https://blog.rust-lang.org/releases/
+- Rust 1.99 release: https://blog.rust-lang.org/releases/
 - GitHub Actions runner images: https://github.com/actions/runner-images
 - actions/checkout releases: https://github.com/actions/checkout/releases
 - actions/upload-artifact releases: https://github.com/actions/upload-artifact/releases

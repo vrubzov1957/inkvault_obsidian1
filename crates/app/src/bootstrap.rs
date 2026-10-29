@@ -824,7 +824,15 @@ fn prepare_workspace_internal(path: PathBuf, clear_cache: bool) -> Result<Worksp
             // Never let the legacy plain-folder bootstrap write vault.json or decorations into a
             // Cryptomator container. The encrypted adapter is introduced behind the storage
             // boundary; until the pinned engine is available, fail closed without touching data.
-            return Err("A Cryptomator Format 8 vault was detected. This build refuses to open it as a plain folder, so no plaintext InkVault metadata will be written into the encrypted container.".into());
+            //
+            // One line, in the reader's language (iteration 102, item 2). The old sentence named
+            // the provider, the format number, the build and the metadata files in one red block at
+            // the bottom of the landing — three lines of implementation detail for one fact the
+            // reader needs: this folder is a protected vault, so it is opened with its password.
+            return Err(
+                crate::i18n::tr("This is a protected vault — open it with its password.")
+                    .to_owned(),
+            );
         }
         Err(inkvault_core::vault::storage::StorageError::CorruptContainer) => {
             return Err("The selected .inkvault container is incomplete or damaged. InkVault did not modify it.".into());

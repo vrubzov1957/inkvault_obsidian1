@@ -5,13 +5,14 @@ use inkvault_core::{
     display_map::{EmbeddedImageContentKey, image_content_key},
     vault::storage::{StorageEntryKind, VaultStorage},
 };
+use latex_rust::{Color, Dim, MathFont, PngOptions, latex_to_png};
 use std::{
     collections::{HashMap, HashSet},
     fmt,
     io::{Cursor, Read},
     path::{Path, PathBuf},
     process::{Command, Stdio},
-    sync::Arc,
+    sync::{Arc, OnceLock},
     thread,
 };
 
@@ -52,6 +53,18 @@ pub enum InlineImageSource {
         path: VaultRelativePath,
         namespace: String,
     },
+    /// A block formula, typeset and rasterized on the worker (iteration 102, item 9).
+    ///
+    /// The worker is the only place LaTeX is parsed: the paint path must never pay for typesetting,
+    /// and a formula that changes on every keystroke would otherwise re-typeset every frame. The
+    /// pixel size is part of the source because the raster is rendered for one editor font size and
+    /// displayed at a fixed 96/144 scale.
+    Formula {
+        latex: String,
+        font_px: u32,
+        display: bool,
+        color: (u8, u8, u8),
+    },
 }
 
 impl fmt::Debug for InlineImageSource {
@@ -66,6 +79,10 @@ impl fmt::Debug for InlineImageSource {
                 .debug_struct("Vault")
                 .field("path", path)
                 .field("namespace", namespace)
+                .finish_non_exhaustive(),
+            Self::Formula { latex, .. } => formatter
+                .debug_struct("Formula")
+                .field("latex", latex)
                 .finish_non_exhaustive(),
         }
     }
@@ -88,6 +105,25 @@ impl PartialEq for InlineImageSource {
                     ..
                 },
             ) => a_path == b_path && a_namespace == b_namespace,
+            (
+                Self::Formula {
+                    latex: a_latex,
+                    font_px: a_font,
+                    display: a_display,
+                    color: a_color,
+                },
+                Self::Formula {
+                    latex: b_latex,
+                    font_px: b_font,
+                    display: b_display,
+                    color: b_color,
+                },
+            ) => {
+                a_latex == b_latex
+                    && a_font == b_font
+                    && a_display == b_display
+                    && a_color == b_color
+            }
             _ => false,
         }
     }
@@ -106,7 +142,12 @@ impl InlineImageSource {
     #[must_use]
     pub fn cache_key(&self, projected: Option<InlineImageKey>) -> InlineImageKey {
         match self {
-            Self::DataUri(_) => projected.unwrap_or_else(|| self.hash_identity()),
+            // A formula is already addressed by a cheap identity string built on the UI thread;
+            // re-hashing the LaTeX (and the raster, which never reaches this function) here would
+            // put the formula's whole source on the per-frame hot path.
+            Self::DataUri(_) | Self::Formula { .. } => {
+                projected.unwrap_or_else(|| self.hash_identity())
+            }
             Self::File(_) | Self::Remote(_) | Self::Vault { .. } => self.hash_identity(),
         }
     }
@@ -118,12 +159,43 @@ impl InlineImageSource {
             Self::Vault {
                 path, namespace, ..
             } => image_content_key(&format!("inkvault-vault:{namespace}:{}", path.0)),
+            Self::Formula {
+                latex,
+                font_px,
+                display,
+                color,
+            } => image_content_key(&format!(
+                "inkvault-formula:v1:{font_px}:{display}:{},{},{}:{latex}",
+                color.0, color.1, color.2
+            )),
         }
     }
 
     #[must_use]
     pub fn is_remote(&self) -> bool {
         matches!(self, Self::Remote(_))
+    }
+
+    /// One block formula and the cache key that names it.
+    ///
+    /// The pair is built together because the key has to name every input that changes a pixel:
+    /// the LaTeX, the display style, the font size and the colour. A key that omitted the colour
+    /// would show a formula typeset for one theme after the reader switched to another.
+    #[must_use]
+    pub fn formula(
+        latex: &str,
+        font_px: u32,
+        display: bool,
+        color: (u8, u8, u8),
+    ) -> (Self, InlineImageKey) {
+        let source = Self::Formula {
+            latex: latex.to_owned(),
+            font_px,
+            display,
+            color,
+        };
+        let key = source.hash_identity();
+        (source, key)
     }
 }
 
@@ -338,15 +410,29 @@ pub fn preview_image_state(
     key: InlineImageKey,
     source: InlineImageSource,
 ) -> InlineImageState {
+    image_state_for_owner(cache, requests, key, source, image_preview_owner())
+}
+
+/// The same cache dispatch for one editor row, which must name **its own** document, revision and
+/// row: the result drain splices those rows when the decode lands. The guard is held for both
+/// operations here for the reason [`preview_image_state`] documents.
+#[must_use]
+pub fn image_state_for_owner(
+    cache: &std::cell::RefCell<InlineImageCache>,
+    requests: &Sender<InlineImageRequest>,
+    key: InlineImageKey,
+    source: InlineImageSource,
+    owner: InlineImageOwner,
+) -> InlineImageState {
     let mut cache = cache.borrow_mut();
-    match cache.get(key, image_preview_owner()) {
+    match cache.get(key, owner) {
         Some(state) => state,
         None => {
             if requests
                 .try_send(InlineImageRequest { key, source })
                 .is_ok()
             {
-                cache.mark_pending(key, image_preview_owner());
+                cache.mark_pending(key, owner);
             }
             InlineImageState::Pending
         }
@@ -417,8 +503,47 @@ fn load_and_decode(source: &InlineImageSource) -> Result<DecodedInlineImage, Str
             }
             object.bytes.to_vec()
         }
+        InlineImageSource::Formula {
+            latex,
+            font_px,
+            display,
+            color,
+        } => render_formula_png(latex, *font_px, *display, *color)?,
     };
     decode_image_bytes(&bytes)
+}
+
+/// The resolution a formula is rasterized at. The row draws it at `96 / 144` of its pixel size,
+/// which makes an editor set at 16 px produce a 16 px formula and still gives the raster 1.5×
+/// device pixels to sample.
+pub const FORMULA_DPI: i64 = 144;
+
+/// The embedded STIX face is parsed once per process, not once per formula: loading the font is a
+/// face parse, and a document with twenty formulas would pay for twenty if this lived in the
+/// conversion.
+static FORMULA_FONT: OnceLock<Result<MathFont, String>> = OnceLock::new();
+
+/// Typeset one formula to PNG bytes on the worker thread.
+///
+/// No fallback and no substitute glyph: `latex-rust` returns an error for a construct it cannot
+/// render, and the row says so rather than drawing something the reader did not write.
+fn render_formula_png(
+    latex: &str,
+    font_px: u32,
+    display: bool,
+    color: (u8, u8, u8),
+) -> Result<Vec<u8>, String> {
+    let font = FORMULA_FONT
+        .get_or_init(|| MathFont::stix_two_math().map_err(|error| error.to_string()))
+        .as_ref()
+        .map_err(Clone::clone)?;
+    let mut options = PngOptions::new();
+    // CSS pixels are the app's unit; `font_size_pt` is points, and 96 px = 72 pt.
+    options.font_size_pt = Dim::from_i64(i64::from(font_px.max(1)) * 3 / 4);
+    options.dpi = Dim::from_i64(FORMULA_DPI);
+    options.color = Color::rgb(color.0, color.1, color.2);
+    options.display = display;
+    latex_to_png(latex, font, &options).map_err(|error| error.to_string())
 }
 
 fn decode_data_uri_bytes(target: &str) -> Result<Vec<u8>, String> {
@@ -862,6 +987,21 @@ mod tests {
             decoded.pixels,
             vec![0, 0, 255, 255],
             "red arrived as blue: the frame is RGBA and the atlas reads BGRA"
+        );
+    }
+
+    /// The formula path's own smoke test: the embedded face loads and `latex-rust` emits a PNG
+    /// header. It is deliberately run here, in the worker's module, because this is the only place
+    /// that calls the parser — a regression that moved typesetting back onto the UI thread would
+    /// still compile, so the contract is pinned by the function that must keep working.
+    #[test]
+    fn a_formula_is_typeset_to_png_bytes_on_the_worker_path() {
+        let png = render_formula_png("x^2 + y^2", 16, true, (255, 255, 255))
+            .expect("a supported formula must render");
+        assert!(png.starts_with(b"\x89PNG"), "not a PNG: {png:?}");
+        assert!(
+            render_formula_png("\\notacommand{x}", 16, true, (255, 255, 255)).is_err(),
+            "an unsupported construct must be an error, never a fake render"
         );
     }
 

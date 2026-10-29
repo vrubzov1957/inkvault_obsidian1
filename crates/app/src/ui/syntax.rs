@@ -17,6 +17,10 @@ enum Family {
     CStyle,
     Python,
     Shell,
+    /// GDScript: `#` comments like Python, C-style strings/numbers and its own keyword set. It is
+    /// not C-style because `//` is integer division in GDScript, not a comment (iteration 102,
+    /// item 7).
+    GDScript,
     HashData,
     Json,
     DashComment,
@@ -48,6 +52,10 @@ pub fn normalize_language(language: Option<&str>) -> Option<&'static str> {
         "swift" => Some("swift"),
         "php" => Some("php"),
         "py" | "python" => Some("python"),
+        // Godot's language, aliased the way Godot itself writes it in a fence. It is a cheap
+        // extension of the regex highlighter (one comment family and one keyword list), not a
+        // grammar: `item 7` of iteration 102 asks for exactly that and no more.
+        "gd" | "gdscript" => Some("gdscript"),
         "rb" | "ruby" => Some("ruby"),
         "sh" | "bash" | "zsh" | "shell" => Some("shell"),
         "json" | "jsonc" => Some("json"),
@@ -70,6 +78,7 @@ fn family(language: Option<&str>) -> Family {
             | "kotlin" | "swift" | "php",
         ) => Family::CStyle,
         Some("python" | "ruby") => Family::Python,
+        Some("gdscript") => Family::GDScript,
         Some("shell") => Family::Shell,
         Some("yaml" | "toml") => Family::HashData,
         Some("json") => Family::Json,
@@ -96,7 +105,9 @@ pub fn highlights(language: Option<&str>, text: &str) -> Vec<SyntaxHighlight> {
 
     let comment = match family {
         Family::CStyle => Some(c_style_comment_re()),
-        Family::Python | Family::Shell | Family::HashData => Some(hash_comment_re()),
+        Family::Python | Family::Shell | Family::HashData | Family::GDScript => {
+            Some(hash_comment_re())
+        }
         Family::DashComment => Some(dash_comment_re()),
         Family::Markup => Some(markup_comment_re()),
         Family::Json | Family::Markdown => None,
@@ -117,6 +128,7 @@ pub fn highlights(language: Option<&str>, text: &str) -> Vec<SyntaxHighlight> {
     let keyword = match family {
         Family::CStyle => Some(c_style_keyword_re()),
         Family::Python => Some(python_ruby_keyword_re()),
+        Family::GDScript => Some(gdscript_keyword_re()),
         Family::Shell => Some(shell_keyword_re()),
         Family::DashComment => Some(sql_lua_keyword_re()),
         Family::HashData | Family::Json | Family::Markup | Family::Markdown | Family::Plain => None,
@@ -293,7 +305,9 @@ fn c_style_comment_re() -> &'static Regex {
 
 fn hash_comment_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"#.*$").expect("valid hash comment regex"))
+    // `(?m)`: a `#` comment runs to the end of **its line**, not to the end of the visible row.
+    // Without it only the last line of a multi-line fence could ever carry a comment.
+    RE.get_or_init(|| Regex::new(r"(?m)#.*$").expect("valid hash comment regex"))
 }
 
 fn dash_comment_re() -> &'static Regex {
@@ -324,6 +338,16 @@ fn python_ruby_keyword_re() -> &'static Regex {
     })
 }
 
+fn gdscript_keyword_re() -> &'static Regex {
+    static KEYWORD: OnceLock<Regex> = OnceLock::new();
+    KEYWORD.get_or_init(|| {
+        Regex::new(
+            r"\b(?:func|var|const|signal|extends|class_name|onready|export|tool|static|enum|match|break|continue|pass|return|if|elif|else|for|while|in|is|as|and|or|not|self|true|false|null|await|yield|preload|load|assert|super|void)\b",
+        )
+        .expect("valid GDScript keyword regex")
+    })
+}
+
 fn shell_keyword_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| Regex::new(r"\b(?:case|do|done|elif|else|esac|export|fi|for|function|if|in|local|readonly|select|then|time|until|while)\b").expect("valid shell keyword regex"))
@@ -344,6 +368,8 @@ mod tests {
     #[test]
     fn language_aliases_are_normalized() {
         assert_eq!(normalize_language(Some("RS")), Some("rust"));
+        assert_eq!(normalize_language(Some("GD")), Some("gdscript"));
+        assert_eq!(normalize_language(Some("gdscript")), Some("gdscript"));
         assert_eq!(normalize_language(Some("yml")), Some("yaml"));
         assert_eq!(normalize_language(Some("c++")), Some("cpp"));
         assert_eq!(normalize_language(Some("C#")), Some("csharp"));
@@ -367,6 +393,24 @@ mod tests {
         assert!(java.len() >= 3);
         assert!(python.len() >= 2);
         assert!(sql.len() >= 3);
+    }
+
+    /// GDScript is a fence the regex tier can highlight cheaply: `#` comments, strings/numbers and
+    /// its own keywords, without `//` being mistaken for a comment.
+    #[test]
+    fn a_gdscript_fence_highlights_comments_and_its_own_keywords() {
+        let text = "extends Node\nfunc _ready():\n    # note\n    var x = 1\n";
+        let spans = highlights(Some("gdscript"), text);
+        assert!(spans.iter().any(|span| span.color == SYNTAX_COMMENT.into()));
+        assert!(spans.iter().any(|span| span.color == SYNTAX_KEYWORD.into()));
+        assert!(spans.iter().any(|span| span.color == SYNTAX_NUMBER.into()));
+        // `//` is integer division in GDScript, so the C-style comment regex must not claim it.
+        let division = "var half = 4 // 2";
+        assert!(
+            !highlights(Some("gdscript"), division)
+                .iter()
+                .any(|span| span.color == SYNTAX_COMMENT.into())
+        );
     }
 
     #[test]

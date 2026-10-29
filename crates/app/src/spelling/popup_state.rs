@@ -109,15 +109,36 @@ pub fn closed_word_range(
         .cloned()
 }
 
+/// A character that can sit inside a word.
+///
+/// Letters and digits, plus the three joiners a spell checker treats as intra-word: the ASCII
+/// apostrophe, the typographic apostrophe and the hyphen. The platform scan
+/// (`crate::spellcheck::is_word_char`) has always used exactly this set, and the popup used
+/// `!is_alphanumeric` — so `ии-агент` was one word to the recommendation and two words to the
+/// dismissal. `Escape` then suppressed `агент` while the plan's key was `ии-агент`, the keys never
+/// matched, and the rejected plan came back (iteration 102, item 3).
+///
+/// A hyphen only joins when it is *between* letters, which is why a run also has to contain at
+/// least one alphanumeric character before it can name a word: a lone list bullet is not a word.
+#[must_use]
+fn is_word_character(character: char) -> bool {
+    character.is_alphanumeric() || matches!(character, '\'' | '’' | '-')
+}
+
 /// A character that closes a word without being part of one (iteration 75, ADR-0095).
 ///
-/// Everything that is not a letter or a digit: the space, the tab, the newline, and every
-/// punctuation mark, bracket, quote and dash. Handbook §7.1 enumerated a narrower boundary set;
-/// the reader asked for the wider one, and the wider one contains it — every character the old
-/// list named is still a separator here, so no behaviour is lost, only gained.
+/// Everything that is not a word character: the space, the tab, the newline, and every punctuation
+/// mark, bracket and quote outside [`is_word_character`]. Handbook §7.1 enumerated a narrower
+/// boundary set; the reader asked for the wider one, and the wider one contains it — every
+/// character the old list named is still a separator here, so no behaviour is lost, only gained.
 #[must_use]
 fn is_word_separator(character: char) -> bool {
-    !character.is_alphanumeric()
+    !is_word_character(character)
+}
+
+/// Whether `run` holds something a dictionary could spell.
+fn run_has_a_word(run: &str) -> bool {
+    run.chars().any(char::is_alphanumeric)
 }
 
 /// The word inside the restored window that undo should select (iteration 75, ADR-0096).
@@ -138,22 +159,23 @@ fn is_word_separator(character: char) -> bool {
 pub fn reverted_word_range(original: &str, suppressed_words: &[String]) -> Range<usize> {
     let mut index = 0;
     while let Some(character) = original[index..].chars().next() {
-        if !character.is_alphanumeric() {
+        if is_word_separator(character) {
             index += character.len_utf8();
             continue;
         }
         let start = index;
         let mut end = index + character.len_utf8();
         while let Some(next) = original[end..].chars().next() {
-            if !next.is_alphanumeric() {
+            if is_word_separator(next) {
                 break;
             }
             end += next.len_utf8();
         }
         let word = &original[start..end];
-        if suppressed_words
-            .iter()
-            .any(|known| *known == word.to_lowercase())
+        if run_has_a_word(word)
+            && suppressed_words
+                .iter()
+                .any(|known| *known == word.to_lowercase())
         {
             return start..end;
         }
@@ -674,7 +696,9 @@ fn word_run_ending_at(source: &str, end: usize) -> Option<Range<usize>> {
         .take_while(|(_, character)| !is_word_separator(*character))
         .map(|(index, _)| index)
         .last()?;
-    Some(word_start..word_end)
+    // A run of joiners with no letter or digit in it is punctuation, not a word: `-` at the start
+    // of a list line must not arm `Escape` as if the reader were typing a word.
+    run_has_a_word(&source[word_start..word_end]).then_some(word_start..word_end)
 }
 
 /// The run of word characters the caret is **at** — the word an `Escape` dismisses (ADR-0093).
@@ -1742,6 +1766,55 @@ mod tests {
                 "{source:?}: and the suppression key must be the plan's key"
             );
         }
+    }
+
+    /// A hyphen is an intra-word joiner, not a boundary (iteration 102, item 3). The platform scan
+    /// names `ии-агент` as one word, so the dismissal has to name the same one or the suppression
+    /// key can never match the plan's.
+    #[test]
+    fn a_hyphenated_word_is_one_word_for_the_plan_and_the_dismissal() {
+        let source = "ии-агент";
+        let span = SourceOffset(0)..SourceOffset(source.len());
+        assert_eq!(word_run_at(source, source.len()), Some(span.clone()));
+        assert_eq!(
+            closed_word_range(
+                std::slice::from_ref(&span),
+                SourceOffset(source.len()),
+                source,
+                false
+            ),
+            Some(span.clone())
+        );
+
+        let mut state = SpellingState::new();
+        state.shown = Some(ShownProposal {
+            document_id: DocumentId(1),
+            proposal: proposal(span, "ии-агент", "и-агент"),
+        });
+        assert_eq!(dismiss(&mut state), Some(Dismissal::Suppressed));
+        assert!(
+            state.is_suppressed(DocumentId(1), "ии-агент"),
+            "the key is the whole hyphenated word, not its last segment"
+        );
+
+        let with_space = "ии-агент ";
+        assert_eq!(
+            word_run_ending_at(with_space, with_space.len() - 1),
+            Some(0..with_space.len() - 1)
+        );
+        let mut state = SpellingState::new();
+        dismiss_word_at(&mut state, DocumentId(1), 0);
+        assert!(dismiss_boundary(
+            &mut state,
+            DocumentId(1),
+            SourceOffset(with_space.len() - 1),
+            with_space
+        ));
+        assert!(state.is_suppressed(DocumentId(1), "ии-агент"));
+
+        // A lone joiner is punctuation: `- ` at the start of a list line must not arm Escape as if
+        // the reader were typing a word.
+        assert_eq!(word_run_at("-", 1), None);
     }
 
     /// A caret on nothing — an empty document, or pure whitespace behind it — has no word to

@@ -526,6 +526,15 @@ pub struct AppSettings {
     /// A plain `bool` with a serde default, so no schema migration is needed: an older settings file
     /// simply deserializes this as `false`.
     pub flat_list_two_line: bool,
+    /// The file view the sidebar was last in when the reader chose it: `false` is the tree, `true`
+    /// is the flat list.
+    ///
+    /// This is the *file* view only (iteration 102, item 5). The Git panel, the trash and a plugin
+    /// view are detours, and the reader asked for those not to be restored: a window that reopens
+    /// on a stale Git panel reads as the app deciding what the reader wants to look at. A plain
+    /// `bool` with the container's `#[serde(default)]`, so an older settings file opens on the tree,
+    /// which is also the factory default.
+    pub sidebar_flat_files: bool,
     /// Show the right-hand pane. Its width is independent of the left sidebar's.
     pub right_pane_visible: bool,
     /// Reveal the two side panels as **floating overlays on a window-edge hover** instead of keeping
@@ -589,6 +598,7 @@ impl Default for AppSettings {
             show_tabs: false,
             vertical_tabs: false,
             flat_list_two_line: false,
+            sidebar_flat_files: false,
             right_pane_visible: false,
             floating_sidebars: false,
             right_pane_width: RIGHT_PANE_DEFAULT_WIDTH,
