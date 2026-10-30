@@ -241,9 +241,12 @@ leaves the artifacts untouched.
 - **Pull-request CI** — policy, locked workspace tests/clippy/release builds on macOS, Windows and Linux, plus standalone plugin SDK/sample WASIp2 checks.
 - **Manual audit and benchmarks** — policy checks and bounded benchmark fixtures.
 - **Manual cross-platform packages** — native-runner portable packages on Linux, Windows and macOS; the macOS job runs `scripts/package_macos.sh`, so it also ad-hoc signs and verifies the `.app` and `.dmg` and uploads the contents of `dist/`, and the Windows job runs `scripts/package_windows.sh`, which verifies the PE image before staging the folder and the archive. Architecture follows the selected GitHub runner.
-- **Release macOS** — Developer ID signing and notarization through the same script with `INKVAULT_REQUIRE_NOTARIZATION=1`, still invoked manually.
+- **Release** — the one release path since iteration 104 (ADR-0223): `.github/workflows/release.yml`, `workflow_dispatch` only. `prepare` reads `scripts/project_version.py`, refuses a requested tag that disagrees with the manifest and refuses a tag that already exists; `gates` runs fmt, clippy, the workspace tests and `cargo deny`; `macos`, `windows` and `linux` build in parallel on native runners and upload artifacts whose names carry the version; `publish` creates `v<version>` and the GitHub Release only after all three succeeded. The macOS job keeps Developer ID signing and notarization through the same script with `INKVAULT_REQUIRE_NOTARIZATION=1` when the secrets are present, and ad-hoc signing with a printed warning when they are not. The Linux job builds the release binary and the portable archive on a native runner.
+- **Release macOS** — the pre-iteration-104 macOS-only workflow. Kept in the tree until the unified `Release` workflow has produced a release, then removed; it is no longer the release path.
 
 Packaging, audit and release workflows remain manual-only. Normal `.github/workflows/ci.yml` runs on pull requests; release/package workflows have no push, tag or schedule trigger.
+
+The unified workflow is the only path that publishes. A run is a manifest bump, a commit and the button: nothing in the workflow spells a version, and a tag that disagrees with `Cargo.toml` is refused before anything is built. Every uploaded artifact is named `InkVault-<version>-<os>-<arch>`, so a downloaded file names the build it came from.
 
 ## Portable release asset names
 

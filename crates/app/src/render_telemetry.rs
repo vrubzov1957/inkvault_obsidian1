@@ -28,6 +28,10 @@ pub enum Stage {
     EditorPointerPrepaint,
     EditorStaticPrepaint,
     EditorViewportPaint,
+    /// One rendered table row's element tree (iteration 104, item 1). Its own stage because a cell
+    /// is a full text element and a table can materialize hundreds of them in a frame; folding that
+    /// into `editor.row_materialize` is how the cost stayed invisible while the reader reported it.
+    EditorTableBuild,
     SidebarTreeBuild,
     SidebarTreeRowMaterialize,
     SidebarFlatBuild,
@@ -43,7 +47,7 @@ pub enum Stage {
 }
 
 impl Stage {
-    const ALL: [Self; 24] = [
+    const ALL: [Self; 25] = [
         Self::WorkspaceBuild,
         Self::EditorHostBuild,
         Self::EditorPrepareSurface,
@@ -56,6 +60,7 @@ impl Stage {
         Self::EditorPointerPrepaint,
         Self::EditorStaticPrepaint,
         Self::EditorViewportPaint,
+        Self::EditorTableBuild,
         Self::SidebarTreeBuild,
         Self::SidebarTreeRowMaterialize,
         Self::SidebarFlatBuild,
@@ -88,6 +93,7 @@ impl Stage {
             Self::EditorPointerPrepaint => "editor.pointer_prepaint",
             Self::EditorStaticPrepaint => "editor.static_prepaint",
             Self::EditorViewportPaint => "editor.viewport_paint",
+            Self::EditorTableBuild => "editor.table_build",
             Self::SidebarTreeBuild => "sidebar.tree_build",
             Self::SidebarTreeRowMaterialize => "sidebar.tree_row",
             Self::SidebarFlatBuild => "sidebar.flat_build",
@@ -113,6 +119,9 @@ pub enum Counter {
     EditorRowsStatic,
     EditorRowsFastShaped,
     EditorRowsRich,
+    /// Table cells materialized in a frame, and the cell pictures (inline formulas) among them.
+    EditorTableCells,
+    EditorTableCellPictures,
     EditorPreparedLookups,
     EditorPreparedMisses,
     EditorShapeLookups,
@@ -141,7 +150,7 @@ pub enum Counter {
 }
 
 impl Counter {
-    const ALL: [Self; 32] = [
+    const ALL: [Self; 34] = [
         Self::WorkspaceFrames,
         Self::EditorSurfaceFrames,
         Self::EditorRowsMaterialized,
@@ -149,6 +158,8 @@ impl Counter {
         Self::EditorRowsStatic,
         Self::EditorRowsFastShaped,
         Self::EditorRowsRich,
+        Self::EditorTableCells,
+        Self::EditorTableCellPictures,
         Self::EditorPreparedLookups,
         Self::EditorPreparedMisses,
         Self::EditorShapeLookups,
@@ -400,13 +411,15 @@ fn emit_report(telemetry: &RenderTelemetry, interval: Duration) {
         editor_frames as f64 / interval_secs,
     );
     eprintln!(
-        "  editor rows: static={} dynamic={} fast_shaped={} rich={} pointer={} viewport_painted={}",
+        "  editor rows: static={} dynamic={} fast_shaped={} rich={} pointer={} viewport_painted={} table_cells={} table_pictures={}",
         value(Counter::EditorRowsStatic),
         value(Counter::EditorRowsDynamic),
         value(Counter::EditorRowsFastShaped),
         value(Counter::EditorRowsRich),
         value(Counter::EditorPointerRows),
         value(Counter::EditorViewportRowsPainted),
+        value(Counter::EditorTableCells),
+        value(Counter::EditorTableCellPictures),
     );
     eprintln!(
         "  caches: prepare miss={prepare_misses}/{prepare_lookups} ({:.1}%) shape miss={shape_misses}/{shape_lookups} ({:.1}%) number miss={number_misses}/{number_lookups} ({:.1}%)",

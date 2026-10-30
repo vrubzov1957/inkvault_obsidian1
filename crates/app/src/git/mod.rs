@@ -21,6 +21,10 @@ pub use command::{
 /// 1). The first is asked before the window paints the sidebar notice; the second is the one
 /// sentence every Git surface uses.
 pub use command::{GitBinary, git_binary, git_download_url, git_missing_guidance};
+/// Whether Git LFS is installed, and what to tell a reader who has Git but not LFS (iteration 104,
+/// item 4). Media is only ever stored through LFS, so the setup surface has to be able to answer
+/// this before it offers to initialize a repository.
+pub use command::{git_lfs_available, git_lfs_download_url, git_lfs_missing_guidance};
 /// The trash API the rest of the crate is allowed to see.
 ///
 /// Deliberately short: the move, restore and purge themselves are reached only through

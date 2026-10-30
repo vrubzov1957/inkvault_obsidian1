@@ -2111,22 +2111,43 @@ impl SettingsWindow {
     /// callout gives.
     fn git_repository_row(&self, cx: &mut Context<Self>) -> Option<gpui::Div> {
         let state = self.read_target_git_state(cx)?;
+        let lfs_ready = crate::git::git_lfs_available();
         let note = match &state {
-            GitRepoState::Ready => tr("Version history is on for this vault.").to_owned(),
-            GitRepoState::NotRepository => {
-                "This vault has no repository yet. A repository keeps every saved version of \
-                 every note, and one can be created here at any time."
-                    .to_owned()
+            GitRepoState::Ready if lfs_ready => {
+                tr("Version history is on for this vault.").to_owned()
             }
+            // The platform-specific install step is part of the note, not only of the button's
+            // tooltip: a reader who runs the command in a terminal should not have to guess the
+            // package manager (iteration 104, item 4).
+            GitRepoState::Ready => format!(
+                "{} {}",
+                tr(
+                    "Version history is on. Git LFS is not installed, so media is not stored in history."
+                ),
+                crate::git::git_lfs_missing_guidance()
+            ),
+            GitRepoState::NotRepository if lfs_ready => tr(
+                "This vault has no repository yet. A repository keeps every saved version of every \
+                 note, and one can be created here at any time.",
+            )
+            .to_owned(),
+            GitRepoState::NotRepository => format!(
+                "{} {}",
+                tr(
+                    "This vault has no repository yet. A repository created now keeps notes but not \
+                     media — every file that is not a note or the vault file.",
+                ),
+                crate::git::git_lfs_missing_guidance()
+            ),
             GitRepoState::Missing => crate::git::git_missing_guidance().to_owned(),
-            GitRepoState::Probing => "Checking the repository…".to_owned(),
-            GitRepoState::InheritedRepository { top_level } => format!(
-                "This vault is inside another Git repository ({}). Creating one here is disabled \
-                 for safety.",
-                top_level.display()
+            GitRepoState::Probing => tr("Checking the repository…").to_owned(),
+            GitRepoState::InheritedRepository { top_level } => tr_args(
+                "This vault is inside another Git repository ({path}). Creating one here is \
+                 disabled for safety.",
+                &[("path", &top_level.display().to_string())],
             ),
             GitRepoState::Unavailable(message) | GitRepoState::Error(message) => {
-                format!("Git is unavailable: {message}")
+                tr_args("Git unavailable: {message}", &[("message", message)])
             }
         };
         let mut row = Self::setting_row(&self.settings, tr("Version history (Git)"), note);
@@ -2141,17 +2162,50 @@ impl SettingsWindow {
             );
         }
         row = match state {
-            GitRepoState::NotRepository => row.child(Self::control_button(
+            GitRepoState::NotRepository if lfs_ready => row.child(Self::control_button(
                 &self.settings,
                 "settings-window-git-init",
                 tr("Initialize"),
                 cx.listener(|this, _, _, cx| this.request_git_init(cx)),
             )),
+            // Git without Git LFS is a choice, not a single button (iteration 104, item 4): install
+            // LFS and keep media, or initialize now and keep notes only. Both are offered here
+            // because a reader who only has a terminal should not have to come back after installing.
+            GitRepoState::NotRepository => row.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(Self::control_button(
+                        &self.settings,
+                        "settings-window-git-lfs-install",
+                        tr("Get Git LFS"),
+                        cx.listener(|_, _, _, cx| {
+                            cx.open_url(crate::git::git_lfs_download_url());
+                        }),
+                    ))
+                    .child(Self::control_button(
+                        &self.settings,
+                        "settings-window-git-init-without-lfs",
+                        tr("Initialize without Git LFS"),
+                        cx.listener(|this, _, _, cx| this.request_git_init(cx)),
+                    )),
+            ),
             GitRepoState::Missing => row.child(Self::control_button(
                 &self.settings,
                 "settings-window-git-install",
                 tr("Download Git"),
                 cx.listener(|_, _, _, cx| cx.open_url(crate::git::git_download_url())),
+            )),
+            // A live repository without LFS still needs the install path: media will be refused
+            // until it exists, and this row is where the reader looks for that answer.
+            _ if !lfs_ready => row.child(Self::control_button(
+                &self.settings,
+                "settings-window-git-lfs-install",
+                tr("Get Git LFS"),
+                cx.listener(|_, _, _, cx| {
+                    cx.open_url(crate::git::git_lfs_download_url());
+                }),
             )),
             _ => row,
         };
@@ -2724,6 +2778,16 @@ impl SettingsWindow {
     }
 
     fn section_content(&self, cx: &mut Context<Self>) -> gpui::Div {
+        // The About section is its own card (iteration 104, item 2): the shared renderer already
+        // builds one, and wrapping it in the section card would put a card inside a card.
+        if self.section == SettingsSection::About {
+            return div()
+                .w_full()
+                .flex()
+                .flex_col()
+                .gap_4()
+                .child(super::about::about_body(&self.settings));
+        }
         let mut card = div()
             .w_full()
             .rounded_lg()
@@ -3493,9 +3557,10 @@ impl SettingsWindow {
                         Self::setting_row(
                             &self.settings,
                             tr("Media in automatic commits"),
-                            tr("Off by default. Notes and the vault file are always committed; with this \
-                             on, pictures, PDFs and other attachments join them. Git LFS is \
-                             configured for media when it is installed."),
+                            tr("On by default. Notes and the vault file stay ordinary Git; every other \
+                             file is media and is committed through Git LFS. With this on, media joins \
+                             the automatic commit; with it off, you commit media yourself — also through \
+                             Git LFS."),
                         )
                         .child(Self::control_button(
                             &self.settings,
@@ -3616,6 +3681,9 @@ impl SettingsWindow {
                         ),
                     );
             }
+            // Returned above, before the card is built. Named here as well because a `match` has to
+            // be exhaustive and a future arm must not be able to forget it silently.
+            SettingsSection::About => {}
             SettingsSection::CommunityPlugins => {
                 let install_label = if self.plugin_operation_in_flight {
                     tr("Working…")
@@ -4027,7 +4095,18 @@ impl Render for SettingsWindow {
                     .child(tr("PLUGINS")),
             )
             .child(self.nav_item(SettingsSection::CorePlugins, cx))
-            .child(self.nav_item(SettingsSection::CommunityPlugins, cx));
+            .child(self.nav_item(SettingsSection::CommunityPlugins, cx))
+            // The build's own facts last, where macOS puts About (iteration 104, item 2).
+            .child(
+                div()
+                    .px_2()
+                    .pt_4()
+                    .pb_1()
+                    .text_size(ui_text_px(&self.settings, 10.0))
+                    .text_color(TEXT_MUTED)
+                    .child(tr("APPLICATION")),
+            )
+            .child(self.nav_item(SettingsSection::About, cx));
         // The repository measurement is requested here rather than inside `section_content`, which
         // borrows `self` immutably, and only for the section that shows it: a `git ls-files` walk
         // per frame for every section would be a cost paid by readers who never open this one.
@@ -4098,6 +4177,12 @@ impl Render for SettingsWindow {
                     this.end_font_filter_drag(cx);
                 }),
             )
+            // The application menu's About item is dispatched to the focused window, which may be
+            // this one (iteration 104, item 2). Handling it here means the menu never appears to do
+            // nothing just because Settings happens to be in front.
+            .on_action(cx.listener(|this, _: &AboutInkVault, _, cx| {
+                super::about::open(this.settings.clone(), cx);
+            }))
             .when_some(floating_windows_caption(window), |root, caption| {
                 root.child(caption)
             })

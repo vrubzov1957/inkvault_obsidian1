@@ -19,6 +19,9 @@ actions!(
         ToggleFindReplace,
         OpenLink,
         OpenSettings,
+        // The application menu's About (iteration 104, item 2). One action for both platforms: the
+        // menu item is native on macOS, and the same window is reachable from Settings everywhere.
+        AboutInkVault,
         OpenVaultManager,
         ZoomIn,
         ZoomOut,

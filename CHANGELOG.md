@@ -1,5 +1,49 @@
 # Changelog
 
+## Iteration 104 — a table stops growing, the version moves inside, and media belongs to Git LFS — 2026-10-30
+
+- **A table column stops at 80 characters of the editor's own type.** A pasted URL or a base64 line
+  used to widen its column without bound and the row scrolled sideways. Every column's measured
+  width is now clamped to 80 × the font's `ch` advance, so the text wraps at that limit; the limit
+  follows the reader's typography instead of a pixel constant, and a table whose columns still do not
+  fit continues to scroll (ADR-0222).
+- **Typing in a table is measurable, and its measurement is bounded.** The table row build has its
+  own render-telemetry stage and counts its cells and cell pictures, and the representative strings
+  that decide column widths are shaped only to 240 characters instead of their whole length — they
+  were re-measured on every keystroke (ADR-0222).
+- **The version lives inside the program.** The status-bar readout is gone. Settings gains an About
+  section, and the macOS application menu's **About InkVault** opens a small standalone window with
+  the same content: version, release and iteration, build profile and target, the commit the release
+  workflow stamped, and the compiled-in features. One renderer answers both entries, so they cannot
+  disagree (ADR-0223).
+- **One manual release workflow ships every platform.** `Release` reads the manifest's version,
+  refuses a tag that disagrees with it or already exists, runs the pull-request gates, builds macOS,
+  Windows and Linux on native runners, and only then tags and publishes a release whose artifact
+  names carry the version. Linux is a first-class job: the portable archive is built and published
+  alongside the `.dmg` and the Windows package (ADR-0223).
+- **Only notes and the vault file are ordinary Git objects; everything else is media and travels
+  through Git LFS.** The managed `.gitattributes` block is a complement — a catch-all followed by
+  exemptions for `*.md`, `.inkvault/vault.json`, `.gitattributes` and `.gitignore`, in that order,
+  because the last matching pattern wins — and an older extension-list block is migrated rather than
+  duplicated. Media never falls back to an ordinary blob: with `git-lfs` absent the notes are still
+  committed and the media stays in the working tree, and staging media is refused with a sentence
+  that names the fix (ADR-0224).
+- **`git-lfs` is found from a GUI launch.** `git` was resolved by absolute path but the child `PATH`
+  was the launcher's, so `git lfs` — a subcommand looked up on `PATH` — was invisible and every
+  picture in the vault was refused. The child `PATH` now starts with the resolved Git's own directory
+  and the desktop install locations, so LFS works without the reader configuring anything (ADR-0224).
+- **Media joins the automatic commit by default, always through LFS.** The setting was off, which is
+  half of why pictures never reached history. It is on and stored as a normal preference; turned
+  off, media is left for the reader to commit deliberately, and that commit also goes through LFS
+  (ADR-0224).
+- **Setup is a ladder, not one prompt.** The file sidebar and Settings → Files and links ask, in
+  order: install Git (`Download Git`); install Git LFS on this platform, with `Get Git LFS` and an
+  explicitly warned **Initialize without Git LFS** that keeps notes but not media; and only when both
+  answer, offer the repository for history. InkVault runs `git lfs install --local` itself — the
+  global `git lfs install` is never needed — and installing the package remains the reader's manual
+  step, which the guidance names per platform (ADR-0224).
+- **The version is `0.1.0-104`.** `Cargo.toml`'s iteration is the only number that changed.
+
 ## Iteration 103 — the caret finds its cell, the anchor finds its heading, and a formula fits the line — 2026-10-30
 
 - **A caret in a table cell belongs to that cell.** A row added or column added by the `+` controls

@@ -1,0 +1,342 @@
+# The one release pipeline (iteration 104, item 2e).
+#
+# Manual by design: the maintainers decide *when* a version ships, and the version itself lives in
+# `Cargo.toml` — `[workspace.package] version` and `[workspace.metadata.inkvault] iteration` — which
+# `scripts/project_version.py` reads. Nothing in this file spells a version, and nothing in it edits
+# one: a release is a manifest bump, a commit, and this button.
+#
+# What a run does:
+#
+#   1. `prepare` reads the version, refuses a hand-written tag that disagrees with it, and refuses a
+#      tag that already exists. Those two checks are what keep a tag and a binary from disagreeing —
+#      the failure mode a manual pipeline otherwise has.
+#   2. `gates` runs the same checks a pull request does (formatting, clippy, the workspace tests).
+#   3. `macos`, `windows` and `linux` build on native runners in parallel, and each uploads an
+#      artifact whose *name* carries the version.
+#   4. `publish` creates tag `v<version>` and a GitHub Release, and uploads every artifact under a
+#      versioned asset name.
+#
+# Nothing is published until every platform succeeded: `publish` needs all three build jobs.
+name: Release
+
+run-name: Release ${{ inputs.tag || 'from the manifest' }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag (default: v<version> from Cargo.toml). Must match the manifest.'
+        required: false
+        type: string
+      draft:
+        description: 'Create the release as a draft instead of publishing it'
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+jobs:
+  prepare:
+    name: Read the version and reserve the tag
+    runs-on: ubuntu-24.04
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      release: ${{ steps.version.outputs.release }}
+      iteration: ${{ steps.version.outputs.iteration }}
+      tag: ${{ steps.version.outputs.tag }}
+      draft: ${{ steps.draft.outputs.draft }}
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          fetch-depth: 0
+      - name: Read the version from the manifest
+        id: version
+        shell: bash
+        env:
+          REQUESTED_TAG: ${{ inputs.tag }}
+        run: |
+          # One resolver for the binary, the scripts and this workflow (ADR-0221). The GitHub
+          # Actions artifact names below are built from these outputs, which is how a downloaded
+          # file can name the build it came from.
+          eval "$(python3 scripts/project_version.py --export)"
+          tag="v${VERSION}"
+          if [ -n "$REQUESTED_TAG" ] && [ "$REQUESTED_TAG" != "$tag" ]; then
+            printf 'release: the requested tag %s does not match the manifest (%s)\n' \
+              "$REQUESTED_TAG" "$tag" >&2
+            exit 1
+          fi
+          if git rev-parse --quiet --verify "refs/tags/$tag" >/dev/null; then
+            printf 'release: tag %s already exists; bump the version instead of re-releasing it\n' \
+              "$tag" >&2
+            exit 1
+          fi
+          {
+            printf 'version=%s\n' "$VERSION"
+            printf 'release=%s\n' "$RELEASE"
+            printf 'iteration=%s\n' "$ITERATION"
+            printf 'tag=%s\n' "$tag"
+          } >> "$GITHUB_OUTPUT"
+          printf 'Releasing %s (release %s, iteration %s)\n' "$VERSION" "$RELEASE" "$ITERATION"
+      - name: Resolve the draft flag
+        id: draft
+        shell: bash
+        env:
+          REQUESTED_DRAFT: ${{ inputs.draft }}
+        run: |
+          # A boolean input arrives as `true`/`false`; an empty value (the API default) is a real
+          # release. Resolved once, so the publish job cannot read it as a string by mistake.
+          if [ "$REQUESTED_DRAFT" = "true" ]; then
+            printf 'draft=true\n' >> "$GITHUB_OUTPUT"
+          else
+            printf 'draft=false\n' >> "$GITHUB_OUTPUT"
+          fi
+
+  gates:
+    name: Gates
+    needs: prepare
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - name: Linux native dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            build-essential clang pkg-config \
+            libfontconfig-dev libwayland-dev libx11-xcb-dev \
+            libxkbcommon-x11-dev libvulkan-dev libasound2-dev
+      - name: Install the pinned toolchain
+        shell: bash
+        # `rustup show` installs and selects the `rust-toolchain.toml` channel with its components.
+        # Pinning a number here is how the workflows drifted from the manifest once already: the
+        # tree moved to 1.99 while three workflows still installed 1.98.
+        run: rustup show
+      - name: Formatting
+        run: cargo fmt --all --check
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
+      - name: Tests
+        run: cargo test --workspace --locked
+      - name: Dependency policy
+        shell: bash
+        run: |
+          cargo install cargo-deny --version 0.20.2 --locked
+          cargo deny check
+
+  macos:
+    name: macOS (signed when the secrets are present)
+    needs: prepare
+    runs-on: macos-26
+    environment: release
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - name: Install the pinned toolchain
+        shell: bash
+        run: rustup show
+      - name: Install Cargo Packager
+        run: cargo install cargo-packager --version 0.11.8 --locked
+      - name: Import the Developer ID certificate when one is configured
+        shell: bash
+        env:
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+        run: |
+          # An unsigned release is a legitimate manual build; a *signed* one is what ships to
+          # readers. The certificate is imported only when the secret exists, so a repository
+          # without signing credentials can still produce a downloadable build.
+          if [ -z "$APPLE_CERTIFICATE" ]; then
+            printf 'No APPLE_CERTIFICATE configured: packaging an ad-hoc signed build.\n'
+            exit 0
+          fi
+          KEYCHAIN="$RUNNER_TEMP/inkvault-signing.keychain-db"
+          KEYCHAIN_PASSWORD="$(openssl rand -hex 24)"
+          echo "$APPLE_CERTIFICATE" | base64 --decode > "$RUNNER_TEMP/certificate.p12"
+          security create-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN"
+          security set-keychain-settings -lut 21600 "$KEYCHAIN"
+          security unlock-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN"
+          security import "$RUNNER_TEMP/certificate.p12" -k "$KEYCHAIN" \
+            -P "$APPLE_CERTIFICATE_PASSWORD" -T /usr/bin/codesign
+          security set-key-partition-list -S apple-tool:,apple: -s \
+            -k "$KEYCHAIN_PASSWORD" "$KEYCHAIN"
+          security list-keychains -d user -s "$KEYCHAIN"
+      - name: Package, sign and notarize
+        shell: bash
+        env:
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          MACOSX_DEPLOYMENT_TARGET: '15.0'
+          RELEASE_VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          # A build that carries signing credentials must be notarized — an unsigned `.dmg` shipped
+          # from a signed pipeline is the one outcome that looks fine and fails on first launch.
+          if [ -n "$APPLE_SIGNING_IDENTITY" ]; then
+            export INKVAULT_REQUIRE_NOTARIZATION=1
+          else
+            printf 'No APPLE_SIGNING_IDENTITY configured: ad-hoc signing only.\n'
+          fi
+          export INKVAULT_BUILD_COMMIT="${GITHUB_SHA}"
+          bash ./scripts/package_macos.sh
+          # The disk image name already carries the version; verify the two agree with the manifest.
+          test -n "$(find dist -maxdepth 1 -name "InkVault-${RELEASE_VERSION}-macos-*.dmg" -print -quit)"
+      - name: Verify the artifacts
+        shell: bash
+        run: |
+          APP_PATH="$(find dist -maxdepth 2 -name '*.app' -print -quit)"
+          DMG_PATH="$(find dist -maxdepth 1 -name '*.dmg' -print -quit)"
+          test -n "$APP_PATH"
+          test -n "$DMG_PATH"
+          codesign --verify --deep --strict --verbose=2 "$APP_PATH"
+          spctl --assess --type execute --verbose "$APP_PATH"
+          xcrun stapler validate "$APP_PATH" || true
+          xcrun stapler validate "$DMG_PATH" || true
+          hdiutil verify "$DMG_PATH"
+      - uses: actions/upload-artifact@v7.0.1
+        with:
+          name: InkVault-${{ needs.prepare.outputs.version }}-macos-arm64
+          if-no-files-found: error
+          path: |
+            dist/InkVault-*.dmg
+            dist/InkVault-*.dmg.sha256
+            dist/InkVault-*.zip
+            dist/InkVault-*.zip.sha256
+            dist/INSTALL.txt
+            dist/THIRD_PARTY_NOTICES.html
+
+  windows:
+    name: Windows
+    needs: prepare
+    runs-on: windows-2025
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - name: Install the pinned toolchain
+        shell: bash
+        run: rustup show
+      - name: Resolve the Windows SDK shader compiler
+        shell: bash
+        # GPUI compiles its shaders with `fxc.exe` while building for Windows and only looks in
+        # three places a stock runner matches none of.
+        run: echo "GPUI_FXC_PATH=$(bash ./scripts/windows_fxc.sh)" >> "$GITHUB_ENV"
+      - name: Build, verify and stage the program folder and archive
+        shell: bash
+        env:
+          INKVAULT_BUILD_COMMIT: ${{ github.sha }}
+        run: |
+          bash ./scripts/package_windows.sh
+          bash ./scripts/package_windows.sh --verify-only
+      - uses: actions/upload-artifact@v7.0.1
+        with:
+          name: InkVault-${{ needs.prepare.outputs.version }}-windows-x86_64
+          if-no-files-found: error
+          path: dist/windows-*/
+
+  linux:
+    name: Linux (portable archive)
+    needs: prepare
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - name: Linux native dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            build-essential clang pkg-config \
+            libfontconfig-dev libwayland-dev libx11-xcb-dev \
+            libxkbcommon-x11-dev libvulkan-dev libasound2-dev
+      - name: Install the pinned toolchain
+        shell: bash
+        run: rustup show
+      - name: Build the release binary
+        shell: bash
+        env:
+          INKVAULT_BUILD_COMMIT: ${{ github.sha }}
+        run: cargo build -p inkvault-app --release --locked
+      - name: Create the portable archive
+        shell: bash
+        run: |
+          python3 scripts/package_portable.py \
+            --platform linux --binary target/release/inkvault
+      - uses: actions/upload-artifact@v7.0.1
+        with:
+          name: InkVault-${{ needs.prepare.outputs.version }}-linux-x86_64
+          if-no-files-found: error
+          path: |
+            dist/InkVault-linux-*.tar.gz
+            dist/InkVault-linux-*.tar.gz.sha256
+            dist/INSTALL.txt
+
+  publish:
+    name: Tag and publish
+    # `gates` is required here as well as the three builds: without it a failing formatting, lint or
+    # test run would still be able to publish, because a `needs` list only orders the jobs it names.
+    needs: [prepare, gates, macos, windows, linux]
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          fetch-depth: 0
+      - uses: actions/download-artifact@v7.0.1
+        with:
+          path: artifacts
+      - name: Collect the versioned release assets
+        shell: bash
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          # Artifact names carry the version; the *files* keep the names the portable installer
+          # expects (`InkVault-<os>-<arch>.<ext>`), so each archive is uploaded twice: once under
+          # that stable name and once with the version in it. The checksums are computed for the
+          # copies rather than trusted from the build, because the copy's bytes are what a reader
+          # downloads.
+          mkdir -p release
+          find artifacts -type f \( -name 'InkVault-*' -o -name 'INSTALL.txt' \
+            -o -name 'THIRD_PARTY_NOTICES.html' \) -print0 |
+            while IFS= read -r -d '' file; do
+              base="$(basename "$file")"
+              case "$base" in
+                InkVault-${VERSION}-*|INSTALL.txt|THIRD_PARTY_NOTICES.html)
+                  cp "$file" "release/$base" ;;
+                InkVault-macos-*.zip|InkVault-macos-*.zip.sha256)
+                  extension="${base#InkVault-macos-}"
+                  cp "$file" "release/InkVault-${VERSION}-macos-${extension}" ;;
+                InkVault-windows-*.zip|InkVault-windows-*.zip.sha256)
+                  extension="${base#InkVault-windows-}"
+                  cp "$file" "release/InkVault-${VERSION}-windows-${extension}" ;;
+                InkVault-linux-*.tar.gz|InkVault-linux-*.tar.gz.sha256)
+                  extension="${base#InkVault-linux-}"
+                  cp "$file" "release/InkVault-${VERSION}-linux-${extension}" ;;
+                InkVault-*.sha256)
+                  cp "$file" "release/$base" ;;
+              esac
+            done
+          # A checksum per archive and per disk image, recomputed on the file that will be uploaded.
+          for file in release/InkVault-*; do
+            case "$file" in
+              *.sha256) continue ;;
+            esac
+            ( cd release && sha256sum "$(basename "$file")" > "$(basename "$file").sha256" )
+          done
+          ls -l release
+          test -n "$(ls release)"
+      - name: Create the tag and the release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+          VERSION: ${{ needs.prepare.outputs.version }}
+          DRAFT: ${{ needs.prepare.outputs.draft }}
+        run: |
+          # `gh release create` creates the tag at the checked-out commit. `--generate-notes` reads
+          # the previous tag, which is why the checkout above keeps the full history.
+          args=(release "release/"* --title "InkVault ${VERSION}" --generate-notes)
+          if [ "$DRAFT" = "true" ]; then
+            args+=(--draft)
+          fi
+          gh "${args[@]}"
+          gh release view "$TAG" --json url,assets --jq '.url, (.assets[].name)'

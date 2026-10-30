@@ -893,6 +893,10 @@ enum SettingsSection {
     Hotkeys,
     CorePlugins,
     CommunityPlugins,
+    /// What build this is (iteration 104, item 2). The version used to sit in the status bar, where
+    /// it was always on screen and always in the way; it lives here now, beside the rest of the facts
+    /// a bug report needs.
+    About,
 }
 
 impl SettingsSection {
@@ -913,6 +917,7 @@ impl SettingsSection {
             Self::Hotkeys => tr("Hotkeys"),
             Self::CorePlugins => tr("Core Plugins"),
             Self::CommunityPlugins => tr("Community Plugins"),
+            Self::About => tr("About"),
         }
     }
 
@@ -927,6 +932,7 @@ impl SettingsSection {
             Self::Hotkeys => SettingsSectionPreference::Hotkeys,
             Self::CorePlugins => SettingsSectionPreference::CorePlugins,
             Self::CommunityPlugins => SettingsSectionPreference::CommunityPlugins,
+            Self::About => SettingsSectionPreference::About,
         }
     }
 
@@ -941,6 +947,7 @@ impl SettingsSection {
             SettingsSectionPreference::Hotkeys => Self::Hotkeys,
             SettingsSectionPreference::CorePlugins => Self::CorePlugins,
             SettingsSectionPreference::CommunityPlugins => Self::CommunityPlugins,
+            SettingsSectionPreference::About => Self::About,
         }
     }
 }
@@ -10706,6 +10713,16 @@ impl WorkspaceWindow {
 
     fn on_open_settings(&mut self, _: &OpenSettings, window: &mut Window, cx: &mut Context<Self>) {
         self.open_settings(window, cx);
+    }
+
+    /// The application menu's `About InkVault`. Same window the Settings section links to, and the
+    /// same renderer — one About surface with two doors (iteration 104, item 2).
+    fn on_about_inkvault(&mut self, _: &AboutInkVault, _: &mut Window, cx: &mut Context<Self>) {
+        // The About window outlives this one on macOS, so its presentation is cloned rather than
+        // borrowed from a window that may close first.
+        let settings = self.app.settings.clone();
+        about::open(settings, cx);
+        cx.notify();
     }
 
     fn on_open_vault_manager(
@@ -22954,17 +22971,6 @@ impl WorkspaceWindow {
                                         stats.child(selection)
                                     }),
                             )
-                            // The build's own identity, last in the strip (iteration 103, item 3).
-                            // It is the one readout that never changes while the window is open, so
-                            // it sits furthest from the eye and costs one short string per frame —
-                            // and it is what a bug report needs in order to name a build at all.
-                            .child(
-                                div()
-                                    .id("status-version")
-                                    .flex_none()
-                                    .whitespace_nowrap()
-                                    .child(format!("v{}", crate::version::version())),
-                            )
                     }),
             )
             // The pane toggle closes the bar, outside the readout gate: it is chrome like the rail,
@@ -24393,7 +24399,9 @@ impl WorkspaceWindow {
 
         match section {
             SettingsSection::General => {
-                let version = env!("CARGO_PKG_VERSION");
+                // The version used to be a row here and a readout in the status bar. It lives in
+                // About now (iteration 104, item 2), built from the same compile-time facts as the
+                // application menu's window — one number, one place.
                 let card = div()
                     .w_full()
                     .rounded_lg()
@@ -24401,31 +24409,6 @@ impl WorkspaceWindow {
                     .border_1()
                     .border_color(BORDER)
                     .px_5()
-                    .child(
-                        Self::settings_row(&self.app.settings, tr("Version"), tr("InkVault desktop application build."))
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap_2()
-                                    .child(
-                                        div()
-                                            .text_size(ui_text_px(&self.app.settings, 11.5))
-                                            .text_color(TEXT_MUTED)
-                                            .child(version),
-                                    )
-                                    .child(Self::settings_button(
-                                        &self.app.settings,
-                                        tr("Check for updates"),
-                                        "settings-check-updates",
-                                        cx.listener(|this, _, _, cx| {
-                                            this.show_notice(tr("Update service is not connected yet"));
-                                            cx.notify();
-                                        }),
-                                    )),
-                            ),
-                    )
-                    .child(div().h(rems(1.0 / 16.0)).bg(BORDER))
                     .child(
                         Self::settings_row(
                                 &self.app.settings,
@@ -25187,8 +25170,10 @@ impl WorkspaceWindow {
                             Self::settings_row(
                                 &self.app.settings,
                                 tr("Media in automatic commits"),
-                                "Off by default. With this on, pictures, PDFs and other attachments \
-                                 are committed too, through Git LFS when it is installed.",
+                                tr("On by default. Notes and the vault file stay ordinary Git; every \
+                                 other file is media and is committed through Git LFS. With this on, \
+                                 media joins the automatic commit; with it off, you commit media \
+                                 yourself — also through Git LFS."),
                             )
                             .child(Self::settings_button(
                                 &self.app.settings,
@@ -25242,6 +25227,11 @@ impl WorkspaceWindow {
                 }
                 summary = summary.child(tr("Removed in Settings → User Dictionary."));
                 content = content.child(summary);
+            }
+            // The same renderer the standalone Settings window uses, so the two surfaces cannot
+            // describe different builds (iteration 104, item 2).
+            SettingsSection::About => {
+                content = content.child(about::about_body(&self.app.settings));
             }
             SettingsSection::Hotkeys
             | SettingsSection::CorePlugins
@@ -25323,7 +25313,17 @@ impl WorkspaceWindow {
                     .child(tr("PLUGINS")),
             )
             .child(self.settings_nav_item(SettingsSection::CorePlugins, cx))
-            .child(self.settings_nav_item(SettingsSection::CommunityPlugins, cx));
+            .child(self.settings_nav_item(SettingsSection::CommunityPlugins, cx))
+            .child(
+                div()
+                    .px_2()
+                    .pt_4()
+                    .pb_1()
+                    .text_size(ui_text_px(&self.app.settings, 10.0))
+                    .text_color(TEXT_MUTED)
+                    .child(tr("APPLICATION")),
+            )
+            .child(self.settings_nav_item(SettingsSection::About, cx));
 
         div()
             .id("settings-overlay")
@@ -26074,6 +26074,10 @@ use inline_math::*;
 use table_layout::*;
 
 mod editor_render;
+// The one About renderer, used by the Settings section and by the application menu's window
+// (iteration 104, item 2). `pub(crate)` so `bootstrap` can open the window without a second copy of
+// its geometry.
+pub(crate) mod about;
 use editor_render::*;
 
 impl Render for EditorSurface {
@@ -27306,6 +27310,7 @@ impl Render for WorkspaceWindow {
             .on_action(cx.listener(Self::on_toggle_find_replace))
             .on_action(cx.listener(Self::on_open_link))
             .on_action(cx.listener(Self::on_open_settings))
+            .on_action(cx.listener(Self::on_about_inkvault))
             .on_action(cx.listener(Self::on_open_vault_manager))
             .on_action(cx.listener(Self::on_zoom_in))
             .on_action(cx.listener(Self::on_zoom_out))

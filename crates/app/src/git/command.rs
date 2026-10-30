@@ -111,6 +111,37 @@ pub fn git_missing_guidance() -> &'static str {
     }
 }
 
+/// The reader-facing sentence for a machine that has Git but no Git LFS (iteration 104, item 4).
+///
+/// Media never goes into ordinary Git, so a vault without Git LFS cannot keep its pictures in
+/// history. The sentence names this platform's own install step and says who configures the
+/// repository: InkVault runs `git lfs install --local` itself the first time media is committed, so
+/// the reader does **not** have to run the global `git lfs install`. Naming both here is what keeps a
+/// reader from believing they did something wrong when they only installed the package.
+#[must_use]
+pub fn git_lfs_missing_guidance() -> &'static str {
+    if cfg!(target_os = "windows") {
+        "Git LFS is not installed. Media — every file that is not a note or the vault file — is kept \
+         in Git LFS, not in ordinary Git. Install it with `winget install GitHub.GitLFS` (or from \
+         https://git-lfs.com), then restart InkVault. InkVault enables it for this vault itself."
+    } else if cfg!(target_os = "macos") {
+        "Git LFS is not installed. Media — every file that is not a note or the vault file — is kept \
+         in Git LFS, not in ordinary Git. Install it with `brew install git-lfs`, then restart \
+         InkVault. InkVault enables it for this vault itself."
+    } else {
+        "Git LFS is not installed. Media — every file that is not a note or the vault file — is kept \
+         in Git LFS, not in ordinary Git. Install it with your package manager (for example \
+         `sudo apt install git-lfs`), then restart InkVault. InkVault enables it for this vault \
+         itself."
+    }
+}
+
+/// Where to send a reader who has Git but no Git LFS.
+#[must_use]
+pub fn git_lfs_download_url() -> &'static str {
+    "https://git-lfs.com"
+}
+
 /// Where to send a reader who has no Git.
 #[must_use]
 pub fn git_download_url() -> &'static str {
@@ -316,17 +347,99 @@ fn git_program() -> Command {
     // the ordinary error path (a failed spawn, which every caller already reports) instead of
     // inventing a second failure mode here. `probe_repo` is the gate that turns "no Git at all"
     // into `GitRepoState::Missing` before any other command is asked to run.
-    let program = match git_binary() {
-        GitBinary::Found(program) => program,
+    let binary = git_binary();
+    let program = match &binary {
+        GitBinary::Found(program) => program.clone(),
         GitBinary::Missing { .. } => PathBuf::from(GIT_PROGRAM_NAME),
     };
     let mut command = Command::new(program);
     command
         .env("GIT_TERMINAL_PROMPT", "0")
         .env("GIT_LITERAL_PATHSPECS", "1")
-        .env("LC_ALL", "C");
+        .env("LC_ALL", "C")
+        .env(
+            "PATH",
+            child_search_path(
+                std::env::var_os("PATH").as_deref(),
+                &git_search_directories(&binary),
+            ),
+        );
     crate::platform::hide_console_window(&mut command);
     command
+}
+
+/// Where Git finds its own subcommands, in front of the caller's `PATH` (iteration 104, item 4).
+///
+/// `git lfs` is not part of Git: it is `git-lfs` looked up as a subcommand, first on Git's own
+/// exec-path and then on the **child's** `PATH`. The same is true of the `git-lfs filter-process`
+/// Git starts for every path routed to LFS. Resolving `git` itself by absolute path does not help
+/// with either, and that gap is what the field report hit:
+///
+/// * a macOS GUI launch inherits LaunchServices' `PATH=/usr/bin:/bin:/usr/sbin:/sbin`;
+/// * `/usr/bin/git` answers `--version`, so the app has a Git;
+/// * `/usr/bin/git lfs version` answers `git: 'lfs' is not a git command` because `git-lfs` lives in
+///   `/opt/homebrew/bin`, which that `PATH` does not name;
+/// * [`git_lfs_available`] therefore said "no LFS", and [`ensure_media_lfs_for_paths`] refused every
+///   media file in a repository whose `.gitattributes` routes pictures to LFS — the reader's
+///   "cannot stage jpg/webp" with a sentence saying Git LFS was not installed, while it was.
+///
+/// The answer is the directory the resolved executable lives in (plus, on Windows, the two sibling
+/// `bin` trees `git.exe`'s install root keeps its helpers in), then every desktop-install directory
+/// the app already searches for Git itself, then the inherited `PATH` unchanged and in order. The
+/// inherited entries are kept because a reader's own `PATH` is still the first place *their* tools
+/// live; they are simply no longer the only place `git-lfs` can be found in.
+fn git_search_directories(binary: &GitBinary) -> Vec<PathBuf> {
+    let mut directories = Vec::new();
+    if let GitBinary::Found(program) = binary
+        && let Some(parent) = program.parent()
+    {
+        directories.push(parent.to_path_buf());
+        // A Git for Windows install keeps `git-lfs.exe` in `mingw64/bin` or `usr/bin`, while `git.exe`
+        // sits in `cmd/`. Only those layouts are added, and only where the directories exist, so a
+        // stock `C:\Program Files\Git\cmd` install reaches its own helper without a second PATH rule.
+        if cfg!(target_os = "windows")
+            && let Some(root) = parent.parent()
+        {
+            for sibling in ["mingw64/bin", "usr/bin", "cmd"] {
+                let candidate = root.join(sibling);
+                if candidate.is_dir() {
+                    directories.push(candidate);
+                }
+            }
+        }
+    }
+    directories.extend(platform_git_directories());
+    directories
+}
+
+/// A `PATH` value with `extra` in front of `existing`, each entry once (iteration 104, item 4).
+///
+/// Order matters: the resolved Git's own directory has to win over a different `git-lfs` the reader
+/// may have put on `PATH`, because the pair that runs together is the pair that expects each other.
+/// Empty entries are dropped (an empty `PATH` element means "the current directory", which is not a
+/// place a Git helper should ever be loaded from), duplicates are dropped, and an unrepresentable
+/// path — one containing the list separator — falls back to `existing` rather than silently losing
+/// the caller's whole search path.
+fn child_search_path(existing: Option<&std::ffi::OsStr>, extra: &[PathBuf]) -> std::ffi::OsString {
+    let mut entries: Vec<PathBuf> = Vec::with_capacity(extra.len() + 4);
+    for directory in extra {
+        if directory.as_os_str().is_empty() || entries.contains(directory) {
+            continue;
+        }
+        entries.push(directory.clone());
+    }
+    if let Some(existing) = existing {
+        for directory in std::env::split_paths(existing) {
+            if directory.as_os_str().is_empty() || entries.contains(&directory) {
+                continue;
+            }
+            entries.push(directory);
+        }
+    }
+    match std::env::join_paths(&entries) {
+        Ok(path) => path,
+        Err(_) => existing.map_or_else(std::ffi::OsString::new, std::ffi::OsStr::to_os_string),
+    }
 }
 
 /// A Git command whose **repository discovery is anchored to `root`**.
@@ -765,15 +878,31 @@ pub fn is_git_lfs_missing_error(message: &str) -> bool {
         || message.contains("git-lfs filter-process")
 }
 
-/// The extensions routed to Git LFS when the reader asks for media in history.
+/// The line that ends the managed `.gitattributes` block (iteration 104, item 4).
 ///
-/// The vault's four image kinds come first, because those are the ones InkVault itself creates when
-/// an image is pasted; the rest are the media a reader drops into a vault. A format outside this
-/// list is still committed — it is simply stored in history rather than in the LFS store, which is
-/// the smaller decision of the two and the one that cannot break a clone.
-const MEDIA_LFS_EXTENSIONS: &[&str] = &[
-    "png", "jpg", "jpeg", "webp", "gif", "bmp", "tiff", "tif", "svg", "mp3", "m4a", "wav", "mp4",
-    "mov", "webm", "pdf",
+/// The older block had only a marker and a list of extensions, which made "replace the mapping"
+/// impossible to do without guessing where it ended. A close marker makes the block a *range* the
+/// app owns, so a wider rule can replace a narrower one without touching a line the reader wrote.
+const MEDIA_LFS_BLOCK_END: &str = "# InkVault: media through Git LFS — end";
+
+/// The patterns the managed block writes, in order. The catch-all is first and the exemptions after
+/// it, because **the last matching pattern wins** in `.gitattributes` — that ordering *is* the rule.
+///
+/// The rule the reader asked for (iteration 104, item 4): a note and the vault's own configuration
+/// are the only things stored as ordinary Git objects; everything else is media and belongs in the
+/// LFS store. It replaced a fixed extension list, which meant a `.zip`, a `.psd` or an extension
+/// nobody had thought of silently travelled as a blob while a `.png` did not — two answers to the
+/// same question, decided by a list that could only ever be incomplete.
+///
+/// `.gitattributes` itself is exempt for a reason that is not stylistic: Git reads it from the
+/// working tree *and* from every clone, so a pointer file there would be a repository whose own
+/// routing rules cannot be read until LFS is installed. `.gitignore` is exempt for the same reason.
+const MEDIA_LFS_PATTERNS: &[&str] = &[
+    "* filter=lfs diff=lfs merge=lfs -text",
+    "*.md !filter !diff !merge text",
+    ".inkvault/vault.json !filter !diff !merge text",
+    ".gitattributes !filter !diff !merge text",
+    ".gitignore !filter !diff !merge text",
 ];
 
 /// What one timed auto-commit ended up doing.
@@ -786,6 +915,11 @@ pub struct CommitOutcome {
     pub committed: bool,
     /// Whether this commit's media travelled through Git LFS.
     pub media_via_lfs: bool,
+    /// Media was in scope but Git LFS is not installed, so it was left in the working tree rather
+    /// than stored as an ordinary blob (iteration 104, item 4). Notes and the vault config were still
+    /// committed: the reader's writing is not hostage to a missing helper, but the reader is told
+    /// which half stayed behind.
+    pub media_skipped: bool,
 }
 
 impl CommitOutcome {
@@ -805,6 +939,7 @@ impl CommitOutcome {
         self.committed
             .then_some(super::worker::GitNotice::AutoCommit {
                 media_via_lfs: self.media_via_lfs,
+                media_skipped: self.media_skipped,
             })
     }
 }
@@ -815,16 +950,21 @@ fn is_note_path(path: &str) -> bool {
         .is_some_and(|(_, extension)| extension.eq_ignore_ascii_case("md"))
 }
 
-/// Whether a status row is media the LFS mapping covers.
+/// Whether a status row is media, and therefore has to travel through Git LFS.
 ///
-/// The same list the mapping is written from, so "is this worth configuring LFS for" and "is this
-/// routed to the filter" can never disagree.
+/// The rule is a complement, not a list (iteration 104, item 4): everything that is not a note and
+/// not the vault's own configuration is media. `.gitattributes` and `.gitignore` are the repository's
+/// own control files and are exempt for the same reason the mapping exempts them — routing them to
+/// LFS breaks a clone before it can read the rule that says so.
+///
+/// This is the same rule the managed `.gitattributes` block writes, so "is this worth configuring LFS
+/// for" and "is this routed to the filter" cannot disagree. `path` is vault-relative and uses `/`,
+/// as `git status --porcelain=v2` reports it.
 fn is_media_path(path: &str) -> bool {
-    path.rsplit_once('.').is_some_and(|(_, extension)| {
-        MEDIA_LFS_EXTENSIONS
-            .iter()
-            .any(|media| extension.eq_ignore_ascii_case(media))
-    })
+    !is_note_path(path)
+        && path != VAULT_CONFIG_PATH
+        && path != GIT_ATTRIBUTES_PATH
+        && path != ".gitignore"
 }
 
 /// Whether the timed auto-commit must leave this path alone.
@@ -935,33 +1075,51 @@ pub fn commit_all(
         return Ok(CommitOutcome {
             committed: rescued > 0,
             media_via_lfs: false,
+            media_skipped: false,
         });
     }
-    // Media is the one thing the timer commits only on request, so it is also the one thing worth
-    // putting behind Git LFS: with the mapping in place `git add` stores a pointer and the bytes go
-    // to the LFS store, which is what keeps a picture-heavy vault's history small. Attempted once,
-    // when a media commit is actually about to happen — never at startup, never for notes, and never
-    // because some other attachment (a script, an imported settings file) happens to be in scope.
-    let media = scope == AutoCommitScope::NotesConfigAndMedia
-        && changes.iter().any(|change| is_media_path(&change.path));
-    // A repository that already routes media to LFS cannot stage without the executable; refusing
-    // here names the cause instead of letting `git add` print the filter-process error into a toast.
-    if media && !git_lfs_available() && media_lfs_attributes_present(root) {
-        return Err(GIT_LFS_MISSING_ERROR.into());
-    }
+    // Media is the one thing the timer commits only on request, and it is also the one thing that
+    // must travel through Git LFS (iteration 104, item 4): the mapping routes every non-note file to
+    // the filter, and a commit that cannot honour that leaves the files in the working tree rather
+    // than storing them as blobs. Attempted once, when a media commit is actually about to happen —
+    // never at startup, never for notes.
+    // Read off the *filtered* list, not off the scope: under `NotesAndConfig` the only media that
+    // survives is a rescued copy in `.inkvault/trash/`, and that copy is content the reader asked to
+    // keep (iteration 83). It therefore needs the LFS mapping exactly like a picture in `media/`.
+    let wants_media = changes.iter().any(|change| is_media_path(&change.path));
     let mut extra_paths: Vec<&str> = Vec::new();
     let mut media_via_lfs = false;
-    if media && git_lfs_available() {
+    let mut media_skipped = false;
+    if wants_media && !git_lfs_available() {
+        media_skipped = true;
+    } else if wants_media {
         match ensure_media_lfs(root) {
-            Ok(true) => {
+            Ok(written) => {
                 media_via_lfs = true;
-                extra_paths.push(GIT_ATTRIBUTES_PATH);
+                if written {
+                    extra_paths.push(GIT_ATTRIBUTES_PATH);
+                }
             }
-            Ok(false) => media_via_lfs = true,
-            // LFS unavailable or refusing is not a reason to refuse the commit: the reader asked for
-            // media in history and gets it, in history, without the pointer indirection.
-            Err(_) => media_via_lfs = false,
+            // The mapping is the point of the feature and writing it is not optional: without it
+            // `git add` stores the picture as a blob, which is the behaviour the reader asked to be
+            // rid of. The files stay uncommitted and the notice says why.
+            Err(_) => media_skipped = true,
         }
+    }
+    let changes: Vec<GitChange> = if media_skipped {
+        changes
+            .into_iter()
+            .filter(|change| !is_media_path(&change.path))
+            .collect()
+    } else {
+        changes
+    };
+    if changes.is_empty() && extra_paths.is_empty() {
+        return Ok(CommitOutcome {
+            committed: rescued > 0,
+            media_via_lfs: false,
+            media_skipped,
+        });
     }
     let mut add = git_command(root);
     add.args(["add", "-A", "--"]);
@@ -987,135 +1145,212 @@ pub fn commit_all(
         return Ok(CommitOutcome {
             committed: rescued > 0,
             media_via_lfs,
+            media_skipped,
         });
     }
     commit_staged(root, message)?;
     Ok(CommitOutcome {
         committed: true,
         media_via_lfs,
+        media_skipped,
     })
 }
 
-/// Whether the repository already routes media through Git LFS.
+/// Whether the repository already routes media through Git LFS with the current rule.
 ///
 /// The authority is `.gitattributes`, because that is what Git itself reads: a filter configured in
 /// `.git/config` without the attribute does nothing, and an attribute without the filter makes every
-/// `git add` fail. The answer is "every extension the app cares about has a pattern", so a file the
-/// reader wrote by hand (`*.png filter=lfs …`) never makes the app append a duplicate block, and a
-/// repository migrated by `git lfs migrate import --include="*.png"` still gets `webp`/`jpeg`
-/// patterns appended when the reader stages one.
-#[cfg(test)]
+/// `git add` fail. The answer is "the managed block is the one this build writes", compared as a
+/// whole: an older block listing a few extensions is *not* configured, because the rule is now a
+/// complement and the old list would leave every other format stored as a blob.
 fn media_lfs_configured(root: &Path) -> bool {
-    missing_media_lfs_extensions(root).is_empty()
-}
-
-/// Whether **some** line of `.gitattributes` routes a path to LFS.
-///
-/// This is the question a missing `git-lfs` turns on: a repository with any `filter=lfs` attribute
-/// cannot stage without the executable, while a repository with none can stage media into ordinary
-/// Git storage.
-fn media_lfs_attributes_present(root: &Path) -> bool {
-    std::fs::read_to_string(root.join(GIT_ATTRIBUTES_PATH)).is_ok_and(|text| {
-        text.lines().any(|line| {
-            let line = line.trim();
-            !line.starts_with('#') && line.contains("filter=lfs")
-        })
-    })
-}
-
-/// The extensions of [`MEDIA_LFS_EXTENSIONS`] the repository's `.gitattributes` does not cover.
-fn missing_media_lfs_extensions(root: &Path) -> Vec<&'static str> {
-    let Ok(text) = std::fs::read_to_string(root.join(GIT_ATTRIBUTES_PATH)) else {
-        return MEDIA_LFS_EXTENSIONS.to_vec();
-    };
-    let patterns = text
-        .lines()
-        .map(str::trim)
-        .filter(|line| !line.is_empty() && !line.starts_with('#'))
-        .filter_map(|line| line.split_whitespace().next())
-        .collect::<Vec<_>>();
-    MEDIA_LFS_EXTENSIONS
-        .iter()
-        .copied()
-        .filter(|extension| {
-            let wanted = format!("*.{extension}");
-            !patterns
-                .iter()
-                .any(|pattern| pattern.eq_ignore_ascii_case(&wanted))
-        })
-        .collect()
+    std::fs::read_to_string(root.join(GIT_ATTRIBUTES_PATH))
+        .is_ok_and(|text| managed_attributes(&text) == text)
 }
 
 /// Whether `git-lfs` is installed and answers.
+///
+/// Probed once per process, like the Git executable itself: the answer is asked from the sidebar
+/// callout and the Settings row on every frame, and spawning a process per frame to answer "is this
+/// the same machine it was a moment ago" is the kind of cost that makes a settings screen feel
+/// broken. Installing Git LFS is documented as a restart, which is exactly what a cached answer
+/// means.
 pub fn git_lfs_available() -> bool {
-    git_program()
+    fn cell() -> &'static Mutex<Option<bool>> {
+        static ANSWER: OnceLock<Mutex<Option<bool>>> = OnceLock::new();
+        ANSWER.get_or_init(|| Mutex::new(None))
+    }
+    let mut guard = cell()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Some(answer) = *guard {
+        return answer;
+    }
+    let answer = git_program()
         .args(["lfs", "version"])
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .output()
-        .is_ok_and(|output| output.status.success())
+        .is_ok_and(|output| output.status.success());
+    *guard = Some(answer);
+    answer
 }
 
 /// Makes the repository store media through Git LFS, once.
 ///
 /// `git lfs install --local` writes the clean/smudge filters into the repository's own config (never
-/// the reader's global one), and the managed patterns in `.gitattributes` are what makes Git route
-/// those extensions to the filter. Only the missing extensions are appended, so a repository already
-/// migrated by `git lfs migrate` keeps its own block and gains the formats the app knows about
-/// without a second `*.png` line. Returns whether anything was written: `false` means the repository
-/// was already configured, which is the ordinary answer on the second media commit.
+/// the reader's global one), and the managed block in `.gitattributes` is what makes Git route the
+/// paths to that filter. The block is rewritten as a whole when it differs from [`MEDIA_LFS_PATTERNS`]
+/// — that is how an older extension-list block, or a hand-edited one, becomes the complement rule
+/// instead of accumulating a second contradictory line. Returns whether anything was written:
+/// `false` means the repository already carried this rule, which is the ordinary answer on the
+/// second media commit.
 fn ensure_media_lfs(root: &Path) -> Result<bool, String> {
-    let missing = missing_media_lfs_extensions(root);
     let mut install = git_command(root);
     install.args(["lfs", "install", "--local"]);
     let output = run(install)?;
     if !output.status.success() {
         return Err(stderr_message(&output));
     }
-    if missing.is_empty() {
+    if media_lfs_configured(root) {
         return Ok(false);
     }
-    let mut block = String::new();
-    if std::fs::read_to_string(root.join(GIT_ATTRIBUTES_PATH))
-        .is_ok_and(|existing| !existing.is_empty() && !existing.ends_with('\n'))
-    {
-        block.push('\n');
-    }
-    block.push_str(MEDIA_LFS_MARKER);
-    block.push('\n');
-    for extension in missing {
-        block.push_str(&format!(
-            "*.{extension} filter=lfs diff=lfs merge=lfs -text\n"
-        ));
-    }
-    let mut attributes = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(root.join(GIT_ATTRIBUTES_PATH))
-        .map_err(|error| error.to_string())?;
-    std::io::Write::write_all(&mut attributes, block.as_bytes())
-        .map_err(|error| error.to_string())?;
+    let existing = std::fs::read_to_string(root.join(GIT_ATTRIBUTES_PATH)).unwrap_or_default();
+    std::fs::write(
+        root.join(GIT_ATTRIBUTES_PATH),
+        managed_attributes(&existing),
+    )
+    .map_err(|error| error.to_string())?;
     Ok(true)
+}
+
+/// `text` with every InkVault-managed `.gitattributes` block replaced by the current rule.
+///
+/// Pure, so the migration is testable without a repository. Two shapes are recognised:
+///
+/// * the current block, between [`MEDIA_LFS_MARKER`] and [`MEDIA_LFS_BLOCK_END`];
+/// * the older block, which was the marker followed by `*.ext filter=lfs …` lines and had no close
+///   marker. It is recognised conservatively — the marker line plus the immediately following lines
+///   that the app itself writes — so a reader's own patterns elsewhere in the file are never touched.
+///
+/// The block is always written last, because the exemptions inside it depend on coming after any
+/// pattern the reader wrote:
+///
+/// ```text
+/// * filter=lfs diff=lfs merge=lfs -text
+/// *.md !filter !diff !merge text
+/// ```
+///
+/// Anything else in the file keeps its order and its text. A file that has no managed block gains
+/// one, separated by a blank line when it already had content.
+fn managed_attributes(text: &str) -> String {
+    let lines: Vec<&str> = text.lines().collect();
+    let mut kept: Vec<&str> = Vec::new();
+    let mut index = 0;
+    while index < lines.len() {
+        let line = lines[index];
+        let trimmed = line.trim();
+        if trimmed == MEDIA_LFS_BLOCK_END {
+            // A close marker whose open marker was removed by hand. Dropping it keeps the file from
+            // growing a second orphan every time this runs.
+            index += 1;
+            continue;
+        }
+        if trimmed != MEDIA_LFS_MARKER {
+            kept.push(line);
+            index += 1;
+            continue;
+        }
+        // A managed block starts here. The two shapes are told apart by the line after the marker:
+        // the legacy block is the marker followed by the extension list the old build wrote, while
+        // the current one starts with a comment and closes explicitly. A block ends at **its own**
+        // close marker — or at the next open marker when it was truncated — never at a close marker
+        // further down the file, which belongs to another block. Reading ahead to the next close
+        // marker is how a vault carrying both shapes would lose every line between them.
+        let legacy = lines
+            .get(index + 1)
+            .is_some_and(|next| !next.trim().is_empty() && is_app_written_attribute_line(next));
+        index += 1;
+        if legacy {
+            while index < lines.len() && is_app_written_attribute_line(lines[index]) {
+                index += 1;
+            }
+            continue;
+        }
+        while index < lines.len() {
+            let candidate = lines[index].trim();
+            if candidate == MEDIA_LFS_BLOCK_END {
+                index += 1;
+                break;
+            }
+            if candidate == MEDIA_LFS_MARKER {
+                break;
+            }
+            if !is_current_block_line(lines[index]) {
+                // A block that lost its close marker: stop at the first line the app did not write
+                // rather than swallowing the rest of the reader's file.
+                break;
+            }
+            index += 1;
+        }
+    }
+    while kept.last().is_some_and(|line| line.trim().is_empty()) {
+        kept.pop();
+    }
+    let mut out = kept.join("\n");
+    if !out.is_empty() {
+        out.push('\n');
+        out.push('\n');
+    }
+    out.push_str(MEDIA_LFS_MARKER);
+    out.push('\n');
+    out.push_str(
+        "# A note and the vault's own configuration stay ordinary Git objects; everything\n",
+    );
+    out.push_str("# else is media and belongs in the LFS store. The last matching pattern wins.\n");
+    for pattern in MEDIA_LFS_PATTERNS {
+        out.push_str(pattern);
+        out.push('\n');
+    }
+    out.push_str(MEDIA_LFS_BLOCK_END);
+    out.push('\n');
+    out
+}
+
+/// Whether a line belongs to the current managed block: the marker's own comment lines, the
+/// patterns the block writes, or a blank separator.
+fn is_current_block_line(line: &str) -> bool {
+    let line = line.trim();
+    line.is_empty() || line.starts_with('#') || MEDIA_LFS_PATTERNS.contains(&line)
+}
+
+/// Whether a line is one the app itself wrote into the old extension-list block.
+fn is_app_written_attribute_line(line: &str) -> bool {
+    let line = line.trim();
+    if line.is_empty() {
+        return true;
+    }
+    line.ends_with("filter=lfs diff=lfs merge=lfs -text")
+        && (line.starts_with("*.") || line.starts_with("* filter=lfs"))
 }
 
 /// Prepare the LFS mapping for a staging operation.
 ///
-/// Returns whether `.gitattributes` was written, so the caller can stage it with the media. A
-/// repository without LFS attributes is left alone: storing a picture as a blob is the old
-/// behaviour, and it cannot break a clone. A repository whose attributes already require LFS but
-/// whose executable is missing is refused with [`GIT_LFS_MISSING_ERROR`] — that is the field report's
-/// `git-lfs filter-process: git-lfs: command not found`, and the window turns the sentinel into one
-/// actionable sentence.
+/// Returns whether `.gitattributes` was written, so the caller can stage it with the media.
+///
+/// **Media is never staged as an ordinary blob** (iteration 104, item 4). A repository with any
+/// `filter=lfs` attribute but no executable would make `git add` fail inside the filter process, so
+/// that case is refused with [`GIT_LFS_MISSING_ERROR`] before anything runs, and the window turns the
+/// sentinel into one actionable sentence. A repository with no LFS mapping at all is different: the
+/// mapping is written here (this is the moment media is about to be committed), and a Git LFS that is
+/// genuinely absent cannot store it — so the refusal applies there too, rather than silently
+/// downgrading the picture to a blob the reader never asked to keep.
 fn ensure_media_lfs_for_paths(root: &Path, paths: &[String]) -> Result<bool, String> {
     if !paths.iter().any(|path| is_media_path(path)) {
         return Ok(false);
     }
     if !git_lfs_available() {
-        return if media_lfs_attributes_present(root) {
-            Err(GIT_LFS_MISSING_ERROR.into())
-        } else {
-            Ok(false)
-        };
+        return Err(GIT_LFS_MISSING_ERROR.into());
     }
     ensure_media_lfs(root)
 }
@@ -1589,27 +1824,46 @@ mod tests {
         let committed = CommitOutcome {
             committed: true,
             media_via_lfs: false,
+            media_skipped: false,
         };
         assert_eq!(
             committed.notice(),
             Some(GitNotice::AutoCommit {
-                media_via_lfs: false
+                media_via_lfs: false,
+                media_skipped: false,
             })
         );
         let lfs = CommitOutcome {
             committed: true,
             media_via_lfs: true,
+            media_skipped: false,
         };
         assert_eq!(
             lfs.notice(),
             Some(GitNotice::AutoCommit {
-                media_via_lfs: true
+                media_via_lfs: true,
+                media_skipped: false,
+            })
+        );
+        // Media in scope without Git LFS is its own outcome (iteration 104, item 4): the notes were
+        // committed and the media was left alone, which is a different sentence from both above.
+        let skipped = CommitOutcome {
+            committed: true,
+            media_via_lfs: false,
+            media_skipped: true,
+        };
+        assert_eq!(
+            skipped.notice(),
+            Some(GitNotice::AutoCommit {
+                media_via_lfs: false,
+                media_skipped: true,
             })
         );
         // A tick that committed nothing says nothing: the timer fired on its own.
         let nothing = CommitOutcome {
             committed: false,
             media_via_lfs: false,
+            media_skipped: false,
         };
         assert_eq!(nothing.notice(), None);
     }
@@ -2149,6 +2403,17 @@ mod tests {
         let _ = fs::remove_dir_all(root);
     }
 
+    /// How many managed blocks a file carries.
+    ///
+    /// Compared line by line, not as a substring: the close marker **contains** the open marker's
+    /// text, so `text.matches(MEDIA_LFS_MARKER)` counts one block twice and every assertion built on
+    /// it passes or fails for the wrong reason.
+    fn managed_block_count(text: &str) -> usize {
+        text.lines()
+            .filter(|line| line.trim() == MEDIA_LFS_MARKER)
+            .count()
+    }
+
     /// The mapping is written once, and it is written where Git reads it: the marker in
     /// `.gitattributes` plus `git lfs install --local` in the repository's own config.
     #[test]
@@ -2171,11 +2436,24 @@ mod tests {
         );
         let attributes = fs::read_to_string(root.join(GIT_ATTRIBUTES_PATH)).expect("read mapping");
         assert_eq!(
-            attributes.matches(MEDIA_LFS_MARKER).count(),
+            managed_block_count(&attributes),
             1,
             "the managed block must not be duplicated: {attributes:?}"
         );
-        assert!(attributes.contains("*.png filter=lfs diff=lfs merge=lfs -text"));
+        assert!(
+            attributes.contains("* filter=lfs diff=lfs merge=lfs -text"),
+            "every non-note file is media, so the rule is a catch-all: {attributes:?}"
+        );
+        for exemption in [
+            "*.md !filter",
+            ".inkvault/vault.json !filter",
+            ".gitattributes !filter",
+        ] {
+            assert!(
+                attributes.contains(exemption),
+                "{exemption:?} must be exempt from the catch-all: {attributes:?}"
+            );
+        }
 
         // A commit of media through the mapping stores a pointer, not the bytes.
         fs::create_dir_all(root.join("media")).expect("create media dir");
@@ -2195,11 +2473,40 @@ mod tests {
         let _ = fs::remove_dir_all(root);
     }
 
-    /// LFS is about media, not about "anything that is not a note": a script the reader keeps in the
-    /// vault is committed under the media scope, and no mapping is written for it.
+    /// A note commit writes no LFS mapping. The mapping exists for media, and configuring it while
+    /// committing a note would rewrite `.gitattributes` on every ordinary edit (iteration 104,
+    /// item 4).
     #[test]
-    fn media_scope_configures_lfs_only_when_the_commit_holds_media() {
+    fn a_note_only_commit_does_not_configure_lfs() {
         if !git_available() {
+            return;
+        }
+        let root = temp_repo();
+        init_repo(&root);
+        fs::write(root.join("note.md"), "content\n").expect("write note");
+        assert_git_ok(&root, &["add", "--", "note.md"]);
+        assert_git_ok(&root, &["commit", "-m", "baseline"]);
+
+        fs::write(root.join("note.md"), "more content\n").expect("edit note");
+        assert!(
+            auto_commit(&root, AutoCommitScope::NotesAndConfig).committed,
+            "the note is committed"
+        );
+        assert!(
+            !root.join(GIT_ATTRIBUTES_PATH).exists(),
+            "a commit that holds no media must not write the LFS mapping"
+        );
+
+        let _ = fs::remove_dir_all(root);
+    }
+
+    /// The reader's rule (iteration 104, item 4): the only things that stay ordinary Git objects are
+    /// notes and the vault's own configuration. A script is therefore media, and under the media
+    /// scope it is committed **through LFS**, not as a blob — the extension list this replaced would
+    /// have stored it as bytes and reported nothing.
+    #[test]
+    fn a_non_note_attachment_is_media_and_goes_through_lfs() {
+        if !git_available() || !git_lfs_available() {
             return;
         }
         let root = temp_repo();
@@ -2213,12 +2520,179 @@ mod tests {
             auto_commit(&root, AutoCommitScope::NotesConfigAndMedia).committed,
             "the script is committed under the media scope"
         );
+        let stored =
+            String::from_utf8_lossy(&assert_git_ok(&root, &["show", "HEAD:helper.py"]).stdout)
+                .to_string();
         assert!(
-            !root.join(GIT_ATTRIBUTES_PATH).exists(),
-            "a non-media attachment must not configure the LFS mapping"
+            stored.starts_with("version https://git-lfs"),
+            "anything that is not a note travels through LFS: {stored:?}"
         );
 
         let _ = fs::remove_dir_all(root);
+    }
+
+    /// Media without Git LFS is left in the working tree, and the notes are still committed
+    /// (iteration 104, item 4). The alternative — quietly storing the picture as a blob — is the
+    /// behaviour the reader asked to be rid of, and failing the whole tick would hold the writing
+    /// hostage to a missing helper.
+    #[test]
+    fn media_without_git_lfs_is_skipped_rather_than_stored_as_a_blob() {
+        if git_lfs_available() {
+            return;
+        }
+        if !git_available() {
+            return;
+        }
+        let root = temp_repo();
+        init_repo(&root);
+        fs::write(root.join("note.md"), "content\n").expect("write note");
+        fs::create_dir_all(root.join("media")).expect("create media dir");
+        fs::write(root.join("media/pic.png"), b"first bytes").expect("write picture");
+        assert_git_ok(&root, &["add", "-A", "-f", "--", "."]);
+        assert_git_ok(&root, &["commit", "-m", "baseline"]);
+
+        fs::write(root.join("note.md"), "more content\n").expect("edit note");
+        fs::write(root.join("media/pic.png"), b"second bytes").expect("rewrite picture");
+        let outcome = auto_commit(&root, AutoCommitScope::NotesConfigAndMedia);
+        assert!(outcome.committed, "the note is still committed");
+        assert!(outcome.media_skipped, "the picture is reported as skipped");
+        assert!(!outcome.media_via_lfs);
+        let committed = String::from_utf8_lossy(
+            &assert_git_ok(&root, &["show", "--format=", "--name-only", "HEAD"]).stdout,
+        )
+        .to_string();
+        assert!(committed.contains("note.md"));
+        assert!(
+            !committed.contains("media/pic.png"),
+            "media must never be stored as an ordinary blob"
+        );
+
+        let _ = fs::remove_dir_all(root);
+    }
+
+    /// Iteration 104, item 4: the rule is a complement, and the exemptions come **after** the
+    /// catch-all because the last matching pattern wins. Getting the order wrong would route notes to
+    /// LFS, which is worse than the incomplete extension list this replaced.
+    #[test]
+    fn the_media_rule_exempts_notes_and_the_vault_config_after_the_catch_all() {
+        let attributes = managed_attributes("");
+        let lines: Vec<&str> = attributes
+            .lines()
+            .filter(|line| !line.trim().is_empty() && !line.trim().starts_with('#'))
+            .collect();
+        assert_eq!(
+            lines.first(),
+            Some(&"* filter=lfs diff=lfs merge=lfs -text")
+        );
+        let note = lines
+            .iter()
+            .position(|line| line.starts_with("*.md "))
+            .expect("a note exemption");
+        let config = lines
+            .iter()
+            .position(|line| line.starts_with(".inkvault/vault.json "))
+            .expect("a vault-config exemption");
+        assert!(
+            note > 0 && config > note,
+            "the exemptions come after the \
+             catch-all: {lines:?}"
+        );
+        assert_eq!(
+            managed_block_count(&attributes),
+            1,
+            "the block is written exactly once"
+        );
+        assert!(attributes.trim_end().ends_with(MEDIA_LFS_BLOCK_END));
+    }
+
+    /// An older vault carries the extension-list block with no close marker. The migration replaces
+    /// it — a second, narrower block after the catch-all would be ordering the app did not intend —
+    /// and leaves every line the reader wrote alone.
+    #[test]
+    fn an_older_extension_block_is_replaced_without_touching_other_lines() {
+        let older = "# the reader's own rule\n*.psd -text\n\n# InkVault: media through Git LFS\n\
+*.png filter=lfs diff=lfs merge=lfs -text\n\
+*.webp filter=lfs diff=lfs merge=lfs -text\n";
+        let rewritten = managed_attributes(older);
+        assert!(
+            rewritten.contains("# the reader's own rule\n*.psd -text"),
+            "{rewritten:?}"
+        );
+        assert!(
+            !rewritten.contains("*.png filter=lfs"),
+            "the old extension list must be gone: {rewritten:?}"
+        );
+        assert_eq!(
+            managed_block_count(&rewritten),
+            1,
+            "migration must not leave a second block"
+        );
+        assert!(rewritten.contains("* filter=lfs diff=lfs merge=lfs -text"));
+    }
+
+    /// A file can carry the old block and the current one at once — a merge, or a reader pasting an
+    /// older vault's block back in. Removing the old block must stop at *its own* end: the version
+    /// this replaced looked ahead for any close marker in the rest of the file and therefore deleted
+    /// every line between the two blocks, the reader's own rules included.
+    #[test]
+    fn a_legacy_block_before_a_current_one_keeps_the_lines_between_them() {
+        let current = managed_attributes("");
+        let text = format!(
+            "# InkVault: media through Git LFS\n\
+             *.png filter=lfs diff=lfs merge=lfs -text\n\
+             *.psd -text\n\
+             \n\
+             {current}"
+        );
+        let rewritten = managed_attributes(&text);
+        assert!(
+            rewritten.contains("*.psd -text"),
+            "a reader's own rule between two blocks must survive: {rewritten:?}"
+        );
+        assert!(
+            !rewritten.contains("*.png filter=lfs"),
+            "the old block's extension list is gone: {rewritten:?}"
+        );
+        assert_eq!(
+            managed_block_count(&rewritten),
+            1,
+            "the two blocks collapse into one"
+        );
+    }
+
+    /// Running the setup twice is the ordinary case (every media commit calls it), and it must not
+    /// grow the file by one block each time.
+    #[test]
+    fn the_managed_block_is_idempotent() {
+        let once = managed_attributes("");
+        let twice = managed_attributes(&once);
+        assert_eq!(once, twice);
+    }
+
+    /// The media rule as a predicate, which is what staging and the auto-commit both ask.
+    #[test]
+    fn media_is_everything_that_is_not_a_note_or_the_vault_config() {
+        for path in ["note.md", "dir/NOTE.MD", ".inkvault/vault.json"] {
+            assert!(!is_media_path(path), "{path} is not media");
+        }
+        for path in [
+            "media/pic.png",
+            "media/clip.webp",
+            "media/scan.JPG",
+            "helper.py",
+            "archive.zip",
+            ".inkvault/trash/00000001-pic.png",
+        ] {
+            assert!(is_media_path(path), "{path} is media");
+        }
+        // The repository's own control files are exempt because a clone has to be able to read the
+        // rule before LFS is installed.
+        for path in [".gitattributes", ".gitignore"] {
+            assert!(
+                !is_media_path(path),
+                "{path} is repository control, not media"
+            );
+        }
     }
 
     /// The trash is content, not bookkeeping: iteration 83 promised that a rescued deletion lands in
@@ -2255,12 +2729,17 @@ mod tests {
             &assert_git_ok(&root, &["show", "--format=", "--name-only", "HEAD"]).stdout,
         )
         .to_string();
+        assert!(
+            committed.contains(".inkvault/trash/00000001790000000000-note.md"),
+            "a rescued note always travels: {committed:?}"
+        );
+        // The rescued picture is media, so it travels only when Git LFS can store it (iteration 104,
+        // item 4). Without LFS it stays in the working tree — it is not lost, it is uncommitted — and
+        // it is never recorded as an ordinary blob.
         assert_eq!(
-            committed.lines().collect::<Vec<_>>(),
-            vec![
-                ".inkvault/trash/00000001790000000000-note.md",
-                ".inkvault/trash/00000001790000000001-pic.png",
-            ]
+            committed.contains(".inkvault/trash/00000001790000000001-pic.png"),
+            git_lfs_available(),
+            "the rescued picture follows the LFS rule: {committed:?}"
         );
 
         let _ = fs::remove_dir_all(root);
@@ -2399,6 +2878,67 @@ mod tests {
         assert!(windows.contains(&program_files));
     }
 
+    /// Iteration 104, item 4: the field report, stated as a test. A GUI-launched app has a Git but
+    /// its child `PATH` is LaunchServices' four directories, so `git lfs` — a subcommand looked up
+    /// through the child's `PATH` — is not found. The resolved executable's own directory is
+    /// therefore the first entry of every Git child's `PATH`, and the inherited entries follow in
+    /// their own order.
+    #[test]
+    fn a_git_child_finds_git_lfs_next_to_the_git_that_was_resolved() {
+        let git = PathBuf::from("/opt/homebrew/bin").join(git_executable_name());
+        let directories = git_search_directories(&GitBinary::Found(git));
+        assert_eq!(
+            directories.first(),
+            Some(&PathBuf::from("/opt/homebrew/bin"))
+        );
+
+        let path = child_search_path(
+            Some(std::ffi::OsStr::new("/usr/bin:/bin:/usr/sbin:/sbin")),
+            &directories,
+        );
+        let entries: Vec<PathBuf> = std::env::split_paths(&path).collect();
+        assert_eq!(entries.first(), Some(&PathBuf::from("/opt/homebrew/bin")));
+        assert!(entries.contains(&PathBuf::from("/usr/bin")));
+        assert!(entries.contains(&PathBuf::from("/bin")));
+    }
+
+    /// The same directory twice is one entry, and an empty `PATH` element — which means "the
+    /// current directory" — is never passed on to Git.
+    #[test]
+    fn the_child_path_is_deduplicated_and_drops_empty_entries() {
+        let path = child_search_path(
+            Some(std::ffi::OsStr::new("/usr/bin::/usr/bin")),
+            &[
+                PathBuf::from("/opt/homebrew/bin"),
+                PathBuf::from("/usr/bin"),
+            ],
+        );
+        let entries: Vec<PathBuf> = std::env::split_paths(&path).collect();
+        assert_eq!(
+            entries,
+            vec![
+                PathBuf::from("/opt/homebrew/bin"),
+                PathBuf::from("/usr/bin")
+            ]
+        );
+    }
+
+    /// A host with no Git at all still gets a usable child environment: the extra entries are the
+    /// only contribution, and an empty `PATH` stays empty rather than becoming a lone separator.
+    #[test]
+    fn a_missing_git_leaves_the_inherited_path_in_place() {
+        let directories = git_search_directories(&GitBinary::Missing {
+            searched: vec!["git".to_owned()],
+        });
+        let path = child_search_path(Some(std::ffi::OsStr::new("/usr/bin:/bin")), &directories);
+        let entries: Vec<PathBuf> = std::env::split_paths(&path).collect();
+        let inherited: Vec<PathBuf> =
+            std::env::split_paths(std::ffi::OsStr::new("/usr/bin:/bin")).collect();
+        for entry in inherited {
+            assert!(entries.contains(&entry));
+        }
+    }
+
     /// A candidate that does not answer is left behind and the next one is asked; the answer is a
     /// path, not "the first name that looked plausible".
     #[test]
@@ -2422,6 +2962,16 @@ mod tests {
             other => panic!("expected a missing answer, got {other:?}"),
         }
         let guidance = git_missing_guidance();
+        let lfs_guidance = git_lfs_missing_guidance();
+        assert!(
+            lfs_guidance.contains("git-lfs") || lfs_guidance.contains("git lfs"),
+            "{lfs_guidance}"
+        );
+        assert!(
+            lfs_guidance.contains("restart"),
+            "the answer is cached per process, so the remedy must say restart: {lfs_guidance}"
+        );
+        assert!(git_lfs_download_url().starts_with("https://"));
         assert!(
             guidance.contains("Git is not installed"),
             "the alert has to say what is missing: {guidance}"

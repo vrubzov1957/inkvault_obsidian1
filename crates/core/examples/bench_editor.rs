@@ -18,7 +18,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let start = Instant::now();
     let mut projection_micros = 0_u128;
     for index in 0..1_000usize {
-        let offset = editor.len().min(index % editor.len().max(1));
+        // The sample note is Cyrillic, so a byte offset derived from an index can land inside a
+        // character, and `set_cursor` refuses that rather than corrupting the buffer. Step back to
+        // the nearest character boundary instead of measuring nothing at all.
+        let mut offset = editor.len().min(index % editor.len().max(1));
+        while offset > 0 && !editor.source().is_char_boundary(offset) {
+            offset -= 1;
+        }
         editor.set_cursor(SourceOffset(offset), false)?;
         let insert_start = Instant::now();
         editor.insert("x")?;

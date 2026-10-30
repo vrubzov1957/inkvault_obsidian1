@@ -1,6 +1,6 @@
 use crate::commands::{
-    FindInFile, InsertSeparator, LockVault, OpenLink, OpenSettings, OpenVaultManager,
-    ToggleEditorFocus, ZoomIn, ZoomOut, ZoomReset,
+    AboutInkVault, FindInFile, InsertSeparator, LockVault, OpenLink, OpenSettings,
+    OpenVaultManager, ToggleEditorFocus, ZoomIn, ZoomOut, ZoomReset,
 };
 use crate::i18n::tr;
 use gpui::{App, Menu, MenuItem, SystemMenuType};
@@ -12,6 +12,11 @@ pub fn install(cx: &mut App) {
         Menu {
             name: "InkVault".into(),
             items: vec![
+                // First, where macOS puts it: About, then Settings, then the rest (iteration 104,
+                // item 2). The item opens InkVault's own About window rather than AppKit's standard
+                // panel, because the version, the build profile and the commit are ours to know.
+                MenuItem::action(tr("About InkVault"), AboutInkVault),
+                MenuItem::separator(),
                 MenuItem::action(tr("Settings…"), OpenSettings),
                 MenuItem::action(tr("Vault Manager…"), OpenVaultManager),
                 // Lock is a vault command, so it lives in the vault menu next to the manager. The

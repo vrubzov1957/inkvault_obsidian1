@@ -1333,6 +1333,11 @@ pub(super) fn render_editor_block(
                 .bg(BORDER)
                 .cursor(text_cursor)
         } else {
+            // One scope for the whole row (iteration 104, item 1): a table row is the one row that
+            // builds a text element per cell, and the reader's report was that typing in it costs
+            // far more than typing in prose. The stage and the two counters below are what makes
+            // that claim measurable on their machine instead of a guess from this one.
+            let _table_scope = render_telemetry::scope(Stage::EditorTableBuild);
             let is_header = table.kind == MarkdownTableRowKind::Header;
             let table_line_height = editor_block::line_height_px_for_mode(
                 inkvault_core::display_map::TextStyleId::Body,
@@ -1429,6 +1434,7 @@ pub(super) fn render_editor_block(
                 .w(px(strip_width))
                 .flex();
             for (cell_index, cell) in table.cells.iter().enumerate() {
+                render_telemetry::increment(Counter::EditorTableCells);
                 // Text now wraps instead of being clipped, so alignment has to be expressed on the
                 // text itself: `justify_*` can only place the whole text block, which would leave
                 // every wrapped line left-aligned. A column stack with `justify_center` centres the
@@ -1487,6 +1493,12 @@ pub(super) fn render_editor_block(
                     })
                     .cloned()
                     .collect::<Vec<_>>();
+                if !cell_pictures.is_empty() {
+                    render_telemetry::add(
+                        Counter::EditorTableCellPictures,
+                        cell_pictures.len() as u64,
+                    );
+                }
                 let cell_formula_overlay = inline_math_overlay(
                     cell_pictures,
                     vec![(layout.clone(), visible_offset)],

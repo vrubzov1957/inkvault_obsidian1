@@ -167,7 +167,14 @@ pub enum GitNotice {
     /// A sentence the caller composed. Shown as it is.
     Text(String),
     /// One timed auto-commit, described by what it did rather than by what it says.
-    AutoCommit { media_via_lfs: bool },
+    ///
+    /// `media_skipped` is the third answer (iteration 104, item 4): media was in scope, Git LFS is
+    /// not installed, so the media stayed in the working tree instead of being stored as a blob while
+    /// the notes were still committed. The window builds its own sentence for each combination.
+    AutoCommit {
+        media_via_lfs: bool,
+        media_skipped: bool,
+    },
     /// One path staged or unstaged from the Git panel.
     StagedPath { path: String, staged: bool },
     /// Every path of one panel tick staged or unstaged.

@@ -180,7 +180,52 @@ fn emit_version() -> u32 {
         release
     };
     println!("cargo:rustc-env=INKVAULT_VERSION={version}");
-    u32::try_from(iteration).unwrap_or(0)
+    let iteration = u32::try_from(iteration).unwrap_or(0);
+    // The About panel's other facts (iteration 104, item 2). They are emitted here rather than read at
+    // run time because every one of them is fixed when the binary is compiled: a Settings window that
+    // asked `std::env` at run time would report the *session's* environment, not the build's.
+    //
+    // The iteration is emitted as its own number so `version.rs` never has to parse the suffix back
+    // out of the joined string — a parser there would have to re-derive the `> 0` rule in a second
+    // place, which is precisely the drift ADR-0221 removed.
+    println!("cargo:rustc-env=INKVAULT_BUILD_ITERATION={iteration}");
+    println!(
+        "cargo:rustc-env=INKVAULT_BUILD_PROFILE={}",
+        env::var("PROFILE").unwrap_or_else(|_| "unknown".to_owned())
+    );
+    println!(
+        "cargo:rustc-env=INKVAULT_BUILD_TARGET={}",
+        env::var("TARGET").unwrap_or_else(|_| "unknown".to_owned())
+    );
+    // A release artifact should be able to name its own tree, so the release workflow passes the
+    // commit in `INKVAULT_BUILD_COMMIT`. A local build has no such fact and says so with `unknown`
+    // rather than inventing a placeholder a reader could mistake for a real hash.
+    println!("cargo:rerun-if-env-changed=INKVAULT_BUILD_COMMIT");
+    println!(
+        "cargo:rustc-env=INKVAULT_BUILD_COMMIT={}",
+        build_commit(env::var("INKVAULT_BUILD_COMMIT").ok().as_deref())
+    );
+    iteration
+}
+
+/// The commit the About panel reports: the first twelve characters of a hash, or `unknown`.
+///
+/// Twelve is Git's own abbreviation for a large repository, and it is a prefix rather than the whole
+/// forty so the row stays one line in a narrow window. Only ASCII alphanumerics survive, because the
+/// value is printed into a UI and compared in tests; a `--dirty` suffix or a branch name is not a
+/// commit and is dropped rather than shown as one.
+fn build_commit(value: Option<&str>) -> String {
+    let cleaned: String = value
+        .unwrap_or_default()
+        .chars()
+        .filter(|character| character.is_ascii_alphanumeric())
+        .take(12)
+        .collect();
+    if cleaned.is_empty() {
+        "unknown".to_owned()
+    } else {
+        cleaned
+    }
 }
 
 /// The raw value of the `iteration` key under `[workspace.metadata.inkvault]`, if the manifest has

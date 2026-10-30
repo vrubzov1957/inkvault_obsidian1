@@ -13,6 +13,30 @@ use crate::git::TrashAction;
 use crate::git::is_git_lfs_missing_error;
 use crate::i18n::{tr, tr_args};
 
+/// Which setup question the file sidebar asks (iteration 104, item 4).
+///
+/// The **order** is the requirement, not the layout: install Git first, then Git LFS, and only when
+/// both answer is a repository recommended — media lives in LFS, so a repository offered without it
+/// would be a history that silently omits every picture. Pure, so the ladder is testable without a
+/// window.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SetupPrompt {
+    InstallGit,
+    InstallLfs,
+    Initialize,
+}
+
+fn setup_prompt(state: &GitRepoState, lfs_available: bool) -> Option<SetupPrompt> {
+    match state {
+        GitRepoState::Missing => Some(SetupPrompt::InstallGit),
+        GitRepoState::NotRepository if !lfs_available => Some(SetupPrompt::InstallLfs),
+        GitRepoState::NotRepository => Some(SetupPrompt::Initialize),
+        // A repository that already exists has nothing to set up; its LFS state is the Settings
+        // row's business, where the reader goes to look for it.
+        _ => None,
+    }
+}
+
 impl WorkspaceWindow {
     pub(super) fn dispatch_git_rename_operation(
         &mut self,
@@ -226,9 +250,19 @@ impl WorkspaceWindow {
             // reader has to be able to see, and a comma-joined variant makes it easy to miss.
             GitNotice::AutoCommit {
                 media_via_lfs: true,
+                media_skipped: _,
             } => tr("Committed all Git changes; media went to Git LFS").to_owned(),
+            // Media was in scope and Git LFS is missing, so the media stayed in the working tree.
+            // The notes were still committed, and this sentence is what stops the reader believing
+            // the pictures were stored as blobs (iteration 104, item 4).
             GitNotice::AutoCommit {
                 media_via_lfs: false,
+                media_skipped: true,
+            } => tr("Committed notes; media stayed uncommitted because Git LFS is not installed")
+                .to_owned(),
+            GitNotice::AutoCommit {
+                media_via_lfs: false,
+                media_skipped: false,
             } => tr("Committed all Git changes").to_owned(),
             // The panel's own ticks. The worker used to send these as ready-made sentences, which
             // is the same defect the auto-commit toast had: interface text in a module that holds
@@ -484,7 +518,7 @@ impl WorkspaceWindow {
                     // Temporary-files workspace: that workspace is a staging area for external
                     // files, and its paths are managed rather than the reader's own notes.
                     if initiated_here && !self.is_temporary_workspace() {
-                        if self.app.settings.git_auto_commit_interval_minutes == 0 {
+                        let ready = if self.app.settings.git_auto_commit_interval_minutes == 0 {
                             self.app.settings.git_auto_commit_interval_minutes =
                                 AUTO_COMMIT_AFTER_INIT_MINUTES;
                             self.persist_app_settings();
@@ -493,17 +527,31 @@ impl WorkspaceWindow {
                             // Iteration 95, item 4: the interval travels as a slot. It used to be
                             // spliced in and lower-cased, which is an English-only trick — a
                             // translated interval would have had its first letter flattened too.
-                            self.show_notice(tr_args(
+                            tr_args(
                                 "Git repository ready. Automatic commits: {interval}.",
                                 &[(
                                     "interval",
                                     git_auto_commit_interval_label(AUTO_COMMIT_AFTER_INIT_MINUTES)
                                         .as_str(),
                                 )],
-                            ));
+                            )
                         } else {
-                            self.show_notice(tr("Git repository ready"));
-                        }
+                            tr("Git repository ready").to_owned()
+                        };
+                        // A repository initialized without Git LFS keeps notes only (iteration 104,
+                        // item 4). The setup callout said so before the click; the confirmation has
+                        // to say it again, because "ready" on its own reads as "everything saved".
+                        let message = if crate::git::git_lfs_available() {
+                            ready
+                        } else {
+                            format!(
+                                "{ready} {}",
+                                tr(
+                                    "Media will not be stored in history until Git LFS is installed."
+                                )
+                            )
+                        };
+                        self.show_notice(message);
                     } else {
                         self.show_notice(tr("Git repository ready"));
                     }
@@ -1770,7 +1818,6 @@ impl WorkspaceWindow {
                 )
             })
     }
-
     pub(super) fn render_git_sidebar_callout(&self, cx: &mut Context<Self>) -> Option<gpui::Div> {
         // The managed Temporary-files workspace is never asked to initialize a repository
         // (iteration 93, item 4). Its paths are mirrors of files that live elsewhere, so a repository
@@ -1780,12 +1827,23 @@ impl WorkspaceWindow {
         if self.is_temporary_workspace() {
             return None;
         }
-        // A session without Git speaks once, in the same slot as the other repository states. The
-        // notice explains a missing *tool*, so it belongs beside the file list rather than above the
-        // note, where it competed with the document and clipped its own actions on a narrow window.
-        if matches!(self.git.repo_state, GitRepoState::Missing) {
-            return (!self.git_missing_notice_dismissed)
-                .then(|| self.render_git_missing_callout(cx));
+        match setup_prompt(&self.git.repo_state, crate::git::git_lfs_available()) {
+            // A session without Git speaks once, in the same slot as the other repository states.
+            // The notice explains a missing *tool*, so it belongs beside the file list rather than
+            // above the note, where it competed with the document and clipped its own actions on a
+            // narrow window.
+            Some(SetupPrompt::InstallGit) => {
+                return (!self.git_missing_notice_dismissed)
+                    .then(|| self.render_git_missing_callout(cx));
+            }
+            // Git is here but Git LFS is not (iteration 104, item 4). Media is only ever stored
+            // through LFS, so this is a real decision for the reader rather than a warning:
+            // initialize now and keep notes only, or install LFS first and keep everything. The
+            // callout says both and offers both, in that order.
+            Some(SetupPrompt::InstallLfs) => return Some(self.render_git_lfs_callout(cx)),
+            // The recommendation to initialize is the last rung, and the match below already says
+            // it; reaching it at all means Git and Git LFS both answered.
+            Some(SetupPrompt::Initialize) | None => {}
         }
         let (message, action) = match &self.git.repo_state {
             GitRepoState::NotRepository => (
@@ -1850,6 +1908,85 @@ impl WorkspaceWindow {
             );
         }
         Some(row)
+    }
+
+    /// The "Git without Git LFS" setup prompt (iteration 104, item 4).
+    ///
+    /// The same slot, colours and width as the other setup callouts, because it is the same question
+    /// asked one step later. Two buttons and no modal: install Git LFS and keep media in history, or
+    /// initialize now and keep notes only. The second is deliberately named for its cost rather than
+    /// for its convenience — "Initialize without Git LFS" cannot be mistaken for the recommended
+    /// path — and the warning line above it says what stays out of the repository.
+    fn render_git_lfs_callout(&self, cx: &mut Context<Self>) -> gpui::Div {
+        let install_url = crate::git::git_lfs_download_url();
+        let busy = self.git.operation_in_flight;
+        div()
+            .mx_2()
+            .mb_2()
+            .p_2()
+            .rounded_md()
+            .bg(BG_TAB)
+            .border_1()
+            .border_color(WARNING)
+            .flex()
+            .flex_col()
+            .gap_2()
+            .text_size(ui_text_px(&self.app.settings, 10.5))
+            .text_color(TEXT_MUTED)
+            .child(crate::git::git_lfs_missing_guidance().to_owned())
+            .child(
+                div()
+                    .text_size(ui_text_px(&self.app.settings, 10.0))
+                    .text_color(WARNING)
+                    .child(tr(
+                        "Without Git LFS a repository can keep notes but not media.",
+                    )),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        div()
+                            .id("git-lfs-download")
+                            .h(rems(26.0 / 16.0))
+                            .px_2()
+                            .rounded_md()
+                            .border_1()
+                            .border_color(ACCENT)
+                            .text_color(ACCENT)
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .cursor_pointer()
+                            .hover(|style| style.bg(BG_HOVER))
+                            .child(tr("Get Git LFS"))
+                            .on_click(cx.listener(move |_, _, _, cx| cx.open_url(install_url))),
+                    )
+                    .child(
+                        div()
+                            .id("git-init-vault-without-lfs")
+                            .h(rems(26.0 / 16.0))
+                            .px_2()
+                            .rounded_md()
+                            .border_1()
+                            .border_color(BORDER)
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .cursor_pointer()
+                            .hover(|style| style.bg(BG_HOVER))
+                            .child(if busy {
+                                tr("Initializing…")
+                            } else {
+                                tr("Initialize without Git LFS")
+                            })
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.initialize_git_repo(cx);
+                            })),
+                    ),
+            )
     }
 
     /// The missing-Git notice in the file sidebar (iteration 92, item 1).
@@ -2783,6 +2920,35 @@ mod tests {
                 GitChangeRow::File { index, .. } => changes[*index].path.clone(),
             })
             .collect()
+    }
+
+    /// The order of the setup checks (iteration 104, item 4): a missing Git is installed first, a
+    /// missing Git LFS second, and a repository is recommended only when both answer.
+    #[test]
+    fn the_setup_checks_run_from_git_to_lfs_to_the_recommendation() {
+        // Git missing: the LFS answer is irrelevant, because there is no Git to ask.
+        assert_eq!(
+            setup_prompt(&GitRepoState::Missing, false),
+            Some(SetupPrompt::InstallGit)
+        );
+        assert_eq!(
+            setup_prompt(&GitRepoState::Missing, true),
+            Some(SetupPrompt::InstallGit)
+        );
+        // Git answers but LFS does not: the media consequence has to be on screen *before* the
+        // repository is offered, which is the state that used to fall through to the plain prompt.
+        assert_eq!(
+            setup_prompt(&GitRepoState::NotRepository, false),
+            Some(SetupPrompt::InstallLfs)
+        );
+        assert_eq!(
+            setup_prompt(&GitRepoState::NotRepository, true),
+            Some(SetupPrompt::Initialize)
+        );
+        // Nothing to set up once a repository exists; its LFS state belongs to the Settings row.
+        assert_eq!(setup_prompt(&GitRepoState::Ready, false), None);
+        assert_eq!(setup_prompt(&GitRepoState::Ready, true), None);
+        assert_eq!(setup_prompt(&GitRepoState::Probing, true), None);
     }
 
     /// The two sections, in order, each headed by its separator: a staged-only file lands under

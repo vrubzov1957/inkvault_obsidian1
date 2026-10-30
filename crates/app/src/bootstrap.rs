@@ -435,6 +435,16 @@ pub fn open_vault_manager(
     );
 }
 
+/// Window options for the About panel (iteration 104, item 2).
+///
+/// A separate small window rather than a section of Settings, because that is what the macOS
+/// application menu's About means and what a bug report wants to photograph. It shares
+/// [`window_options`] with every other secondary window, so the traffic lights, the app id and the
+/// display fitting rules are the same ones Settings gets.
+pub(crate) fn about_window_options(bounds: Bounds<Pixels>, cx: &App) -> WindowOptions {
+    window_options(bounds, size(px(360.0), px(320.0)), cx)
+}
+
 pub fn open_settings_window(
     settings: AppSettings,
     tree_sort: TreeSortMode,

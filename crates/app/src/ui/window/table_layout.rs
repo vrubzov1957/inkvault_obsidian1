@@ -21,6 +21,18 @@ pub(super) fn measure_table_text(
     if text.is_empty() {
         return 0.0;
     }
+    // Only the head of a representative string is measured (iteration 104, item 1b). Past the hard
+    // cap a longer token cannot widen its column any further, so shaping the tail measures a number
+    // nothing reads — and this runs on every keystroke in the table, because the representative
+    // string is part of the metrics cache key.
+    let text = match text
+        .char_indices()
+        .nth(TABLE_CELL_MEASURE_LIMIT_CHARS)
+        .map(|(index, _)| index)
+    {
+        Some(index) => &text[..index],
+        None => text,
+    };
     let mut base = font(font_family.to_owned());
     base.weight = weight;
     let mut widest = 0.0f32;
@@ -63,6 +75,19 @@ pub(super) fn table_column_metrics_px(
     if let Some(metrics) = cache.borrow().get(columns, typography_generation) {
         return metrics;
     }
+    // The character ceiling for this typography, resolved once per table: the font's `ch` advance
+    // times the limit. `None` when the text system cannot answer, in which case the measured widths
+    // are the only bound rather than a made-up pixel number.
+    let character_cap = window
+        .text_system()
+        .ch_advance(
+            window
+                .text_system()
+                .resolve_font(&font(font_family.to_owned())),
+            px(font_size),
+        )
+        .ok()
+        .map(|advance| f32::from(advance) * TABLE_COLUMN_MAX_CHARS as f32);
     let mut min = Vec::with_capacity(columns.columns.len());
     let mut max = Vec::with_capacity(columns.columns.len());
     for column in &columns.columns {
@@ -97,6 +122,7 @@ pub(super) fn table_column_metrics_px(
             FontWeight::BOLD,
             window,
         ));
+        let (min_width, max_width) = clamp_table_widths(min_width, max_width, character_cap);
         min.push(min_width);
         max.push(max_width.max(min_width));
     }
@@ -106,6 +132,24 @@ pub(super) fn table_column_metrics_px(
         .insert(columns.clone(), typography_generation, metrics.clone());
     metrics
 }
+
+/// The longest a representative string is shaped for a column measurement, in characters.
+///
+/// Past the character ceiling no longer token can widen its column any further, so shaping the rest
+/// of a 10 000-character token measures a number nothing reads — and it is measured again on every
+/// keystroke inside the table, because the token is part of the metrics cache key.
+const TABLE_CELL_MEASURE_LIMIT_CHARS: usize = 240;
+
+/// The reader's ceiling on a rendered column's width, in the editor font's own characters
+/// (iteration 104, item 1b).
+///
+/// Without it a single unbreakable token had no upper bound: a pasted URL or a base64 line made one
+/// column thousands of pixels wide, the row scrolled sideways, and the reader could never see the
+/// whole table. The limit is expressed in characters rather than pixels so it follows the typography
+/// the reader chose — it is the same `ch` advance the editor's own wrap readouts use — and it is
+/// deliberately light (a wide column may still be wide) because the alternative is a table that
+/// rewraps every ordinary sentence.
+const TABLE_COLUMN_MAX_CHARS: usize = 80;
 
 /// Split the width a table row has to fill into one border-box width per cell.
 ///
@@ -141,6 +185,19 @@ pub(super) fn table_cell_box_widths(
         .collect()
 }
 
+/// One column's measured widths, bounded by the character ceiling.
+///
+/// Both bounds are clamped, not only the min-content one: a column with spare room is distributed up
+/// to its max-content width, so leaving max-content unbounded would let exactly the token the limit
+/// exists for widen the column as soon as the window had room for it.
+#[must_use]
+fn clamp_table_widths(min: f32, max: f32, cap: Option<f32>) -> (f32, f32) {
+    match cap {
+        Some(cap) => (min.min(cap), max.min(cap)),
+        None => (min, max),
+    }
+}
+
 /// The width of a rendered table's own border box, given the text column and the gutter its "add
 /// column" control lives in (iteration 103, item 1c).
 ///
@@ -171,6 +228,41 @@ pub(super) fn table_row_natural_width(box_widths: &[f32], edge_width: f32) -> f3
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Iteration 104, item 1b: a column stops at the character ceiling. A long, unbroken token is
+    /// measured, then clamped, so the text wraps at the limit instead of widening the cell — and a
+    /// column that already fits is left exactly as measured.
+    #[test]
+    fn a_column_stops_at_the_character_ceiling() {
+        assert_eq!(
+            clamp_table_widths(4_000.0, 9_000.0, Some(700.0)),
+            (700.0, 700.0)
+        );
+        assert_eq!(
+            clamp_table_widths(300.0, 500.0, Some(700.0)),
+            (300.0, 500.0)
+        );
+        // The ceiling follows the typography; when the text system cannot name one, the measured
+        // widths are the only bound rather than a fabricated pixel number.        assert_eq!(clamp_table_widths(4_000.0, 9_000.0, None), (4_000.0, 9_000.0));
+
+        // A single column bounded by the ceiling fits the readable column rather than scrolling:
+        // the token wraps at the limit, which is the whole point of the bound.
+        let (min, max) = clamp_table_widths(4_000.0, 9_000.0, Some(640.0));
+        let widths = table_cell_box_widths(&[min], &[max], 700.0, 8.0);
+        let total: f32 = widths.iter().sum::<f32>() + 2.0 * TABLE_ROW_EDGE_WIDTH;
+        assert!(total <= 700.0 + 0.01, "the capped column fits: {widths:?}");
+    }
+
+    /// The character ceiling must not disturb a table whose content already fits: the columns keep
+    /// exactly the widths the CSS distribution gives them, which is the property iteration 68
+    /// introduced.
+    #[test]
+    fn a_fitting_table_keeps_its_distributed_widths() {
+        let min = [100.0f32, 140.0];
+        let max = [120.0f32, 180.0];
+        let widths = table_cell_box_widths(&min, &max, 700.0, 8.0);
+        assert!((widths.iter().sum::<f32>() + 2.0 - 700.0).abs() < 0.01);
+    }
 
     /// Iteration 103, item 1c: the table's border box is narrower than the column by exactly the
     /// gutter, so the add-column control sits outside the border and inside no cell.

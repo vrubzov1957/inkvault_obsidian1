@@ -244,6 +244,10 @@ pub enum SettingsSectionPreference {
     Hotkeys,
     CorePlugins,
     CommunityPlugins,
+    /// The build's own facts (iteration 104, item 2). Persisted like every other section so
+    /// reopening Settings returns the reader where they left it; a file written before this section
+    /// existed deserialises to `General` exactly as it did before.
+    About,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -485,14 +489,19 @@ pub struct AppSettings {
     /// vault's own `.inkvault/vault.json` always travel, a rescued copy in `.inkvault/trash/`
     /// always travels, and media is opted into with [`Self::git_auto_commit_media`].
     pub git_auto_commit_interval_minutes: u32,
-    /// Whether the timed auto-commit also records media — pictures, audio, video, PDFs and the other
-    /// non-note files the vault holds.
+    /// Whether the timed auto-commit also records media — every file that is not a note and not the
+    /// vault's own configuration.
     ///
-    /// Off by default, and deliberately a plain `bool` with a serde default, so an older settings
-    /// file reads as "off" without a schema migration. Notes and the vault config are committed
-    /// either way, so the default keeps the history about the reader's writing; a reader who wants
-    /// their attachments in history says so once, and Git LFS is configured for them when it is
-    /// available.
+    /// **On by default** since iteration 104: the timer is there to protect the reader's work, and a
+    /// pasted picture is work. Media only ever travels through Git LFS (`is_media_path` in
+    /// `git/command.rs` is the one rule, and the managed `.gitattributes` block is written from it),
+    /// so the default cannot fold raw blobs into history. With this off, media is left for the reader
+    /// to stage and commit deliberately — and those commits go through LFS as well.
+    ///
+    /// A plain `bool` with the container's serde default, so a file that never carried the field
+    /// reads the current default — on. That is deliberate: a reader who reported "media never gets
+    /// committed" is not helped by a migration that keeps the old off for exactly the files that
+    /// existed. Turning it off is stored as `false` like any other preference and stays off.
     pub git_auto_commit_media: bool,
     /// Show physical source-line numbers in the editor gutter.
     pub show_line_numbers: bool,
@@ -591,7 +600,7 @@ impl Default for AppSettings {
             activity_rail_system_order: Vec::new(),
             activity_rail_plugin_order: Vec::new(),
             git_auto_commit_interval_minutes: 0,
-            git_auto_commit_media: false,
+            git_auto_commit_media: true,
             show_line_numbers: false,
             limit_editor_width: true,
             show_markdown_source: true,
@@ -1376,6 +1385,15 @@ mod tests {
             serde_json::from_str(&encoded).expect("deserialize settings section");
         assert_eq!(decoded, SettingsSectionPreference::Editor);
 
+        // The About section (iteration 104, item 2) is persisted like any other, and a settings file
+        // written before it existed still opens on General.
+        let about = serde_json::to_string(&SettingsSectionPreference::About)
+            .expect("serialize the About section");
+        assert_eq!(about, "\"about\"");
+        let decoded: SettingsSectionPreference =
+            serde_json::from_str(&about).expect("deserialize the About section");
+        assert_eq!(decoded, SettingsSectionPreference::About);
+
         let legacy: AppSettings =
             serde_json::from_str(r#"{"schema":1}"#).expect("legacy settings parse");
         assert_eq!(
@@ -1665,19 +1683,28 @@ mod tests {
         assert_eq!(settings.git_auto_commit_interval_minutes, 24 * 60);
     }
 
-    /// Media in the history is opted into, and a settings file written before the field existed
-    /// reads as "off" without a migration — the same additive-bool rule the other post-schema
-    /// preferences use.
+    /// Media joins the automatic commit by default (iteration 104, item 4): the reader reported that
+    /// pictures never reached a commit, and a default of "off" was half of why. A file written
+    /// before the field existed reads the new default, and turning it off is stored and survives.
     #[test]
-    fn git_auto_commit_media_is_off_by_default_and_absent_from_an_older_file() {
-        assert!(!AppSettings::default().git_auto_commit_media);
+    fn media_auto_commit_defaults_on_and_off_survives_a_round_trip() {
+        assert!(AppSettings::default().git_auto_commit_media);
         let older = r#"{"schema": 1, "git_auto_commit_interval_minutes": 15}"#;
         let settings: AppSettings = serde_json::from_str(older).expect("older settings parse");
         assert_eq!(settings.git_auto_commit_interval_minutes, 15);
-        assert!(!settings.git_auto_commit_media);
-        let explicit = r#"{"schema": 1, "git_auto_commit_media": true}"#;
+        assert!(
+            settings.git_auto_commit_media,
+            "a file written before the choice existed starts on the current default"
+        );
+        let explicit = r#"{"schema": 1, "git_auto_commit_media": false}"#;
         let settings: AppSettings = serde_json::from_str(explicit).expect("explicit setting");
-        assert!(settings.git_auto_commit_media);
+        assert!(
+            !settings.git_auto_commit_media,
+            "turning media out of the automatic commit survives"
+        );
+        let encoded = serde_json::to_string(&settings).expect("serialize settings");
+        let decoded: AppSettings = serde_json::from_str(&encoded).expect("deserialize settings");
+        assert!(!decoded.git_auto_commit_media);
     }
 
     #[test]

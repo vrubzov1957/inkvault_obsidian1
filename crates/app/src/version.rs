@@ -53,6 +53,72 @@ pub fn version() -> &'static str {
     VERSION
 }
 
+/// What the About panel names about this build (iteration 104, item 2).
+///
+/// The reader asked for the version to live **inside** the program rather than in the status bar, and
+/// for that screen to be able to answer a bug report: which release, which iteration, how it was
+/// compiled, for which target, and from which commit. Every field is a compile-time fact — nothing
+/// here is read from the vault, the settings or the clock — so two runs of the same build cannot
+/// disagree, and the About window and the Settings section are the same values by construction.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BuildInfo {
+    /// The joined version, identical to [`VERSION`].
+    pub version: &'static str,
+    /// `Cargo.toml`'s `[workspace.package] version`, without the iteration.
+    pub release: &'static str,
+    /// The iteration, or `0` for a release build.
+    pub iteration: u32,
+    /// Cargo's profile the binary was compiled under: `dev`, `release`, `profiling`.
+    pub profile: &'static str,
+    /// The target triple the binary was compiled for, as Cargo named it.
+    pub target: &'static str,
+    /// The source commit the build was made from, when the build was told. The release workflow
+    /// passes `GITHUB_SHA` so a downloaded artifact can name its own tree; a local build answers
+    /// `unknown` rather than inventing one.
+    pub commit: &'static str,
+}
+
+/// The About panel's facts, all of them compile-time constants.
+#[must_use]
+pub fn build_info() -> BuildInfo {
+    BuildInfo {
+        version: VERSION,
+        release: env!("CARGO_PKG_VERSION"),
+        iteration: iteration(),
+        profile: env!("INKVAULT_BUILD_PROFILE"),
+        target: env!("INKVAULT_BUILD_TARGET"),
+        commit: env!("INKVAULT_BUILD_COMMIT"),
+    }
+}
+
+/// The iteration the build was stamped with, or `0` for a release.
+///
+/// Emitted by `build.rs` rather than parsed back out of [`VERSION`]: the join drops a non-positive
+/// iteration entirely, and a suffix parser would have to re-derive the same rule in a second place.
+#[must_use]
+fn iteration() -> u32 {
+    env!("INKVAULT_BUILD_ITERATION").parse::<u32>().unwrap_or(0)
+}
+
+/// The Cargo features this binary was compiled with, as short names a reader can read.
+///
+/// `spelling-ru` and `spelling-en` are the project's only Cargo features (`crates/app/Cargo.toml`),
+/// and they are load-bearing: with a language off the correction popup offers nothing for it. Naming
+/// them here is what makes a bug report say *which* build was tested, which is the whole reason the
+/// About panel exists. A feature added later is one arm in this function, and the test below fails if
+/// the list stops matching the manifest's `[features]` table.
+#[must_use]
+pub fn build_features() -> Vec<&'static str> {
+    let mut features = Vec::new();
+    if cfg!(feature = "spelling-ru") {
+        features.push("spelling-ru");
+    }
+    if cfg!(feature = "spelling-en") {
+        features.push("spelling-en");
+    }
+    features
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -154,6 +220,74 @@ mod tests {
         assert!(
             !VERSION.ends_with('-'),
             "a trailing separator is a version with a hole in it: {VERSION}"
+        );
+    }
+
+    /// Iteration 104, item 2: the About panel describes **this** build, not a remembered one.
+    ///
+    /// Each field is re-derived from the compile-time facts a build script and Cargo set, so a tree
+    /// that stopped emitting one of them fails here rather than printing `unknown` beside a version.
+    #[test]
+    fn the_build_info_describes_the_binary_that_is_running() {
+        let info = build_info();
+        assert_eq!(info.version, VERSION);
+        assert_eq!(info.release, env!("CARGO_PKG_VERSION"));
+        assert_eq!(info.iteration, normalised_iteration() as u32);
+        assert!(
+            !info.profile.is_empty() && info.profile != "unknown",
+            "the build profile must be named: {}",
+            info.profile
+        );
+        assert!(
+            info.target.split('-').count() >= 3,
+            "the target must be a triple, not a guess: {}",
+            info.target
+        );
+        assert!(
+            !info.commit.is_empty(),
+            "a missing commit is spelled `unknown`, never an empty field"
+        );
+    }
+
+    /// The feature list is the app manifest's `[features]` table, and each entry is reported exactly
+    /// when the compiler actually has it on. A feature added to the manifest without an arm in
+    /// [`build_features`] is a build fact the About panel would silently stop reporting, so the table
+    /// is read here rather than trusted to stay still.
+    #[test]
+    fn every_cargo_feature_is_reported_when_it_is_compiled_in() {
+        const APP_MANIFEST: &str = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml"));
+        // The section header, not the word: the manifest mentions `[features]` in a comment above
+        // the dependencies, and splitting on the bare word treated that comment as the table.
+        let table = APP_MANIFEST
+            .split("\n[features]\n")
+            .nth(1)
+            .and_then(|rest| rest.split("\n[").next())
+            .expect("the app manifest has a [features] table");
+        let declared: Vec<&str> = table
+            .lines()
+            .filter_map(|line| line.split('=').next().map(str::trim))
+            .filter(|name| !name.is_empty() && !name.starts_with('#'))
+            .filter(|name| *name != "default")
+            .collect();
+        assert!(!declared.is_empty());
+        let reported = build_features();
+        for feature in &declared {
+            // A feature with no arm here fails the test by name: that is the reminder to teach
+            // `build_features` about it, which is the whole point of reading the table.
+            let compiled = match *feature {
+                "spelling-ru" => cfg!(feature = "spelling-ru"),
+                "spelling-en" => cfg!(feature = "spelling-en"),
+                other => panic!("app feature {other} has no About-panel arm"),
+            };
+            assert_eq!(
+                reported.contains(feature),
+                compiled,
+                "the About panel disagrees with cfg! about {feature}"
+            );
+        }
+        assert!(
+            reported.iter().all(|feature| declared.contains(feature)),
+            "the panel names a feature the manifest does not declare: {reported:?}"
         );
     }
 

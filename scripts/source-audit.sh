@@ -9686,8 +9686,8 @@ PY85F'
 check "Iteration 85 media in automatic commits is a settings row on both surfaces" bash -c 'python3 -S - <<"PY85G"
 core = open("crates/core/src/session.rs").read()
 assert "pub git_auto_commit_media: bool," in core, "the preference must be a settings field"
-assert "git_auto_commit_media: false," in core, "and it must default to off"
-assert "fn git_auto_commit_media_is_off_by_default_and_absent_from_an_older_file" in core
+assert "git_auto_commit_media: true," in core, "and it must default to on (iteration 104)"
+assert "fn media_auto_commit_defaults_on_and_off_survives_a_round_trip" in core
 standalone = open("crates/app/src/ui/window/settings.rs").read()
 assert "settings-window-git-auto-commit-media" in standalone, (
     "the settings window must offer the row"
@@ -9719,14 +9719,14 @@ body = text[start : text.index("\n}\n", start)]
 assert "\"lfs\", \"install\", \"--local\"" in body, (
     "LFS must be configured per repository, never globally"
 )
-assert "let missing = missing_media_lfs_extensions(root)" in body, (
-    "only the extensions the repository does not cover may be appended"
+assert "media_lfs_configured(root)" in body, (
+    "a repository already carrying the current rule must not be rewritten"
 )
-assert "if missing.is_empty()" in body and "return Ok(false)" in body, (
-    "a configured repository must not be rewritten"
+assert "managed_attributes(&existing)" in body, (
+    "the block is written as a whole, so an older extension list becomes the complement rule"
 )
-assert "MEDIA_LFS_MARKER" in body, "the managed block must be recognisable"
-assert "filter=lfs diff=lfs merge=lfs -text" in body, (
+assert "MEDIA_LFS_MARKER" in text, "the managed block must be recognisable"
+assert "filter=lfs diff=lfs merge=lfs -text" in text, (
     "the attribute line is what makes Git route media to the filter"
 )
 scan = text.index("pub fn commit_all(")
@@ -9738,7 +9738,7 @@ assert available < setup < staged, "the mapping has to exist before the media is
 assert "is_media_path(&change.path)" in commit, (
     "only media routes to LFS: a script committed under the same scope must not configure it"
 )
-assert "fn media_scope_configures_lfs_only_when_the_commit_holds_media" in text
+assert "fn media_without_git_lfs_is_skipped_rather_than_stored_as_a_blob" in text
 assert "extra_paths.push(GIT_ATTRIBUTES_PATH)" in commit, (
     "the mapping itself belongs in the same commit as the media it routes"
 )
@@ -12148,7 +12148,9 @@ assert "pub enum GitNotice" not in command, "the notice enum does not belong to 
 assert "GitNotice::AutoCommit {" in command, "the command no longer names what happened"
 worker = read("crates/app/src/git/worker.rs")
 assert "pub enum GitNotice" in worker, "the notice enum moved"
-assert "AutoCommit { media_via_lfs: bool }" in worker, "the LFS fact is not carried"
+assert "AutoCommit {" in worker, "the notice no longer carries what the commit did"
+assert "media_via_lfs: bool," in worker, "the LFS fact is not carried"
+assert "media_skipped: bool," in worker, "the skipped-media fact is not carried"
 window = read("crates/app/src/ui/window/git.rs")
 assert "fn git_notice_sentence" in window, "the window stopped building the sentence"
 assert "tr(\"Committed all Git changes; media went to Git LFS\")" in window, (
@@ -13586,15 +13588,17 @@ assert "pub const SEMVER" not in version, "the release is a Rust constant again"
 assert "0.1.0" not in version, "a copy of the release number is back in Rust source"
 assert "= 103;" not in version, "the iteration is spelled in Rust source again"
 assert "mod version;" in read("crates/app/src/main.rs"), "the version module is not compiled"
-assert "crate::version::version()" in window, "nothing in the window shows the version"
-assert "id(\"status-version\")" in flat(window), "the status bar has no version readout"
+assert "status-version" not in flat(window), "the version is in the status bar again"
+about = read("crates/app/src/ui/window/about.rs")
+assert "crate::version::build_info()" in about, "the About surface stopped reading the build"
+assert "fn about_facts()" in about, "the About rows are not one shared function"
 
 root = read("Cargo.toml")
 head = root[root.index("[workspace.package]") :].split("\n[")[0]
 assert "version = \"0.1.0\"" in head, "the workspace does not declare the release number"
-assert "iteration = 103" in root[root.index("[workspace.metadata.inkvault]") :], (
-    "the iteration is not a key of its own table"
-)
+assert re.search(
+    r"iteration = \d+", root[root.index("[workspace.metadata.inkvault]") :]
+), "the iteration is not a key of its own table"
 assert "\"version\": \"0.1.0\"" in read("packager.json"), "the packager manifest disagrees"
 
 # The build reads the same two keys. Only a **positive** iteration may name a build: a zero, a

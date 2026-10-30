@@ -345,3 +345,14 @@ Changes to the architectural rules in the implementation handbook require an ADR
   build script joins them into one `INKVAULT_VERSION`, `scripts/project_version.py` is the one
   resolver every recipe and packaging script asks, and only a **positive** iteration appends a
   suffix.
+- [ADR-0222](0222-iteration-104-a-table-column-stops-at-a-character-ceiling.md) — the table row build
+  has its own telemetry stage, a representative string is shaped only to 240 characters, and every
+  column is clamped to 80 of the editor's own characters so an unbreakable token wraps instead of
+  widening the table without bound.
+- [ADR-0223](0223-iteration-104-the-version-lives-inside-the-program.md) — the status bar loses the
+  version; one About renderer answers both the Settings section and the native macOS window, and a
+  single manual release workflow gates, builds macOS/Windows/Linux and publishes a versioned release.
+- [ADR-0224](0224-iteration-104-media-is-everything-that-is-not-a-note.md) — a note and the vault file
+  are the only ordinary Git objects; everything else is media and travels through Git LFS, the child
+  `PATH` can find `git-lfs`, the auto-commit covers media by default, and the setup ladder asks for
+  Git, then Git LFS, and only then offers a repository (with an explicitly warned LFS-less option).
