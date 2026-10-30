@@ -193,11 +193,21 @@ impl EditorViewState {
         // Iteration 95, item 4: the label is a sentence, so it is translated. The counts are numbers
         // and travel as slots — a translator must not be able to reorder them into the wrong half of
         // the sentence without also seeing that they are slots.
+        //
+        // The character count walks bytes rather than `chars()` (iteration 105). This runs once per
+        // revision, i.e. once per keystroke, over the whole note: a UTF-8 code point is exactly one
+        // byte that is not a continuation byte, so the same number comes out of a loop the compiler
+        // can vectorise.
+        let characters = source
+            .as_bytes()
+            .iter()
+            .filter(|byte| (**byte & 0xC0) != 0x80)
+            .count();
         let label = crate::i18n::tr_args(
             "Words: {words}   Characters: {characters}",
             &[
                 ("words", &source.split_whitespace().count().to_string()),
-                ("characters", &source.chars().count().to_string()),
+                ("characters", &characters.to_string()),
             ],
         );
         self.document_stats = Some(DocumentStatsCache {

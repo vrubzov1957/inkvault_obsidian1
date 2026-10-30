@@ -1,5 +1,61 @@
 # Changelog
 
+## Iteration 105 — a keystroke stops scanning the note, and a table's keys belong to the cell — 2026-10-30
+
+- **Editing a large note no longer scans it several times per keystroke.** On the reader's own
+  748 KB, 7 491-line note the per-keystroke cost is **68.12 ms → 9.45 ms** (7.2×), measured by a
+  harness that drives the real editor adapter and prints every stage. Two scans were quadratic and
+  both are gone: the spell checker's non-prose pass asked "am I inside a code fence" with a linear
+  search at every byte and let every failed probe run to the end of the *document* (54.5 ms → 1.45 ms),
+  and the inline parser located the next special character with twelve `str::find` scans of the rest
+  of the line per run (12.1 ms → 5.9 ms for the whole projection) (ADR-0225).
+- **The caret path never copies the note.** Reading the caret's line was a full `source()` copy and a
+  newline count, several times per keystroke, in the reveal, the far-offscreen animation, the
+  thematic-break and list-continuation commands and the spell-check cache rebase. Each is now an
+  O(log n) rope lookup or a `slice`, and one `Arc<str>` snapshot is shared by the frame's projection,
+  the status bar and the spell-check dispatch (ADR-0225).
+- **The projection's phase costs are a number, not a guess.** `INKVAULT_PROJECTION_TRACE=1` prints
+  line, fence, table, block and column-metric phases per build; the flag is read once, so a normal run
+  does not pay an environment lookup per keystroke (ADR-0225).
+- **`Enter` in a table cell moves to the cell below, not to the next line.** The keys are Obsidian's,
+  resolved against the rendered table: `Enter` selects the whole cell one row down in the same column
+  and adds a row when there is none; `Tab` cycles right and then down, `Shift+Tab` left and then up,
+  both adding a row at the end they run off; `Shift+Enter` writes `<br>` inside the cell; `Up`/`Down`
+  keep the column and the place inside the cell (ADR-0226).
+- **The delimiter row is never a destination.** `Enter` from the header used to land in `| --- | --- |`
+  and `Shift+Tab` wrapped into it, so the first character typed there turned the rule into a body row.
+  Row movement now steps over it (ADR-0226).
+- **A short row keeps the column instead of moving the caret sideways.** A row with fewer cells than
+  the header is padded by the projection with an empty cell whose range sits one byte *past* the
+  closing pipe; typing there wrote `| c |x` and ended the table. The padded cell's caret is pulled
+  back inside the pipe, and the column is preserved (ADR-0226).
+- **An HTML tag is markup, not prose.** The spell checker's exclusion set covered code, links,
+  autolinks and bare URLs but not tags, so the two letters inside `<br>` were read as prose and the
+  spelling engine "corrected" `br` to `be` — which stopped being a tag and took the line break with
+  it. A tag is now excluded from the prose scan, so a `<br>` the reader writes survives the
+  spellchecker (ADR-0227).
+- **A construct that is drawn as one thing is edited as one thing.** A `<br>` tag is four source
+  bytes drawn as one glyph: `Backspace` beside it removed one byte and left `<br` on screen, three
+  presses to clear. The whole span is now deleted in one guarded transaction with one undo entry,
+  and `Left`/`Right` step over it. The same rule covers the escaped pipe, which the projection
+  spells as a hidden backslash followed by a one-byte pipe run (ADR-0227).
+- **A cell that wraps is a stack of lines, and both the mouse and the arrows answer per line.**
+  Every line of a cell used to register the whole cell's rectangle, so a click on the second line
+  landed at the end of the first, and `Up`/`Down` moved to the cell above instead of one visual
+  line. Each line is now its own box: the pointer answers per line, and the arrows move the caret's
+  point half a line up (or one and a half down) and let the painted box under it answer — the same
+  hit test the mouse uses, over the boxes the frame already recorded, so the render path pays
+  nothing (ADR-0228).
+- **The table's bottom edge closes.** The "add row" band was a child of the bordered row, so the
+  row's bottom border was drawn under the band while the column rules ended at its top, leaving a
+  gap the column rules could not reach. The band is now a sibling below the row, so the rules and
+  the border meet; it still reserves its height, so nothing shifts when it appears (ADR-0229).
+- **Horizontal scrolling moves the table the way every other editor does.** The scroll offset is a
+  position on both axes, so a forward gesture subtracts — the same rule GPUI's own `List` follows
+  (`scroll_top - delta.y`). Dominance between the axes, the tie-break and the edge behaviour are
+  unchanged (ADR-0226).
+- **The version is `0.1.0-105`.** `Cargo.toml`'s iteration is the only number that changed.
+
 ## Iteration 104 — a table stops growing, the version moves inside, and media belongs to Git LFS — 2026-10-30
 
 - **A table column stops at 80 characters of the editor's own type.** A pasted URL or a base64 line

@@ -84,10 +84,15 @@ pub fn build_display_map_with_source_mode(
     reveal_cursor: Option<SourceOffset>,
     show_source: bool,
 ) -> DisplayMap {
+    let trace = projection_trace_enabled();
+    let t0 = std::time::Instant::now();
     let mut lines = source_lines(source);
+    let t1 = t0.elapsed();
     classify_fenced_code(&mut lines);
+    let t2 = t0.elapsed();
     let source_line_count = lines.len().max(1);
     let table_lines = classify_markdown_tables(&lines);
+    let t3 = t0.elapsed();
     let active_code_group = lines
         .get(reveal_line)
         .and_then(|line| line.code_block.map(|(group, _)| group));
@@ -106,6 +111,7 @@ pub fn build_display_map_with_source_mode(
             context,
         ));
     }
+    let t4 = t0.elapsed();
 
     if source.is_empty() {
         blocks.push(VisualBlock {
@@ -124,12 +130,33 @@ pub fn build_display_map_with_source_mode(
         });
     }
     attach_table_column_metrics(&mut blocks);
+    if trace {
+        eprintln!(
+            "projection: lines={}us fences={}us tables={}us blocks={}us metrics={}us total={}us",
+            t1.as_micros(),
+            (t2 - t1).as_micros(),
+            (t3 - t2).as_micros(),
+            (t4 - t3).as_micros(),
+            t0.elapsed().as_micros() - t4.as_micros(),
+            t0.elapsed().as_micros(),
+        );
+    }
     DisplayMap {
         revision,
         reveal_line,
         source_line_count,
         blocks,
     }
+}
+
+/// Whether the projection prints its phase breakdown.
+///
+/// `INKVAULT_PROJECTION_TRACE=1` turns it on. The answer is read once and cached: this function is
+/// called on every projection, which is every keystroke, and an environment lookup per keystroke is
+/// a cost paid for a diagnostic that is off in every normal run.
+fn projection_trace_enabled() -> bool {
+    static TRACE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *TRACE.get_or_init(|| std::env::var_os("INKVAULT_PROJECTION_TRACE").is_some())
 }
 
 /// Build an exact source projection for plain-text and programming-language documents.
@@ -788,8 +815,7 @@ fn project_table_cell(text: &str, start: usize) -> Vec<VisualRun> {
             continue;
         }
         let mut cursor = 0usize;
-        while let Some(offset) = text[cursor..].find("\\|") {
-            let at = cursor + offset;
+        while let Some((at, len, label)) = table_cell_marker(&text, cursor) {
             if at > cursor {
                 runs.push(VisualRun::Text {
                     source: SourceOffset(source.start.0 + cursor)
@@ -799,10 +825,10 @@ fn project_table_cell(text: &str, start: usize) -> Vec<VisualRun> {
                 });
             }
             runs.push(VisualRun::Replacement {
-                source: SourceOffset(source.start.0 + at)..SourceOffset(source.start.0 + at + 2),
-                label: "|".to_owned(),
+                source: SourceOffset(source.start.0 + at)..SourceOffset(source.start.0 + at + len),
+                label: label.to_owned(),
             });
-            cursor = at + 2;
+            cursor = at + len;
         }
         if cursor < text.len() {
             runs.push(VisualRun::Text {
@@ -813,6 +839,57 @@ fn project_table_cell(text: &str, start: usize) -> Vec<VisualRun> {
         }
     }
     runs
+}
+
+/// The next place inside a cell where the drawn text stops matching the source.
+///
+/// Two markers, one scan. `\|` is a cell showing a pipe instead of the escape that wrote it, and
+/// `<br>` is a cell showing a **line break** instead of the tag (iteration 105, item 2b). Both are
+/// [`VisualRun::Replacement`], so the source bytes stay addressable and only the drawn label
+/// changes — which is what lets the reader put the caret between the two halves of a broken cell
+/// and still see `<br>` the moment the table is revealed as source.
+fn table_cell_marker(text: &str, from: usize) -> Option<(usize, usize, &'static str)> {
+    let mut at = from;
+    while at < text.len() {
+        if text[at..].starts_with("\\|") {
+            return Some((at, 2, "|"));
+        }
+        if let Some(len) = table_line_break_len(&text[at..]) {
+            return Some((at, len, TABLE_CELL_LINE_BREAK_LABEL));
+        }
+        at += text[at..].chars().next().map_or(1, char::len_utf8);
+    }
+    None
+}
+
+/// The label a `<br>` inside a table cell is drawn as.
+///
+/// A newline, because the cell is drawn as a column of text elements and this is the byte the row's
+/// visible text splits on. It is one byte standing for four, exactly like the escaped pipe above it.
+pub const TABLE_CELL_LINE_BREAK_LABEL: &str = "\n";
+
+/// The byte length of a `<br>` tag at the start of `text`, if one starts there.
+///
+/// The three spellings a writer actually types — `<br>`, `<br/>`, `<br />` — in either case. A
+/// longer tail (`<break>`, `<br class="x">`) is not a break: it is a tag this projection does not
+/// claim to understand, and drawing half of it would be worse than drawing all of it.
+fn table_line_break_len(text: &str) -> Option<usize> {
+    let rest = text.strip_prefix('<')?;
+    let mut chars = rest.chars();
+    if !chars.next()?.eq_ignore_ascii_case(&'b') || !chars.next()?.eq_ignore_ascii_case(&'r') {
+        return None;
+    }
+    let mut tail = &rest[2..];
+    let mut len = 3;
+    if let Some(after) = tail.strip_prefix(' ') {
+        tail = after;
+        len += 1;
+    }
+    if let Some(after) = tail.strip_prefix('/') {
+        tail = after;
+        len += 1;
+    }
+    tail.starts_with('>').then_some(len + 1)
 }
 
 /// Project one table line while its source is visible.
@@ -846,7 +923,9 @@ fn project_table_source_line(
         };
         // Only a run whose text is its source verbatim can be split by byte. A run that already
         // collapsed a marker has no per-byte rendering to split; it keeps its style.
-        if source.end.0.saturating_sub(source.start.0) != text.len() || !text.contains('|') {
+        if source.end.0.saturating_sub(source.start.0) != text.len()
+            || !(text.contains('|') || text.contains('<'))
+        {
             out.push(VisualRun::Text {
                 source,
                 text,
@@ -855,7 +934,7 @@ fn project_table_source_line(
             continue;
         }
         let mut cursor = 0usize;
-        for (at, _) in text.match_indices('|') {
+        while let Some((at, len, is_break)) = table_source_marker(&text, cursor) {
             if at > cursor {
                 out.push(VisualRun::Text {
                     source: SourceOffset(source.start.0 + cursor)
@@ -865,11 +944,19 @@ fn project_table_source_line(
                 });
             }
             out.push(VisualRun::Text {
-                source: SourceOffset(source.start.0 + at)..SourceOffset(source.start.0 + at + 1),
-                text: "|".to_owned(),
-                style: TextStyleId::Dim,
+                source: SourceOffset(source.start.0 + at)..SourceOffset(source.start.0 + at + len),
+                text: text[at..at + len].to_owned(),
+                // A `<br>` is drawn in the code colour rather than the muted one: it is a construct
+                // the reader put there to mean "line break", not table chrome, and the source view
+                // is the only place it is visible at all (iteration 105, item 2d). The pipes stay
+                // muted — they *are* chrome.
+                style: if is_break {
+                    TextStyleId::Code
+                } else {
+                    TextStyleId::Dim
+                },
             });
-            cursor = at + 1;
+            cursor = at + len;
         }
         if cursor < text.len() {
             out.push(VisualRun::Text {
@@ -880,6 +967,24 @@ fn project_table_source_line(
         }
     }
     out
+}
+
+/// The next byte of a revealed table line whose style differs from the text around it.
+///
+/// Two markers, one scan: a `|` (the table's chrome) and a `<br>` tag (a construct that means a line
+/// break inside a cell). `(at, len, is_break)`.
+fn table_source_marker(text: &str, from: usize) -> Option<(usize, usize, bool)> {
+    let mut at = from;
+    while at < text.len() {
+        if text[at..].starts_with('|') {
+            return Some((at, 1, false));
+        }
+        if let Some(len) = table_line_break_len(&text[at..]) {
+            return Some((at, len, true));
+        }
+        at += text[at..].chars().next().map_or(1, char::len_utf8);
+    }
+    None
 }
 
 /// Resolve table-level column metrics and share them across the rows of each table.
@@ -1448,7 +1553,11 @@ fn project_inline(
     default_style: TextStyleId,
     reveal: RevealMode,
 ) -> Vec<VisualRun> {
-    let mut out = Vec::new();
+    // Four runs covers a heading marker, a paragraph and the common `**bold**` in the middle of it;
+    // a line that needs more grows once. Measured on a 748 KB note this is worth a few percent of
+    // the projection — the growth it avoids on every line — and no more than that: the allocation
+    // that remains is the run's own text.
+    let mut out = Vec::with_capacity(4);
     let mut cursor = 0usize;
     while cursor < text.len() {
         // A backslash escape comes first (iteration 91, item 10): it decides that the byte after it
@@ -2077,16 +2186,30 @@ fn project_escape(
 fn next_special(text: &str, cursor: usize) -> Option<usize> {
     // The backslash is special (iteration 91, item 10): a plain-text run that swallowed one would
     // never reach `project_escape`, so `\*` would render as a backslash and then start emphasis.
-    [
-        "![[", "[[", "![", "[", "==", "%%", "$", "**", "~~", "`", "*", "\\",
-    ]
-    .into_iter()
-    .filter_map(|needle| {
-        text[cursor..]
-            .find(needle)
-            .map(|relative| cursor + relative)
-    })
-    .min()
+    //
+    // One byte pass, not twelve `find`s (iteration 105). This used to be
+    // `["![[", "[[", "![", "[", "==", "%%", "$", "**", "~~", "`", "*", "\\"].filter_map(find).min()`,
+    // which scans the rest of the line once **per needle** — twelve full scans of every line, for
+    // every run the inline loop emits. On a 748 KB note that was 9.5 ms per keystroke, more than half
+    // of the projection. The answer is the same one: the first byte at which any of those constructs
+    // could begin. Every needle starts with one of the bytes below, and the two-byte constructs are
+    // checked by looking at their second byte, so no position is reported that the twelve searches
+    // would not have reported.
+    let bytes = text.as_bytes();
+    let mut at = cursor;
+    while at < bytes.len() {
+        let byte = bytes[at];
+        match byte {
+            b'[' | b'$' | b'*' | b'`' | b'\\' => return Some(at),
+            // `![[` and `![` open an embed; `==`, `%%` and `~~` are two identical bytes. Both
+            // questions are about the *next* byte, so they share one arm and one lookup.
+            b'!' if bytes.get(at + 1) == Some(&b'[') => return Some(at),
+            b'=' | b'%' | b'~' if bytes.get(at + 1) == Some(&byte) => return Some(at),
+            _ => {}
+        }
+        at += 1;
+    }
+    None
 }
 
 /// Returns the inline Markdown construct ranges whose projection changes for `cursor`.

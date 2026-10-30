@@ -6380,6 +6380,41 @@ impl WorkspaceWindow {
             self.finish_ime_composition();
         }
 
+        // A table cell owns `Enter`, `Tab`, `Shift+Tab`, `Shift+Enter` and the vertical arrows while
+        // the caret is inside one (iteration 105, item 2). Asked before every other handler for
+        // those keys, because the generic ones below are what made `Enter` shift the table *and*
+        // move the caret: `insert_markdown_newline` inserted a line inside the row.
+        if self.handle_table_key(event, cx) {
+            cx.stop_propagation();
+            cx.notify();
+            return;
+        }
+
+        // A `<br>` in a cell is drawn as a line break, so the tag itself is invisible — and a delete
+        // that removed one of its four bytes left `<b>` or `<br` on screen and took three more
+        // presses to clear (iteration 105, item 2d). A construct drawn as one glyph is deleted, and
+        // stepped over, as one glyph. Asked here, ahead of the generic arms below, because those are
+        // the ones that work a grapheme at a time.
+        if !event.keystroke.modifiers.control
+            && !event.keystroke.modifiers.alt
+            && !event.keystroke.modifiers.platform
+        {
+            if matches!(key, "backspace" | "delete")
+                && self.table_atomic_delete(key == "delete", cx)
+            {
+                cx.stop_propagation();
+                cx.notify();
+                return;
+            }
+            if matches!(key, "left" | "right")
+                && self.table_atomic_step(key == "right", event.keystroke.modifiers.shift)
+            {
+                cx.stop_propagation();
+                cx.notify();
+                return;
+            }
+        }
+
         if matches!(key, "up" | "down") {
             let before = self
                 .vault
@@ -6616,12 +6651,11 @@ impl WorkspaceWindow {
         let Some(document) = self.vault.documents.get(&document_id) else {
             return;
         };
-        let source = document.editor.source();
-        let cursor = document.editor.cursor_offset().0.min(source.len());
-        let line = source[..cursor]
-            .bytes()
-            .filter(|byte| *byte == b'\n')
-            .count();
+        // The caret's line, not a copy of the note (iteration 105). This ran on every keystroke and
+        // asked the rope for the whole document to count the newlines in front of the caret.
+        let line = document
+            .editor
+            .source_line_for_offset(document.editor.cursor_offset().0);
         if self.editor.reveal_line != line {
             self.editor.reveal_line = line;
             self.editor.invalidate_projection();
@@ -6635,12 +6669,9 @@ impl WorkspaceWindow {
         let Some(document) = self.vault.documents.get(&document_id) else {
             return;
         };
-        let source = document.editor.source();
-        let cursor = document.editor.cursor_offset().0.min(source.len());
-        let line = source[..cursor]
-            .bytes()
-            .filter(|byte| *byte == b'\n')
-            .count();
+        let line = document
+            .editor
+            .source_line_for_offset(document.editor.cursor_offset().0);
         self.editor.pending_caret_reveal_source_line = Some(line);
         self.editor.pending_caret_reveal_document = Some(document_id);
         self.editor.pending_caret_reveal_revision = Some(document.editor.revision());
@@ -6668,12 +6699,9 @@ impl WorkspaceWindow {
         let Some(document) = self.vault.documents.get(&document_id) else {
             return false;
         };
-        let source = document.editor.source();
-        let cursor = document.editor.cursor_offset().0.min(source.len());
-        let line = source[..cursor]
-            .bytes()
-            .filter(|byte| *byte == b'\n')
-            .count();
+        let line = document
+            .editor
+            .source_line_for_offset(document.editor.cursor_offset().0);
         let Some(map) = self.editor.current_projection() else {
             return false;
         };
@@ -6709,12 +6737,9 @@ impl WorkspaceWindow {
         let Some(document) = self.vault.documents.get(&document_id) else {
             return;
         };
-        let source = document.editor.source();
-        let cursor = document.editor.cursor_offset().0.min(source.len());
-        let target_line = source[..cursor]
-            .bytes()
-            .filter(|byte| *byte == b'\n')
-            .count();
+        let target_line = document
+            .editor
+            .source_line_for_offset(document.editor.cursor_offset().0);
         let start_line = self.current_editor_top_source_line(document_id);
         self.caret_reveal_generation = self.caret_reveal_generation.wrapping_add(1).max(1);
         let generation = self.caret_reveal_generation;
@@ -26068,6 +26093,7 @@ impl Focusable for WorkspaceWindow {
 mod formula;
 mod inline_math;
 mod table_edit;
+mod table_keys;
 mod table_layout;
 use formula::*;
 use inline_math::*;

@@ -7006,9 +7006,25 @@ assert "let slice = prepared.text.get(cell.visible.clone()).unwrap_or(\"\");" in
     "the cell draws the row prepared text at the range the projection recorded for it"
 )
 assert (
-    "let mut highlights = clip_highlights(&prepared.highlights, cell.visible.clone());" in flat
-), "the row highlights are rebased onto the cell rather than discarded"
-assert "let content = StyledText::new(slice.to_owned()).with_highlights(highlights);" in flat, flat
+    "let mut highlights = clip_highlights(&prepared.highlights, segment_visible.clone());" in flat
+), "the row highlights are rebased onto the cell line rather than discarded"
+assert "let content = StyledText::new(head.to_owned()).with_highlights(highlights);" in flat, flat
+# A cell broken by `<br>` is drawn as one box per line, and each box registers its own pointer
+# geometry (iteration 105). One canvas for the whole cell made every line claim the same rectangle,
+# so a click on the second line was answered by the first line layout and the caret landed at the
+# end of the line above.
+assert "let mut line_view = div() .relative() .w_full() .min_h(px(table_line_height)) .flex_none();" in flat, (
+    "each line of a cell is a box of its own, one line tall, so a trailing break is a visible line"
+)
+assert "cell_view = cell_view.child(line_view);" in flat, (
+    "the line box is what the cell stacks, not the bare text"
+)
+# The add-row band is a sibling below the bordered row, never a child inside its border box: inside,
+# the row bottom border was drawn under the band while the column rules stopped at the top of it, so
+# the table looked like it was missing its own bottom edge.
+assert "let mut frame = div() .w(px(table_width)) .flex() .flex_col() .group(table_hover_group.clone()) .child(row.child(strip));" in flat, (
+    "the band lives outside the border box, or the column rules stop short of the bottom line"
+)
 assert "style.font_weight = Some(FontWeight::BOLD);" in flat, (
     "the header weight is written onto the row highlights, not added as a competing range"
 )
@@ -9823,8 +9839,14 @@ claim = layout[claim_start:]
 # tie going to the page*; a strict `<` would move the table on a 45-degree swipe.
 assert "if delta_x.abs() <= delta_y.abs() {" in claim, "the axis is decided by dominance, ties to the page"
 assert "if delta_x == 0.0 {" in claim, "a wheel with no x at all is unambiguously the page"
-assert "let next = clamp_table_scroll(offset + delta_x, overflow);" in claim, (
-    "the claimed offset is clamped before it is written"
+assert "let next = clamp_table_scroll(offset - delta_x, overflow);" in claim, (
+    # Superseded by ADR-0226 (iteration 105). The offset is a *scroll position*, so a forward
+    # gesture subtracts on both axes -- the same rule the GPUI `List` follows (`scroll_top -
+    # delta.y`). Iteration 86 pinned the opposite sign, quoted here because this guard used to
+    # assert it: "the claimed offset is clamped before it is written", against
+    # `clamp_table_scroll(offset + delta_x, overflow)`. The reader inverted the direction; the
+    # clamp, the dominance rule, the tie rule and the edge rule below are unchanged.
+    "the claimed offset is clamped before it is written, and a forward gesture subtracts"
 )
 assert "if next == clamp_table_scroll(offset, overflow) {" in claim, (
     "a gesture the table cannot obey is handed back, not swallowed"
@@ -9847,6 +9869,108 @@ window = __import__("window_source").text()
 assert "fn scroll_table_from_wheel(" in window
 assert "TableWheelClaim::Leave => false," in window, "leaving the gesture must not claim it"
 PY86E'
+
+check "Iteration 105 a collapsed construct in a cell is one unit for every gesture" bash -c 'python3 -S - <<"PY105A"
+from pathlib import Path
+keys = Path("crates/app/src/ui/window/table_keys.rs").read_text(encoding="utf-8")
+edit = Path("crates/app/src/ui/window/table_edit.rs").read_text(encoding="utf-8")
+window = __import__("window_source").text()
+
+# The rule lives in the pure module, and it is scoped to a rendered table row on purpose: a future
+# replacement run elsewhere must not inherit a deletion rule it was not designed for.
+assert "pub(super) fn table_atomic_span(" in keys
+start = keys.index("pub(super) fn table_atomic_span(")
+body = keys[start:keys.index("\n}\n", start)]
+assert "block.table_row.as_ref()?;" in body, (
+    "the atomic rule is the table cell rule, not a rule about every replacement run"
+)
+assert "inkvault_core::display_map::VisualRun::Replacement { source, .. }" in body, (
+    "a `<br>` is the replacement run: four source bytes drawn as one break"
+)
+assert "if forward {" in body, "the direction is the key direction, not the caret direction"
+# The escaped pipe is the second collapsed construct of a cell, and it is spelled as a hidden
+# backslash plus a one-byte pipe run rather than as a replacement.
+assert "text.starts_with(" in body and "source.start..SourceOffset(text_source.start.0 + 1)" in body, (
+    "an escaped pipe is two bytes drawn as one glyph, so the pair is the construct"
+)
+
+# Two gestures, one span: a delete and an arrow both step over the whole construct.
+assert "pub(super) fn table_atomic_delete(" in edit
+assert "pub(super) fn table_atomic_step(" in edit
+assert edit.count("let Some(span) = self.table_atomic_span(forward) else {") == 2, (
+    "both the delete and the arrow read the same span, or the two can disagree"
+)
+assert "document.editor.replace(span.start.0..span.end.0, \"\")" in edit, (
+    "the delete removes the whole span in one transaction, so one press is one undo entry"
+)
+
+# And the window asks before the generic arms, which are the ones that work a grapheme at a time.
+atomic = window.index("self.table_atomic_delete(key == \"delete\", cx)")
+generic = window.index("\"backspace\" => document.editor.backspace().ok().flatten(),")
+assert atomic < generic, (
+    "the atomic delete must be asked before the grapheme-wise backspace, or the tag loses one byte"
+)
+assert window.index("self.table_atomic_step(key == \"right\", event.keystroke.modifiers.shift)") < generic
+assert "if self.editor_is_read_only() {" in edit, (
+    "a read-only document must not delete a construct it would not let the reader type"
+)
+PY105A'
+
+check "Iteration 105 a tag is markup for the engine and code for the source view" bash -c 'python3 -S - <<"PY105B"
+from pathlib import Path
+prose = Path("crates/core/src/markdown/non_prose.rs").read_text(encoding="utf-8")
+assert "fn html_tag_span(" in prose
+scan = prose.index("fn scan_inline(")
+scan_body = prose[scan:prose.index("\n}\n", scan)]
+# The order is the rule: an autolink is answered by its own probe first, because `<https://...>` is
+# not a tag this projection claims to understand, and a tag is answered before a bare URL because a
+# tag can contain a slash and a URL cannot start with `<`.
+assert scan_body.index("autolink_span(") < scan_body.index("html_tag_span("), (
+    "an autolink must be answered before the tag rule, or a URL would be swallowed as markup"
+)
+assert scan_body.index("html_tag_span(") < scan_body.index("bare_url_span(")
+assert "if !name.starts_with(|c: char| c.is_ascii_alphabetic()) {" in prose, (
+    "a comparison (`a < b`) has no name after the `<` and is not a tag"
+)
+builder = Path("crates/core/src/display_map/builder.rs").read_text(encoding="utf-8")
+assert "style: if is_break {" in builder and "TextStyleId::Code" in builder, (
+    "the tag is drawn in the code colour when the table is revealed as source"
+)
+golden = Path("crates/core/tests/display_map_golden.rs").read_text(encoding="utf-8")
+assert "fn an_html_tag_is_non_prose()" in prose, (
+    "the exclusion must be a test, not an assumption: the engine offered `be` for `br`"
+)
+assert "fn a_delete_removes_the_whole_br_tag_and_never_half_of_it()" in Path(
+    "crates/app/src/ui/window/table_keys.rs"
+).read_text(encoding="utf-8")
+assert "assert_eq!(*style, TextStyleId::Code);" in golden
+PY105B'
+
+check "Iteration 105 the five decision records and the report are bundled" bash -c 'python3 -S - <<"PY105C"
+from pathlib import Path
+adrs = {
+    "0225": "iteration-105-a-keystroke-costs-the-parse-not-a-scan",
+    "0226": "iteration-105-a-tables-keys-belong-to-the-cell",
+    "0227": "iteration-105-a-collapsed-construct-is-one-unit",
+    "0228": "iteration-105-a-table-cell-is-a-stack-of-lines",
+    "0229": "iteration-105-the-add-row-band-lives-below-the-border",
+}
+index = Path("docs/adr/README.md").read_text(encoding="utf-8")
+for number, slug in adrs.items():
+    path = Path("docs/adr") / ("%s-%s.md" % (number, slug))
+    assert path.is_file(), "missing %s" % path
+    # The index line, not merely the number: a README that mentions ADR-0227 somewhere does not make
+    # the decision discoverable.
+    assert "[ADR-%s]" % number in index, "ADR-%s has no index line" % number
+    assert path.name in index, "the index line does not link to %s" % path.name
+    body = path.read_text(encoding="utf-8")
+    assert "- Status: Accepted" in body, "ADR-%s is not a decision record" % number
+assert Path("docs/working/inkvault-iteration-105-worklog.md").is_file()
+assert Path("docs/iteration_reports/inkvault-iteration-105-report.md").is_file()
+assert "Iteration 105" in Path("CHANGELOG.md").read_text(encoding="utf-8")
+PY105C'
+
+
 
 check "Iteration 86 the six decisions and the report are bundled" bash -c 'python3 -S - <<"PY86D"
 from pathlib import Path

@@ -281,9 +281,11 @@ fn a_vertical_gesture_with_horizontal_noise_belongs_to_the_page() {
         table_wheel_claim(-2.0, 40.0, 100.0, 300.0),
         TableWheelClaim::Leave
     );
-    // And a swipe sideways with a little vertical: the table takes it whole.
+    // And a swipe sideways with a little vertical: the table takes it whole. A **leftward** swipe
+    // (negative delta) is the one that pushes the row's content right, i.e. towards the columns
+    // hidden on the left — which is the direction that has room at offset 0 (iteration 105).
     assert_eq!(
-        table_wheel_claim(40.0, 2.0, 0.0, 300.0),
+        table_wheel_claim(-40.0, 2.0, 0.0, 300.0),
         TableWheelClaim::Take(40.0)
     );
 }
@@ -291,9 +293,9 @@ fn a_vertical_gesture_with_horizontal_noise_belongs_to_the_page() {
 /// A gesture with no direction is the page's, and so is one the table cannot obey.
 ///
 /// The tie rule keeps a 45-degree swipe from moving the table on a coin toss. The edge rule is the
-/// one that matters in use: parked at the left edge of a wide table, a further leftward swipe must
-/// fall through to the note, or the reader cannot scroll the note at all while the pointer is over
-/// the table.
+/// one that matters in use: parked at the left edge of a wide table, a gesture that would push the
+/// content further left must fall through to the note, or the reader cannot scroll the note at all
+/// while the pointer is over the table.
 #[test]
 fn a_table_leaves_the_gesture_alone_when_it_has_nowhere_to_go() {
     // Equal magnitudes: no direction, so the page keeps it.
@@ -305,14 +307,16 @@ fn a_table_leaves_the_gesture_alone_when_it_has_nowhere_to_go() {
         table_wheel_claim(-30.0, 30.0, 100.0, 300.0),
         TableWheelClaim::Leave
     );
-    // At the left edge and asked to go further left.
+    // At the left edge and asked to go further left. A rightward swipe (positive delta) is the one
+    // that would decrease the offset below zero.
     assert_eq!(
-        table_wheel_claim(-20.0, 0.0, 0.0, 300.0),
+        table_wheel_claim(20.0, 0.0, 0.0, 300.0),
         TableWheelClaim::Leave
     );
-    // At the right edge and asked to go further right.
+    // At the right edge and asked to go further right. A leftward swipe (negative delta) is the one
+    // that would push the offset past the travel that is left.
     assert_eq!(
-        table_wheel_claim(20.0, 0.0, 300.0, 300.0),
+        table_wheel_claim(-20.0, 0.0, 300.0, 300.0),
         TableWheelClaim::Leave
     );
     // A table that does not overflow at all never takes the gesture, whatever the offset says.
@@ -331,12 +335,14 @@ fn a_table_leaves_the_gesture_alone_when_it_has_nowhere_to_go() {
 /// last column and leave it there.
 #[test]
 fn a_claimed_gesture_is_clamped_to_the_travel_that_is_left() {
+    // A long leftward swipe from the left edge is clamped at the far end of the travel.
     assert_eq!(
-        table_wheel_claim(500.0, 0.0, 0.0, 300.0),
+        table_wheel_claim(-500.0, 0.0, 0.0, 300.0),
         TableWheelClaim::Take(300.0)
     );
+    // A long rightward swipe from part-way in is clamped at zero.
     assert_eq!(
-        table_wheel_claim(-500.0, 0.0, 120.0, 300.0),
+        table_wheel_claim(500.0, 0.0, 120.0, 300.0),
         TableWheelClaim::Take(0.0)
     );
     // A NaN delta is not a gesture; answering `Take` here would move the row to a NaN offset.
@@ -347,5 +353,26 @@ fn a_claimed_gesture_is_clamped_to_the_travel_that_is_left() {
     assert_eq!(
         table_wheel_claim(20.0, f32::INFINITY, 10.0, 300.0),
         TableWheelClaim::Leave
+    );
+}
+
+/// The two axes agree about which way a gesture points (iteration 105).
+///
+/// The reader's report was that one two-finger swipe moved the table one way and the note the other.
+/// This is the rule in its smallest form: a gesture that scrolls *forward* — down the note, or
+/// towards the columns hidden on the right — always **increases** the scroll position, and the
+/// table's offset is a position, not a translation.
+#[test]
+fn a_forward_gesture_increases_the_scroll_position_on_both_axes() {
+    // Forward = the wheel/gesture that advances through the document: negative delta on macOS,
+    // which is the same sign gpui's `List` subtracts to advance its scroll top.
+    assert_eq!(
+        table_wheel_claim(-10.0, 0.0, 100.0, 300.0),
+        TableWheelClaim::Take(110.0)
+    );
+    // Backward decreases it.
+    assert_eq!(
+        table_wheel_claim(10.0, 0.0, 100.0, 300.0),
+        TableWheelClaim::Take(90.0)
     );
 }

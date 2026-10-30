@@ -339,9 +339,20 @@ pub(super) enum TableWheelClaim {
 ///
 /// * A tie goes to the page. `|dx| == |dy|` is a gesture with no direction, and moving the table on
 ///   a coin toss is worse than leaving the page alone.
-/// * A gesture the table **cannot** obey is the page's. At the left edge a further leftward gesture
-///   would move nothing, so it is handed back rather than swallowed — otherwise a reader parked at
-///   the edge of a wide table cannot scroll the note at all.
+/// * A gesture the table **cannot** obey is the page's. At the left edge a gesture that would push
+///   the content further left would move nothing, so it is handed back rather than swallowed —
+///   otherwise a reader parked at the edge of a wide table cannot scroll the note at all.
+///
+/// ## The sign (iteration 105)
+///
+/// A gesture is applied as `offset - delta_x`, not `offset + delta_x`. The offset is how far the
+/// row's content is pushed *left*, so a gesture that moves the content right is a gesture that
+/// **decreases** it — which is what a scroll position means everywhere else: gpui's own virtual
+/// `List` advances its scroll top with `scroll_top - delta.y`, and the macOS backend hands
+/// `scrollingDeltaX` straight through, so the sign that scrolls a list down is the sign that scrolls
+/// a table right. The old `+` made the two axes disagree: one two-finger swipe pushed the table's
+/// columns right and the note's text left. The reader named exactly that, and Obsidian behaves the
+/// way the minus sign does.
 ///
 /// The caller must not consume the event when this answers [`TableWheelClaim::Leave`]; consuming it
 /// there is what produced the "the page will not scroll over this table" bug in the first cut.
@@ -366,7 +377,7 @@ pub(super) fn table_wheel_claim(
     if delta_x.abs() <= delta_y.abs() {
         return TableWheelClaim::Leave;
     }
-    let next = clamp_table_scroll(offset + delta_x, overflow);
+    let next = clamp_table_scroll(offset - delta_x, overflow);
     if next == clamp_table_scroll(offset, overflow) {
         return TableWheelClaim::Leave;
     }

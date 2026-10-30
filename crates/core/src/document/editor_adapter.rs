@@ -175,6 +175,45 @@ impl EditorAdapter {
         Some(self.rope.slice_to_cow(range).into_owned())
     }
 
+    /// The zero-based physical source line a byte offset sits on.
+    ///
+    /// This is the answer three reveal paths in the window ask for on every keystroke — "which line
+    /// is the caret on" — and all three used to obtain it by copying the whole note and counting the
+    /// newlines in front of the caret, which is O(document) per keystroke for a one-line answer.
+    /// `Rope::line_of_offset` is the same number in O(log n): it counts the line breaks before the
+    /// offset, exactly like `source[..offset].bytes().filter(|byte| *byte == b'\n').count()`.
+    ///
+    /// The offset is clamped rather than refused. Callers pass a caret that the buffer may have
+    /// moved out from under them (an edit landing between the read and the question), and a
+    /// clamped line is a slightly stale answer where a panic is a dead window.
+    #[must_use]
+    pub fn source_line_for_offset(&self, offset: usize) -> usize {
+        self.rope.line_of_offset(offset.min(self.rope.len()))
+    }
+
+    /// The byte range of the physical line an offset sits on, without its terminator.
+    ///
+    /// The companion of [`Self::source_line_for_offset`] for the callers that need the line's *text*
+    /// and not only its number: `insert_markdown_newline` and `insert_markdown_separator` both read
+    /// one line to decide what to insert, and both used to materialise the whole note to do it — on
+    /// every `Enter`, which is the keystroke a reader presses most often after a letter.
+    #[must_use]
+    pub fn line_span(&self, offset: usize) -> Range<usize> {
+        let offset = offset.min(self.rope.len());
+        let line = self.rope.line_of_offset(offset);
+        let start = self.rope.offset_of_line(line);
+        // The next line begins one byte after this line's terminator, so the terminator is the byte
+        // between them. On the last line there is no next line and the range runs to the end. Both
+        // are O(log n); asking for the text and searching it would have been O(rest of the note).
+        let last_line = self.rope.line_of_offset(self.rope.len());
+        let end = if line < last_line {
+            self.rope.offset_of_line(line + 1) - 1
+        } else {
+            self.rope.len()
+        };
+        start..end.max(start)
+    }
+
     pub fn set_cursor(&mut self, offset: SourceOffset, modify: bool) -> CoreResult<()> {
         self.validate_offset(offset.0)?;
         self.cursor.set_offset(offset.0, modify, false);
@@ -389,13 +428,13 @@ impl EditorAdapter {
             return self.insert("\n");
         }
 
-        let source = self.source();
         let cursor = self.cursor.offset();
-        let line_start = source[..cursor].rfind('\n').map_or(0, |index| index + 1);
-        let line_end = source[cursor..]
-            .find('\n')
-            .map_or(source.len(), |index| cursor + index);
-        let line = &source[line_start..line_end];
+        let span = self.line_span(cursor);
+        let line_start = span.start;
+        let Some(line) = self.slice(span) else {
+            return self.insert("\n");
+        };
+        let line = line.as_str();
         let Some(prefix) = markdown_list_prefix(line) else {
             return self.insert("\n");
         };
@@ -438,13 +477,13 @@ impl EditorAdapter {
             return Ok(Some(outcome));
         }
 
-        let source = self.source();
         let cursor = self.cursor.offset();
-        let line_start = source[..cursor].rfind('\n').map_or(0, |index| index + 1);
-        let line_end = source[cursor..]
-            .find('\n')
-            .map_or(source.len(), |index| cursor + index);
-        let line = &source[line_start..line_end];
+        let span = self.line_span(cursor);
+        let line_end = span.end;
+        let Some(line) = self.slice(span) else {
+            return Ok(None);
+        };
+        let line = line.as_str();
 
         if is_thematic_break_line(line) {
             return Ok(None);
@@ -460,8 +499,11 @@ impl EditorAdapter {
         // that is missing and the suffix is empty. Writing `"\n\n"` here instead would open a second
         // blank line below the rule, which is the asymmetry the "blank lines above and below"
         // contract exists to prevent.
-        let rest = &source[line_end..];
-        let blank_line_below = rest.len() >= 2 && rest.starts_with("\n\n");
+        // Two bytes, not the rest of the note: the question is whether a blank line follows.
+        let below = self
+            .slice(line_end..(line_end + 2).min(self.rope.len()))
+            .unwrap_or_default();
+        let blank_line_below = below.starts_with("\n\n");
         let prefix = if line_is_blank { "\n" } else { "\n\n" };
         let suffix = if blank_line_below { "" } else { "\n" };
         let insertion = format!("{prefix}---{suffix}");

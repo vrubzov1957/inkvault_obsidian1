@@ -25,18 +25,21 @@ impl WorkspaceWindow {
         // is a property of the inserted text, not of its length. The document already holds the
         // text the outcome describes, so the slice is read here rather than threaded through the
         // outcome — `EditOutcome` is a core type with many readers, and only this one asks.
-        let inserted =
-            self.vault
-                .documents
-                .get(&document_id)
-                .map_or_else(String::new, |document| {
-                    document
-                        .editor
-                        .source()
-                        .get(outcome.new_range.start.0..outcome.new_range.end.0)
-                        .unwrap_or_default()
-                        .to_owned()
-                });
+        //
+        // Read through `slice`, not through `source` (iteration 105): this runs on **every** edit,
+        // and `source` materialises the whole note to answer for a handful of bytes. On a 748 KB
+        // note that was one full copy of the document per keystroke for a range the edit already
+        // named.
+        let inserted = self
+            .vault
+            .documents
+            .get(&document_id)
+            .and_then(|document| {
+                document
+                    .editor
+                    .slice(outcome.new_range.start.0..outcome.new_range.end.0)
+            })
+            .unwrap_or_default();
         self.spellcheck_ranges =
             rebase_source_ranges_after_edit(&self.spellcheck_ranges, outcome, &inserted);
         self.spellcheck_revision = Some(outcome.revision);
@@ -117,12 +120,18 @@ impl WorkspaceWindow {
         if self.spellcheck_requested == Some((document_id, revision)) {
             return false;
         }
-        let source = document.editor.source();
+        // The pass needs the whole note, and so does this frame's projection — so it asks the
+        // revision-addressed snapshot instead of copying the rope again (iteration 105). The render
+        // that follows in the same frame then finds the cache warm and copies nothing. Before this,
+        // every keystroke copied the note once here and once in `prepare_editor_surface`.
+        let source = self
+            .editor
+            .source_snapshot(document_id, revision, || document.editor.source());
         let source_bytes = source.len();
         let request = SpellcheckRequest {
             document_id,
             revision,
-            source: Arc::<str>::from(source),
+            source: source.clone(),
             claimed: self.spellcheck_claimed_words.clone(),
         };
         if self.spellcheck_worker.requests.try_send(request).is_ok() {
@@ -177,10 +186,13 @@ impl WorkspaceWindow {
             let Some(document) = self.vault.documents.get(&result.document_id) else {
                 return false;
             };
-            (
-                document.editor.revision(),
-                Arc::<str>::from(document.editor.source()),
-            )
+            let revision = document.editor.revision();
+            // Through the snapshot cache: a pass that answers for the current revision is the common
+            // case, and this frame is about to project that same revision (iteration 105).
+            let source = self
+                .editor
+                .source_snapshot(result.document_id, revision, || document.editor.source());
+            (revision, source)
         };
         if current != result.revision {
             // The pass answered for a revision the buffer has already left — the fast reader's

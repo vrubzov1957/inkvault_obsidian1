@@ -1467,82 +1467,141 @@ pub(super) fn render_editor_block(
                 // the row, so the slice is the whole of what stands between a table and a
                 // selection that paints.
                 let slice = prepared.text.get(cell.visible.clone()).unwrap_or("");
-                let mut highlights = clip_highlights(&prepared.highlights, cell.visible.clone());
-                if is_header {
-                    // The header is bold. The weight is written onto the highlights the row already
-                    // carries rather than added as a range of its own: those highlights partition
-                    // the cell's bytes, and a second entry over the same byte would be a competing
-                    // answer for it.
-                    for (_, style) in highlights.iter_mut() {
-                        style.font_weight = Some(FontWeight::BOLD);
+                // A cell holds a line break when the source wrote `<br>` (iteration 105, item 2b):
+                // the projection turns the tag into one visible newline, and the cell is drawn as a
+                // column of text elements, one per line. GPUI shapes `\n` as zero width and does not
+                // break on it, so the break has to be a second element rather than a byte in the
+                // first one. A cell without a break runs this loop exactly once, with the whole
+                // slice — the same work as before this existed.
+                let mut segment_start = cell.visible.start;
+                let mut segment_rest = slice;
+                let mut segment_source_start = cell.source.start;
+                loop {
+                    let (head, tail) = match segment_rest.split_once('\n') {
+                        Some((head, tail)) => (head, Some(tail)),
+                        None => (segment_rest, None),
+                    };
+                    let segment_visible = segment_start..segment_start + head.len();
+                    // Where this line's bytes are in the source. A break's visible newline stands
+                    // for the four bytes of its tag, so the next line begins after the tag and this
+                    // one ends where it begins — which is what keeps a caret at the break inside the
+                    // cell rather than inside the tag.
+                    let segment_source =
+                        if tail.is_none() && segment_visible.start == cell.visible.start {
+                            cell.source.clone()
+                        } else {
+                            let block_source_end = match tail {
+                                Some(_) => visible_byte_to_source(block, segment_visible.end),
+                                None => cell.source.end,
+                            };
+                            segment_source_start..block_source_end
+                        };
+                    let mut highlights =
+                        clip_highlights(&prepared.highlights, segment_visible.clone());
+                    if is_header {
+                        // The header is bold. The weight is written onto the highlights the row
+                        // already carries rather than added as a range of its own: those highlights
+                        // partition the cell's bytes, and a second entry over the same byte would be
+                        // a competing answer for it.
+                        for (_, style) in highlights.iter_mut() {
+                            style.font_weight = Some(FontWeight::BOLD);
+                        }
                     }
-                }
-                let content = StyledText::new(slice.to_owned()).with_highlights(highlights);
-                let layout = EditorTextLayout::Rich(content.layout().clone());
-                let visible_offset = cell.visible.start;
-                // The cell's own inline formulas. A table row has no layout to borrow, so a formula
-                // inside a cell is drawn from **the cell's** layout and byte offset — and the cell is
-                // `overflow_hidden`, so a picture can never spill into its neighbour. Without this
-                // the cell kept painting its LaTeX and the reader saw the source in a table and the
-                // typeset form everywhere else (iteration 103, item 6).
-                let cell_pictures = inline_math_pictures
-                    .iter()
-                    .filter(|picture| {
-                        picture.visible.start >= cell.visible.start
-                            && picture.visible.end <= cell.visible.end
-                    })
-                    .cloned()
-                    .collect::<Vec<_>>();
-                if !cell_pictures.is_empty() {
-                    render_telemetry::add(
-                        Counter::EditorTableCellPictures,
-                        cell_pictures.len() as u64,
+                    let content = StyledText::new(head.to_owned()).with_highlights(highlights);
+                    let layout = EditorTextLayout::Rich(content.layout().clone());
+                    let visible_offset = segment_visible.start;
+                    // The cell's own inline formulas. A table row has no layout to borrow, so a
+                    // formula inside a cell is drawn from **the cell's** layout and byte offset —
+                    // and the cell is `overflow_hidden`, so a picture can never spill into its
+                    // neighbour. Without this the cell kept painting its LaTeX and the reader saw
+                    // the source in a table and the typeset form everywhere else (iteration 103,
+                    // item 6).
+                    let cell_pictures = inline_math_pictures
+                        .iter()
+                        .filter(|picture| {
+                            picture.visible.start >= segment_visible.start
+                                && picture.visible.end <= segment_visible.end
+                        })
+                        .cloned()
+                        .collect::<Vec<_>>();
+                    if !cell_pictures.is_empty() {
+                        render_telemetry::add(
+                            Counter::EditorTableCellPictures,
+                            cell_pictures.len() as u64,
+                        );
+                    }
+                    let cell_formula_overlay = inline_math_overlay(
+                        cell_pictures,
+                        vec![(layout.clone(), visible_offset)],
+                        table_line_height,
+                        formula_mask(),
                     );
+                    if caret_cell.is_none()
+                        && let Some(caret) = prepared.caret_source
+                        && caret.0 >= segment_source.start.0
+                        && caret.0 <= segment_source.end.0
+                    {
+                        caret_cell = Some((layout.clone(), visible_offset));
+                    }
+                    // The row's own paint ranges, against this cell's layout. The ranges are
+                    // row-relative and each overlay clamps to its own byte space, so the cell never
+                    // has to clip them -- it only has to say where its slice begins.
+                    let (behind, front) =
+                        decoration_layers(&layout, visible_offset, &prepared.paint);
+                    let cell_capture = cell_geometries.clone();
+                    let captured_source = segment_source.clone();
+                    // One line of the cell as its **own** box: the text, the paint layers, and the
+                    // pointer capture that has to answer for this line only.
+                    //
+                    // The capture used to fill the whole cell, so every line of a broken cell
+                    // registered the same rectangle. A click on the second line was therefore
+                    // answered by the *first* line's layout, which clamped the pointer to its own
+                    // end: the caret landed at the end of the line above, and the only way into the
+                    // second line was an arrow (iteration 105, item 2c). `w_full` + `min_h` is what
+                    // gives each line a box: the cell's whole width, one line tall, so a click
+                    // anywhere on that line resolves through that line's own glyphs — and so a
+                    // trailing `<br>` is a line the reader can see, click and type on.
+                    let mut line_view = div()
+                        .relative()
+                        .w_full()
+                        .min_h(px(table_line_height))
+                        .flex_none();
+                    line_view = line_view
+                        .when_some(behind, |line, layer| line.child(layer))
+                        .child(content)
+                        .when_some(front, |line, layer| line.child(layer))
+                        // Over the glyphs, under the pointer capture below: the cover has to paint
+                        // *after* the text it hides, and the capture canvas paints nothing.
+                        .when_some(cell_formula_overlay, |line, layer| line.child(layer))
+                        .child(
+                            canvas(
+                                move |bounds, _, _| {
+                                    cell_capture.borrow_mut().push(EditorPointerCellLayout {
+                                        bounds,
+                                        layout: layout.clone(),
+                                        visible_offset,
+                                        source: captured_source.clone(),
+                                    });
+                                },
+                                |_, _, _, _| {},
+                            )
+                            .absolute()
+                            .top(rems(0.0 / 16.0))
+                            .right(rems(0.0 / 16.0))
+                            .bottom(rems(0.0 / 16.0))
+                            .left(rems(0.0 / 16.0)),
+                        );
+                    cell_view = cell_view.child(line_view);
+                    let Some(tail) = tail else { break };
+                    segment_start = segment_visible.end + 1;
+                    // The next line begins **after** the tag, and the tag is four bytes for one
+                    // visible newline: asking the mapping for the byte past the break is the only
+                    // answer that is not inside the tag (iteration 105, item 2c). `+ 1` here was
+                    // the source byte after the tag's first letter, so a caret in the second line
+                    // could land between `<b` and `r>` and split the tag on the next keystroke.
+                    segment_source_start = visible_byte_to_source(block, segment_visible.end + 1);
+                    segment_rest = tail;
                 }
-                let cell_formula_overlay = inline_math_overlay(
-                    cell_pictures,
-                    vec![(layout.clone(), visible_offset)],
-                    table_line_height,
-                    formula_mask(),
-                );
-                if caret_cell.is_none()
-                    && let Some(caret) = prepared.caret_source
-                    && caret.0 >= cell.source.start.0
-                    && caret.0 <= cell.source.end.0
-                {
-                    caret_cell = Some((layout.clone(), visible_offset));
-                }
-                // The row's own paint ranges, against this cell's layout. The ranges are
-                // row-relative and each overlay clamps to its own byte space, so the cell never has
-                // to clip them -- it only has to say where its slice begins.
-                let (behind, front) = decoration_layers(&layout, visible_offset, &prepared.paint);
-                let cell_capture = cell_geometries.clone();
-                let cell_source = cell.source.clone();
-                cell_view = cell_view
-                    .when_some(behind, |cell, layer| cell.child(layer))
-                    .child(content)
-                    .when_some(front, |cell, layer| cell.child(layer))
-                    // Over the glyphs, under the pointer capture below: the cover has to paint
-                    // *after* the text it hides, and the capture canvas paints nothing.
-                    .when_some(cell_formula_overlay, |cell, layer| cell.child(layer))
-                    .child(
-                        canvas(
-                            move |bounds, _, _| {
-                                cell_capture.borrow_mut().push(EditorPointerCellLayout {
-                                    bounds,
-                                    layout: layout.clone(),
-                                    visible_offset,
-                                    source: cell_source.clone(),
-                                });
-                            },
-                            |_, _, _, _| {},
-                        )
-                        .absolute()
-                        .top(rems(0.0 / 16.0))
-                        .right(rems(0.0 / 16.0))
-                        .bottom(rems(0.0 / 16.0))
-                        .left(rems(0.0 / 16.0)),
-                    );
                 strip = strip.child(cell_view);
             }
             text_layout = Some(PendingEditorBlockLayout {
@@ -1619,17 +1678,23 @@ pub(super) fn render_editor_block(
             } else {
                 strip.into_any_element()
             };
-            // The row's own box: the cells, and — on the table's last row — the band its "add row"
-            // control lives in. A **column**, so the band is inside the border box and adds height
-            // the virtual list can measure; a strip that painted outside its own box would
-            // desynchronise the scrollbar (see the pinned-image note below), and one that appeared
-            // only on hover would make the note jump under the pointer.
-            let mut frame = row
+            // The row's own box: the bordered row, and — on the table's last row — the band its
+            // "add row" control lives in.
+            //
+            // The band is a sibling **below** the row, not a child inside its border box
+            // (iteration 105, item 3). Inside, it was the reason the table's bottom edge looked
+            // broken: the row's bottom border was drawn under the band, while the cells' vertical
+            // rules stopped at the top of it, so every column divider ended one band short of the
+            // bottom line and the table looked like it was missing its own edge. Outside, the rules
+            // and the border meet exactly, and the `+` reads as a control *under* the table — which
+            // is where a reader looks for "add a row". The band still reserves its height whether
+            // or not it is visible, so hovering never moves the note under the pointer.
+            let mut frame = div()
                 .w(px(table_width))
                 .flex()
                 .flex_col()
                 .group(table_hover_group.clone())
-                .child(strip);
+                .child(row.child(strip));
             if table_last_row {
                 let row_weak = gpui::WeakEntity::clone(weak);
                 let row_group = table.group;

@@ -673,6 +673,71 @@ fn inactive_markdown_table_projects_cells_and_alignment_metadata() {
 }
 
 #[test]
+fn a_br_tag_inside_a_cell_is_a_line_break_and_not_four_letters() {
+    // Iteration 105, item 2b: the reader pressed `Shift+Enter` in a cell and the table drew the tag
+    // `<br>` instead of a break. A pipe-table row *is* a line, so the break has to be spelled as a
+    // tag in the source and drawn as a break in the cell: one visible newline standing for the four
+    // bytes of the tag, exactly like the escaped pipe beside it.
+    let source = "| A | B |\n| --- | --- |\n| one<br>two | x |\n";
+    let map = build_display_map(source, Revision(42), usize::MAX);
+    let body = map.blocks[2].table_row.as_ref().expect("rendered body");
+    assert_eq!(body.cells[0].text, "one\ntwo");
+    assert_eq!(body.cells[1].text, "x");
+    let tag = source.find("<br>").expect("the tag");
+    assert!(
+        map.blocks[2].runs.iter().any(|run| matches!(
+            run,
+            VisualRun::Replacement { source, label }
+                if label == "\n" && source.start.0 == tag && source.end.0 == tag + 4
+        )),
+        "the break keeps the tag's bytes addressable: {:?}",
+        map.blocks[2].runs
+    );
+    // Every spelling a writer actually types is a break, and a longer tag is not.
+    for spelling in ["<br>", "<br/>", "<br />", "<BR>"] {
+        let source = format!("| A | B |\n| --- | --- |\n| one{spelling}two | x |\n");
+        let map = build_display_map(&source, Revision(43), usize::MAX);
+        let body = map.blocks[2].table_row.as_ref().expect("rendered body");
+        assert_eq!(body.cells[0].text, "one\ntwo", "{spelling} is a break");
+    }
+    for spelling in ["<break>", "<br class=\"x\">"] {
+        let source = format!("| A | B |\n| --- | --- |\n| one{spelling}two | x |\n");
+        let map = build_display_map(&source, Revision(44), usize::MAX);
+        let body = map.blocks[2].table_row.as_ref().expect("rendered body");
+        assert_eq!(
+            body.cells[0].text,
+            format!("one{spelling}two"),
+            "{spelling} is a tag this projection does not claim to understand"
+        );
+    }
+}
+
+#[test]
+fn a_br_tag_is_the_literal_text_when_the_table_is_revealed_as_source() {
+    // The other half of the rule: the tag is hidden by the *rendered* table, not by the projection.
+    // In source mode the reader edits the bytes, so they must see the bytes.
+    let source = "| A | B |\n| --- | --- |\n| one<br>two | x |\n";
+    let map = build_display_map_with_source_mode(source, Revision(45), usize::MAX, None, true);
+    assert_eq!(map.blocks[2].visible_text(), "| one<br>two | x |");
+    // And it is drawn in the code colour, not the muted chrome colour: the tag is a construct the
+    // reader put there to mean "line break", and the source view is the only place it is visible at
+    // all (iteration 105, item 2d). The pipes around it stay muted — they *are* chrome.
+    let tag = source.find("<br>").expect("the tag");
+    let run = map.blocks[2]
+        .runs
+        .iter()
+        .find(|run| matches!(run, VisualRun::Text { source, .. } if source.start.0 == tag))
+        .expect("a run for the tag");
+    match run {
+        VisualRun::Text { text, style, .. } => {
+            assert_eq!(text, "<br>");
+            assert_eq!(*style, TextStyleId::Code);
+        }
+        other => panic!("expected the tag as text, got {other:?}"),
+    }
+}
+
+#[test]
 fn a_caret_inside_a_table_keeps_the_rendered_table() {
     // Iteration 102, item 4b: the whole-table reveal on a caret was the field defect. The source is
     // still one explicit switch away (`show_markdown_source`), but a click in a cell must not move

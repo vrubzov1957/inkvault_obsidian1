@@ -20,7 +20,12 @@ use std::ops::Range;
 #[must_use]
 pub fn non_prose_ranges(source: &str) -> Vec<Range<SourceOffset>> {
     let mut ranges: Vec<Range<usize>> = Vec::new();
-    let fenced = scan_fenced_blocks(source, &mut ranges);
+    let mut fenced = scan_fenced_blocks(source, &mut ranges);
+    // The scan below walks the text once and asks "am I inside a fenced block" at every position, so
+    // the blocks have to be answerable by a cursor rather than by a search. They are produced in
+    // order already; sorting is what makes that an invariant of this function instead of a property
+    // of the producer (iteration 105).
+    fenced.sort_by_key(|block| block.start);
     scan_inline(source, &fenced, &mut ranges);
     merge(ranges)
 }
@@ -140,16 +145,65 @@ fn is_closing_fence(line: &str, marker: u8, width: usize) -> bool {
 }
 
 /// Inline code, links, images, wikilinks, autolinks and bare URLs, outside the fenced blocks.
+///
+/// ## Why this is a cursor and not a search
+///
+/// The reader's report was a note that made the CPU busy on every keystroke, and this scan was the
+/// largest single cost in it: **54 ms per keystroke on a 748 KB note** (iteration 105). Two shapes
+/// made a linear scan quadratic, and both are gone:
+///
+/// * *"Am I inside a fenced block"* was asked with `fenced.iter().find(..)` at every byte. A note
+///   with a hundred code blocks therefore did a hundred comparisons per character. The blocks are
+///   sorted and disjoint, so one cursor that only ever moves forward answers the same question in
+///   constant amortized time.
+/// * Every failed probe scanned to the end of the *document*: a stray `[` looked for `](` across the
+///   whole note, a stray `` ` `` looked for its closing run across the whole note. Each construct
+///   below is single-line, so each probe is bounded by the end of the line it starts on, and the
+///   backtick pairs are matched through an index of runs built in one pass.
+///
+/// The two rules are equivalent to the unbounded form for every construct that cannot cross a line
+/// break — which is all of them: a link label, an autolink and a bare URL that contained a newline
+/// were rejected by this very code, and a wikilink is single-line by the notation's own grammar.
 fn scan_inline(source: &str, fenced: &[Range<usize>], ranges: &mut Vec<Range<usize>>) {
     let bytes = source.as_bytes();
+    let backticks = BacktickRuns::new(source);
     let mut at = 0usize;
+    let mut fence = 0usize;
+    let mut line_end = line_end_from(source, 0);
     while at < bytes.len() {
-        if let Some(block) = fenced.iter().find(|block| block.contains(&at)) {
+        // Advance the fence cursor past every block that ends at or before this byte. Sorted and
+        // disjoint, so the cursor never has to move back.
+        while fence < fenced.len() && fenced[fence].end <= at {
+            fence += 1;
+        }
+        if let Some(block) = fenced.get(fence)
+            && block.contains(&at)
+        {
             at = block.end;
+            line_end = line_end_from(source, at);
             continue;
         }
-        let rest = &source[at..];
-        if let Some(span) = backtick_span(rest, at) {
+        if at >= line_end {
+            line_end = line_end_from(source, at);
+            // `at` sits on a line terminator, which no construct can start at.
+            if at >= line_end {
+                at += 1;
+                continue;
+            }
+        }
+        // Skip every byte that cannot begin any construct below. Five `starts_with` probes per byte
+        // was the shape that made this scan cost 3.4 ms on a 748 KB note; the probes accept only six
+        // opening bytes, so one table lookup per byte is enough to reject the rest at about a byte
+        // per cycle. A skipped byte is never a UTF-8 continuation byte, so `at` stays a character
+        // boundary for the slices below.
+        while at < line_end && !may_start_inline(bytes[at]) {
+            at += 1;
+        }
+        if at >= line_end {
+            continue;
+        }
+        let rest = &source[at..line_end];
+        if let Some(span) = backticks.span(rest, at) {
             ranges.push(span.clone());
             at = span.end;
             continue;
@@ -169,6 +223,11 @@ fn scan_inline(source: &str, fenced: &[Range<usize>], ranges: &mut Vec<Range<usi
             at = span.end;
             continue;
         }
+        if let Some(span) = html_tag_span(rest, at) {
+            ranges.push(span.clone());
+            at = span.end;
+            continue;
+        }
         if let Some(span) = bare_url_span(rest, at) {
             ranges.push(span.clone());
             at = span.end;
@@ -178,33 +237,79 @@ fn scan_inline(source: &str, fenced: &[Range<usize>], ranges: &mut Vec<Range<usi
     }
 }
 
-fn char_len(source: &str, at: usize) -> usize {
-    source[at..].chars().next().map_or(1, char::len_utf8)
+/// Whether `byte` can begin any construct [`scan_inline`] looks for.
+///
+/// One entry per first byte of the five probes: `` ` `` for inline code, `[` for a wikilink or a
+/// link label, `!` for an image, `<` for an autolink, and `h`/`w` for the `http://`, `https://` and
+/// `www.` bare-URL schemes. A byte outside this set has no probe that could match it, so the scan
+/// steps over it without asking.
+fn may_start_inline(byte: u8) -> bool {
+    matches!(byte, b'`' | b'[' | b'!' | b'<' | b'h' | b'w')
 }
 
-/// `` `code` `` and `` ``code`` ``, including their backticks.
-fn backtick_span(rest: &str, at: usize) -> Option<Range<usize>> {
-    if !rest.starts_with('`') {
-        return None;
-    }
-    let open = rest.bytes().take_while(|byte| *byte == b'`').count();
-    let mut scan = open;
-    let bytes = rest.as_bytes();
-    while scan < bytes.len() {
-        if bytes[scan] == b'`' {
-            let run = bytes[scan..]
-                .iter()
-                .take_while(|byte| **byte == b'`')
-                .count();
-            if run == open {
-                return Some(at..at + scan + run);
+/// The byte offset of the line break at or after `from`, or the end of the text.
+fn line_end_from(source: &str, from: usize) -> usize {
+    source[from..]
+        .find('\n')
+        .map_or(source.len(), |offset| from + offset)
+}
+
+/// Every run of backticks in the text, indexed by width.
+///
+/// Inline code closes with the *next* run of exactly the opening width, which is a question about
+/// runs rather than about bytes. Building the runs once turns "scan forward for a matching run" —
+/// which cost a full document scan for every stray backtick — into a binary search.
+struct BacktickRuns {
+    /// `starts[width]` is every run start of that width, ascending.
+    starts: Vec<Vec<usize>>,
+}
+
+impl BacktickRuns {
+    fn new(source: &str) -> Self {
+        let bytes = source.as_bytes();
+        let mut starts: Vec<Vec<usize>> = Vec::new();
+        let mut at = 0usize;
+        while at < bytes.len() {
+            if bytes[at] != b'`' {
+                at += 1;
+                continue;
             }
-            scan += run;
-        } else {
-            scan += 1;
+            let start = at;
+            while at < bytes.len() && bytes[at] == b'`' {
+                at += 1;
+            }
+            let width = at - start;
+            if starts.len() <= width {
+                starts.resize(width + 1, Vec::new());
+            }
+            starts[width].push(start);
         }
+        Self { starts }
     }
-    None
+
+    /// `` `code` `` and `` ``code`` ``, including their backticks.
+    ///
+    /// `rest` is the line the run starts on, so a run that has no partner on its own line has no
+    /// partner at all — the same answer the unbounded scan gave for a construct that cannot wrap.
+    fn span(&self, rest: &str, at: usize) -> Option<Range<usize>> {
+        if !rest.starts_with('`') {
+            return None;
+        }
+        let open = rest.bytes().take_while(|byte| *byte == b'`').count();
+        let runs = self.starts.get(open)?;
+        // The opening run starts at `at`; the closer is the first run of the same width after it.
+        let after = at + open;
+        let index = runs.partition_point(|start| *start < after);
+        let close = *runs.get(index)?;
+        // A closer on another line would have been unreachable before as well: the search was
+        // unbounded, but a run this scan never reaches (because the line ended) is a different
+        // construct. Keep the pairing inside the line that opened it.
+        (close + open <= at + rest.len()).then_some(at..close + open)
+    }
+}
+
+fn char_len(source: &str, at: usize) -> usize {
+    source[at..].chars().next().map_or(1, char::len_utf8)
 }
 
 /// `[[note]]`.
@@ -243,6 +348,53 @@ fn autolink_span(rest: &str, at: usize) -> Option<Range<usize>> {
     let looks_like_a_target =
         body.contains("://") || body.contains('@') || body.starts_with("mailto:");
     looks_like_a_target.then_some(at..at + end + 2)
+}
+
+/// An inline HTML tag, `<br>` or `</div>` or `<span class="x">` (iteration 105, item 2d).
+///
+/// The reader's report is why this exists: `Shift+Enter` in a table cell writes `<br>`, the spelling
+/// engine read `br` as a word in prose, offered `be` as the correction, and the corrected tag stopped
+/// being a tag — so the line break vanished and a literal `<be>` appeared in the cell. A tag is
+/// markup, not prose: nothing inside it, and nothing about it, is a word the reader wants corrected.
+///
+/// The shape is GFM's inline HTML, deliberately loose: a name that starts with an ASCII letter, then
+/// any attribute text up to a `>` that is on the same line. Three things are *not* a tag and are
+/// rejected rather than swallowed, because drawing a correction surface over a URL or an e-mail is
+/// worse than leaving it alone:
+///
+/// * an autolink — `<https://example.com>` is answered by [`autolink_span`] first, and the `:` after
+///   the name fails the name test here anyway;
+/// * an e-mail autolink — the `@` fails the same test;
+/// * a comparison — `a < b` has no name after the `<`, so there is nothing to claim.
+fn html_tag_span(rest: &str, at: usize) -> Option<Range<usize>> {
+    let inner = rest.strip_prefix('<')?;
+    let mut chars = inner.chars();
+    let closing = chars.next() == Some('/');
+    let name_start = if closing { 1 } else { 0 };
+    let name = inner.get(name_start..)?;
+    if !name.starts_with(|c: char| c.is_ascii_alphabetic()) {
+        return None;
+    }
+    let name_len = name
+        .find(|c: char| !(c.is_ascii_alphanumeric() || c == '-'))
+        .unwrap_or(name.len());
+    if name_len == 0 {
+        return None;
+    }
+    let after_name = &name[name_len..];
+    // The name has to end the tag or be followed by something a tag may continue with. `:` and `@`
+    // are exactly the two bytes an autolink puts there.
+    if !matches!(
+        after_name.chars().next(),
+        None | Some('>') | Some('/') | Some(' ') | Some('\t')
+    ) {
+        return None;
+    }
+    let close = after_name.find('>')?;
+    if after_name[..close].contains('\n') {
+        return None;
+    }
+    Some(at..at + 1 + name_start + name_len + close + 1)
 }
 
 /// A bare `http://`, `https://` or `www.` URL.
@@ -320,6 +472,30 @@ mod tests {
         assert!(covered(source, "throuhg"));
         assert!(covered(source, "example.org"));
         assert!(!covered(source, "now"));
+    }
+
+    /// Iteration 105, item 2d: a tag is markup, so the spelling engine must not offer a correction
+    /// for anything inside it.
+    ///
+    /// The field report is exactly this: `Shift+Enter` in a table cell wrote `<br>`, the engine read
+    /// `br` as a word and offered `be`, and the corrected tag stopped being a tag — the line break
+    /// vanished and a literal `<be>` appeared in the cell.
+    #[test]
+    fn an_html_tag_is_non_prose() {
+        let source = "| A | B |\n| --- | --- |\n| one<br>two | x |\n";
+        assert!(covered(source, "br>"), "the tag's own bytes are not prose");
+        let source = "a </div> b <span class=\"throuhg\">c</span>\n";
+        assert!(covered(source, "</div>"), "a closing tag is a tag");
+        assert!(
+            covered(source, "span class"),
+            "a tag with attributes is one"
+        );
+        // What looks like a tag but is not: an autolink keeps its own rule, and a comparison has no
+        // name after the `<` at all.
+        let source = "see <https://example.com/throuhg> and a < b and <user@example.com>\n";
+        assert!(covered(source, "example.com"));
+        assert!(covered(source, "user@"));
+        assert!(!covered(source, " b and"), "`a < b` is not a tag");
     }
 
     #[test]

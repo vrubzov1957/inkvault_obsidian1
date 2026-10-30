@@ -356,3 +356,21 @@ Changes to the architectural rules in the implementation handbook require an ADR
   are the only ordinary Git objects; everything else is media and travels through Git LFS, the child
   `PATH` can find `git-lfs`, the auto-commit covers media by default, and the setup ladder asks for
   Git, then Git LFS, and only then offers a repository (with an explicitly warned LFS-less option).
+- [ADR-0225](0225-iteration-105-a-keystroke-costs-the-parse-not-a-scan.md) — a scan that answers
+  "where is the next X" is one pass with a cursor rather than a search per candidate position, the
+  caret path never copies the note, and every stage of a keystroke has a measured number; typing in a
+  748 KB note goes from 68.12 ms to 9.84 ms.
+- [ADR-0226](0226-iteration-105-a-tables-keys-belong-to-the-cell.md) — a table's keys belong to the
+  cell (`Enter` down, `Tab` right, `Shift+Tab` left, `Shift+Enter` a `<br>` inside the cell), the
+  delimiter row is never a destination, a padded cell keeps its column, and a horizontal gesture
+  subtracts on both axes because the offset is a position.
+- [ADR-0227](0227-iteration-105-a-collapsed-construct-is-one-unit.md) — a construct drawn as one
+  glyph is one unit for every gesture: a `<br>` tag is deleted whole, stepped over whole, and is
+  markup for the spelling engine rather than prose, and it is drawn in the code colour where the
+  source view shows it.
+- [ADR-0228](0228-iteration-105-a-table-cell-is-a-stack-of-lines.md) — a table cell is a stack of
+  line boxes: the pointer answers per line, so a click reaches the second line of a cell, and an
+  arrow moves one visual line and crosses into the next cell only at the cell's edge.
+- [ADR-0229](0229-iteration-105-the-add-row-band-lives-below-the-border.md) — the add-row band is a
+  sibling below the bordered row, so the column rules and the table's bottom border meet instead of
+  leaving a gap, and the `+` reads as a control under the table.
