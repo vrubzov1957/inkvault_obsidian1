@@ -2560,11 +2560,12 @@ pub struct WorkspaceWindow {
     /// revert controls are drawn only while it is hovered, so the panel reads as a list of files
     /// rather than as a wall of buttons.
     ///
-    /// An index rather than a path because both kinds of row need it — a section header has no path
-    /// — and because the index is what the virtual list hands the row closure. A stale index is
-    /// harmless: the worst it can do is reveal one row's controls on a row that has moved into its
-    /// slot, and the next hover clears it.
-    git_hovered_row: Option<usize>,
+    /// A **row identity**, not a position (iteration 106, item 1). The list is rebuilt on every
+    /// status refresh and whenever a file is staged — which moves it from Changes to Staged and
+    /// shifts every row below it — so an index remembered across a rebuild named whatever now sat in
+    /// that slot: the `+` appeared on a file the pointer was not over, or on none. A section header
+    /// has no path, so its identity carries the section instead.
+    git_hovered: Option<git::GitHoverTarget>,
     /// The active file the Git changes panel has already revealed (iteration 79, item 4).
     ///
     /// Following the active file is an *event* — "the file the reader is in changed, put its row on
@@ -3320,7 +3321,7 @@ impl WorkspaceWindow {
             tab_drag: None,
             tab_strip_rows: Rc::new(RefCell::new(Vec::new())),
             vertical_tab_rows: Rc::new(RefCell::new(Vec::new())),
-            git_hovered_row: None,
+            git_hovered: None,
             git_changes_revealed_path: None,
             editor_surface,
             editor_list: ListState::new(0, ListAlignment::Top, px(EDITOR_LIST_OVERDRAW_PX)),
@@ -5967,6 +5968,7 @@ impl WorkspaceWindow {
         offset: SourceOffset,
         click_count: usize,
         extend: bool,
+        map: Option<&inkvault_core::display_map::DisplayMap>,
     ) {
         if extend || click_count < 2 {
             self.begin_editor_selection(line, offset, extend);
@@ -5989,7 +5991,18 @@ impl WorkspaceWindow {
         if let Some(document) = self.vault.documents.get_mut(&document_id) {
             let safe = SourceOffset(offset.0.min(document.editor.len()));
             if click_count >= 3 {
-                let _ = document.editor.select_line_at(safe);
+                // A pipe-table row is one source line, so the line gesture a third click performs
+                // selected every cell of the row. Inside a rendered table the row is drawn as cells,
+                // and the cell is the unit the reader pointed at (iteration 106, item 4). Prose, the
+                // delimiter row and a padded cell that holds nothing keep the line gesture.
+                match map.and_then(|map| table_keys::table_cell_range_at(map, safe)) {
+                    Some(cell) => {
+                        let _ = document.editor.select(cell.start, cell.end);
+                    }
+                    None => {
+                        let _ = document.editor.select_line_at(safe);
+                    }
+                }
             } else {
                 let _ = document.editor.select_word_at(safe);
             }
@@ -26841,6 +26854,9 @@ impl Render for EditorSurface {
                                 live_offset,
                                 event.click_count,
                                 event.modifiers.shift,
+                                // The preview is a different document's projection, so the row the
+                                // pointer is on says nothing about the live note's table cells.
+                                None,
                             );
                             cx.notify();
                             return;
@@ -26869,6 +26885,7 @@ impl Render for EditorSurface {
                             offset,
                             event.click_count,
                             event.modifiers.shift,
+                            Some(&down_map),
                         );
                         cx.notify();
                     });

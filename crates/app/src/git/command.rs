@@ -726,17 +726,26 @@ fn parse_status_changes(bytes: &[u8]) -> Result<Vec<GitChange>, String> {
 }
 
 pub fn set_staged(root: &Path, path: &str, staged: bool) -> Result<(), String> {
-    let mut status_paths = status_all(root)?
-        .into_iter()
+    let changes = status_all(root)?;
+    let mut status_paths = changes
+        .iter()
         .find(|change| change.path == path)
         .map(|change| {
-            let mut paths = vec![change.path];
-            if let Some(original) = change.renamed_from {
+            let mut paths = vec![change.path.clone()];
+            if let Some(original) = change.renamed_from.clone() {
                 paths.push(original);
             }
             paths
         })
         .unwrap_or_else(|| vec![path.to_owned()]);
+    // A move Git did not report as one arrives as two rows; staging one half is what split the
+    // history. Both halves travel together, exactly as the auto-commit's single `git add -A` does
+    // (iteration 106, item 2).
+    if let Some(partner) = rename_partner(root, &changes, path)
+        && !status_paths.contains(&partner)
+    {
+        status_paths.push(partner);
+    }
     // A staged media file must go through the LFS mapping even when the reader never enabled
     // media auto-commits (iteration 102, item 8). The mapping is repository state, so it is written
     // *before* `git add`, and the file that carries it is staged with the media.
@@ -779,7 +788,31 @@ pub fn set_all_staged(root: &Path, paths: &[String], staged: bool) -> Result<(),
     if paths.is_empty() {
         return Ok(());
     }
+    // A rename is one change with two paths, and both halves have to be staged together or Git
+    // records an addition plus a still-unstaged deletion: the commit then holds only the new file
+    // and `git log --follow` stops at the move. The per-row control (`set_staged`) has always
+    // expanded the pair; the bulk one did not, and the bulk one is what the reader pressed before
+    // Commit (iteration 106, item 2).
+    let changes = status_all(root)?;
     let mut paths = paths.to_vec();
+    for path in paths.clone() {
+        let mut partners = Vec::new();
+        if let Some(original) = changes
+            .iter()
+            .find(|change| change.path == path)
+            .and_then(|change| change.renamed_from.clone())
+        {
+            partners.push(original);
+        }
+        if let Some(partner) = rename_partner(root, &changes, &path) {
+            partners.push(partner);
+        }
+        for partner in partners {
+            if !paths.contains(&partner) {
+                paths.push(partner);
+            }
+        }
+    }
     if staged && ensure_media_lfs_for_paths(root, &paths)? {
         paths.push(GIT_ATTRIBUTES_PATH.to_owned());
     }
@@ -805,6 +838,67 @@ pub fn set_all_staged(root: &Path, paths: &[String], staged: bool) -> Result<(),
         }
     }
     Err(stderr_message(&output))
+}
+
+/// The other half of a move that Git did not report as one.
+///
+/// `git status` pairs an index entry with a working-tree entry to detect a rename, so a move made
+/// outside InkVault arrives as **two** rows: `D old.md` and `?? folder/new.md`. The auto-commit has
+/// always staged both in one `git add -A`, which is why the timer records `R100` and the history
+/// follows; the sidebar's per-file and per-section controls stage one path at a time, and staging one
+/// half is what split the history — the commit recorded an addition, the deletion stayed in the
+/// working tree, and `git log --follow` stopped at the move (iteration 106, item 2).
+///
+/// This is the pairing rule those controls were missing, and it is the same rule the trash rescue
+/// already uses to recognise an external move: **bytes equal to `HEAD`**. Size is compared first so a
+/// vault of new notes opens nothing unless a deletion's size matches, and a genuinely new file can
+/// never be mistaken for a move because its bytes are not the deleted blob's bytes.
+///
+/// Symmetric on purpose: staging the new half pairs it with the deletion, and staging the deletion
+/// pairs it with the new file. The reader may click either row.
+fn rename_partner(root: &Path, changes: &[GitChange], path: &str) -> Option<String> {
+    let change = changes.iter().find(|change| change.path == path)?;
+    // Git already named the pair, and `set_staged` stages it from `renamed_from`.
+    if change.renamed_from.is_some() {
+        return None;
+    }
+    if change.untracked {
+        // The new half: an untracked file whose committed twin is gone from the disk.
+        let bytes = std::fs::read(root.join(&change.path)).ok()?;
+        return changes
+            .iter()
+            .filter(|other| {
+                !other.untracked && other.renamed_from.is_none() && !root.join(&other.path).exists()
+            })
+            .find(|other| {
+                head_blob(root, &other.path).is_some_and(|blob| blob.as_slice() == bytes.as_slice())
+            })
+            .map(|other| other.path.clone());
+    }
+    if root.join(&change.path).exists() {
+        // Still on disk: not a deletion, so there is no other half.
+        return None;
+    }
+    // The deletion: an untracked file holding the bytes this path had in `HEAD`.
+    let blob = head_blob(root, &change.path)?;
+    changes
+        .iter()
+        .filter(|other| other.untracked)
+        .filter(|other| {
+            std::fs::metadata(root.join(&other.path))
+                .is_ok_and(|meta| meta.len() == blob.len() as u64)
+        })
+        .find(|other| std::fs::read(root.join(&other.path)).is_ok_and(|file| file == blob))
+        .map(|other| other.path.clone())
+}
+
+/// The bytes `HEAD` holds for `path`, or `None` when the path is not committed.
+fn head_blob(root: &Path, path: &str) -> Option<Vec<u8>> {
+    let mut command = git_command(root);
+    command.args(["--no-optional-locks", "cat-file", "blob"]);
+    command.arg(format!("HEAD:{path}"));
+    let output = run(command).ok()?;
+    output.status.success().then_some(output.stdout)
 }
 
 /// Discard a file's changes, returning it to the last committed snapshot (iteration 73, item 9).
@@ -3034,5 +3128,154 @@ mod tests {
         assert!(staged_changes_exist(&root).expect("probe staged index"));
 
         let _ = fs::remove_dir_all(root);
+    }
+}
+
+#[cfg(test)]
+mod rename_staging_tests {
+    use super::super::test_support::{assert_git_ok, git_available, init_repo, temp_repo};
+    use super::*;
+    use std::fs;
+
+    /// Iteration 106, item 2: the section's bulk `+` stages both halves of a rename, so the following
+    /// manual commit records `R100 old → new` and `git log --follow` walks through the move.
+    ///
+    /// Before this, `set_all_staged` passed the destination alone to `git add -A --`: the commit held
+    /// only the new file, the old path stayed deleted-but-unstaged, and the history stopped at the
+    /// move. The per-row control already expanded the pair; only the bulk one did not.
+    #[test]
+    fn staging_a_whole_section_commits_a_rename_and_the_history_follows() {
+        if !git_available() {
+            return;
+        }
+        let root = temp_repo();
+        init_repo(&root);
+
+        fs::write(root.join("old.md"), "renamed note\n").expect("write note");
+        assert_git_ok(&root, &["add", "--", "old.md"]);
+        assert_git_ok(&root, &["commit", "-m", "baseline"]);
+
+        // A move inside the repository, the way a file manager leaves it: the old path is gone and
+        // the new one holds the same bytes.
+        fs::create_dir_all(root.join("folder")).expect("create folder");
+        fs::rename(root.join("old.md"), root.join("folder/new.md")).expect("move the note");
+        // Git reports a filesystem move as two rows, not one: rename detection pairs an index entry
+        // with a working-tree entry, and an untracked file is neither. This is the state the reader's
+        // sidebar shows after a move, and the reason the two halves have to travel together.
+        let moved = status_all(&root).expect("status after the move");
+        assert!(
+            moved
+                .iter()
+                .any(|change| change.path == "old.md" && !change.untracked),
+            "the move leaves a deletion: {moved:?}"
+        );
+        let created = moved
+            .iter()
+            .find(|change| change.path == "folder/new.md")
+            .expect("the move leaves an untracked file");
+        assert!(created.untracked && created.renamed_from.is_none());
+
+        // What the sidebar's section header sends: the destination path alone.
+        set_all_staged(&root, &["folder/new.md".to_owned()], true).expect("stage the section");
+        commit_staged(&root, "move the note").expect("commit the move");
+
+        let followed_output = assert_git_ok(
+            &root,
+            &["log", "--follow", "--format=%s", "--", "folder/new.md"],
+        );
+        let followed = String::from_utf8_lossy(&followed_output.stdout);
+        assert!(
+            followed.contains("baseline"),
+            "the rename's history must reach its old name: {followed:?}"
+        );
+
+        let name_status_output = assert_git_ok(
+            &root,
+            &["log", "-1", "--name-status", "-M", "--format=", "--"],
+        );
+        let name_status = String::from_utf8_lossy(&name_status_output.stdout);
+        assert!(
+            name_status.contains("R100"),
+            "the commit must record a rename, not an addition: {name_status:?}"
+        );
+
+        let status =
+            String::from_utf8_lossy(&assert_git_ok(&root, &["status", "--porcelain"]).stdout)
+                .into_owned();
+        assert!(
+            status.trim().is_empty(),
+            "the move must leave no half behind: {status:?}"
+        );
+    }
+}
+
+#[cfg(test)]
+mod rename_autocommit_tests {
+    use super::super::test_support::{assert_git_ok, git_available, init_repo, temp_repo};
+    use super::*;
+    use std::{fs, path::PathBuf};
+
+    /// A repository with one committed note, moved on the disk the way a file manager leaves it.
+    fn moved_note() -> Option<PathBuf> {
+        if !git_available() {
+            return None;
+        }
+        let root = temp_repo();
+        init_repo(&root);
+        fs::write(root.join("old.md"), "moved note\n").expect("write note");
+        assert_git_ok(&root, &["add", "--", "old.md"]);
+        assert_git_ok(&root, &["commit", "-m", "baseline"]);
+        fs::create_dir_all(root.join("folder")).expect("create folder");
+        fs::rename(root.join("old.md"), root.join("folder/new.md")).expect("move the note");
+        Some(root)
+    }
+
+    /// The claim, checked: the auto-commit stages a filesystem move with one `git add -A`, so the
+    /// timer records a rename and `git log --follow` walks through it.
+    #[test]
+    fn the_auto_commit_records_an_external_move_as_a_rename() {
+        let Some(root) = moved_note() else {
+            return;
+        };
+        let outcome =
+            commit_all(&root, "auto", AutoCommitScope::NotesAndConfig).expect("auto commit");
+        assert!(outcome.committed, "a move is something to commit");
+        assert_recorded_rename(&root);
+    }
+
+    /// And the sidebar's per-file control reaches the same commit: staging one half stages the pair.
+    #[test]
+    fn staging_only_the_deleted_half_still_records_a_rename() {
+        let Some(root) = moved_note() else {
+            return;
+        };
+        set_staged(&root, "old.md", true).expect("stage the deletion");
+        commit_staged(&root, "move the note").expect("commit the move");
+        assert_recorded_rename(&root);
+    }
+
+    fn assert_recorded_rename(root: &std::path::Path) {
+        let followed_output = assert_git_ok(
+            root,
+            &["log", "--follow", "--format=%s", "--", "folder/new.md"],
+        );
+        let followed = String::from_utf8_lossy(&followed_output.stdout).into_owned();
+        assert!(
+            followed.contains("baseline"),
+            "the history must reach the old name: {followed:?}"
+        );
+        let name_status_output =
+            assert_git_ok(root, &["log", "-1", "--name-status", "-M", "--format="]);
+        let name_status = String::from_utf8_lossy(&name_status_output.stdout).into_owned();
+        assert!(
+            name_status.contains("R100"),
+            "the commit must record a rename, not an addition: {name_status:?}"
+        );
+        let status_output = assert_git_ok(root, &["status", "--porcelain"]);
+        let status = String::from_utf8_lossy(&status_output.stdout).into_owned();
+        assert!(
+            status.trim().is_empty(),
+            "the move must leave no half behind: {status:?}"
+        );
     }
 }

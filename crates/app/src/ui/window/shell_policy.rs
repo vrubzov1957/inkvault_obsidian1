@@ -497,7 +497,7 @@ impl WorkspaceWindow {
             let _ = self.commit_rename();
         }
         if self.sidebar_panel_mode == SidebarPanelMode::GitChanges {
-            self.git_hovered_row = None;
+            self.git_hovered = None;
         }
         self.sidebar_resize_active = false;
         self.sidebar_resize_hovered = false;

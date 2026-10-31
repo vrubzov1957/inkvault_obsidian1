@@ -468,7 +468,14 @@ fn build_visual_block(
         };
         (None, runs)
     } else if let Some(info) = table_info.filter(|_| !raw_reveal && code_block.is_none()) {
-        let projection = project_table_row(line, info);
+        // A row of a rendered table never reveals as source, but the cell the caret touches still
+        // reveals its own inline markers (iteration 106, item 3). The caret is passed on only when it
+        // is on this row; `project_table_row` then reveals exactly the one cell it is in, so
+        // `**bold**` in a cell behaves like `**bold**` in a paragraph.
+        let cell_caret = (line_index == reveal_line)
+            .then_some(reveal_cursor)
+            .flatten();
+        let projection = project_table_row(line, info, cell_caret);
         (Some(projection.row), projection.runs)
     } else {
         // A revealed table line keeps its Markdown, but its structural characters are chrome: the
@@ -729,8 +736,25 @@ fn table_separator_alignment(cell: &str) -> Option<MarkdownTableAlignment> {
 /// Each cell records where its text landed ([`MarkdownTableCell::visible`]). The offsets cannot be
 /// recovered from the cell texts alone, because a cell holding `**bold**` draws four bytes fewer
 /// than it holds.
-fn project_table_row(line: &SourceLine<'_>, info: &TableLineInfo) -> TableRowProjection {
+///
+/// `caret` is the caret's source offset when it is on this row (iteration 106, item 3), and only the
+/// cell that owns it reveals its inline markers. The cell is chosen by the same rule the table's keys
+/// use: the last cell that starts at or before the caret, because an insertion at the end of a cell
+/// leaves the caret in the chrome between two cells rather than inside either of them.
+fn project_table_row(
+    line: &SourceLine<'_>,
+    info: &TableLineInfo,
+    caret: Option<SourceOffset>,
+) -> TableRowProjection {
     let ranges = split_table_cells(line.raw).unwrap_or_default();
+    let reveal_cell = caret
+        .filter(|caret| caret.0 >= line.start && caret.0 <= line.end)
+        .map(|caret| {
+            ranges
+                .iter()
+                .rposition(|range| line.start + range.start <= caret.0)
+                .unwrap_or(0)
+        });
     let mut runs: Vec<VisualRun> = Vec::new();
     let mut cells = Vec::with_capacity(info.alignments.len());
     let mut cursor = 0usize;
@@ -752,7 +776,15 @@ fn project_table_row(line: &SourceLine<'_>, info: &TableLineInfo) -> TableRowPro
             });
         }
         let text = line.raw.get(relative.clone()).unwrap_or("");
-        let cell_runs = project_table_cell(text, line.start + relative.start);
+        let cell_runs = project_table_cell(
+            text,
+            line.start + relative.start,
+            if reveal_cell == Some(index) {
+                RevealMode::active(caret)
+            } else {
+                RevealMode::inactive()
+            },
+        );
         let cell_text = visible_run_text(&cell_runs);
         let end = visible + cell_text.len();
         runs.extend(cell_runs);
@@ -791,9 +823,9 @@ fn project_table_row(line: &SourceLine<'_>, info: &TableLineInfo) -> TableRowPro
 /// would keep both bytes as text, which would make the drawn cell one byte wider than the cell's
 /// own text and would let a selection cover a backslash nobody can see. A replacement run says
 /// exactly that: two source bytes, one visible pipe.
-fn project_table_cell(text: &str, start: usize) -> Vec<VisualRun> {
+fn project_table_cell(text: &str, start: usize, reveal: RevealMode) -> Vec<VisualRun> {
     let mut runs = Vec::new();
-    for run in project_inline(text, start, TextStyleId::Body, RevealMode::inactive()) {
+    for run in project_inline(text, start, TextStyleId::Body, reveal) {
         let VisualRun::Text {
             source,
             text,
@@ -838,7 +870,38 @@ fn project_table_cell(text: &str, start: usize) -> Vec<VisualRun> {
             });
         }
     }
-    runs
+    collapse_escaped_pipes(runs)
+}
+
+/// An escaped pipe stays one construct whether or not the cell is revealed.
+///
+/// `RevealMode::active` shows the backslash of `\|` as an ordinary character, which is right for
+/// prose — the reader is looking at the source of what they typed. Inside a table cell it is not:
+/// the backslash is the only thing standing between a cell and a delimiter, and iteration 105's
+/// atomic delete recognises the pair as one construct by the hidden-backslash-then-pipe shape. A
+/// revealed backslash would let one `Backspace` split the pair, and the bare pipe would end the row.
+/// The projection therefore keeps the pair collapsed in every state, exactly as the `<br>` tag stays
+/// a replacement run (see [`table_cell_marker`]).
+fn collapse_escaped_pipes(runs: Vec<VisualRun>) -> Vec<VisualRun> {
+    let mut output = Vec::with_capacity(runs.len());
+    let mut pending = runs.into_iter().peekable();
+    while let Some(run) = pending.next() {
+        let escaped = match &run {
+            VisualRun::Text { text, .. } => text.as_str() == "\\"
+                && pending.peek().is_some_and(
+                    |next| matches!(next, VisualRun::Text { text, .. } if text.starts_with('|')),
+                ),
+            _ => false,
+        };
+        if escaped {
+            if let VisualRun::Text { source, .. } = run {
+                output.push(VisualRun::Hidden { source });
+            }
+            continue;
+        }
+        output.push(run);
+    }
+    output
 }
 
 /// The next place inside a cell where the drawn text stops matching the source.
@@ -2359,4 +2422,66 @@ fn push_text(
         text: text[start..end].to_owned(),
         style,
     });
+}
+
+#[cfg(test)]
+mod cell_reveal_tests {
+    use super::*;
+
+    fn map(source: &str, reveal_line: usize, caret: Option<SourceOffset>) -> DisplayMap {
+        build_display_map_with_source_mode(source, Revision(1), reveal_line, caret, false)
+    }
+
+    /// Iteration 106, item 3: a cell reveals its own emphasis markers when the caret touches them,
+    /// and its neighbours stay collapsed. Before this every cell was projected with
+    /// `RevealMode::inactive`, so `**bold**` in a table behaved unlike `**bold**` in a paragraph.
+    #[test]
+    fn a_cell_reveals_its_emphasis_markers_when_the_caret_touches_them() {
+        let source = "| a | b |\n| --- | --- |\n| **bold** | *it* |\n";
+        let collapsed = map(source, usize::MAX, None);
+        let row = collapsed.blocks[2]
+            .table_row
+            .as_ref()
+            .expect("a rendered row");
+        assert_eq!(row.cells[0].text, "bold");
+
+        // The caret inside `**bold**`: the whole construct reveals, exactly as `RevealMode` does for
+        // prose — touching any byte of the construct shows both markers.
+        let caret = SourceOffset(source.find("**bold**").expect("the bold cell") + 4);
+        let revealed = map(source, 2, Some(caret));
+        let row = revealed.blocks[2]
+            .table_row
+            .as_ref()
+            .expect("a rendered row");
+        assert_eq!(row.cells[0].text, "**bold**");
+        assert_eq!(
+            row.cells[1].text, "it",
+            "the cell the caret is not in stays collapsed"
+        );
+        // The drawn text and the cell text are the same thing, which is what the renderer slices.
+        let runs_text = visible_run_text(&revealed.blocks[2].runs);
+        assert!(runs_text.contains("**bold**"));
+    }
+
+    /// The collapsed constructs of a cell stay collapsed in a revealed cell: `\|` and `<br>` are one
+    /// glyph each, and iteration 105's atomic delete reads them as replacement/hidden runs.
+    #[test]
+    fn a_revealed_cell_keeps_the_collapsed_line_break_and_escape() {
+        let source = "| a | b |\n| --- | --- |\n| x<br>y \\| z | w |\n";
+        let caret = SourceOffset(source.find('x').expect("the cell"));
+        let map = map(source, 2, Some(caret));
+        let row = map.blocks[2].table_row.as_ref().expect("a rendered row");
+        assert_eq!(
+            row.cells[0].text, "x\ny | z",
+            "the tag is still one line break and the escape still one pipe"
+        );
+        assert!(
+            map.blocks[2]
+                .runs
+                .iter()
+                .any(|run| matches!(run, VisualRun::Replacement { .. })),
+            "the `<br>` tag must stay a replacement run: {:?}",
+            map.blocks[2].runs
+        );
+    }
 }

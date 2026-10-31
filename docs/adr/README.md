@@ -374,3 +374,14 @@ Changes to the architectural rules in the implementation handbook require an ADR
 - [ADR-0229](0229-iteration-105-the-add-row-band-lives-below-the-border.md) — the add-row band is a
   sibling below the bordered row, so the column rules and the table's bottom border meet instead of
   leaving a gap, and the `+` reads as a control under the table.
+- [ADR-0230](0230-iteration-106-a-hover-names-a-row-not-a-position.md) — the Git sidebar's hover is
+  remembered as a row identity (section + path, or the section header) instead of a list index, so a
+  status refresh, a stage, an unstage or a filter keystroke cannot move its `+`/`−` controls to
+  another file, and a row that leaves the list drops its hover with it.
+- [ADR-0231](0231-iteration-106-a-rename-is-staged-as-a-pair.md) — staging one half of a rename stages
+  the other, by the same bytes-against-`HEAD` rule the trash rescue already uses, so a manual commit
+  after a move records `R100` and `git log --follow` walks through it; the auto-commit path is
+  measured with a test of its own instead of being assumed.
+- [ADR-0232](0232-iteration-106-a-table-cell-is-the-unit-of-the-carets-gestures.md) — inside a rendered
+  table row the cell is the unit: the cell that owns the caret reveals its own emphasis markers while
+  its neighbours stay collapsed, and a third click selects that cell's text instead of the row's line.

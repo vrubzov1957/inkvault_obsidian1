@@ -237,6 +237,26 @@ fn cell_caret_range(row: &TableRowGeometry, cell: &Range<SourceOffset>) -> Range
     at..at
 }
 
+/// The source range of the cell a gesture on `caret` covers (iteration 106, item 4).
+///
+/// A pipe-table row *is* one source line, so the line gesture a third click performs selects every
+/// cell of the row. Inside a rendered table the row is drawn as cells, and the cell is the unit the
+/// reader pointed at — so the third click selects the cell's own text and nothing else.
+///
+/// `None` when the caret is not in an editable cell — prose, the delimiter row, or a padded cell that
+/// holds no text at all — which leaves the caller's line gesture in place.
+#[must_use]
+pub(super) fn table_cell_range_at(
+    map: &DisplayMap,
+    caret: SourceOffset,
+) -> Option<Range<SourceOffset>> {
+    let table = table_geometry_at(map, caret)?;
+    let row = table.rows.get(table.row)?;
+    let cell = row.cells.get(table.column)?;
+    let range = cell_caret_range(row, cell);
+    (range.start.0 < range.end.0).then_some(range)
+}
+
 /// The plan for a key that needs a line break inside a cell.
 #[must_use]
 pub(super) fn table_line_break_plan() -> TablePlan {
@@ -738,5 +758,43 @@ mod tests {
         let source = "before<br>after\n";
         let map = map(source);
         assert_eq!(table_atomic_span(&map, SourceOffset(10), false), None);
+    }
+
+    /// Iteration 106, item 4: a third click selects the cell the pointer is in, not the row's line.
+    #[test]
+    fn a_third_click_selects_the_cell_and_not_the_row() {
+        let source = source();
+        let map = map(&source);
+        let cell = table_cell_range_at(&map, at(&source, "b |")).expect("a table cell");
+        assert_eq!(&source[cell.start.0..cell.end.0], "b");
+        assert!(
+            !source[cell.start.0..cell.end.0].contains('|'),
+            "the row's pipes are chrome, not the selection"
+        );
+        // The header cell too, and the first column, so the answer is not "the last cell".
+        let first = table_cell_range_at(&map, at(&source, "one")).expect("a header cell");
+        assert_eq!(&source[first.start.0..first.end.0], "one");
+    }
+
+    #[test]
+    fn prose_and_the_delimiter_row_have_no_cell_to_select() {
+        let source = source();
+        let map = map(&source);
+        assert_eq!(table_cell_range_at(&map, at(&source, "Notes")), None);
+        assert_eq!(table_cell_range_at(&map, at(&source, "---")), None);
+        // A short row's real cell still selects its own text; the padded empty cell beside it has
+        // nothing to select, which is why `table_cell_range_at` reports an empty range as `None`.
+        let short = "| one | two |\n| --- | --- |\n| a | b |\n| c |\n";
+        let short_map =
+            build_display_map_with_source_mode(short, Revision(1), usize::MAX, None, false);
+        assert_eq!(
+            table_cell_range_at(&short_map, at(short, "c |")),
+            Some(at(short, "c")..SourceOffset(at(short, "c").0 + 1))
+        );
+        assert_eq!(
+            table_cell_range_at(&short_map, SourceOffset(short.trim_end().len())),
+            None,
+            "the padded cell holds no text"
+        );
     }
 }

@@ -1427,27 +1427,26 @@ impl WorkspaceWindow {
     ///
     /// Remember which Git changes row the pointer is over, so its controls have somewhere to be.
     ///
-    /// Returns whether the state moved, so a hover that repeats (or a drag across the panel) does not
-    /// ask for a repaint on every pointer event.
+    /// The row is named by its **identity** — the section and the file's path, or the section header
+    /// — and never by its position in the list (iteration 106, item 1). The list is rebuilt on every
+    /// status refresh (twice a second) and whenever a file is staged, which moves it from Changes to
+    /// Staged and shifts every row below it. A remembered *index* then pointed at whatever row now
+    /// sat in that slot, so the `+` appeared on a file the pointer was not over, or on none: the
+    /// flicker the reader reported. A path cannot move.
+    ///
+    /// Nothing is repainted when the state did not move, so a hover that repeats (or a drag across
+    /// the panel) does not ask for a frame per pointer event.
     pub(super) fn set_git_row_hovered(
         &mut self,
-        row: usize,
+        target: GitHoverTarget,
         hovered: bool,
         cx: &mut Context<Self>,
     ) {
-        // A leave only clears the row it belongs to. Hover events arrive in no guaranteed order when
-        // the pointer crosses a row boundary -- the new row's enter can land before the old row's
-        // leave -- so an unconditional clear would race the enter and the controls would flicker:
-        // shown, gone, shown again, exactly what the reader reported.
-        let next = if hovered {
-            Some(row)
-        } else {
-            self.git_hovered_row.filter(|current| *current == row)
-        };
-        if self.git_hovered_row == next {
+        let next = next_git_hover(self.git_hovered.as_ref(), &target, hovered);
+        if self.git_hovered == next {
             return;
         }
-        self.git_hovered_row = next;
+        self.git_hovered = next;
         cx.notify();
     }
 
@@ -1455,6 +1454,16 @@ impl WorkspaceWindow {
         let changes = self.git.changes.clone();
         let filter = self.git_changes_filter.folded();
         let rows = git_change_rows(&changes, &filter);
+        // A row that leaves the list cannot clear its own hover: the pointer never leaves it, it is
+        // simply gone (the file was staged into the other section, committed, or reverted). Dropping
+        // the hover with it keeps the `+` from outliving the file it belongs to.
+        if let Some(hovered) = self.git_hovered.clone()
+            && !rows
+                .iter()
+                .any(|row| row.hover_target(&changes).as_ref() == Some(&hovered))
+        {
+            self.git_hovered = None;
+        }
         if self.git_changes_list.item_count() != rows.len() {
             // A row count that changed (a file staged, a filter keystroke) must not throw the reader
             // back to the top of the list. `reset` is required — the list's count has to match the
@@ -1522,12 +1531,6 @@ impl WorkspaceWindow {
         let staged_paths_for_list = staged_paths.clone();
         let unstaged_paths_for_list = unstaged_paths.clone();
         let list_view = list(self.git_changes_list.clone(), move |index, _window, app| {
-            // Read the hovered row *through the app the list hands the closure*, not from a value
-            // captured before it: the closure is re-invoked per visible row per frame, and a
-            // captured boolean would freeze at whatever the hover was when the list was built.
-            let hovered = weak
-                .upgrade()
-                .is_some_and(|entity| entity.read(app).git_hovered_row == Some(index));
             let Some(row) = rows_for_list.get(index).copied() else {
                 // The item count is spliced from `rows` and this closure reads a clone of it. A
                 // commit replaces `git.changes` from the worker result, so the count and this
@@ -1538,6 +1541,16 @@ impl WorkspaceWindow {
                     .w_full()
                     .into_any_element();
             };
+            // The row's identity, which is what the hover is remembered by. A change index that no
+            // longer resolves names no row, and no row can be hovered without a pointer on it.
+            let hover_target = row.hover_target(&changes_for_list);
+            // Read the hovered row *through the app the list hands the closure*, not from a value
+            // captured before it: the closure is re-invoked per visible row per frame, and a
+            // captured boolean would freeze at whatever the hover was when the list was built.
+            let hovered = hover_target.as_ref().is_some_and(|target| {
+                weak.upgrade()
+                    .is_some_and(|entity| entity.read(app).git_hovered.as_ref() == Some(target))
+            });
             match row {
                 GitChangeRow::Header(section) => {
                     let (title, paths, staged) = match section {
@@ -1550,6 +1563,7 @@ impl WorkspaceWindow {
                     };
                     let bulk_weak = weak.clone();
                     let hover_weak = weak.clone();
+                    let header_target = hover_target.clone();
                     div()
                         .id(("git-section-header", index))
                         .h(rems(GIT_CHANGE_ROW_HEIGHT / 16.0))
@@ -1566,7 +1580,9 @@ impl WorkspaceWindow {
                         // file controls are: a section title is not a button.
                         .on_hover(move |hovered, _window, app| {
                             let _ = hover_weak.update(app, |this, cx| {
-                                this.set_git_row_hovered(index, *hovered, cx);
+                                if let Some(target) = header_target.clone() {
+                                    this.set_git_row_hovered(target, *hovered, cx);
+                                }
                             });
                         })
                         .child(title)
@@ -1677,6 +1693,7 @@ impl WorkspaceWindow {
                     let open_path = path.clone();
                     let open_weak = weak.clone();
                     let tooltip_weak = weak.clone();
+                    let row_target = hover_target.clone();
                     let tooltip_key_hover = format!("git-change-tooltip:{path}");
                     let tooltip_path = path.clone();
                     div()
@@ -1700,7 +1717,9 @@ impl WorkspaceWindow {
                                 // Same gesture, second reader: the row's controls. One hover
                                 // callback rather than two, so the tooltip and the buttons can
                                 // never disagree about which row the pointer is over.
-                                this.set_git_row_hovered(index, *hovered, cx);
+                                if let Some(target) = row_target.clone() {
+                                    this.set_git_row_hovered(target, *hovered, cx);
+                                }
                             });
                         })
                         .child(
@@ -2808,10 +2827,44 @@ fn file_size_label(bytes: u64) -> String {
 }
 
 /// Which of the panel's two virtual sections a git row belongs to (iteration 73, item 9).
+///
+/// `pub(super)` because [`GitHoverTarget`] carries it to the window, which owns the hover state.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum GitSection {
+pub(super) enum GitSection {
     Staged,
     Changes,
+}
+
+/// Which row of the Source Control list the pointer is over (iteration 106, item 1).
+///
+/// **Identity, not position.** The list is a pure function of `git.changes` and the filter, and the
+/// changes are replaced by every status refresh and every stage/unstage; a row's index is therefore
+/// a fact about one snapshot. The path is not — a file keeps its name when it moves from Changes to
+/// Staged, and a section header has no path, so its identity is its section.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum GitHoverTarget {
+    Section(GitSection),
+    File { section: GitSection, path: String },
+}
+
+/// The hover a pointer event asks for.
+///
+/// A leave only clears the row it belongs to. Hover events arrive in no guaranteed order when the
+/// pointer crosses a row boundary — the new row's enter can land before the old row's leave — so an
+/// unconditional clear would race the enter and the controls would flicker: shown, gone, shown
+/// again. An enter always wins, because it is the newer fact about where the pointer is.
+fn next_git_hover(
+    current: Option<&GitHoverTarget>,
+    target: &GitHoverTarget,
+    hovered: bool,
+) -> Option<GitHoverTarget> {
+    if hovered {
+        Some(target.clone())
+    } else if current == Some(target) {
+        None
+    } else {
+        current.cloned()
+    }
 }
 
 /// One row of the Source Control list: a section separator or a file.
@@ -2821,6 +2874,25 @@ enum GitChangeRow {
     Header(GitSection),
     /// A file, addressed by its index into the unfiltered `git.changes`.
     File { index: usize, section: GitSection },
+}
+
+impl GitChangeRow {
+    /// The row's stable identity, or `None` for a file index the snapshot no longer holds.
+    ///
+    /// The index is what addresses the change; the identity is what the hover remembers. A row whose
+    /// index no longer resolves is a frame where the count and the snapshot disagree, and it cannot
+    /// be hovered because there is nothing to draw controls for.
+    fn hover_target(&self, changes: &[GitChange]) -> Option<GitHoverTarget> {
+        match self {
+            Self::Header(section) => Some(GitHoverTarget::Section(*section)),
+            Self::File { index, section } => {
+                changes.get(*index).map(|change| GitHoverTarget::File {
+                    section: *section,
+                    path: change.path.clone(),
+                })
+            }
+        }
+    }
 }
 
 /// The rows the panel shows for `changes` under `filter` (iteration 73, item 9).
@@ -3101,5 +3173,100 @@ mod tests {
         assert_eq!(entries[rows[1]].oid, "bbb");
         // A miss yields no rows at all rather than a row that indexes nothing.
         assert!(git_history_rows(&entries, "zzz").is_empty());
+    }
+}
+
+#[cfg(test)]
+mod hover_tests {
+    use super::*;
+
+    fn change(path: &str, staged: bool, unstaged: bool) -> GitChange {
+        GitChange {
+            path: path.to_owned(),
+            staged,
+            unstaged,
+            untracked: false,
+            renamed_from: None,
+        }
+    }
+
+    /// Iteration 106, item 1: an enter claims the row, and a leave only clears the row it belongs to.
+    #[test]
+    fn a_leave_only_clears_the_row_it_belongs_to() {
+        let a = GitHoverTarget::File {
+            section: GitSection::Changes,
+            path: "a.md".into(),
+        };
+        let b = GitHoverTarget::File {
+            section: GitSection::Changes,
+            path: "b.md".into(),
+        };
+        let hovered = next_git_hover(None, &a, true);
+        assert_eq!(hovered.as_ref(), Some(&a));
+        // The next row's enter can arrive before this row's leave.
+        let hovered = next_git_hover(hovered.as_ref(), &b, true);
+        assert_eq!(hovered.as_ref(), Some(&b), "an enter is the newer fact");
+        let hovered = next_git_hover(hovered.as_ref(), &a, false);
+        assert_eq!(
+            hovered.as_ref(),
+            Some(&b),
+            "a stale leave cannot clear another row"
+        );
+        assert_eq!(next_git_hover(hovered.as_ref(), &b, false), None);
+    }
+
+    /// The file keeps its identity when staging moves it into the other section: the rows shift, the
+    /// target does not. This is the defect the reader reported — the `+` stayed on a slot, not a file.
+    #[test]
+    fn staging_a_file_moves_its_row_but_not_its_identity() {
+        let mut changes = vec![change("a.md", false, true), change("b.md", false, true)];
+        let rows = git_change_rows(&changes, "");
+        assert_eq!(
+            rows[2].hover_target(&changes),
+            Some(GitHoverTarget::File {
+                section: GitSection::Changes,
+                path: "a.md".into(),
+            })
+        );
+        changes[0].staged = true;
+        changes[0].unstaged = false;
+        let rows = git_change_rows(&changes, "");
+        let position = rows
+            .iter()
+            .position(|row| {
+                row.hover_target(&changes)
+                    .is_some_and(|target| match target {
+                        GitHoverTarget::File { path, .. } => path == "a.md",
+                        GitHoverTarget::Section(_) => false,
+                    })
+            })
+            .expect("the file is still listed");
+        assert_ne!(position, 2, "the row moved");
+        assert_eq!(
+            rows[position].hover_target(&changes),
+            Some(GitHoverTarget::File {
+                section: GitSection::Staged,
+                path: "a.md".into(),
+            }),
+            "and the identity still names the same file"
+        );
+    }
+
+    /// A row whose change the snapshot no longer holds names nothing, so it can draw no controls.
+    #[test]
+    fn a_row_whose_change_is_gone_has_no_identity() {
+        let changes = vec![change("a.md", false, true)];
+        assert_eq!(
+            GitChangeRow::File {
+                index: 7,
+                section: GitSection::Changes
+            }
+            .hover_target(&changes),
+            None
+        );
+        assert_eq!(
+            GitChangeRow::Header(GitSection::Staged).hover_target(&[]),
+            Some(GitHoverTarget::Section(GitSection::Staged))
+        );
     }
 }

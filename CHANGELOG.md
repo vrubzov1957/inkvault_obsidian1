@@ -1,5 +1,28 @@
 # Changelog
 
+## Iteration 106 — hover has an owner, a staged rename keeps its history, and a table cell reveals and selects its own text — 2026-10-31
+
+- **The Git sidebar's `+`/`−`/revert controls stay on the row the pointer is actually over.** The
+  hover was remembered as a *list index*, and the list is rebuilt on every status refresh (twice a
+  second) and whenever a file is staged — which moves it from Changes to Staged and shifts every row
+  below it. The controls therefore appeared on whatever row had moved into that slot, or on none:
+  the flicker the reader reported. A row is now named by its identity (section + path, or the section
+  header), a leave only clears the row it belongs to, and a row that leaves the list drops its hover.
+  ADR-0230.
+- **A manual commit after a rename or move records a rename, not an addition.** `git status` reports a
+  filesystem move as two rows (`D old` + `?? new`), and staging one half is what split the history.
+  The per-file and per-section stage controls now stage both halves, by the same bytes-against-`HEAD`
+  pairing the trash rescue already uses to recognise an external move, so the following Commit records
+  `R100` and `git log --follow` walks through the move. The auto-commit path was measured with a test
+  of its own rather than trusted: it already did this with one `git add -A`. ADR-0231.
+- **`**bold**` and `*italic*` reveal inside a table cell when the caret touches them.** Every cell was
+  projected with `RevealMode::inactive`, so a cell behaved unlike the paragraph beside it. Only the
+  cell that owns the caret reveals, its neighbours stay collapsed, and the collapsed constructs of a
+  cell (`\|`, `<br>`) keep collapsing so iteration 105's atomic delete still applies. ADR-0232.
+- **A third click in a table cell selects that cell's text, not the whole row.** A pipe-table row is one
+  source line, so the line gesture selected every cell of it, pipes included. Inside a rendered table
+  the cell is the unit the reader pointed at. ADR-0232.
+
 ## Iteration 105 — a keystroke stops scanning the note, and a table's keys belong to the cell — 2026-10-30
 
 - **Editing a large note no longer scans it several times per keystroke.** On the reader's own
