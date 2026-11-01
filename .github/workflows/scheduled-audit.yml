@@ -43,7 +43,7 @@ jobs:
           cargo run -p inkvault-core --release --locked --example generate_benchmark -- fixtures/benchmark-vault 20000
           cargo run -p inkvault-search-index --release --locked --example bench_search -- fixtures/benchmark-vault > benchmark-search.txt
           cargo run -p inkvault-core --release --locked --example bench_editor -- fixtures/benchmark-vault > benchmark-editor.txt
-      - uses: actions/upload-artifact@v7.0.1
+      - uses: actions/upload-artifact@v7.0.2
         with:
           name: audit-${{ runner.os }}
           path: |
