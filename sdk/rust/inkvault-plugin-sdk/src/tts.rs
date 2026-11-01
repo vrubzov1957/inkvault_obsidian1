@@ -205,7 +205,6 @@ pub fn validate_output(value: &SynthesisOutput) -> Result<(), ProviderError> {
     Ok(())
 }
 
-
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -1,6 +1,6 @@
 param([switch]$Fix)
 $ErrorActionPreference = "Stop"
-$Toolchain = "1.98.0"
+$Toolchain = "1.99.1"
 $Target = "wasm32-wasip2"
 
 if (-not (Get-Command rustup -ErrorAction SilentlyContinue)) {

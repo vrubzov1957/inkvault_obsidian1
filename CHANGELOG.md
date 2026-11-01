@@ -1,5 +1,67 @@
 # Changelog
 
+## Iteration 107 — the toolchain is pinned exactly, and the 2026-10 advisory batch is taken — 2026-11-01
+
+### Round 2 — the plugin trees build with the workspace compiler (`ADR-0233`)
+
+- **The sample plugins and the author SDK were pinned two toolchains behind, and it was not cosmetic.**
+  `scripts/plugin-cargo.sh` defaulted to `1.98.0`, `scripts/plugin-preflight.ps1` required `1.98.0`, the
+  three plugin `Cargo.toml`s declared `rust-version = "1.98.0"`, while both `Justfile`s and
+  `plugin-preflight.sh` passed `1.99` and `rust-toolchain.toml` pins `1.99.1`. Measured consequence:
+  `wasm32-wasip2` was installed **only on 1.98.0**, so the sample build could not run as written.
+- **One number per meaning now.** The build compiler is the exact channel from `rust-toolchain.toml`
+  (`1.99.1`) in the Justfiles, `plugin-cargo.sh`, both preflights and the quickstart; `rust-version` is
+  the MSRV floor (`1.99`) in the plugin/SDK manifests. The WASI target is installed on the pinned
+  toolchain.
+- **CI derives the channel instead of typing it.** `ci`, `manual-packages`, `release-macos` and
+  `scheduled-audit` installed `1.98.0` literally — the same drift that made the sample job install a
+  compiler the samples do not use. They now run `rustup show` (as `release.yml` already did) and add
+  `wasm32-wasip2` to the active toolchain.
+- **`wit-bindgen` moves `=0.59.0` → `=0.63.0` in both plugins**, still an exact pin. Admitted by
+  measurement: both trees build and test `--locked` on 1.99.1, `wasm-tools validate` accepts both
+  rebuilt components, `wasm-tools component wit` names the same exported world, and both components
+  **instantiate on the host** (wasmtime 48.0.8, Pulley and Cranelift lanes). No plugin source changed.
+- **`source-audit.sh`'s "toolchain pinned" guard was failing** — it still grepped for `channel =
+  "1.99"`, left behind by the 1.99.1 bump. It now asserts the property (an exact `X.Y.Z` channel whose
+  `X.Y` equals the declared MSRV), so the next bump cannot strand it.
+- **A pre-existing `fmt` failure in the SDK was repaired**: `sdk/rust/inkvault-plugin-sdk/src/tts.rs`
+  had a double blank line the workspace-wide `cargo fmt --all --check` never reaches. `source-audit` is
+  now **PASS=1011 FAIL=0**, and both plugin locks are clean under `cargo audit`.
+
+- **The toolchain channel is now pinned exactly (`1.99.1`).** It was `1.99`, which already resolved
+  to 1.99.1, so nothing about the current build changed — but a floating channel means two machines can
+  build the same commit with different compilers, and a patch release can enter a build without a diff.
+  `1.99.1` is the newest stable (`rustup check`). The workspace `rust-version` stays `1.99` because it
+  is an MSRV floor rather than a build pin, and `scripts/cargo_toolchain.sh` still derives the exact
+  `cargo`/`rustc` from the one line, so there is still no second version literal in the tree.
+- **The 2026-10 advisory batch is taken, and it was not cosmetic.** `cargo audit` reported **21
+  vulnerabilities**; after this iteration it reports **2**, and both are upstream-blocked (§ below).
+  Two exact pins moved inside their own lines, because a security fix is the one thing that reopens a
+  pinned contract:
+  - `wasmtime`/`wasmtime-wasi` `=48.0.5` → **`=48.0.8`**, the last patch of the 48 line, which fixes
+    the whole batch including RUSTSEC-2026-0379 (aarch64 Cranelift `br_table` jumping to the wrong
+    target, **9.9 critical**) and RUSTSEC-2026-0352 (`wasmtime-wasi` filesystem sandbox escape through
+    a symlink rename, 8.8). The line is kept rather than jumping to 49/50: a runtime generation is its
+    own migration.
+  - `pulldown-cmark` `=0.13.4` → **`=0.13.6`**, closing RUSTSEC-2026-0414 (exponential event growth
+    with `ENABLE_WIKILINKS`, 7.5).
+- **Everything else moved inside semver** (`cargo update`, `Cargo.lock` touched twice: `+557 / −486`
+  then the two pinned bumps). The remaining `=` pins are measured, ADR-backed contracts (`gpui =0.2.2`,
+  `rusqlite =0.41.0`, `tree-sitter =0.26.13`, `spellbook =0.4.2`, `latex-rust =3.0.1`) and a maintenance
+  iteration does not renegotiate them.
+- **Why two advisories remain, both stated rather than suppressed:** `crypto-bigint 0.5.5`
+  (RUSTSEC-2026-0387) and `rsa 0.9.10` (RUSTSEC-2023-0071, "no fixed upgrade is available") reach the
+  graph only through **`jsonwebtoken 10.2.0`** (`p256`/`p384` 0.13 and `rsa`). `jsonwebtoken 11.1.0` —
+  the current release — still pins `p256 0.13.2` and `p384 0.13.0`, so a major bump would not close
+  either advisory while breaking the encode/decode API; and the `p256`/`p384` support is required by
+  the vendored `oxcrypt-core` container format (`rust_crypto` feature). Nothing is silenced in a
+  `deny.toml` ignore; the finding is left visible until upstream moves.
+- **No architectural change, so no ADR.** The workspace type-checks and its suites pass on the bumped
+  graph. The only build note is the pre-existing future-incompatibility warning from `block 0.1.6` and
+  `proc-macro-error2 2.0.1`, which belongs to `gpui 0.2.2` and predates this iteration; the same pin is
+  the reason `cargo audit` lists unmaintained transitive crates (`async-std`, `instant`, `paste`,
+  `rustls-pemfile`, `rustybuzz`) that this project cannot move without moving its UI framework.
+
 ## Iteration 106 — hover has an owner, a staged rename keeps its history, and a table cell reveals and selects its own text — 2026-10-31
 
 - **The Git sidebar's `+`/`−`/revert controls stay on the row the pointer is actually over.** The

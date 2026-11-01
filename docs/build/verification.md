@@ -11,8 +11,8 @@ The supplied `it25_test.md` reports four production dead-code warnings, six Rust
 ## Required native pass
 
 ```bash
-rustup toolchain install 1.98.0 --profile minimal --component rustfmt --component clippy
-rustup default 1.98.0
+rustup toolchain install 1.99.1 --profile minimal --component rustfmt --component clippy
+rustup default 1.99.1
 
 bash ./scripts/source-audit.sh
 cargo fmt --all --check
@@ -333,7 +333,7 @@ These checks validate structural invariants only. They do **not** establish Rust
 
 ## Required native compiler/test rerun
 
-Run from repository root on a machine with the pinned Rust 1.98.0 toolchain and project utilities available:
+Run from repository root on a machine with the pinned Rust 1.99.1 toolchain and project utilities available:
 
 ```bash
 rustup show
@@ -403,7 +403,7 @@ The artifact sandbox does not contain Rust/cargo/rustfmt/clippy/just and is not 
 
 ## Required native commands
 
-Run from repository root on macOS with the pinned Rust 1.98.0 toolchain:
+Run from repository root on macOS with the pinned Rust 1.99.1 toolchain:
 
 ```bash
 rustup show

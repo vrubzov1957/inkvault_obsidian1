@@ -1,7 +1,7 @@
 set shell := ["bash", "-eu", "-o", "pipefail", "-c"]
 
 root := justfile_directory()
-toolchain := "1.99"
+toolchain := "1.99.1"
 
 # Everything below routes cargo through scripts/plugin-cargo.sh: it pins the rustup toolchain's
 # exact cargo/rustc (so an unrelated rust on PATH cannot shadow them) and, on macOS, points

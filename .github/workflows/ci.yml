@@ -19,10 +19,11 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v7.0.1
-      - name: Install Rust 1.98.0
-        run: |
-          rustup toolchain install 1.98.0 --profile minimal --component rustfmt --component clippy
-          rustup default 1.98.0
+      - name: Install the pinned toolchain
+        # `rustup show` installs and selects the `rust-toolchain.toml` channel with its components.
+        # Pinning a number here is how the workflows drifted from the manifest once already: the
+        # tree moved to 1.99 while three of them still installed 1.98.
+        run: rustup show
       - name: Require committed lockfile
         run: test -f Cargo.lock
       - name: Validate locked dependency graph
@@ -50,11 +51,9 @@ jobs:
             build-essential clang pkg-config \
             libfontconfig-dev libwayland-dev libx11-xcb-dev \
             libxkbcommon-x11-dev libvulkan-dev libasound2-dev
-      - name: Install Rust 1.98.0
+      - name: Install the pinned toolchain
         shell: bash
-        run: |
-          rustup toolchain install 1.98.0 --profile minimal --component clippy
-          rustup default 1.98.0
+        run: rustup show
       # GPUI 0.2.2 compiles its shaders with `fxc.exe` while building for Windows, and only looks for
       # it in three fixed places that a stock runner matches none of, so without this the Windows job
       # fails inside the dependency with "Failed to find fxc.exe". No-op off Windows.
@@ -74,11 +73,12 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v7.0.1
-      - name: Install Rust 1.98.0 and WASIp2 target
+      - name: Install the pinned toolchain and the WASIp2 target
         run: |
-          rustup toolchain install 1.98.0 --profile minimal
-          rustup default 1.98.0
-          rustup target add wasm32-wasip2 --toolchain 1.98.0
+          rustup show
+          # Named from the manifest, not typed here: the sample plugin builds on the same channel the
+          # workspace pins, and a literal is what made the two disagree.
+          rustup target add wasm32-wasip2 --toolchain "$(rustup show active-toolchain | cut -d' ' -f1)"
       - name: Verify canonical TTS WIT copies
         run: |
           cmp wit/tts-provider.wit sdk/wit/tts-provider.wit

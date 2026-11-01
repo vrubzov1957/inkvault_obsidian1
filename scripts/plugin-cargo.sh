@@ -9,7 +9,7 @@
 # toolchain lib dir so the toolchain rust-lld finds its LLVM runtime.
 set -eu
 
-TOOLCHAIN="${PLUGIN_TOOLCHAIN:-1.98.0}"
+TOOLCHAIN="${PLUGIN_TOOLCHAIN:-1.99.1}"
 
 if ! command -v rustup >/dev/null 2>&1; then
   echo "ERROR: rustup is required to run plugin toolchain commands." >&2

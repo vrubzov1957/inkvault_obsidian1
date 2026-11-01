@@ -446,7 +446,22 @@ export -f search_q grep_q not_grep tree_grep_q tree_not_grep_q gq count_lines
 export git_grep_ok
 
 check "workspace manifest exists" test -f Cargo.toml
-check "toolchain pinned" grep_q 'channel = "1\.99"' rust-toolchain.toml
+# The pin is a property, not a number: `rust-toolchain.toml` must name an exact `X.Y.Z`
+# compiler (a floating `X.Y` is what let two machines build one commit with different
+# compilers), and its `X.Y` must be the floor `Cargo.toml` declares (ADR-0179 decision 4).
+# Asserting the literal instead is how this guard was left behind by the 1.99.1 bump.
+check "toolchain pinned" bash -c '
+  channel="$(sed -n "s/^channel = \"\(.*\)\"/\1/p" rust-toolchain.toml)"
+  msrv="$(sed -n "s/^rust-version = \"\(.*\)\"/\1/p" Cargo.toml)"
+  case "$channel" in
+    [0-9]*.[0-9]*.[0-9]*) ;;
+    *) echo "rust-toolchain.toml channel is not an exact X.Y.Z pin: ${channel:-<missing>}" >&2; exit 1 ;;
+  esac
+  test "${channel%.*}" = "$msrv" || {
+    echo "toolchain $channel does not match the declared MSRV ${msrv:-<missing>}" >&2
+    exit 1
+  }
+'
 check "Cargo.lock committed (handbook Gate 0)" test -f Cargo.lock
 check "generated target artifacts are ignored source, not repository content" bash -c '
   gq -Eq "^/?target/?$|^target/" .gitignore &&
@@ -2046,7 +2061,7 @@ assert "association was deferred" in research, "the research doc must record the
 assert "the deferral is resolved" in research, "and that Iteration 51 resolved it"
 assert "association disabled" not in research, "the stale Iteration 23 claim must be gone"
 PY2'
-check "Iteration 23 plugin authoring preflight pins rustup toolchain and WASI target" bash -c 'gq -q "TOOLCHAIN=\"1.99\"" scripts/plugin-preflight.sh && gq -q "TARGET=\"wasm32-wasip2\"" scripts/plugin-preflight.sh && gq -q "PLUGIN_TOOLCHAIN={{toolchain}} bash.*scripts/plugin-cargo.sh" plugins/markdown-cleanup/Justfile && gq -q "just cargo build.*--target wasm32-wasip2" plugins/markdown-cleanup/Justfile && gq -q "plugin-sample-preflight" Justfile && gq -q "wasm32-wasip2" docs/plugins/quickstart.md'
+check "Iteration 23 plugin authoring preflight pins rustup toolchain and WASI target" bash -c 'gq -q "TOOLCHAIN=\"1.99.1\"" scripts/plugin-preflight.sh && gq -q "TARGET=\"wasm32-wasip2\"" scripts/plugin-preflight.sh && gq -q "PLUGIN_TOOLCHAIN={{toolchain}} bash.*scripts/plugin-cargo.sh" plugins/markdown-cleanup/Justfile && gq -q "just cargo build.*--target wasm32-wasip2" plugins/markdown-cleanup/Justfile && gq -q "plugin-sample-preflight" Justfile && gq -q "wasm32-wasip2" docs/plugins/quickstart.md'
 check "Iteration 23 cleanup keeps localhost and non-routable HTTP links inline as code" bash -c 'gq -q "fn is_local_or_non_routable_url" crates/markdown-cleanup/src/lib.rs && gq -q "fn local_link_replacement" crates/markdown-cleanup/src/lib.rs && gq -q "localhost_and_private_links_stay_inline_as_code_instead_of_annotations" crates/markdown-cleanup/src/lib.rs && gq -q "special_non_routable_ranges_are_not_moved_to_links_appendix" crates/markdown-cleanup/src/lib.rs && gq -q "public_links_keep_existing_numbered_annotation_behavior" crates/markdown-cleanup/src/lib.rs'
 check "Iteration 23 external workspace is marked private cached bounded and conflict checked" bash -c 'gq -q "EXTERNAL_FILE_MAX_BYTES: u64 = 64 \* 1024 \* 1024" crates/core/src/external_workspace.rs && gq -q "EXTERNAL_WORKSPACE_MARKER" crates/core/src/external_workspace.rs && gq -q "export_external_entry" crates/core/src/external_workspace.rs && gq -q "external file changed since it was imported; refusing to overwrite" crates/core/src/external_workspace.rs && gq -q "empty_dirty_cache_is_not_replaced_on_reimport" crates/core/src/external_workspace.rs && gq -q "is_external_workspace_root" crates/app/src/bootstrap.rs'
 check "Iteration 23 external workspace autosaves mirrors and explicit save alone exports original" bash -c 'gq -q "mark_cache_saved" crates/app/src/ui/window && gq -q "pending_external_exports" crates/app/src/ui/window && gq -q "pending_external_save_targets" crates/app/src/ui/window && gq -q "fn spawn_external_export" crates/app/src/ui/window && gq -q "export_external_entry_to" crates/app/src/ui/window && gq -q "SaveIntent::Explicit" crates/app/src/ui/window && gq -q "create_unsourced_mirror" crates/app/src/ui/window && gq -q "FileOperationKind::Move" crates/app/src/ui/window'

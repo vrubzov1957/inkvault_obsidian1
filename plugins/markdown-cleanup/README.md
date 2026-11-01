@@ -7,7 +7,7 @@ logic implements the tiny Rust SDK, while `wit-bindgen` is only the generated gu
 
 ## Build
 
-Requirements: InkVault's pinned Rust toolchain (`1.99`) and `just`.
+Requirements: InkVault's pinned Rust toolchain (`1.99.1`, `rust-toolchain.toml`) and `just`.
 
 ```sh
 cd plugins/markdown-cleanup

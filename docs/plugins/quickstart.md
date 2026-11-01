@@ -63,7 +63,8 @@ Not supported yet:
 
 ## Pinned Rust/WASI preflight
 
-The sample plugin is intentionally built with the repository toolchain **Rust 1.99** and the
+The sample plugin is intentionally built with the repository toolchain **Rust 1.99.1** (the exact
+channel `rust-toolchain.toml` pins; the crates declare `rust-version = "1.99"` as their floor) and the
 **`wasm32-wasip2`** target. Do not rely on whichever `cargo` happens to be first in `PATH`.
 
 Before a test/build, run the cheap prerequisite check:
@@ -81,9 +82,9 @@ just plugin-sample-setup
 Equivalent exact commands are:
 
 ```bash
-rustup toolchain install 1.99 --profile minimal
-rustup target add wasm32-wasip2 --toolchain 1.99
-rustup run 1.99 cargo build \
+rustup toolchain install 1.99.1 --profile minimal
+rustup target add wasm32-wasip2 --toolchain 1.99.1
+rustup run 1.99.1 cargo build \
   --manifest-path plugins/markdown-cleanup/Cargo.toml \
   --target wasm32-wasip2 --release --locked
 ```
