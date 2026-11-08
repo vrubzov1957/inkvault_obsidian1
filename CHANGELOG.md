@@ -1,5 +1,48 @@
 # Changelog
 
+## Iteration 108 — the memory-leak audit's findings are closed — 2026-11-08
+
+From `docs/working/inkvault-iteration-108-worklog-leak-audit.md`, a three-day profile of build `0.1.0-106` (947 MB footprint,
+10.2 M live allocations). Two of its findings were real leaks and two were chronic holders.
+
+- **The search index's health audit could not converge, and that was the engine of the growth
+  (`ADR-0234`).** It compares `(mtime_ns, size_bytes)` from the vault tree with the same pair in
+  `files`, and three of the four writers stored a timestamp it could never accept:
+  `load_note_from_storage` hard-coded `modified: None` (→ `0`) for repair and incremental indexing, and
+  `index_document` wrote `SystemTime::now()`. All 550 notes were therefore permanently "outdated":
+  **889 passes in one day**, up to 395 in an hour, each reading and rewriting every note — 114 h of
+  user CPU over three days and a 202.8 MiB index for 56.8 MiB of Markdown.
+  - `LoadedObject`/`EngineObject` now carry `modified` and `stored_len` from the same `fs` metadata the
+    backend already reads, and `load_note_from_storage` returns them. That also fixes a second,
+    independent divergence on encrypted vaults, where the tree reports the *ciphertext* size while the
+    index stored the plaintext length.
+  - The initial index copies the tree node it is iterating; the repair writes back the pair it just
+    audited instead of re-stat-ing (a re-stat can observe a newer mtime and start a second divergence).
+  - `index_document` is deleted: the save completion now hands the path to the same reader the watcher
+    uses, so no index row is ever written from a guess.
+  - The repair loop is capped at **three consecutive passes**; past that the audit keeps reporting but
+    stops rewriting, so a future metadata mismatch degrades visibly instead of spinning forever.
+- **The macOS spell checker leaked every Objective-C object it made (`ADR-0236`).** The in-process
+  `NSSpellChecker` pass runs on a plain `std::thread`, which has no autorelease pool, so nothing it
+  autoreleased was ever released: measured **1 122 651** `NSTaggedPointerStringCStringContainer`,
+  **19 503** `NSXPCSpellServerClientContext`, 4 162 undrained pools. `macos_spellcheck::scan` now runs
+  its body inside `objc2::rc::autoreleasepool`, at the FFI boundary where every future AppKit call from
+  that thread is covered. No new `unsafe` — the wrapper is safe.
+- **The correction snapshot kept three copies of the vocabulary and rebuilt them on every index
+  version (`ADR-0235`).** `exact` (a clone of all 122 517 terms) is gone — the term list is already
+  sorted, so a binary search answers the same question — and the symmetric-delete index (up to 750 k
+  keys) is now built by the first typo query instead of on every rebuild. The reader's snapshot channel
+  is bounded to one pending snapshot instead of an unbounded queue that only drained on a search.
+- **The editor's revision-keyed caches held history (`ADR-0237`).** 2048 prepared blocks and 1024
+  shaped lines keyed by `revision` — a value that changes on every keystroke — meant the limits filled
+  with blocks no later frame could ask for. They are now swept when the active document's revision
+  moves, so the limits bound distinct blocks instead of how long the reader has been typing.
+- **Checked and deliberately unchanged:** `EditorNumberShapeKey` already keys without a revision, and
+  `theme::generation` / `typography_generation` already move only on a real change. §8 of the audit (the
+  32-byte and 950 KB allocation classes) needs a live `MallocStackLogging` run and is not attributed.
+- **Repaired a pre-existing index gap:** `ADR-0233` (iteration 107) was written but never listed in
+  `docs/adr/README.md`.
+
 ## Iteration 107 — the toolchain is pinned exactly, and the 2026-10 advisory batch is taken — 2026-11-01
 
 ### Round 2 — the plugin trees build with the workspace compiler (`ADR-0233`)

@@ -96,8 +96,14 @@ fn worker_loop(
     redact_sensitive: bool,
 ) {
     let (refresh_tx, refresh_rx) = std::sync::mpsc::sync_channel::<()>(1);
+    // One pending snapshot, not a queue of them. This channel used to be unbounded, and its consumer
+    // only drains it when a search request arrives — so a rebuild storm (which is what an index that
+    // rewrites every note produces) could queue snapshot after snapshot, each holding a full copy of
+    // the vocabulary, with nobody to take them (ADR-0235). With a capacity of one, the builder blocks
+    // after the second snapshot: at most one is in flight and one waits, and the next refresh signal
+    // that arrived while it was blocked is picked up as soon as the consumer drains.
     let (snapshot_tx, snapshot_rx) =
-        std::sync::mpsc::channel::<Result<CorrectionSnapshot, String>>();
+        std::sync::mpsc::sync_channel::<Result<CorrectionSnapshot, String>>(1);
     let builder_path = path.clone();
     let builder_key = key.as_ref().map(|key| Zeroizing::new(**key));
     let _ = thread::Builder::new()
@@ -125,11 +131,13 @@ fn worker_loop(
         while let Ok(next) = snapshot_rx.try_recv() {
             match next {
                 Ok(next) => {
+                    let stats = next.stats();
                     tracing::debug!(
-                        terms = next.stats().terms,
-                        delete_keys = next.stats().delete_keys,
-                        postings = next.stats().postings,
-                        typo_enabled = next.stats().typo_enabled,
+                        terms = stats.terms,
+                        delete_keys = stats.delete_keys,
+                        postings = stats.postings,
+                        typo_enabled = stats.typo_enabled,
+                        deletes_built = stats.deletes_built,
                         "search correction snapshot refreshed"
                     );
                     snapshot = Some(Arc::new(next));

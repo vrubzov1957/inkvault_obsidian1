@@ -118,10 +118,15 @@ impl CryptomatorEngine for FakeCryptomatorEngine {
             .get(path.0.as_str())
             .ok_or(StorageError::Missing)?
             .clone();
+        let stored_len = bytes.len() as u64;
         Ok(EngineObject {
             version: Self::version(&bytes),
             bytes: bytes.into(),
             kind: StorageEntryKind::Markdown,
+            // This fake keeps its notes in a map, so there is no stored object to stat. A scan of it
+            // is empty too, so `None`/the plaintext length is the consistent answer, not a shortcut.
+            modified: None,
+            stored_len,
         })
     }
     fn create_file(

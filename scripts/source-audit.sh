@@ -13972,6 +13972,161 @@ for number in range(217, 222):
     assert "ADR-0%d" % number in report, number
 PY103F'
 
+check "Iteration 108 the index records the storage pair and never invents one" bash -c 'python3 -S - <<"PY108A"
+from pathlib import Path
+import re
+
+
+def text(rel):
+    return Path(rel).read_text(encoding="utf-8")
+
+
+def flat(rel):
+    return re.sub(r"\s+", " ", text(rel))
+
+
+# The storage is the one source of the pair, because the vault tree reads the same fields of the same
+# object. A reader that answers None, or a writer that answers the clock, makes every note permanently
+# outdated and the health audit cannot converge (ADR-0234).
+types = text("crates/core/src/vault/storage/types.rs")
+# The two fields are pinned inside the struct that must carry them: `StorageEntry` has a `modified`
+# field of the same shape, so a file-wide substring would still match after this one was removed.
+loaded_object = types.split("pub struct LoadedObject {", 1)[1].split("\n}", 1)[0]
+assert "pub modified: Option<SystemTime>," in loaded_object, "LoadedObject does not carry the stored mtime"
+assert "pub stored_len: u64," in loaded_object, "LoadedObject does not carry the stored length"
+
+file_io = text("crates/core/src/document/file_io.rs")
+assert "modified: object.modified," in file_io, "load_note_from_storage answers a made-up mtime"
+assert "stored_len: object.stored_len," in file_io, "load_note_from_storage answers a made-up length"
+assert "modified: None," not in file_io, "load_note_from_storage hard-codes None again"
+
+helpers = text("crates/app/src/ui/window/lifecycle_helpers.rs")
+assert "StoredFileMeta::from_node(&node)" in helpers, "the initial index does not copy the tree node"
+assert "fn index_document(" not in helpers, "index_document is back, and it invents a timestamp"
+assert helpers.count("mtime_ns: stored.mtime_ns,") == 1, "the initial index does not write the stored pair"
+assert helpers.count("size_bytes: stored.size_bytes,") == 1, "the initial index does not write the stored length"
+
+window = text("crates/app/src/ui/window/mod.rs")
+assert window.count("mtime_ns: stored.mtime_ns,") == 2, "incremental indexing or the repair does not write the stored pair"
+assert window.count("size_bytes: stored.size_bytes,") == 2, "incremental indexing or the repair does not write the stored length"
+assert "mtime_ns: SystemTime::now()" not in window, "an index row is written from the clock again"
+# The repair writes back the pair it compared, not a fresh stat: two stats microseconds apart are two
+# different answers on a filesystem being written to, and the repair would chase its own tail.
+assert flat("crates/app/src/ui/window/mod.rs").count(
+    "let stored = expected_meta .get(path) .copied() .unwrap_or_else(|| StoredFileMeta::from_loaded(&loaded));"
+) == 1, "the repair does not write the pair it audited"
+assert "const INDEX_HEALTH_MAX_REPAIR_PASSES: u32 = 3;" in window, "the repair loop has no cap"
+assert window.count("repair_allowed") >= 3, "the cap is not wired into the audit thread"
+PY108A'
+
+check "Iteration 108 a background AppKit call owns an autorelease pool" bash -c 'python3 -S - <<"PY108B"
+from pathlib import Path
+
+module = Path("crates/app/src/platform/macos_spellcheck.rs").read_text(encoding="utf-8")
+# A std::thread has no pool, so every autoreleased object AppKit makes on it waits for a thread that
+# lives as long as the application. The pool belongs at this boundary, where every future AppKit call
+# from that thread is already inside it (ADR-0236).
+assert "objc2::rc::autoreleasepool(|_pool| scan_in_pool(text))" in module, (
+    "the spell-check pass is not inside an autorelease pool"
+)
+assert "fn scan_in_pool(text: &str) -> Result<SpellcheckScan, String> {" in module, (
+    "the pass body is not the pooled function"
+)
+# The module names the symbol in prose directly above the boundary, so the count that matters is the
+# count in code: a second pool there would mean this boundary is not the one pool.
+code = "\n".join(line for line in module.splitlines() if not line.lstrip().startswith("//"))
+assert code.count("objc2::rc::autoreleasepool") == 1, (
+    "more than one pool in this module means the boundary is not the one pool"
+)
+PY108B'
+
+check "Iteration 108 the correction snapshot keeps one copy and pays only when asked" bash -c 'python3 -S - <<"PY108C"
+from pathlib import Path
+
+correction = Path("crates/search-index/src/correction.rs").read_text(encoding="utf-8")
+# One sorted copy of the terms is its own exact-evidence index; the duplicate map held a clone of every
+# one of them (122 517 strings on the reader vault).
+assert "deletes: OnceLock<DeleteIndex>," in correction, "the delete index is built eagerly again"
+assert "exact: HashMap<String, usize>," not in correction, "the duplicate exact map is back"
+assert "fn delete_index(&self) -> &DeleteIndex {" in correction, "there is no on-demand delete index"
+assert "self.deletes.get_or_init(" in correction, "the delete index is not built on first use"
+assert correction.count("self.term_index(") >= 3, "exact evidence is not a binary search over the sorted terms"
+
+reader = Path("crates/search-index/src/reader.rs").read_text(encoding="utf-8")
+# An unbounded channel whose consumer only drains it on a search queued snapshot after snapshot, each a
+# full vocabulary, with nobody to take them (ADR-0235).
+assert "std::sync::mpsc::sync_channel::<Result<CorrectionSnapshot, String>>(1);" in reader, (
+    "the snapshot channel is not bounded to one pending snapshot"
+)
+assert "std::sync::mpsc::channel::<Result<CorrectionSnapshot" not in reader, (
+    "the snapshot channel is unbounded again"
+)
+PY108C'
+
+check "Iteration 108 a revision-keyed editor cache drops the revisions it cannot be asked for" bash -c 'python3 -S - <<"PY108D"
+from pathlib import Path
+import re
+
+window = Path("crates/app/src/ui/window/mod.rs").read_text(encoding="utf-8")
+flat = re.sub(r"\s+", " ", window)
+# A revision is what every keystroke produces, so without a sweep the two limits fill with blocks no
+# later frame can ask for (ADR-0237).
+assert window.count("fn retain_current_revision(&mut self, document_id: DocumentId, revision: Revision)") == 2, (
+    "both revision-keyed caches must be able to drop a past revision"
+)
+assert "fn prune_revision_caches(&mut self, document_id: DocumentId, revision: Revision) {" in window, (
+    "nothing sweeps the caches when the revision moves"
+)
+assert "self.prune_revision_caches(document_id, revision);" in window, (
+    "the render never sweeps the caches"
+)
+assert flat.count(
+    "self.prepared_blocks .borrow_mut() .retain_current_revision(document_id, revision);"
+) == 1, "the prepared-block cache is not swept"
+assert flat.count(
+    "self.shaped_lines .borrow_mut() .retain_current_revision(document_id, revision);"
+) == 1, "the shaped-line cache is not swept"
+PY108D'
+
+check "Iteration 108 the decision records, worklog and report are bundled" bash -c 'python3 -S - <<"PY108E"
+from pathlib import Path
+import re
+
+
+def read(rel):
+    return Path(rel).read_text(encoding="utf-8")
+
+
+adrs = {
+    "0234": "0234-iteration-108-the-index-records-the-storages-own-pair.md",
+    "0235": "0235-iteration-108-the-correction-snapshot-pays-only-when-asked.md",
+    "0236": "0236-iteration-108-a-background-appkit-call-owns-a-pool-at-the-ffi-boundary.md",
+    "0237": "0237-iteration-108-a-revision-keyed-cache-drops-the-revisions-it-cannot-be-asked-for.md",
+}
+index = read("docs/adr/README.md")
+for number, name in adrs.items():
+    path = Path("docs/adr") / name
+    assert path.is_file(), "missing %s" % path
+    body = path.read_text(encoding="utf-8")
+    assert "- Status: Accepted" in body, "ADR-%s is not a decision record" % number
+    assert "- Date: 2026-11-08" in body, "ADR-%s is undated" % number
+    assert "## Decision" in body and "## Consequences" in body, "ADR-%s is incomplete" % number
+    assert "[ADR-%s]" % number in index, "ADR-%s has no index line" % number
+    assert name in index, "the index line does not link to %s" % name
+assert Path("docs/working/inkvault-iteration-108-worklog.md").is_file(), "the worklog is missing"
+report = read("docs/iteration_reports/inkvault-iteration-108-report.md")
+assert "## Status" in report, "the report has no Status section"
+# The verdict is pinned inside the Status section, not anywhere in the file: prose elsewhere in a report
+# may quote the form, and a report whose verdict line was weakened still contains that quote.
+status_section = report.split("## Status", 1)[1].split("\n## ", 1)[0]
+# The corpus states the verdict as a bold status line, so a report that hedges in prose alone does not
+# count as having reached one.
+assert re.search(r"\*\*Status: (SUCCESS|PARTIAL|BLOCKED)\*\*", status_section), (
+    "the report does not state a verdict"
+)
+assert "## Iteration 108 " in read("CHANGELOG.md"), "the changelog does not carry the iteration"
+PY108E'
+
 # --- Worker: report and stop -------------------------------------------------
 #
 # A worker has run its stripe and printed nothing. The sentinel carries the number of guards

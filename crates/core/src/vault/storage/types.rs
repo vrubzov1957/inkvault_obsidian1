@@ -52,6 +52,17 @@ pub struct LoadedObject {
     pub bytes: Arc<[u8]>,
     pub version: StorageVersion,
     pub kind: StorageEntryKind,
+    /// When the backend last wrote this object, as the backend itself reports it.
+    ///
+    /// This is the *stored* object's timestamp, not the decrypted content's: for an encrypted vault it
+    /// is the ciphertext entry's mtime. It exists so that a reader can record what a scan would report
+    /// for the same path, which is what keeps the search index and the health audit comparing the same
+    /// two numbers (ADR-0234). `None` means the backend could not stat it, which is also what a scan
+    /// reports for such an entry.
+    pub modified: Option<SystemTime>,
+    /// Length of the stored object in bytes. Equal to `bytes.len()` for a plain vault; the ciphertext
+    /// length for an encrypted one, because that is what `VaultNode::size` carries.
+    pub stored_len: u64,
 }
 
 #[derive(Clone, Debug)]

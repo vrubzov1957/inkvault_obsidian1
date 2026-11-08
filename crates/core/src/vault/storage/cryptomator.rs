@@ -18,6 +18,7 @@ use std::{
         Arc, Mutex,
         atomic::{AtomicU64, Ordering},
     },
+    time::SystemTime,
 };
 use zeroize::Zeroizing;
 
@@ -31,6 +32,12 @@ pub struct EngineObject {
     pub bytes: Arc<[u8]>,
     pub version: StorageVersion,
     pub kind: StorageEntryKind,
+    /// The stored (ciphertext) entry's mtime, as the engine's own scan reports it for this path.
+    /// Carried through so a reader records what a scan would report; see `LoadedObject::modified`.
+    pub modified: Option<SystemTime>,
+    /// The stored (ciphertext) entry's length, which is what `VaultNode::size` carries for an
+    /// encrypted vault.
+    pub stored_len: u64,
 }
 
 /// Narrow boundary between InkVault's storage policy and a Cryptomator implementation.
@@ -177,6 +184,8 @@ impl<E: CryptomatorEngine> VaultStorage for CryptomatorStorage<E> {
             bytes: object.bytes,
             version: object.version,
             kind: object.kind,
+            modified: object.modified,
+            stored_len: object.stored_len,
         })
     }
 

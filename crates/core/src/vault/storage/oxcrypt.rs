@@ -237,6 +237,10 @@ impl OxcryptFormat8Engine {
             bytes: decrypted.content.into(),
             version,
             kind,
+            // The same expression the scan uses for this path (`encrypted_path_modified`), so a
+            // reader and a scan of one note cannot report two different timestamps for it.
+            modified: metadata.modified().ok(),
+            stored_len: metadata.len(),
         })
     }
 

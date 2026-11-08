@@ -240,14 +240,19 @@ pub(super) fn start_initial_index(
                 None => node.name.clone(),
             };
             let title = title_from_source(&loaded.decoded.text, &file_name);
-            let mtime_ns = loaded.modified.and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map_or(0, |d| d.as_nanos().min(i64::MAX as u128) as i64);
+            // The tree node is the audit's own source for this pair (`expected_search_index_files`
+            // reads `VaultNode::modified` and `VaultNode::size`), so copying it here is what makes the
+            // first health audit a no-op instead of a full reindex of every note (ADR-0234). The
+            // storage's answer would be the same two numbers for a plain vault; taking them from the
+            // node keeps a scan and an index write in step even when a file changes between the two.
+            let stored = StoredFileMeta::from_node(&node);
             let document = IndexDocument {
                 relative_path: node.relative_path.0.to_string(),
                 file_name,
                 title: Some(title),
                 body: loaded.decoded.text,
-                mtime_ns,
-                size_bytes: loaded.raw_len.min(i64::MAX as u64) as i64,
+                mtime_ns: stored.mtime_ns,
+                size_bytes: stored.size_bytes,
                 content_hash: Some(loaded.fingerprint.blake3.to_vec()),
             };
             match index_writer.upsert_latest(document) {
@@ -310,28 +315,44 @@ pub(super) fn start_initial_index(
     }).expect("failed to start initial index thread");
 }
 
-pub(super) fn index_document(
-    document: &Document,
-    fingerprint: ContentFingerprint,
-    file_name_override: Option<&str>,
-) -> IndexDocument {
-    let body = document.editor.source();
-    let file_name = file_name_override
-        .unwrap_or_else(|| document.relative_path.file_name())
-        .to_owned();
-    let title = title_from_source(&body, &file_name);
-    IndexDocument {
-        relative_path: document.relative_path.0.to_string(),
-        file_name,
-        title: Some(title),
-        body,
-        mtime_ns: SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_nanos()
-            .min(i64::MAX as u128) as i64,
-        size_bytes: fingerprint.len.min(i64::MAX as u64) as i64,
-        content_hash: Some(fingerprint.blake3.to_vec()),
+/// The pair a search-index row records about the file behind it.
+///
+/// Both numbers are the *storage's*, and both are what `WorkspaceWindow::expected_search_index_files`
+/// derives from the vault tree. They travel together because the health audit compares them as one
+/// tuple: a writer that supplies one and invents the other is a permanent mismatch (ADR-0234).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct StoredFileMeta {
+    pub mtime_ns: i64,
+    pub size_bytes: i64,
+}
+
+impl StoredFileMeta {
+    /// The pair a vault scan reports for this node — the audit's own source of truth.
+    #[must_use]
+    pub(super) fn from_node(node: &inkvault_core::vault::VaultNode) -> Self {
+        Self {
+            mtime_ns: node
+                .modified
+                .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
+                .map_or(0, |duration| {
+                    duration.as_nanos().min(i64::MAX as u128) as i64
+                }),
+            size_bytes: node.size.min(i64::MAX as u64) as i64,
+        }
+    }
+
+    /// The pair a read through the storage backend reports, in the same units.
+    #[must_use]
+    pub(super) fn from_loaded(loaded: &LoadedTextFile) -> Self {
+        Self {
+            mtime_ns: loaded
+                .modified
+                .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
+                .map_or(0, |duration| {
+                    duration.as_nanos().min(i64::MAX as u128) as i64
+                }),
+            size_bytes: loaded.stored_len.min(i64::MAX as u64) as i64,
+        }
     }
 }
 

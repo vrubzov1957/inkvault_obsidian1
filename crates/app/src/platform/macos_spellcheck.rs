@@ -48,7 +48,26 @@ enum Script {
     Latin,
 }
 
+/// One whole-document pass, inside an autorelease pool.
+///
+/// The pool is **here**, at the FFI boundary, and not in the worker loop that calls it, for two
+/// reasons. Every AppKit call this thread will ever make goes through this module, so a pool at this
+/// edge covers all of them including calls added later; and the worker also does pure-Rust work (the
+/// incremental window, the claim filter, the offset conversion) that has nothing to release, so a pool
+/// around the whole pass would hold every object of that work alive for no reason.
+///
+/// Without it the pass leaks: `NSSpellChecker` autoreleases the strings, arrays, XPC client contexts
+/// and semaphores it makes, and a `std::thread` has no pool to drain them — they wait for a thread that
+/// lives as long as the application. Measured on the reader's machine after three days: 1 122 651
+/// `NSTaggedPointerStringCStringContainer`, 19 503 `NSXPCSpellServerClientContext` and 4 162
+/// undrained pool blocks (`docs/working/inkvault-iteration-108-worklog-leak-audit.md` §4). `objc2::rc::autoreleasepool` is a
+/// safe wrapper — it adds no `unsafe` to this module's audited allowance (ADR-0043, ADR-0115), and the
+/// rule that a background AppKit call owns a pool at this boundary is ADR-0236.
 pub(super) fn scan(text: &str) -> Result<SpellcheckScan, String> {
+    objc2::rc::autoreleasepool(|_pool| scan_in_pool(text))
+}
+
+fn scan_in_pool(text: &str) -> Result<SpellcheckScan, String> {
     if text.is_empty() {
         return Ok(SpellcheckScan::default());
     }

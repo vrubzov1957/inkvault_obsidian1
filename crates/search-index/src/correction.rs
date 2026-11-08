@@ -1,4 +1,7 @@
-use std::collections::{HashMap, HashSet};
+use std::{
+    collections::{HashMap, HashSet},
+    sync::OnceLock,
+};
 
 const MAX_DELETE_DISTANCE: usize = 2;
 /// Safety cap, not a product SLO. Crossing it disables typo correction and leaves raw/layout
@@ -6,13 +9,19 @@ const MAX_DELETE_DISTANCE: usize = 2;
 const MAX_DELETE_KEYS: usize = 750_000;
 const MAX_POSTINGS: usize = 2_000_000;
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Copy, Debug, Default)]
 pub struct CorrectionBuildStats {
     pub terms: usize,
     pub delete_keys: usize,
     pub postings: usize,
     /// False means corpus/layout evidence is still usable but typo candidates are disabled.
     pub typo_enabled: bool,
+    /// Whether the numbers above describe a delete index that has been built.
+    ///
+    /// The delete index is built on the first typo query, not when the snapshot is made (ADR-0235), so
+    /// before that point `delete_keys`/`postings` are `0` because nothing has been counted — not because
+    /// there is nothing to count. Without this flag the two cases would read the same in the log.
+    pub deletes_built: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -26,12 +35,39 @@ pub struct CorrectionTerm {
     pub typo_candidate: bool,
 }
 
+/// The symmetric-delete index: `term-with-two-characters-deleted → corpus term indices`.
+///
+/// Built on demand because it is the expensive half of a snapshot — for the reader's 122 k-term vault
+/// it is up to 750 k keys, each a `String` plus a `Vec<usize>` — and most sessions never ask a typo
+/// question at all. Building it eagerly meant paying that on every rebuild, and a rebuild happens on
+/// every search request that observes a new index version (ADR-0235).
 #[derive(Clone, Debug, Default)]
+struct DeleteIndex {
+    by_delete: HashMap<String, Vec<usize>>,
+    postings: usize,
+    typo_enabled: bool,
+}
+
+#[derive(Clone, Debug)]
 pub struct CorrectionSnapshot {
+    /// Every term, sorted by `text` — which is also the exact-evidence index. There used to be a second
+    /// `HashMap<String, usize>` holding a clone of every one of these strings; the sort order makes it
+    /// redundant, and a binary search answers the same question from the one copy (ADR-0235).
     terms: Vec<CorrectionTerm>,
-    exact: HashMap<String, usize>,
-    deletes: HashMap<String, Vec<usize>>,
-    stats: CorrectionBuildStats,
+    deletes: OnceLock<DeleteIndex>,
+    max_delete_keys: usize,
+    max_postings: usize,
+}
+
+impl Default for CorrectionSnapshot {
+    fn default() -> Self {
+        Self {
+            terms: Vec::new(),
+            deletes: OnceLock::new(),
+            max_delete_keys: MAX_DELETE_KEYS,
+            max_postings: MAX_POSTINGS,
+        }
+    }
 }
 
 impl CorrectionSnapshot {
@@ -55,89 +91,107 @@ impl CorrectionSnapshot {
                 false
             }
         });
-        let exact = terms
-            .iter()
-            .enumerate()
-            .map(|(index, term)| (term.text.clone(), index))
-            .collect::<HashMap<_, _>>();
-        let mut deletes: HashMap<String, Vec<usize>> = HashMap::new();
-        let mut postings = 0usize;
-        let mut typo_enabled = true;
-        'terms: for (index, term) in terms.iter().enumerate() {
-            if !term.typo_candidate {
-                continue;
-            }
-            for deleted in delete_variants(&term.text, MAX_DELETE_DISTANCE) {
-                if deletes.len() >= max_delete_keys && !deletes.contains_key(&deleted) {
-                    typo_enabled = false;
-                    break 'terms;
-                }
-                let list = deletes.entry(deleted).or_default();
-                if list.last().copied() != Some(index) {
-                    list.push(index);
-                    postings += 1;
-                    if postings > max_postings {
-                        typo_enabled = false;
-                        break 'terms;
-                    }
-                }
-            }
-        }
-        if !typo_enabled {
-            // The exact corpus map is cheap and is also the evidence source for deterministic
-            // keyboard-layout remapping. If the symmetric-delete structure exceeds its safety
-            // budget, discard only typo postings so search degrades to raw/layout-only as the
-            // Smart Search contract requires.
-            deletes.clear();
-            postings = 0;
-        }
-        let stats = CorrectionBuildStats {
-            terms: terms.len(),
-            delete_keys: deletes.len(),
-            postings,
-            typo_enabled,
-        };
         Ok(Self {
             terms,
-            exact,
-            deletes,
-            stats,
+            deletes: OnceLock::new(),
+            max_delete_keys,
+            max_postings,
         })
     }
 
+    /// The corpus statistics. Before the first typo query this reports the term count and
+    /// `deletes_built: false`; the delete numbers arrive with the build.
     #[must_use]
-    pub fn stats(&self) -> &CorrectionBuildStats {
-        &self.stats
+    pub fn stats(&self) -> CorrectionBuildStats {
+        let built = self.deletes.get();
+        CorrectionBuildStats {
+            terms: self.terms.len(),
+            delete_keys: built.map_or(0, |index| index.by_delete.len()),
+            postings: built.map_or(0, |index| index.postings),
+            typo_enabled: built.is_none_or(|index| index.typo_enabled),
+            deletes_built: built.is_some(),
+        }
+    }
+
+    /// The index of `needle` in `terms`, which is sorted by text. `None` for a term the corpus lacks.
+    fn term_index(&self, needle: &str) -> Option<usize> {
+        self.terms
+            .binary_search_by(|term| term.text.as_str().cmp(needle))
+            .ok()
     }
 
     #[must_use]
     pub fn evidence(&self, token: &str) -> Option<&CorrectionTerm> {
-        self.exact
-            .get(&token.to_lowercase())
-            .and_then(|index| self.terms.get(*index))
+        self.term_index(&token.to_lowercase())
+            .and_then(|index| self.terms.get(index))
+    }
+
+    /// The delete index, built on first use. One build per snapshot: the snapshot is shared behind an
+    /// `Arc`, and `OnceLock` is what makes "the first typo query pays" safe with a second reader.
+    fn delete_index(&self) -> &DeleteIndex {
+        self.deletes.get_or_init(|| {
+            let mut by_delete: HashMap<String, Vec<usize>> = HashMap::new();
+            let mut postings = 0usize;
+            let mut typo_enabled = true;
+            'terms: for (index, term) in self.terms.iter().enumerate() {
+                if !term.typo_candidate {
+                    continue;
+                }
+                for deleted in delete_variants(&term.text, MAX_DELETE_DISTANCE) {
+                    if by_delete.len() >= self.max_delete_keys && !by_delete.contains_key(&deleted)
+                    {
+                        typo_enabled = false;
+                        break 'terms;
+                    }
+                    let list = by_delete.entry(deleted).or_default();
+                    if list.last().copied() != Some(index) {
+                        list.push(index);
+                        postings += 1;
+                        if postings > self.max_postings {
+                            typo_enabled = false;
+                            break 'terms;
+                        }
+                    }
+                }
+            }
+            if !typo_enabled {
+                // The exact corpus map is cheap and is also the evidence source for deterministic
+                // keyboard-layout remapping. If the symmetric-delete structure exceeds its safety
+                // budget, discard only typo postings so search degrades to raw/layout-only as the
+                // Smart Search contract requires.
+                by_delete.clear();
+                postings = 0;
+            }
+            DeleteIndex {
+                by_delete,
+                postings,
+                typo_enabled,
+            }
+        })
     }
 
     #[must_use]
     pub fn best_candidate(&self, token: &str, max_distance: usize) -> Option<&CorrectionTerm> {
-        if !self.stats.typo_enabled {
+        let token = token.to_lowercase();
+        let deletes = self.delete_index();
+        if !deletes.typo_enabled {
             return None;
         }
-        let token = token.to_lowercase();
         let mut candidates = HashSet::<usize>::new();
-        if let Some(index) = self.exact.get(&token) {
-            candidates.insert(*index);
+        if let Some(index) = self.term_index(&token) {
+            candidates.insert(index);
         }
         // A missing-character typo can itself be one of a dictionary term's delete keys
         // (`architecture` -> `archtecture`), so probe the raw token before generating its own
         // deletes. Conversely, an extra-character typo may reduce directly to an exact term.
-        if let Some(indices) = self.deletes.get(&token) {
+        if let Some(indices) = deletes.by_delete.get(&token) {
             candidates.extend(indices.iter().copied());
         }
         for deleted in delete_variants(&token, max_distance.min(MAX_DELETE_DISTANCE)) {
-            if let Some(index) = self.exact.get(&deleted) {
-                candidates.insert(*index);
+            if let Some(index) = self.term_index(&deleted) {
+                candidates.insert(index);
             }
-            if let Some(indices) = self.deletes.get(&deleted) {
+            if let Some(indices) = deletes.by_delete.get(&deleted) {
                 candidates.extend(indices.iter().copied());
             }
         }
@@ -274,8 +328,42 @@ mod tests {
         )
         .expect("layout-only snapshot");
         assert!(snapshot.evidence("перевод").is_some());
-        assert!(!snapshot.stats().typo_enabled);
+        // The delete index is built by the first typo query, so the budget is only *spent* there. That
+        // is the point of the lazy build (ADR-0235): a session that never asks a typo question never
+        // pays for the table, and this snapshot is the case where paying would have disabled typos.
+        assert!(!snapshot.stats().deletes_built);
+        assert!(snapshot.stats().typo_enabled);
         assert!(snapshot.best_candidate("переводд", 1).is_none());
+        let after = snapshot.stats();
+        assert!(after.deletes_built);
+        assert!(!after.typo_enabled);
+        assert_eq!(after.delete_keys, 0);
+    }
+
+    /// The exact-evidence lookup is a binary search over the one sorted copy of the terms; a term that
+    /// sorts between two others, the first term and the last term must all still be found.
+    #[test]
+    fn evidence_is_found_by_binary_search_over_the_sorted_terms() {
+        let term = |text: &str| CorrectionTerm {
+            text: text.into(),
+            document_frequency: 2,
+            privileged: false,
+            typo_candidate: true,
+        };
+        let snapshot = CorrectionSnapshot::build(vec![term("zeta"), term("alpha"), term("middle")])
+            .expect("snapshot");
+        for text in ["alpha", "middle", "zeta"] {
+            assert_eq!(
+                snapshot.evidence(text).map(|term| term.text.as_str()),
+                Some(text),
+                "{text} must be found"
+            );
+        }
+        assert!(snapshot.evidence("alphabet").is_none());
+        assert!(snapshot.evidence("aardvark").is_none());
+        assert!(snapshot.evidence("zzz").is_none());
+        // Case is the key, not the stored spelling: the corpus is lowercased when it is built.
+        assert!(snapshot.evidence("ZETA").is_some());
     }
     #[test]
     fn evidence_only_term_never_becomes_a_typo_candidate() {

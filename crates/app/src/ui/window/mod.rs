@@ -107,15 +107,14 @@ use inkvault_core::{
         visible_byte_to_source,
     },
     document::{
-        CoordinateMapper, Document, EditOutcome, EditorAdapter, GuardedEdit, SourceTextEdit,
-        encode_utf8, load_note_from_storage,
+        CoordinateMapper, Document, EditOutcome, EditorAdapter, GuardedEdit, LoadedTextFile,
+        SourceTextEdit, encode_utf8, load_note_from_storage,
     },
     external_workspace::{
         DocumentLanguage, ExternalEntry, ExternalFileStatus, ExternalWorkspaceSession,
-        create_unsourced_mirror_entry, discard_external_entry, display_name_from_source,
-        export_external_entry, export_external_entry_to, external_workspace_root,
-        prepare_external_workspace, remove_external_entry_if_safe, reobserve_external_existence,
-        save_external_session,
+        create_unsourced_mirror_entry, discard_external_entry, export_external_entry,
+        export_external_entry_to, external_workspace_root, prepare_external_workspace,
+        remove_external_entry_if_safe, reobserve_external_existence, save_external_session,
     },
     links::{
         LinkResolution, anchor_link_at, external_link_at, heading_offset_for_anchor,
@@ -194,6 +193,16 @@ const SESSION_WRITE_DELAY: Duration = Duration::from_secs(1);
 const LIVE_VIEW_STATE_CAPTURE_INTERVAL: Duration = Duration::from_millis(250);
 const SIDEBAR_VIEW_STATE_CAPTURE_INTERVAL: Duration = Duration::from_millis(250);
 const INDEX_HEALTH_RECHECK_DELAY: Duration = Duration::from_millis(180);
+/// How many consecutive health passes may *rewrite* notes before the audit stops repairing.
+///
+/// The audit is a repair loop: it compares the index with the vault tree and rewrites what disagrees.
+/// When the disagreement is a bug rather than a change, that loop cannot terminate by construction —
+/// which is exactly what happened before iteration 108, where a repair wrote a timestamp the audit
+/// could never accept and the index was rewritten 889 times in a day
+/// (`docs/working/inkvault-iteration-108-worklog-leak-audit.md` §3). A cap turns "forever" into "three passes, then say so":
+/// the audit keeps running and keeps reporting, but it stops spending a full reindex on a mismatch it
+/// has already failed to repair twice.
+const INDEX_HEALTH_MAX_REPAIR_PASSES: u32 = 3;
 // How often the managed Temporary-files workspace re-checks that its mirrors and their external
 // sources still exist. The pass is a `stat` per file and reads no content, so the interval is set by
 // how long a deleted source may stay invisible, not by cost: five seconds is inside the reader's
@@ -1931,6 +1940,22 @@ impl EditorPreparedBlockCache {
             }
         }
     }
+
+    /// Drop every prepared block of `document_id` built for a revision other than `revision`.
+    ///
+    /// The limit alone made a typing session's history the *content* of this cache: each keystroke
+    /// makes a new revision, so the 2048 entries were filled with layouts of revisions that will never
+    /// be asked for again (ADR-0237). The stale `lru` entries are harmless — `prune` checks the entry
+    /// before honouring one — and `compact_lru_if_needed` drops them on the next insert past its
+    /// threshold.
+    fn retain_current_revision(&mut self, document_id: DocumentId, revision: Revision) {
+        if self.entries.is_empty() {
+            return;
+        }
+        self.entries
+            .retain(|key, _| key.document_id != document_id || key.revision == revision);
+        self.compact_lru_if_needed();
+    }
 }
 
 impl EditorShapedLineCache {
@@ -1999,6 +2024,19 @@ impl EditorShapedLineCache {
                 self.entries.remove(&key);
             }
         }
+    }
+
+    /// The shaped-line half of [`EditorPreparedBlockCache::retain_current_revision`]: a shaped line is
+    /// keyed by the prepared block it was shaped from, so it inherits that block's revision and is dead
+    /// for exactly the same reason (ADR-0237).
+    fn retain_current_revision(&mut self, document_id: DocumentId, revision: Revision) {
+        if self.entries.is_empty() {
+            return;
+        }
+        self.entries.retain(|key, _| {
+            key.prepared.document_id != document_id || key.prepared.revision == revision
+        });
+        self.compact_lru_if_needed();
     }
 }
 
@@ -2090,6 +2128,11 @@ struct EditorSurface {
     viewport_scene: crate::ui::editor_viewport_paint::ViewportScene,
     last_projection: Option<Arc<DisplayMap>>,
     projection_generation: u64,
+    /// The `(document, revision)` pair the revision-keyed caches were last swept for.
+    ///
+    /// One comparison per frame, and a sweep only when it moves — which is once per edit, not once per
+    /// frame. See [`Self::prune_revision_caches`].
+    last_cache_revision: Option<(DocumentId, Revision)>,
     typography_signature: Option<EditorTypographySignature>,
     typography_generation: u64,
 }
@@ -2109,6 +2152,7 @@ impl EditorSurface {
             viewport_scene: crate::ui::editor_viewport_paint::ViewportScene::default(),
             last_projection: None,
             projection_generation: 0,
+            last_cache_revision: None,
             typography_signature: None,
             typography_generation: 0,
         }
@@ -2124,6 +2168,30 @@ impl EditorSurface {
             self.last_projection = Some(map.clone());
         }
         self.projection_generation
+    }
+
+    /// Drop the active document's cached blocks and shaped lines from earlier revisions.
+    ///
+    /// Both caches are keyed by `revision`, and a revision is what every keystroke produces. An entry
+    /// of a past revision can never be hit again — the next render asks for the new revision — so
+    /// without this sweep the caches only ever *grow towards* their LRU limits with data that is
+    /// already dead: 2048 prepared blocks and 1024 shaped lines of history, which on the 1.9 MB note in
+    /// the reader's vault is megabytes of layouts for text that no longer exists
+    /// (`docs/working/inkvault-iteration-108-worklog-leak-audit.md` §6, ADR-0237).
+    ///
+    /// Only the active document is swept. Every other document in the cache sits at its own last
+    /// revision, which is still its current one, so sweeping it would only cost a re-prepare.
+    fn prune_revision_caches(&mut self, document_id: DocumentId, revision: Revision) {
+        if self.last_cache_revision == Some((document_id, revision)) {
+            return;
+        }
+        self.last_cache_revision = Some((document_id, revision));
+        self.prepared_blocks
+            .borrow_mut()
+            .retain_current_revision(document_id, revision);
+        self.shaped_lines
+            .borrow_mut()
+            .retain_current_revision(document_id, revision);
     }
 
     fn typography_generation(
@@ -2545,6 +2613,9 @@ pub struct WorkspaceWindow {
     last_sidebar_view_state_capture: Option<Instant>,
     index_health_in_flight: bool,
     index_health_due: Option<Instant>,
+    /// Consecutive health passes that left work behind; cleared by a clean audit. Bounds the repair
+    /// loop at [`INDEX_HEALTH_MAX_REPAIR_PASSES`] (ADR-0234).
+    index_health_repair_passes: u32,
     tree_drag: Option<TreeDragState>,
     activity_rail_drag: Option<ActivityRailDragState>,
     /// The tab strip's own reorder gesture (iteration 73, item 8).
@@ -3316,6 +3387,7 @@ impl WorkspaceWindow {
             last_sidebar_view_state_capture: None,
             index_health_in_flight: false,
             index_health_due: Some(Instant::now() + INDEX_HEALTH_RECHECK_DELAY),
+            index_health_repair_passes: 0,
             tree_drag: None,
             activity_rail_drag: None,
             tab_drag: None,
@@ -4496,6 +4568,11 @@ impl WorkspaceWindow {
                     );
                 }
                 if remaining_missing > 0 || remaining_outdated > 0 || remaining_stale > 0 {
+                    // Consecutive passes that leave work behind are what the repair cap counts. A
+                    // clean pass clears the count, so an ordinary edit-then-repair sequence never
+                    // reaches the cap: only a disagreement the repair cannot fix does.
+                    self.index_health_repair_passes =
+                        self.index_health_repair_passes.saturating_add(1);
                     // Do not spin on permanently unreadable notes. A later vault reconcile, save,
                     // or application restart schedules another bounded audit.
                     tracing::warn!(
@@ -4504,8 +4581,11 @@ impl WorkspaceWindow {
                         remaining_outdated,
                         remaining_stale,
                         failed,
+                        repair_passes = self.index_health_repair_passes,
                         "search index health remains degraded"
                     );
+                } else {
+                    self.index_health_repair_passes = 0;
                 }
             }
             AppEvent::IndexChanged => {
@@ -5085,19 +5165,14 @@ impl WorkspaceWindow {
                     None => relative_path.file_name().to_owned(),
                 };
                 let title = title_from_source(&loaded.decoded.text, &file_name);
-                let mtime_ns = loaded
-                    .modified
-                    .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
-                    .map_or(0, |duration| {
-                        duration.as_nanos().min(i64::MAX as u128) as i64
-                    });
+                let stored = StoredFileMeta::from_loaded(&loaded);
                 let index_document = IndexDocument {
                     relative_path: relative_path.0.to_string(),
                     file_name,
                     title: Some(title),
                     body: loaded.decoded.text,
-                    mtime_ns,
-                    size_bytes: loaded.raw_len.min(i64::MAX as u64) as i64,
+                    mtime_ns: stored.mtime_ns,
+                    size_bytes: stored.size_bytes,
                     content_hash: Some(loaded.fingerprint.blake3.to_vec()),
                 };
                 if let Err(error) = index_writer.upsert_latest(index_document) {
@@ -5208,6 +5283,21 @@ impl WorkspaceWindow {
             .iter()
             .map(|(path, name, _, _)| (path.0.to_string(), name.clone()))
             .collect::<HashMap<_, _>>();
+        // The pair this pass will compare against, kept for the repair: a repair that re-stats the file
+        // can observe a *newer* mtime than the audit did and start a second divergence, so it writes
+        // back exactly the pair the audit called outdated (ADR-0234).
+        let expected_meta = expected
+            .iter()
+            .map(|(path, _, mtime_ns, size_bytes)| {
+                (
+                    path.0.to_string(),
+                    StoredFileMeta {
+                        mtime_ns: *mtime_ns,
+                        size_bytes: *size_bytes,
+                    },
+                )
+            })
+            .collect::<HashMap<_, _>>();
         let expected_documents = expected
             .iter()
             .map(|(path, _, mtime_ns, size_bytes)| IndexExpectedDocument {
@@ -5221,6 +5311,16 @@ impl WorkspaceWindow {
         let index_writer = self.index_writer.clone();
         let events = self.events_tx.clone();
         let diagnostics = self.app.diagnostics || render_telemetry::enabled();
+        // Past the cap this pass only *looks*. It still reports what it found, so a permanent
+        // disagreement stays visible in the log instead of being papered over by an endless reindex.
+        let repair_allowed = self.index_health_repair_passes < INDEX_HEALTH_MAX_REPAIR_PASSES;
+        if !repair_allowed && self.index_health_repair_passes == INDEX_HEALTH_MAX_REPAIR_PASSES {
+            tracing::warn!(
+                target: "inkvault::search",
+                passes = self.index_health_repair_passes,
+                "search index health repair suppressed after repeated passes; auditing only"
+            );
+        }
         thread::Builder::new()
             .name("inkvault-index-health".into())
             .spawn(move || {
@@ -5288,7 +5388,12 @@ impl WorkspaceWindow {
                 let mut removed = 0usize;
                 let mut failed = 0usize;
 
-                for path in &first.stale_paths {
+                let stale_paths: &[String] = if repair_allowed {
+                    &first.stale_paths
+                } else {
+                    &[]
+                };
+                for path in stale_paths {
                     match index_writer
                         .commands
                         .send_blocking(IndexCommand::DeleteByPath(path.clone()))
@@ -5310,10 +5415,13 @@ impl WorkspaceWindow {
                     }
                 }
 
-                let mut repair_paths = first.missing_paths.clone();
-                repair_paths.extend(first.outdated_paths.iter().cloned());
-                repair_paths.sort();
-                repair_paths.dedup();
+                let mut repair_paths = Vec::new();
+                if repair_allowed {
+                    repair_paths.extend(first.missing_paths.iter().cloned());
+                    repair_paths.extend(first.outdated_paths.iter().cloned());
+                    repair_paths.sort();
+                    repair_paths.dedup();
+                }
                 for path in &repair_paths {
                     let Some(file_name) = expected_names.get(path).cloned() else {
                         // The audit compares the same expected snapshot, so this is defensive only.
@@ -5354,19 +5462,17 @@ impl WorkspaceWindow {
                         continue;
                     };
                     let title = title_from_source(&loaded.decoded.text, &file_name);
-                    let mtime_ns = loaded
-                        .modified
-                        .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
-                        .map_or(0, |duration| {
-                            duration.as_nanos().min(i64::MAX as u128) as i64
-                        });
+                    let stored = expected_meta
+                        .get(path)
+                        .copied()
+                        .unwrap_or_else(|| StoredFileMeta::from_loaded(&loaded));
                     let document = IndexDocument {
                         relative_path: path.clone(),
                         file_name,
                         title: Some(title),
                         body: loaded.decoded.text,
-                        mtime_ns,
-                        size_bytes: loaded.raw_len.min(i64::MAX as u64) as i64,
+                        mtime_ns: stored.mtime_ns,
+                        size_bytes: stored.size_bytes,
                         content_hash: Some(loaded.fingerprint.blake3.to_vec()),
                     };
                     match index_writer.upsert_latest(document) {
@@ -12496,19 +12602,6 @@ impl WorkspaceWindow {
                 let mut flush_latest = false;
                 let mut committed_relative_path = None;
                 let mut committed_source = None;
-                let external_index_name =
-                    self.vault.documents.get(&document_id).and_then(|document| {
-                        self.external_workspace
-                            .as_ref()
-                            .and_then(|session| session.entry_for_cache(&document.relative_path))
-                            .map(|entry| {
-                                if entry.original_path.is_none() {
-                                    display_name_from_source(&document.editor.source())
-                                } else {
-                                    entry.display_name.clone()
-                                }
-                            })
-                    });
                 if let Some(document) = self.vault.documents.get_mut(&document_id) {
                     committed_relative_path = Some(document.relative_path.clone());
                     committed_source = Some(document.editor.source());
@@ -12520,12 +12613,13 @@ impl WorkspaceWindow {
                     document.last_saved_revision = revision;
                     if document.editor.revision() == revision {
                         document.disk.save_state = SaveState::Clean;
-                        let doc =
-                            index_document(document, fingerprint, external_index_name.as_deref());
-                        let _ = self
-                            .index_writer
-                            .commands
-                            .try_send(IndexCommand::Upsert(doc));
+                        // The index is **not** written from the buffer here. The only two numbers a
+                        // search row keeps about the file are the storage's mtime and its stored
+                        // length, and at this moment the vault tree is one watcher tick stale while a
+                        // fresh stat can already be newer than the write — neither is the pair the
+                        // health audit will compare, so a write from here is a write from a guess.
+                        // `reindex_vault_deltas` below reads the note back through the storage, which
+                        // is the same reader every other index write goes through (ADR-0234).
                         clean = true;
                     } else {
                         document.disk.save_state = SaveState::Dirty {
@@ -12567,6 +12661,13 @@ impl WorkspaceWindow {
                     ));
                 }
                 self.refresh_external_quick_open_items();
+                if clean && let Some(relative_path) = committed_relative_path.as_ref() {
+                    // One reader for every index write: the note is read back through the storage and
+                    // indexed with the mtime and stored length the backend reports, which is the pair
+                    // the health audit compares. The session's display names were refreshed just
+                    // above, so the file name this row gets is the one the mirror now has.
+                    self.reindex_vault_deltas(&[], std::slice::from_ref(relative_path), false);
+                }
                 if clean {
                     if let Some(relative_path) =
                         self.pending_external_remove_after_save.remove(&document_id)
@@ -26163,6 +26264,12 @@ impl Render for EditorSurface {
         else {
             return div().size_full().bg(BG_EDITOR);
         };
+        if !historical_preview {
+            // A git preview is a different source under the same document id and reports
+            // `Revision(u64::MAX)`; sweeping to that value would throw away the live document's blocks
+            // and re-prepare a screenful when the preview closes.
+            self.prune_revision_caches(document_id, revision);
+        }
 
         let workspace_weak = self.workspace.clone();
         let focus_handle = workspace.focus_handle.clone();

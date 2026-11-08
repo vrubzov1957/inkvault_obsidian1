@@ -385,3 +385,25 @@ Changes to the architectural rules in the implementation handbook require an ADR
 - [ADR-0232](0232-iteration-106-a-table-cell-is-the-unit-of-the-carets-gestures.md) — inside a rendered
   table row the cell is the unit: the cell that owns the caret reveals its own emphasis markers while
   its neighbours stay collapsed, and a third click selects that cell's text instead of the row's line.
+- [ADR-0233](0233-iteration-107-the-plugin-trees-build-with-the-workspace-compiler.md) — the sample
+  plugins and the author SDK build with the workspace's exact compiler (`1.99.1`), their `rust-version`
+  is the MSRV floor rather than a second pin, CI derives the channel instead of typing it, and
+  `wit-bindgen` moves to 0.63.0 admitted by validate/`component wit`/host-instantiation checks. (Index
+  line added by iteration 108: the record was written but never listed here.)
+- [ADR-0234](0234-iteration-108-the-index-records-the-storages-own-pair.md) — a search-index row
+  records the mtime and stored length the *storage* reports, the initial index copies the tree node it
+  is iterating, and the health repair writes back the pair it just audited — so the audit converges
+  instead of rewriting all 550 notes forever; the repair loop is additionally capped at three
+  consecutive passes.
+- [ADR-0235](0235-iteration-108-the-correction-snapshot-pays-only-when-asked.md) — the correction
+  snapshot keeps one sorted copy of each term (binary search replaces the duplicate `exact` map) and
+  builds its symmetric-delete index on the first typo query rather than on every rebuild, and the
+  reader holds at most one pending snapshot instead of an unbounded queue.
+- [ADR-0236](0236-iteration-108-a-background-appkit-call-owns-a-pool-at-the-ffi-boundary.md) — the
+  in-process `NSSpellChecker` pass runs inside `objc2::rc::autoreleasepool` at the FFI boundary, so a
+  `std::thread` no longer keeps every autoreleased string, array and XPC client of every pass it ever
+  ran.
+- [ADR-0237](0237-iteration-108-a-revision-keyed-cache-drops-the-revisions-it-cannot-be-asked-for.md) —
+  the prepared-block and shaped-line caches drop the active document's entries from earlier revisions
+  when the revision moves, so their limits bound distinct blocks rather than how long the reader has
+  been typing.

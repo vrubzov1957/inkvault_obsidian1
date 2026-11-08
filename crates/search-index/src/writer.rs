@@ -367,4 +367,54 @@ mod tests {
         assert_eq!(audit.outdated_paths, vec!["changed.md"]);
         writer.shutdown();
     }
+
+    /// A repair that writes back **the pair the audit compared** leaves a clean second audit.
+    ///
+    /// This is the convergence property, not a shape of code: the audit compares
+    /// `(mtime_ns, size_bytes)` and the repair rewrites the row, so the only value that can end the
+    /// loop is the one the audit asked for. Before iteration 108 the repair path wrote `mtime_ns = 0`
+    /// (the storage returned no mtime) while the audit expected the file's, which made every note
+    /// permanently outdated and rewrote all 550 of them up to 395 times an hour
+    /// (`docs/working/inkvault-iteration-108-worklog-leak-audit.md` §3, ADR-0234).
+    #[test]
+    fn a_repair_that_writes_the_audited_pair_leaves_a_clean_second_audit() {
+        let temp = tempdir().expect("temporary index directory");
+        let path = temp.path().join("search.sqlite3");
+        let writer = IndexWriter::spawn(path, 8).expect("index writer");
+        let expected = IndexExpectedDocument {
+            relative_path: "note.md".into(),
+            mtime_ns: 1_792_391_424_000_000_000,
+            size_bytes: 11,
+        };
+
+        // What the pre-fix repair wrote: a zero timestamp the audit can never accept.
+        writer
+            .upsert_latest(IndexDocument {
+                mtime_ns: 0,
+                ..document("note.md", "hello world")
+            })
+            .expect("queue the pre-fix repair row");
+        writer.flush().expect("flush index writer");
+        let first = writer
+            .audit_documents(vec![expected.clone()])
+            .expect("audit index");
+        assert_eq!(first.outdated_paths, vec!["note.md"]);
+
+        // What the repair writes now: exactly the pair the audit reported.
+        writer
+            .upsert_latest(IndexDocument {
+                mtime_ns: expected.mtime_ns,
+                size_bytes: expected.size_bytes,
+                ..document("note.md", "hello world")
+            })
+            .expect("queue the repaired row");
+        writer.flush().expect("flush index writer");
+        let second = writer
+            .audit_documents(vec![expected])
+            .expect("audit index again");
+        assert_eq!(second.outdated_paths, Vec::<String>::new());
+        assert_eq!(second.missing_paths, Vec::<String>::new());
+        assert_eq!(second.stale_paths, Vec::<String>::new());
+        writer.shutdown();
+    }
 }

@@ -172,6 +172,11 @@ impl VaultStorage for PlainFolderStorage {
             bytes: bytes.into(),
             version,
             kind: StorageEntryKind::from_relative_path(path),
+            // The same two fields the tree scan derives for this path (`metadata.modified()` and
+            // `metadata.len()`), so a reader and a scan cannot disagree about the file they both
+            // just looked at.
+            modified: metadata.modified().ok(),
+            stored_len: metadata.len(),
         })
     }
 
