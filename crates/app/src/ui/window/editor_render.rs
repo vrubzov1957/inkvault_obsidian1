@@ -609,22 +609,20 @@ pub(super) struct EditorColumnWidths {
     pub(super) cap: Option<f32>,
 }
 
-/// What one image row must draw, in either of the two states such a row can be in.
+/// What one image row must draw.
 ///
-/// The projection answers "there is a picture here" with a [`VisualRun::Image`] — but only while the
-/// line is **collapsed**. A caret on the line reveals the markers, the run becomes ordinary text,
-/// and the row still has to draw the picture underneath that text (iteration 97, item 7a). The
-/// renderer therefore re-derives the same answer from the source line, through the projection's own
-/// rule ([`inkvault_core::display_map::lone_embedded_image`]), and carries both cases in one shape so
-/// that the resolution, the cache and the scaling below have one input.
+/// The projection answers "there is a picture here" with a [`VisualRun::Image`], and since ADR-0249
+/// it answers that **whatever the caret is doing** — a picture never reveals its Markdown under the
+/// caret. So there is exactly one state to carry: `PreparedBlock::image` comes from the run, and the
+/// resolution, the cache key and the scaling below have one input. (Before ADR-0249 this struct also
+/// covered the caret-revealed state, re-derived from the source line; that second answer is gone.)
 ///
 /// [`VisualRun::Image`]: inkvault_core::display_map::VisualRun::Image
 struct ImageSubject {
     /// The whole construct in the **document** (`![alt](target)`), so a pointer can resolve to the
     /// byte before or after the picture even while the run itself is atomic.
     source: Range<usize>,
-    /// The target's bytes in the **document**, so `source.get(..)` resolves it in either state: the
-    /// run already holds document offsets, and the lone-embed rule answers line-relative ones.
+    /// The target's bytes in the **document**, so `source.get(..)` resolves it.
     target: Range<usize>,
     label: String,
     content_key: Option<inkvault_core::display_map::EmbeddedImageContentKey>,
@@ -945,40 +943,24 @@ pub(super) fn render_editor_block(
         .get(block.source.start.0..block.source.end.0)
         .unwrap_or("");
     let standalone_image = prepared.image.clone();
-    // What this row must draw as a picture, in either of the two states a row can be in
-    // (iteration 97, item 7a). The projection answers "there is an image here" with a
-    // `VisualRun::Image` — but only while the line is collapsed: a caret on the line reveals the
-    // markers, and the run becomes ordinary text. The picture must survive that, so the target is
-    // re-derived from the source line through the projection's own rule. `show_source` is excluded
-    // because a document read as source has no pictures at all, by definition.
-    let image_subject = match standalone_image.as_ref() {
-        Some(image) => Some(ImageSubject {
-            source: image.source.start.0..image.source.end.0,
-            target: image.target.start.0..image.target.end.0,
-            label: image.label.clone(),
-            content_key: image.content_key,
-        }),
-        None if !show_source && prepared.caret_here => {
-            inkvault_core::display_map::lone_embedded_image(source_line).map(|lone| ImageSubject {
-                // The construct's own span, not the block's: the block may be indented and its
-                // trailing newline is not part of the picture, so a caret at the line's end must
-                // read as "after the picture" rather than "inside it".
-                source: block.source.start.0 + lone.source.start
-                    ..block.source.start.0 + lone.source.end,
-                target: block.source.start.0 + lone.target.start
-                    ..block.source.start.0 + lone.target.end,
-                label: lone.label,
-                content_key: lone.content_key,
-            })
-        }
-        None => None,
-    };
-    // The row draws its own source line (through the ordinary text path) and the picture goes
-    // **under** it — but only when the reader pinned the strip with `</>`. A caret on the line is
-    // *not* a request for the source (the iteration-97 amendment): clicking the picture must keep
-    // the picture and hide the code, so an unpinned caret line is drawn exactly like a collapsed
-    // one, and only the pin turns the strip on.
-    let revealed_image = standalone_image.is_none() && image_subject.is_some() && source_pinned;
+    // What this row must draw as a picture (iteration 97, item 7a; amended by ADR-0249).
+    //
+    // The projection answers "there is a picture here" with a `VisualRun::Image`, and since ADR-0249
+    // it answers that **whatever the caret is doing**: a picture never reveals its Markdown under
+    // the caret, so the run is present in both states and this row always knows its picture. The
+    // source the reader wants is the `</>` control's (`source_pinned`), and a document read as
+    // source has no pictures at all (`show_source`).
+    let image_subject = standalone_image.as_ref().map(|image| ImageSubject {
+        source: image.source.start.0..image.source.end.0,
+        target: image.target.start.0..image.target.end.0,
+        label: image.label.clone(),
+        content_key: image.content_key,
+    });
+    // The picture goes under a source strip only when the reader pinned it with `</>`; the strip is
+    // built by the picture branch below, not by the text path, because the projection never turns
+    // this line into text. A caret on the line is *not* a request for the source: clicking the
+    // picture must keep the picture and hide the code, so an unpinned caret line is drawn exactly
+    // like a collapsed one, and only the pin turns the strip on.
     let inline_preview = image_subject.as_ref().and_then(|image| {
         let owner = InlineImageOwner {
             document_id,
@@ -1471,7 +1453,7 @@ pub(super) fn render_editor_block(
     let mut collapsed_formula = formula_picture(true);
     // The collapsed row's picture. Taken by the image branch below rather than rebuilt there: a row
     // is built once, and `Div` has no `Clone`.
-    let mut collapsed_picture = (!revealed_image).then(|| picture(true)).flatten();
+    let mut collapsed_picture = picture(true);
     let inner = if let Some(table) = block.table_row.as_ref() {
         if table.kind == MarkdownTableRowKind::Separator {
             // The Markdown delimiter row is structural syntax. Keep it represented by a compact
@@ -2612,23 +2594,20 @@ pub(super) fn render_editor_block(
             row
         }
     };
-    // The pinned image row: the source the reader asked for with `</>` is drawn by the ordinary
-    // text path, and the picture is appended under it (iteration 97, item 7a, as amended — the
-    // caret alone no longer turns the strip on).
+    // The pinned image row: the picture branch above draws the strip **above** the picture, in flow.
+    // (Iteration 97, item 7a, as amended — the caret alone no longer turns the strip on, and since
+    // ADR-0249 the caret never does; `</>` is the only producer.)
     //
     // In flow, not as an overlay: rows are painted in document order inside one virtualised list, so
     // an absolutely positioned strip would be painted *before* the rows below it and their glyphs
     // would cover it; and the list's height arithmetic is captured at prepaint, so a row that paints
     // outside its own box desynchronises the scrollbar. The consequence is that pinning the strip
     // grows the row by one text line instead of overlaying — stated in the report (worklog, D4).
+    //
     // The picture under a revealed source keeps its `</>` control. Dropping it here was the
     // reader's "the code icon disappeared": once the control had pinned the strip, the only way
     // back was to move the caret off the line, which is exactly the gesture the pin exists to
     // avoid. The control is part of the picture in both shapes, so the toggle is always reachable.
-    let picture_below = if revealed_image { picture(true) } else { None };
-    let inner = inner.when_some(picture_below, |row, picture| {
-        div().w_full().flex().flex_col().child(row).child(picture)
-    });
 
     let heading_top = if reading_mode {
         match style {

@@ -204,3 +204,63 @@ junk test moved into `is_os_junk_path`. `dist/cases.iteration-109.json` holds 20
 | `python3 -S scripts/i18n_catalog.py --check` / `--coverage` | pass (804 ids, 804/804) |
 | `python3 -u guard_probe.py … dist/cases.iteration-109.json` | 20/20 non-vacuous |
 | `scripts/source-audit.sh` | pass: 1021 guards, 0 failed (34 s) |
+
+## 11. Third pass — the frame rate with the caret next to a base64 picture
+
+### 11.1 The measurement that named the culprit
+
+The reader: below 10 fps on `/Users/user/Desktop/1212/Без названия 2.md`, but **only** while the
+caret is on the picture's line (or the blank line beside it), and fine one row away. A cost that
+depends on the caret's *row* and not on the document points at the projection cache key, not at the
+projection: `inline_reveal_spans_at` runs every frame, before the cache is consulted.
+
+The note is 2 180 395 bytes in 8 lines; three of them are pictures of 200 479, 17 976 and 1 961 863
+bytes. The old key stepped one character at a time and asked `construct_end_at` at every byte.
+
+Measured on this host (release, minimum of several runs, temporary probe removed after the
+measurement) — the reader's own file, worst line 1 961 864 bytes, caret in the middle of it:
+
+| Version | Key cost |
+|---|---|
+| per-byte scan (before) | **50.4 ms** on the reader's line (54.7 ms on a synthetic 2 MiB line) |
+| opener-jump + opaque-body break (after) | **0.19–0.33 ms** (219.75 µs synthetic) |
+| caret on the note's first line, both versions | 21 µs |
+
+50.4 ms is a 19.8 fps ceiling for the key alone, before a glyph is shaped — the reader's report.
+
+### 11.2 What changed
+
+- `inline_reveal_spans_at` now jumps (`next_construct_opener`, nine opener bytes) instead of
+  stepping, and stops inside an opaque body (`construct_body_is_opaque`: `![`, `[`, a backtick, `$`,
+  `%%`, `\`). Emphasis, highlight and comments are still walked, because their bodies are Markdown.
+- Images never enter the key (`construct_is_caret_independent`), which required the projection to
+  stop revealing them: `if image && reveal.images == ImageReveal::Collapsed` replaces the old
+  `(!reveal_markers || (data_image && …))` — the rule is **every** picture, not only a base64 one.
+  `ImageReveal` (was `DataImageReveal`) now means live preview vs. source mode, and `RevealMode`'s
+  `data_images` field is `images`.
+- `lone_embedded_image` and `LoneEmbeddedImage` are deleted: they existed to re-derive the picture
+  when the projection had dropped its run, and there is no such state any more. `PreparedBlock::
+  caret_here` goes with them (its only reader was the revealed state), and the renderer loses
+  `revealed_image` and the `picture_below` path. The `</>` strip is drawn in flow above the picture,
+  as ADR-0190 asked, and is now the only producer of the source.
+- `show_source` is untouched: `project_line_as_source` still reveals the image construct as text, so
+  that mode renders no picture at all.
+
+### 11.3 Docs and guards
+
+ADR-0249 records the decision and names ADR-0190's rule it supersedes; ADR-0250 records the preview
+ceiling 480 → 960 as an amendment to ADR-0245, which is already committed, so the number could not be
+edited in place. PY109F is new; PY97I was rewritten (it pinned the retired re-derivation, so it now
+pins its absence); PY109A's ceiling and test name, PY109C's keeper list and PY109E's ADR map all
+follow.
+
+### 11.4 Third-pass verification
+
+| Command | Result |
+|---|---|
+| `cargo check --workspace --all-targets --locked` | pass |
+| `cargo fmt --all -- --check` | pass |
+| `cargo clippy --workspace --all-targets --all-features --locked -- -D warnings` | pass |
+| `cargo test --workspace --locked` | pass: 838 app, 258 core (+2 ignored budgets), 60 golden, 0 failed |
+| `cargo test -p inkvault-core --release --lib -- --ignored` | pass: both wall-clock budgets |
+| `scripts/source-audit.sh` | see below |

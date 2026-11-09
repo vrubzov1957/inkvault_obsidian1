@@ -444,3 +444,12 @@ Changes to the architectural rules in the implementation handbook require an ADR
   predicate marks `.gitignore`/`.gitattributes` as repository control files (committed with the
   notes, never through LFS, shown with the note-shaped half), `status_all` drops OS-junk rows, and a
   fresh repository writes the managed junk block into `.gitignore`.
+- [ADR-0249](0249-iteration-109-a-picture-is-caret-independent.md) — a picture never reveals its
+  Markdown because of the caret: the projection collapses every image to one run in live preview,
+  `</>` is the only way to the source, full source mode is the only mode that shows the bytes, and
+  the projection key is bounded by the line's markup instead of its payload. Supersedes the
+  caret-reveals-images rule of ADR-0190 and retires `lone_embedded_image`.
+- [ADR-0250](0250-iteration-109-the-preview-ceiling-is-960.md) — the pasted-picture preview is 960 px
+  on the long side instead of 480, so a picture is stored at the size it is drawn at on a 2× display;
+  the ladder, the 2 MB embed ceiling and the two messages are unchanged, and both messages read the
+  constant. Amends ADR-0245's number.

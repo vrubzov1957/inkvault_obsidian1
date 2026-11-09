@@ -238,6 +238,11 @@ Three audit guards were touched in this pass, and none was weakened:
   remains in history; untracking it would rewrite the reader's history, which is a different decision.
 - **`cargo deny` was not run.** The subcommand is not installed on this host, so the dependency gate
   is reported as `not-run`, not as passing.
+- **An image's Markdown is edited in source mode, not in live preview.** Since ADR-0249 the caret
+  never turns a picture into its source, and the `</>` strip is a read-only quotation truncated at
+  8 KB. So `![alt](target)` is editable only with the document read as source. This is the price of
+  never shaping a payload and it is stated rather than worked around; making the strip editable would
+  be a second editable projection of a line the projection already projects.
 
 ## Correction pass — the reader's test run
 
@@ -327,7 +332,7 @@ note:
 
 | Picture | Result |
 |---|---|
-| long side ≤ 480 px | its own bytes, `reencoded: false` — no generation loss, and an animated GIF stays animated |
+| long side ≤ 960 px | its own bytes, `reencoded: false` — no generation loss, and an animated GIF stays animated |
 | has alpha, larger | lossless WebP (VP8L), PNG as the encoder's fallback |
 | opaque, larger | JPEG at quality 82 |
 | any failure | `None`, and the caller keeps the original bytes — a preview never fails a paste |
@@ -335,13 +340,19 @@ note:
 The decode runs under the inline-image worker's own ceilings (`MAX_IMAGE_DIMENSION`,
 `MAX_DECODED_IMAGE_BYTES`), so a crafted payload cannot ask for an unbounded bitmap on the paste
 thread. The 2 MB embed ceiling is now measured on the **preview** — which is why the modal row no
-longer has a disabled state — and a conversion is said out loud: "Embedded a 480 px preview (38.2 KB)".
+longer has a disabled state — and a conversion is said out loud: "Embedded a 960 px preview (38.2 KB)".
+
+**Amended in the third pass (ADR-0250):** the ceiling was 480 px when this item was built and is
+**960** now, so the numbers above read 960 and the test is
+`a_large_photo_becomes_a_960_pixel_jpeg`. At 2× scale the readable column is about a thousand
+physical pixels, so a 480 px preview was being enlarged by the painter on the displays this app runs
+on. The ladder, the 2 MB ceiling and both messages are unchanged; both messages read the constant.
 
 Lossy WebP would be smaller than JPEG, but `image` 0.25's encoder is lossless-only and `libwebp` is a
 new dependency for one call site. A GIF above the ceiling becomes a still, which is what the editor
 draws anyway: `RenderImage` is one RGBA buffer.
 
-Evidence: `a_large_photo_becomes_a_480_pixel_jpeg`, `a_transparent_image_keeps_its_transparency`,
+Evidence: `a_large_photo_becomes_a_960_pixel_jpeg`, `a_transparent_image_keeps_its_transparency`,
 `an_image_that_already_fits_is_left_untouched`, `an_undecodable_payload_answers_nothing`,
 `a_tall_picture_is_capped_by_its_long_side`.
 
@@ -422,6 +433,75 @@ always-committed branch now names the vault config, the control files and the tr
 junk test moved into `is_os_junk_path`; it still requires exactly two early `return true;` answers and
 one unconditional `return false;`. `dist/cases.iteration-109.json` carries 20 mutations and
 `guard_probe.py` reports `non-vacuous=20 total=20 failures=0`.
+
+## Third pass — the frame rate on the reader's 2 MB note (item 15, ADR-0249)
+
+The reader reported that the editor drops **below 10 fps** on
+`/Users/user/Desktop/1212/Без названия 2.md` (2 180 395 bytes, 8 lines, image lines of 200 479,
+17 976 and 1 961 863 bytes) — but only while the caret is on the picture's line or on the blank line
+next to it, and never one row away.
+
+### 15. A picture is caret-independent (ADR-0249)
+
+The cost was not the projection. `inline_reveal_spans_at` is the **projection cache key**: it runs on
+every frame, *before* the cache is consulted, and it stepped one character at a time along the
+caret's line, calling `construct_end_at` at every byte. On a 1.9 MB base64 line that is ~2 000 000
+calls per frame, each of which can scan the rest of the line. Measured on this host in release,
+minimum of several runs, on the reader's own file (2 180 396 bytes, worst line **1 961 864** bytes,
+the caret in the middle of that line):
+
+| Version | Key cost, the reader's worst line |
+|---|---|
+| per-byte scan (before) | **50.4 ms** |
+| opener-jump + opaque-body break (after) | **0.19–0.33 ms** |
+
+50.4 ms is a 19.8 fps ceiling for the key alone, before a single glyph is shaped, which is exactly
+the "under 10 fps" the reader saw. The same comparison on a synthetic 2 MiB image line: 54.7 ms →
+219.75 µs. A caret on the note's first line — the state the reader called "fine" — costs 21 µs.
+
+Two things were wrong, and only one was about speed:
+
+1. **The scan was per byte.** It is now bounded by the line's *markup*: `next_construct_opener`
+   jumps to the next of nine opener bytes (the base64 alphabet contains none of them but `=`), and
+   `construct_body_is_opaque` ends the scan for a caret inside a body the projection emits as one run
+   (a link target, an image payload, a code span, a wikilink, a formula, an escape). Measured the
+   same way: **219.75 µs**, a 249× improvement and 1.3 % of a 60 Hz frame.
+2. **The key contained images at all.** Because the projection revealed an image under the caret,
+   one arrow-key press onto a picture row invalidated the whole `DisplayMap` and reprojected the
+   payload as text. Since ADR-0249 a picture is **caret-independent**: the projection collapses
+   *every* image to one `VisualRun::Image` in live preview, `construct_is_caret_independent` keeps
+   images out of the key, and the projection is therefore not invalidated by the caret crossing a
+   picture.
+
+The reader's rule, restated and implemented: images do not reveal themselves when the caret
+approaches; the source (link, base64) is revealed only by pressing the code icon on the picture, and
+a document read as full source renders no picture at all — only the original code. The retired
+machinery is named in the record: `lone_embedded_image`/`LoneEmbeddedImage` (a second answer to "is
+this line one picture?"), the `revealed_image` flag, the `picture_below` path, and
+`PreparedBlock::caret_here` (a flag whose only reader was the revealed state).
+
+Evidence: `a_data_image_stays_collapsed_while_the_caret_is_on_its_line`,
+`a_file_image_never_reveals_its_source_under_the_caret`, `an_image_is_not_part_of_the_reveal_key`,
+`a_picture_row_is_identical_whether_or_not_the_caret_is_on_it` (golden: identical runs for caret-on
+and caret-away), `reading_the_document_as_source_reveals_the_payload`, and the `#[ignore]`d
+`the_reveal_key_of_a_two_megabyte_line_stays_inside_a_frame` (8 ms ceiling, release only).
+
+### 16. The preview ceiling is 960 px (ADR-0250)
+
+The same message asked for the pasted-picture preview to be capped at **960** px on the long side
+instead of 480. One constant (`PREVIEW_MAX_EDGE`), one test renamed
+(`a_large_photo_becomes_a_960_pixel_jpeg` with `(960, 720)`, `(180, 960)` and an alpha pixel at
+`(959, 0)`), and both messages still read the constant. ADR-0250 records it as an amendment rather
+than an edit, because ADR-0245 was already committed and pushed.
+
+### Third-pass guards
+
+PY109F pins both halves of ADR-0249 (the collapse rule names no caret, the key jumps instead of
+stepping, an image never enters the key, and the retired helpers stay retired). PY97I was rewritten
+rather than weakened: it used to require the `lone_embedded_image` re-derivation and `caret_here`,
+which the decision deleted, so it now requires their **absence** and the pin as the strip's only
+producer. PY109C's keeper list follows the renamed test, PY109A pins the 960 ceiling and its renamed
+test, and PY109E's ADR map gained 0249 and 0250.
 
 ## Notes for the next iteration
 

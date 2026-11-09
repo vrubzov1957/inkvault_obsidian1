@@ -641,12 +641,12 @@ fn a_data_image_stays_collapsed_even_with_the_caret_inside_its_source_range() {
         .expect("changed content key");
     assert_ne!(first_key, changed_key);
 
-    // The rule changed in iteration 109: a `data:` payload stays **one picture** even when the
-    // caret is inside its source range. Revealing it put megabytes through projection, preparation
-    // and shaping on every frame the caret was on the row, and the reader saw a base64 column
-    // instead of the picture they pasted. Two paths keep this an exception rather than a rule about
-    // images: a file target still reveals under the caret, and reading the document as source still
-    // shows the bytes (both covered in `display_map::builder`'s own tests).
+    // The rule changed in iteration 109: a picture stays **one picture** even when the caret is
+    // inside its source range (ADR-0249). Revealing a `data:` payload put megabytes through
+    // projection, preparation and shaping on every frame the caret was on the row, and the reader
+    // saw a base64 column instead of the picture they pasted; revealing a file image replaced the
+    // picture with a link. The source is the `</>` control's business, and reading the document as
+    // source still shows the bytes — both covered in `display_map::builder`'s own tests.
     let image_cursor = SourceOffset(source.find("base64").unwrap());
     let revealed = build_display_map_with_cursor(source, Revision(32), 0, Some(image_cursor));
     assert!(
@@ -1284,24 +1284,38 @@ fn reading_mode_keeps_the_frontmatter_as_its_own_block() {
     assert_eq!(map.blocks[3].visible_text(), "the body continues");
 }
 
-/// The row renderer's question, asked of the projection's own rule: **is this line one picture?**
+/// The row renderer's question, asked of the projection: **is this line one picture?**
 ///
-/// The projection answers that with a `VisualRun::Image` only while the line is collapsed. A caret
-/// on the line turns the run into source text, and the renderer still has to draw the picture under
-/// that text (iteration 97, item 7a) — so the answer has to be derivable from the line itself, and
-/// it has to be the *same* answer the projection gives.
+/// The projection answers with a `VisualRun::Image` carrying the target, the label and the content
+/// key, and since ADR-0249 it answers that whatever the caret is doing. There used to be a second
+/// rule here (`lone_embedded_image`) that re-projected the line because the run disappeared under
+/// the caret; the run no longer disappears, so the second rule is gone and this is the only answer.
 #[test]
 fn a_line_that_is_one_embedded_image_is_named_with_its_target() {
     let line = "![portrait](media/portrait.png)";
-    let image = inkvault_core::display_map::lone_embedded_image(line)
+    let map = build_display_map(line, Revision(73), 99);
+    let (target, label) = map.blocks[0]
+        .runs
+        .iter()
+        .find_map(|run| match run {
+            VisualRun::Image { target, label, .. } => Some((target.clone(), label.clone())),
+            _ => None,
+        })
         .expect("a lone embed is a picture row");
-    assert_eq!(&line[image.target.clone()], "media/portrait.png");
-    assert_eq!(image.label, "IMAGE · portrait");
+    assert_eq!(&line[target.start.0..target.end.0], "media/portrait.png");
+    assert_eq!(label, "IMAGE · portrait");
     // Surrounding whitespace is the projection's own allowance, not a second rule.
     let padded = "   ![a](b.png)  ";
-    let image = inkvault_core::display_map::lone_embedded_image(padded)
+    let map = build_display_map(padded, Revision(74), 99);
+    let target = map.blocks[0]
+        .runs
+        .iter()
+        .find_map(|run| match run {
+            VisualRun::Image { target, .. } => Some(target.clone()),
+            _ => None,
+        })
         .expect("padding does not stop a line being one picture");
-    assert_eq!(&padded[image.target.clone()], "b.png");
+    assert_eq!(&padded[target.start.0..target.end.0], "b.png");
 }
 
 /// Everything that is *not* one picture, which is what keeps a sentence with an inline image from
@@ -1315,39 +1329,49 @@ fn a_picture_inside_a_sentence_is_not_a_picture_row() {
         "just text",
         "",
     ] {
+        let map = build_display_map(line, Revision(75), 99);
+        let images = map.blocks[0]
+            .runs
+            .iter()
+            .filter(|run| matches!(run, VisualRun::Image { .. }))
+            .count();
+        // A sentence with an embed keeps the *inline* replacement — one image run beside text — and
+        // is therefore not a picture row. The row rule is `editor_block::standalone_image`, which
+        // accepts an image run only when nothing else in the block is text.
+        let is_picture_row = images == 1
+            && map.blocks[0].runs.iter().all(|run| match run {
+                VisualRun::Image { .. } | VisualRun::Hidden { .. } => true,
+                VisualRun::Text { text, .. } => text.trim().is_empty(),
+                _ => false,
+            });
         assert!(
-            inkvault_core::display_map::lone_embedded_image(line).is_none(),
-            "{line:?} must not be a picture row"
+            !is_picture_row,
+            "{line:?} must not be a picture row ({} image runs)",
+            images
         );
     }
 }
 
-/// A picture row whose caret is on it: the projection answers with the source text and no image
-/// run, and the line still names the same target. This is the state the renderer has to survive —
-/// it is the reader's "clicking the image hid it" report, expressed as data.
+/// A picture row whose caret is on it: since ADR-0249 the projection answers **exactly** the same
+/// thing as when the caret is elsewhere. That is the whole point of the rule — the row cannot
+/// flicker between a picture and a two-megabyte base64 string because the reader put a caret near
+/// it, and the reveal key stops depending on an image at all.
 #[test]
-fn the_same_line_names_the_same_target_whether_or_not_the_caret_is_on_it() {
+fn a_picture_row_is_identical_whether_or_not_the_caret_is_on_it() {
     let source = "![a](b.png)\n";
-    let collapsed = build_display_map(source, Revision(74), 99);
-    let revealed = build_display_map(source, Revision(75), 0);
-    let run_target = collapsed.blocks[0]
+    let away = build_display_map(source, Revision(76), 99);
+    let on_it = build_display_map(source, Revision(77), 0);
+    assert_eq!(
+        away.blocks[0].runs, on_it.blocks[0].runs,
+        "a caret on a picture row changed its projection"
+    );
+    let target = on_it.blocks[0]
         .runs
         .iter()
         .find_map(|run| match run {
             VisualRun::Image { target, .. } => Some(target.clone()),
             _ => None,
         })
-        .expect("the collapsed line carries an image run");
-    assert!(
-        !revealed.blocks[0]
-            .runs
-            .iter()
-            .any(|run| matches!(run, VisualRun::Image { .. })),
-        "a caret on the line replaces the image run with source text"
-    );
-    let line = &source[collapsed.blocks[0].source.start.0..collapsed.blocks[0].source.end.0];
-    let lone = inkvault_core::display_map::lone_embedded_image(line)
-        .expect("the revealed line still names its target");
-    assert_eq!(lone.target.start, run_target.start.0);
-    assert_eq!(lone.target.end, run_target.end.0);
+        .expect("the caret line still carries its image run");
+    assert_eq!(&source[target.start.0..target.end.0], "b.png");
 }

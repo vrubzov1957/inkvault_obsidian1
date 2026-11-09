@@ -102,6 +102,28 @@ Ten items from the reader. Four repairs, four features, one research note, and o
   caret, which is what put a megabyte through shaping on every frame. A file image still reveals, and
   reading the document as source still shows the bytes.
 
+### Third pass — the frame rate with the caret next to a base64 picture
+
+- **A picture is caret-independent, and that is what fixes the frame rate (`ADR-0249`).** The reader's
+  2 MB note ran below 10 fps whenever the caret was on the picture's line. The projection was not the
+  cost: `inline_reveal_spans_at` is the cache key, it runs on every frame *before* the cache is
+  consulted, and it stepped one character at a time along the caret's line, asking
+  `construct_end_at` at every byte — about two million calls per frame on a 1.9 MB base64 line.
+  Measured in release on the reader's own file: **50.4 ms** for the key alone (a 19.8 fps ceiling
+  before a glyph is shaped), now **0.19–0.33 ms**. The scan jumps to the next of nine opener bytes
+  and stops inside a body the projection emits as one run; and an image never enters the key at all,
+  because the projection now collapses **every** image under the caret instead of only a `data:` one.
+  So clicking a picture keeps the picture, shows no code, and does not reproject the document.
+- **The source of a picture is the `</>` control's alone.** With the caret no longer revealing it, the
+  `lone_embedded_image` re-derivation, the `revealed_image` flag, the `picture_below` path and
+  `PreparedBlock::caret_here` had no state left to serve and are gone; the pinned strip is drawn in
+  flow above the picture. Reading the document as full source still shows the bytes and renders no
+  picture. Consequence, stated in the report: an image's Markdown is edited in source mode.
+- **A pasted preview is 960 pixels on the long side, not 480 (`ADR-0250`).** At 2× scale the readable
+  column is around a thousand physical pixels, so a 480 px preview was being enlarged by the painter
+  on exactly the displays this app runs on. The ladder, the 2 MB embed ceiling and both messages are
+  unchanged; the messages read the constant.
+
 ## Iteration 108 — the memory-leak audit's findings are closed — 2026-11-08
 
 From `docs/working/inkvault-iteration-108-worklog-leak-audit.md`, a three-day profile of build `0.1.0-106` (947 MB footprint,

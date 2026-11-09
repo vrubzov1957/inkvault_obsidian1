@@ -173,14 +173,10 @@ pub struct PreparedBlock {
     /// that, and the answer decides both where the caret is painted and which cell owns it
     /// (iteration 103, item 1b).
     pub caret_source: Option<SourceOffset>,
-    /// Whether the caret is in this row **at all**, regardless of the blink.
-    ///
-    /// [`Self::caret_byte`] is gated on `caret_visible`, which is the blink phase: it goes `None`
-    /// for half of every second. Anything that has to hold still while the caret blinks cannot read
-    /// it. The image row is exactly that case (iteration 97, item 7a): the picture on a line with
-    /// the caret must not disappear and come back every 500 ms. As amended later in the iteration,
-    /// the caret no longer turns the source strip on — it only keeps the picture painted.
-    pub caret_here: bool,
+    // `caret_here` lived here from iteration 97 until ADR-0249: "the caret is in this row at all,
+    // regardless of the blink", read by the image row to keep the picture painted while the source
+    // text was shown. Since ADR-0249 the picture is painted whether the caret is on the row or not,
+    // so nothing reads the flag and it is gone rather than kept as a fact without a reader.
     pub hanging_prefix_byte: Option<usize>,
     pub primary_style: TextStyleId,
     pub is_rule: bool,
@@ -788,7 +784,6 @@ pub fn prepare_with_document_language(
         text,
         highlights,
         paint,
-        caret_here: caret_byte.is_some(),
         caret_byte: decorations.caret_visible.then_some(caret_byte).flatten(),
         caret_source,
         hanging_prefix_byte,
@@ -1312,7 +1307,6 @@ mod tests {
                 "the caret of {source:?} must sit at the empty cell's own visible byte"
             );
             assert_eq!(prepared.caret_source, Some(cell.source.start));
-            assert!(prepared.caret_here);
 
             // And a caret in a cell that does have text still resolves inside that cell.
             let decorations = BlockDecorations {

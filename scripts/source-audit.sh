@@ -12366,40 +12366,43 @@ assert "WindowBounds::Fullscreen(bounds)" in bootstrap, "the mechanism was delet
 assert "a_remembered_fullscreen_state_is_not_restored" in bootstrap, "the gate lost its test"
 PY97H'
 
-# The image row keeps its picture (ADR-0190). The projection is unchanged on purpose; the renderer
-# re-derives the picture from the line, and the state that decides it must be the caret's *presence*,
-# never the blink phase — which is what would flicker the picture twice a second. As amended in the
-# same iteration: the caret alone no longer turns the source strip on — only the `</>` pin does, so
-# clicking the picture keeps the picture and hides the code.
+# The image row keeps its picture (ADR-0190) and the picture is caret-independent (ADR-0249). The
+# projection no longer drops the image run when the caret lands on the line, so the renderer has one
+# state to draw: the picture, plus — only when the reader pinned it — the source strip above it.
+# ADR-0249 also retired the `lone_embedded_image` re-derivation and the `caret_here` flag, both of
+# which existed only to survive the revealed state.
 check "Iteration 97 an image row keeps its picture and shows its source only by pin" bash -c 'python3 -S - <<"PY97I"
 from pathlib import Path
 
 render = Path("crates/app/src/ui/window/editor_render.rs").read_text(encoding="utf-8")
 for needle in (
-    "lone_embedded_image(source_line)",
-    "let revealed_image = standalone_image.is_none() && image_subject.is_some() && source_pinned;",
     "struct ImageSubject",
-    "prepared.caret_here",
+    "let mut collapsed_picture = picture(true);",
+    "image-source-failed-",
 ):
     assert needle in render, needle
-assert "(standalone_image.as_ref(), inline_preview)" not in render, (
-    "the old branch replaced the picture with its source"
+assert "lone_embedded_image(source_line)" not in render, (
+    "the retired re-derivation is back in the renderer"
+)
+assert "revealed_image" not in render, "the caret-reveals-the-source state is back"
+assert "when_some(picture_below" not in render, (
+    "the picture is appended under revealed source text again"
 )
 assert "caret_byte.is_some() =>" not in render, "the reveal state must not read the blink"
-assert "when_some(picture_below" in render, "the picture is not appended under the source"
-# The caret must not be able to turn the strip on by itself: `revealed_image` is the only producer
-# of the in-flow strip, and it now names the pin.
-assert "image_subject.is_some() && source_pinned" in render, (
-    "the caret alone can reveal the source again"
+# The strip is drawn in flow above the picture, and the pin is the only thing that draws it.
+strip = render.index("let mut row = div().w_full().flex().flex_col();")
+assert render[strip : strip + 700].find("if source_pinned") != -1, (
+    "the in-flow strip no longer names the pin as its only producer"
 )
-# The failed preview carries its own code control instead of an auto-revealed strip.
-assert "image-source-failed-" in render, "the failed preview lost its code control"
 block = Path("crates/app/src/ui/editor_block.rs").read_text(encoding="utf-8")
-assert "pub caret_here: bool" in block, "the caret-presence flag is gone"
-assert "caret_here: caret_byte.is_some()" in block, "the flag is not derived from the caret"
+# The comment that records the retirement is allowed to name the field; a declaration, an
+# initialiser or a read is not.
+assert "pub caret_here: bool" not in block, "the caret-presence flag outlived its only reader"
+assert "caret_here:" not in block, "the caret-presence flag is still initialised"
+assert "prepared.caret_here" not in block, "something still reads the caret-presence flag"
 core = Path("crates/core/src/display_map/builder.rs").read_text(encoding="utf-8")
-assert "pub fn lone_embedded_image(line: &str) -> Option<LoneEmbeddedImage>" in core, (
-    "the rule moved or was renamed"
+assert "pub fn lone_embedded_image" not in core, (
+    "the second answer to is-this-line-a-picture is back"
 )
 PY97I'
 
@@ -14151,8 +14154,8 @@ PY108E'
 # A pasted picture is embedded as a **preview**: a two-megabyte photograph became 2.7 MB of base64
 # inside the note, and every projection, save and diff afterwards paid for pixels the editor throws
 # away at paint time. The ladder is decided by the picture — untouched when it already fits, lossless
-# WebP when it has alpha (PNG as the fallback), JPEG otherwise — and the ceiling is the reader's 480
-# px on the long side (ADR-0245).
+# WebP when it has alpha (PNG as the fallback), JPEG otherwise — and the ceiling is 960 px on the long
+# side, the size a picture is drawn at on a 2x display (ADR-0245, ceiling amended by ADR-0250).
 check "Iteration 109 a pasted picture is embedded as a preview" bash -c 'python3 -S - <<"PY109A"
 from pathlib import Path
 
@@ -14162,8 +14165,8 @@ def read(rel):
 
 
 src = read("crates/app/src/image_preview.rs")
-assert "pub const PREVIEW_MAX_EDGE: u32 = 480;" in src, (
-    "the ceiling is the reader requirement: at most 480 px on the long side"
+assert "pub const PREVIEW_MAX_EDGE: u32 = 960;" in src, (
+    "the ceiling is 960 px on the long side (ADR-0250), not 480 and not a second number"
 )
 fn = src[src.index("pub fn preview_for_embedding(") : src.index("fn image_format_of(")]
 fits = fn.index("width.max(height) <= PREVIEW_MAX_EDGE")
@@ -14203,7 +14206,7 @@ assert "bytes.len() > MAX_BASE64_EMBED_BYTES" in paste, (
     "the 2 MB ceiling is measured on what really enters the note"
 )
 for keeper in (
-    "fn a_large_photo_becomes_a_480_pixel_jpeg",
+    "fn a_large_photo_becomes_a_960_pixel_jpeg",
     "fn a_transparent_image_keeps_its_transparency",
     "fn an_image_that_already_fits_is_left_untouched",
     "fn an_undecodable_payload_answers_nothing",
@@ -14300,11 +14303,74 @@ assert "#[ignore" in text[text.index("fn projecting_a_two_megabyte_payload_stays
 )
 for keeper in (
     "fn a_data_image_stays_collapsed_while_the_caret_is_on_its_line",
-    "fn a_file_image_still_reveals_its_source_under_the_caret",
+    "fn a_file_image_never_reveals_its_source_under_the_caret",
     "fn reading_the_document_as_source_reveals_the_payload",
 ):
     assert keeper in text, "the keeper test must stay: " + keeper
 PY109C'
+
+# A picture is caret-independent (ADR-0249). Two things are pinned here, because they are the two
+# halves of one decision: the projection collapses **every** image whatever the caret does, and the
+# cache key neither contains an image nor walks a line one character at a time. The second half is
+# what the reader's 2 MB note measured: the key runs every frame, before the cache is consulted, so
+# a per-byte scan there is a per-byte scan per frame.
+check "Iteration 109 a picture is caret-independent and its source is the code control's" bash -c 'python3 -S - <<"PY109F"
+from pathlib import Path
+
+
+def read(rel):
+    return Path(rel).read_text(encoding="utf-8")
+
+
+text = read("crates/core/src/display_map/builder.rs")
+assert "if image && reveal.images == ImageReveal::Collapsed {" in text, (
+    "the collapse rule names the caret again"
+)
+assert "data_image && reveal.images" not in text, (
+    "the data-only exception is back: the rule is every picture, not only a base64 one"
+)
+assert "enum ImageReveal" in text and "DataImageReveal" not in text, (
+    "the enum still claims to be about data images"
+)
+key = text[text.index("pub fn inline_reveal_spans_at(") :]
+key = key[: key.index("\nfn char_len_at(")]
+assert "construct_is_caret_independent(line, offset)" in key, (
+    "an image would enter the cache key again, so a caret crossing a picture reprojects the note"
+)
+assert "next_construct_opener(line, offset)" in key, (
+    "the scan is per-byte again: it must jump to the next opener"
+)
+assert "if contains_caret && opaque {" in key, (
+    "a caret inside an opaque body must end the scan instead of walking the payload"
+)
+assert "offset += line[offset..].chars().next().map_or(1, char::len_utf8);" not in key, (
+    "the unconditional one-character step is the 2 fps bug"
+)
+for helper in (
+    "fn is_construct_opener(byte: u8) -> bool {",
+    "fn next_construct_opener(text: &str, from: usize) -> Option<usize> {",
+    "fn construct_body_is_opaque(text: &str, offset: usize) -> bool {",
+    "fn construct_is_caret_independent(text: &str, offset: usize) -> bool {",
+    "fn char_len_at(text: &str, offset: usize) -> usize {",
+):
+    assert helper in text, helper
+assert "images: ImageReveal::Revealed," in text, (
+    "reading the document as source must still put the bytes back"
+)
+render = read("crates/app/src/ui/window/editor_render.rs")
+assert "let image_subject = standalone_image.as_ref().map(|image| ImageSubject {" in render, (
+    "the row must take its picture from the projected run, not from a second rule over the line"
+)
+golden = read("crates/core/tests/display_map_golden.rs")
+for keeper in (
+    "fn a_picture_row_is_identical_whether_or_not_the_caret_is_on_it",
+    "fn a_picture_inside_a_sentence_is_not_a_picture_row",
+):
+    assert keeper in golden, "the keeper test must stay: " + keeper
+adr = read("docs/adr/0249-iteration-109-a-picture-is-caret-independent.md")
+assert "- Supersedes: ADR-0190" in adr, "the superseded rule is not named"
+assert "## Alternatives considered" in adr, "the record states no alternatives"
+PY109F'
 
 # The reader saw `.gitignore` in the panel — and saw `.DS_Store` beside it. The file is a repository
 # control file: it is committed with the notes, it never travels through LFS, and it is shown with the
@@ -14413,6 +14479,8 @@ adrs = {
     "0246": "0246-iteration-109-a-picture-row-answers-its-two-caret-edges.md",
     "0247": "0247-iteration-109-the-projection-is-arithmetic-on-the-payload.md",
     "0248": "0248-iteration-109-gitignore-is-a-vault-file-and-os-junk-is-not-a-row.md",
+    "0249": "0249-iteration-109-a-picture-is-caret-independent.md",
+    "0250": "0250-iteration-109-the-preview-ceiling-is-960.md",
 }
 index = read("docs/adr/README.md")
 for number, name in adrs.items():

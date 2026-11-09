@@ -20,8 +20,8 @@
 //!   refuses.
 //! * **Everything else** — JPEG at [`JPEG_QUALITY`]. Lossy WebP would be smaller still, but this
 //!   crate cannot write it: `image`'s encoder is lossless only, and `libwebp` is a new dependency
-//!   for one call site. JPEG is the format every decoder in the world reads, and at 480 px and
-//!   quality 82 a photograph is a few tens of kilobytes.
+//!   for one call site. JPEG is the format every decoder in the world reads, and at 960 px and
+//!   quality 82 a photograph is a few hundred kilobytes rather than megabytes.
 //!
 //! A GIF larger than the ceiling becomes a still preview. That is not a loss the editor can avoid:
 //! the inline-image decoder answers one frame (`RenderImage` is built from a single RGBA buffer in
@@ -40,13 +40,15 @@ use std::io::Cursor;
 
 /// The longest side a preview may have, in pixels.
 ///
-/// The number the reader named. It is also about the widest a picture is drawn in the readable
-/// column, so a preview is the size the editor was going to scale it to anyway.
-pub const PREVIEW_MAX_EDGE: u32 = 480;
+/// The number the reader named: 960, raised from 480 in iteration 109's follow-up because a picture
+/// on a wide window is drawn larger than 480 px and the smaller preview was visibly soft there. It
+/// is still a preview — a photograph is reduced to this and encoded at a fraction of its own bytes,
+/// which is what keeps the note small and the projection cheap.
+pub const PREVIEW_MAX_EDGE: u32 = 960;
 
 /// The JPEG quality a photographic preview is written at.
 ///
-/// 82 is the usual "no visible artefacts at this size" point for a 480 px picture: the ringing that
+/// 82 is the usual "no visible artefacts at this size" point for a 960 px picture: the ringing that
 /// a lower quality puts around text and hard edges is visible on a screenshot, and the file saved
 /// above 82 is a few kilobytes on a preview this small.
 const JPEG_QUALITY: u8 = 82;
@@ -264,12 +266,12 @@ mod tests {
     /// The reported case: a photograph far wider than the ceiling becomes a small JPEG, at the
     /// ceiling on its long side and in proportion on the other.
     #[test]
-    fn a_large_photo_becomes_a_480_pixel_jpeg() {
+    fn a_large_photo_becomes_a_960_pixel_jpeg() {
         let source = photo_png_of(1600, 1200);
         let preview = preview_for_embedding(&source, ImageFormat::Png).expect("a preview");
         assert!(preview.reencoded);
         assert_eq!(preview.format, ImageFormat::Jpeg);
-        assert_eq!((preview.width, preview.height), (480, 360));
+        assert_eq!((preview.width, preview.height), (960, 720));
         assert_eq!(preview.mime(), "image/jpeg");
         assert!(
             preview.bytes.len() * 4 < source.len(),
@@ -278,7 +280,7 @@ mod tests {
             source.len()
         );
         let decoded = decode_preview(&preview);
-        assert_eq!((decoded.width(), decoded.height()), (480, 360));
+        assert_eq!((decoded.width(), decoded.height()), (960, 720));
     }
 
     /// An alpha channel is information, so the preview keeps it — and keeps it losslessly.
@@ -292,14 +294,14 @@ mod tests {
             ImageFormat::Webp,
             "lossless WebP is the smaller lossless container this crate can write"
         );
-        assert_eq!((preview.width, preview.height), (480, 360));
+        assert_eq!((preview.width, preview.height), (960, 720));
         let decoded = decode_preview(&preview);
         assert!(decoded.color().has_alpha(), "the preview is still RGBA");
         // The left half of the fixture is fully transparent and the right half opaque; a lossy
         // encoder would have blended the two into a halo.
         let pixel = decoded.to_rgba8();
         assert_eq!(pixel.get_pixel(0, 0)[3], 0, "transparency survived");
-        assert_eq!(pixel.get_pixel(479, 0)[3], 255, "opacity survived");
+        assert_eq!(pixel.get_pixel(959, 0)[3], 255, "opacity survived");
     }
 
     /// A picture that already fits is left byte for byte alone: no generation loss, no surprise
@@ -327,6 +329,6 @@ mod tests {
     fn a_tall_picture_is_capped_by_its_long_side() {
         let source = png_of(300, 1600, false);
         let preview = preview_for_embedding(&source, ImageFormat::Png).expect("a preview");
-        assert_eq!((preview.width, preview.height), (90, 480));
+        assert_eq!((preview.width, preview.height), (180, 960));
     }
 }

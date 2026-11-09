@@ -1499,15 +1499,17 @@ fn project_line_revealed(
     project_line_with_reveal(line, base, RevealMode::active(reveal_cursor))
 }
 
-/// The one exception to "a caret on a line reveals its Markdown": a `data:` image payload.
+/// The one exception to "a caret on a line reveals its Markdown": a picture.
 ///
-/// A pasted base64 image is not prose. Revealing its target puts a multi-megabyte string through
-/// projection, preparation and shaping on every frame the caret is on the row, and the reader sees
-/// the editor fall to a few frames per second while the picture itself is the only thing they asked
-/// to see. The image therefore stays an atomic [`VisualRun::Image`] while editing; the caret maps to
-/// the label's two edges, and the raw source is available through the image's own source control.
+/// A picture is not a sentence and its target is not prose — a pasted base64 image puts a
+/// multi-megabyte string into the line, and revealing it puts that string through projection,
+/// preparation and shaping on every frame the caret is on the row. The picture therefore stays an
+/// atomic [`VisualRun::Image`] while editing, whatever the caret does; the source is the `</>`
+/// control's business, and reading the whole document as source is the one mode that shows the
+/// bytes (ADR-0249, which replaced the caret-reveals-images rule of ADR-0097 for every image, not
+/// only for a `data:` one).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum DataImageReveal {
+enum ImageReveal {
     Collapsed,
     Revealed,
 }
@@ -1516,7 +1518,7 @@ enum DataImageReveal {
 struct RevealMode {
     line_active: bool,
     cursor: Option<SourceOffset>,
-    data_images: DataImageReveal,
+    images: ImageReveal,
 }
 
 /// The mode used when the reader explicitly asks for the whole document as source (`</>` in the
@@ -1529,7 +1531,7 @@ fn project_line_as_source(line: &str, base: usize) -> Vec<VisualRun> {
         RevealMode {
             line_active: true,
             cursor: None,
-            data_images: DataImageReveal::Revealed,
+            images: ImageReveal::Revealed,
         },
     )
 }
@@ -1539,7 +1541,7 @@ impl RevealMode {
         Self {
             line_active: false,
             cursor: None,
-            data_images: DataImageReveal::Collapsed,
+            images: ImageReveal::Collapsed,
         }
     }
 
@@ -1547,7 +1549,7 @@ impl RevealMode {
         Self {
             line_active: true,
             cursor,
-            data_images: DataImageReveal::Collapsed,
+            images: ImageReveal::Collapsed,
         }
     }
 
@@ -1846,61 +1848,12 @@ fn project_wikilink(
     Some(end)
 }
 
-/// One embedded image that is the whole of a source line.
-///
-/// The row renderer needs this for the one state the projection cannot express in its runs: a line
-/// whose caret is on it. The projection answers that state with the **source text** (so the line can
-/// be edited), and the renderer has to draw the picture underneath that text — which means it needs
-/// the target, the label and the content key, none of which are in the runs any more.
-///
-/// The rule is the projection's own, taken from it rather than restated: a line *is* an image when
-/// projecting it with no reveal produces exactly one [`VisualRun::Image`] and nothing but whitespace
-/// beside it. An image inside a paragraph is therefore not one, which is what keeps `text ![](x) text`
-/// from turning into a picture block (iteration 97, item 7).
-#[must_use]
-pub fn lone_embedded_image(line: &str) -> Option<LoneEmbeddedImage> {
-    let mut found = None;
-    for run in project_line(line, 0) {
-        match run {
-            VisualRun::Image {
-                source,
-                target,
-                label,
-                content_key,
-            } => {
-                if found.is_some() {
-                    return None;
-                }
-                found = Some(LoneEmbeddedImage {
-                    source: source.start.0..source.end.0,
-                    target: target.start.0..target.end.0,
-                    label,
-                    content_key,
-                });
-            }
-            VisualRun::Text { text, .. } if text.trim().is_empty() => {}
-            _ => return None,
-        }
-    }
-    found
-}
-
-/// See [`lone_embedded_image`].
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct LoneEmbeddedImage {
-    /// The whole construct (`![alt](target)`) inside the source line.
-    ///
-    /// The renderer needs it to answer the one question a collapsed run cannot: which of the
-    /// construct's two edges the caret is at. A caret *inside* the payload has no visible column,
-    /// so the row draws it at an edge, and choosing the edge needs the construct's own span rather
-    /// than the line's — a line may be indented, and its trailing newline is not part of the picture.
-    pub source: std::ops::Range<usize>,
-    /// The bytes of the target inside the source line, trimmed of surrounding whitespace.
-    pub target: std::ops::Range<usize>,
-    /// The label the projection would draw for the collapsed image (`IMAGE · alt`).
-    pub label: String,
-    pub content_key: Option<EmbeddedImageContentKey>,
-}
+// `lone_embedded_image` lived here from iteration 97 until ADR-0249. It answered "is this whole
+// line one embed, and what is its target?" by projecting the line a second time, because the
+// projection dropped the image run the moment the caret landed on it and the renderer still had to
+// draw the picture under the source text. Since ADR-0249 the run is there whatever the caret does,
+// so the projection answers the question itself and the second rule is gone — a duplicate answer
+// that would drift from the projection the first time either side changed.
 
 fn embedded_image_content_key(target: &str) -> Option<EmbeddedImageContentKey> {
     if !target.starts_with("data:image/") {
@@ -1942,13 +1895,11 @@ fn project_markdown_link_or_image(
     let reveal_markers = reveal.reveals(base + cursor, base + end);
     let label = text[open..label_close].trim();
     let target = text[target_start..target_close].trim();
-    // A data URI is an image and not an editable sentence. Keeping it collapsed while the caret is
-    // on the line is what keeps a pasted megabyte out of shaping and out of every frame; the two
-    // edges of the construct are still addressable, so the caret can sit before or after it.
+    // A picture is caret-independent (ADR-0249): the caret never reveals its Markdown, so the row
+    // is one `VisualRun::Image` whether the caret is on it or not. Only a document read as source
+    // — where there are no pictures at all — puts the bytes back.
     let data_image = image && target.starts_with("data:image/");
-    if image
-        && (!reveal_markers || (data_image && reveal.data_images == DataImageReveal::Collapsed))
-    {
+    if image && reveal.images == ImageReveal::Collapsed {
         // Where the trimmed target starts inside the untrimmed one, by arithmetic rather than by a
         // search: `find` would search a two-megabyte haystack for a two-megabyte needle, which is
         // the single most expensive thing this function can do (measured at 35 ms of a 40 ms
@@ -2337,7 +2288,31 @@ fn next_special(text: &str, cursor: usize) -> Option<usize> {
 ///
 /// The editor uses this tiny current-line scan as a projection-cache key. Moving the caret inside
 /// ordinary text therefore does not trigger O(document) reprojection, while crossing into/out of
-/// a link, image, highlight, emphasis, code or wikilink does.
+/// a link, highlight, emphasis, code or wikilink does.
+///
+/// ## The scan is bounded by the line's markup, never by its payload
+///
+/// This runs **every frame**, before the cache is even consulted, so its cost has to be a function
+/// of how much markup the caret's line holds — not of how long the line is. The first version
+/// stepped one character at a time and asked [`construct_end_at`] at every byte, which on a note
+/// holding a two-megabyte base64 image meant two million calls per frame and the editor fell under
+/// 10 fps while the caret was on that line (iteration 109, measured).
+///
+/// Three rules make the cost independent of the payload:
+///
+/// 1. **Jump to the next opener.** Only nine bytes can begin a construct, so plain text — and the
+///    base64 alphabet, which contains none of them but `=` — is skipped in one scan instead of one
+///    call per character.
+/// 2. **Jump over a finished construct.** A construct that ends at or before the caret cannot
+///    contain it, and neither can anything inside it, so the scan resumes after it.
+/// 3. **Walk into a body only when the body is Markdown.** A link target, an image payload, a code
+///    span, a wikilink and a formula are projected as one run, so no caret position inside them can
+///    reveal a nested construct. Emphasis and highlight are the opposite, and are walked.
+///
+/// An **image** never enters the key at all: since ADR-0249 a picture is caret-independent — its
+/// source is shown only by the `</>` control, never by the caret — so a caret entering or leaving
+/// one must not invalidate the projection. That is what keeps the 2 MB line free even on the frame
+/// the caret arrives.
 #[must_use]
 pub fn inline_reveal_spans_at(
     source: &str,
@@ -2354,25 +2329,104 @@ pub fn inline_reveal_spans_at(
     let Some(line) = source.get(line_start..line_end) else {
         return Vec::new();
     };
+    let caret = cursor_byte - line_start;
     let mut spans = Vec::new();
     let mut offset = 0usize;
-    while offset < line.len() {
-        if let Some(end) = construct_end_at(line, offset) {
-            let start_abs = line_start + offset;
-            let end_abs = line_start + end;
-            // The same edges [`RevealMode::reveals`] accepts: the end of a construct is a position
-            // that touches it (iteration 90, item 5). If this key used `<` while the builder used
-            // `<=`, a caret exactly at a closing marker would keep the previous projection and the
-            // markers would stay hidden until some other edit invalidated it.
-            if cursor_byte >= start_abs && cursor_byte <= end_abs {
-                spans.push(SourceOffset(start_abs)..SourceOffset(end_abs));
-            }
+    while offset < line.len() && offset <= caret {
+        let Some(opener) = next_construct_opener(line, offset) else {
+            break;
+        };
+        offset = opener;
+        // A construct has to start at or before the caret to contain it, so the scan is over.
+        if offset > caret {
+            break;
         }
-        offset += line[offset..].chars().next().map_or(1, char::len_utf8);
+        let Some(end) = construct_end_at(line, offset) else {
+            offset += char_len_at(line, offset);
+            continue;
+        };
+        let start_abs = line_start + offset;
+        let end_abs = line_start + end;
+        // The same edges [`RevealMode::reveals`] accepts: the end of a construct is a position
+        // that touches it (iteration 90, item 5). If this key used `<` while the builder used
+        // `<=`, a caret exactly at a closing marker would keep the previous projection and the
+        // markers would stay hidden until some other edit invalidated it.
+        let contains_caret = cursor_byte >= start_abs && cursor_byte <= end_abs;
+        if contains_caret && !construct_is_caret_independent(line, offset) {
+            spans.push(SourceOffset(start_abs)..SourceOffset(end_abs));
+        }
+        let opaque = construct_body_is_opaque(line, offset);
+        if contains_caret && opaque {
+            // Nothing inside an opaque body can be revealed on its own, and nothing after the
+            // construct can contain a caret that is *inside* it — so the scan is over. This is the
+            // case that matters: a caret in a two-megabyte payload is answered by the two scans
+            // that found the construct's end, and by nothing else.
+            if cursor_byte < end_abs {
+                break;
+            }
+            offset = end;
+            continue;
+        }
+        offset = if contains_caret {
+            offset + char_len_at(line, offset)
+        } else {
+            end.max(offset + 1)
+        };
     }
     spans.sort_by_key(|range| (range.start.0, range.end.0));
     spans.dedup();
     spans
+}
+
+/// The length of the character at `offset`, and `1` for an offset that is not a boundary.
+fn char_len_at(text: &str, offset: usize) -> usize {
+    text[offset..].chars().next().map_or(1, char::len_utf8)
+}
+
+/// Whether the byte at `offset` can begin an inline construct.
+///
+/// The set is the projection's own opener set (`\`, `%%`, `$`, `[[`, `![`, `[`, `==`, `**`, `~~`,
+/// a backtick) as bytes, so the scan can skip plain text — including a base64 payload — without
+/// asking [`construct_end_at`] at every position.
+fn is_construct_opener(byte: u8) -> bool {
+    matches!(
+        byte,
+        b'\\' | b'%' | b'$' | b'!' | b'[' | b'=' | b'*' | b'~' | b'`'
+    )
+}
+
+fn next_construct_opener(text: &str, from: usize) -> Option<usize> {
+    text.as_bytes()
+        .get(from..)?
+        .iter()
+        .position(|byte| is_construct_opener(*byte))
+        .map(|relative| from + relative)
+}
+
+/// Whether nothing inside the construct that starts at `offset` can be revealed on its own.
+///
+/// The projection pushes each of these bodies as **one run**: a link's target, an image's payload,
+/// a code span, a wikilink and a formula have no nested construct that a caret could reveal
+/// separately. Emphasis, highlight and a comment are walked instead, because their bodies are
+/// ordinary Markdown.
+fn construct_body_is_opaque(text: &str, offset: usize) -> bool {
+    let rest = &text[offset..];
+    rest.starts_with("![")
+        || rest.starts_with('[')
+        || rest.starts_with('`')
+        || rest.starts_with('$')
+        || rest.starts_with("%%")
+        || rest.starts_with('\\')
+}
+
+/// Whether a caret can never change how this construct is projected.
+///
+/// One construct has that property: an image. Since ADR-0249 a picture is drawn whatever the caret
+/// is doing, and its source is revealed by the `</>` control alone, so an image span in the
+/// projection key would only cause a full reprojection every time the caret crossed one — and a
+/// note with a base64 picture is exactly the note that cannot afford it.
+fn construct_is_caret_independent(text: &str, offset: usize) -> bool {
+    text[offset..].starts_with("![")
 }
 
 fn construct_end_at(text: &str, cursor: usize) -> Option<usize> {
@@ -2544,16 +2598,16 @@ mod cell_reveal_tests {
     }
 }
 
-/// The projection's one exception to "a caret on a line reveals its Markdown" (iteration 109).
+/// The projection's one exception to "a caret on a line reveals its Markdown" (ADR-0249).
 ///
-/// A `data:` image payload is not prose. Revealing it puts a multi-megabyte string through
-/// projection, preparation and shaping on every frame the caret is on the row, which is the
-/// reader's "two frames per second while scrolling past a pasted picture". The rule is asserted
-/// here, in the module that owns it, because the app's render path cannot test it: by the time the
-/// renderer runs, the projection has already decided, and a regression that revealed the payload
-/// again would show up as a slow frame on a machine nobody is measuring.
+/// A picture is not prose. Revealing a `data:` payload puts a multi-megabyte string through
+/// projection, preparation and shaping on every frame the caret is on the row — the reader's "two
+/// frames per second while the caret is on a pasted picture" — and revealing a file image replaces
+/// the picture with a link the reader did not ask for. The rule is asserted here, in the module
+/// that owns it, because the app's render path cannot test it: by the time the renderer runs, the
+/// projection has already decided.
 #[cfg(test)]
-mod data_image_reveal_tests {
+mod image_reveal_tests {
     use super::*;
 
     /// A two-megabyte payload, which is the size the reader pasted.
@@ -2618,23 +2672,85 @@ mod data_image_reveal_tests {
         );
     }
 
-    /// The exception is exactly one kind of target: a file link still reveals under the caret.
+    /// The rule is **every** picture, not only a base64 one (ADR-0249).
     ///
-    /// Without this the rule would be "an image never reveals", which would take editing away from
-    /// the ordinary `![](media/photo.png)` line — the case the reveal rule was written for.
+    /// The caret used to reveal an image's Markdown — the generic "a caret on a line shows the
+    /// syntax it is standing in" rule. For a picture that gesture is wrong twice over: the row
+    /// replaces the picture the reader asked to see with a link, and on a pasted payload it puts
+    /// megabytes through projection on every frame. The source is the `</>` control's business.
     #[test]
-    fn a_file_image_still_reveals_its_source_under_the_caret() {
+    fn a_file_image_never_reveals_its_source_under_the_caret() {
         let source = "intro\n![](media/photo.png)\ntail\n";
         let caret = SourceOffset(source.find("media/").expect("the target"));
         let map = build_display_map_with_cursor(source, Revision(1), 1, Some(caret));
-        assert_eq!(map.blocks[1].visible_text(), "![](media/photo.png)");
+        assert_eq!(
+            map.blocks[1].visible_text(),
+            "IMAGE · media/photo.png",
+            "the row still paints the picture, not its link"
+        );
         assert!(
-            !map.blocks[1]
+            map.blocks[1]
                 .runs
                 .iter()
                 .any(|run| matches!(run, VisualRun::Image { .. })),
-            "the caret turned the run into editable text: {:?}",
+            "a picture is one image run whatever the caret is doing: {:?}",
             map.blocks[1].runs
+        );
+    }
+
+    /// The cache key ignores pictures entirely, and that is the fix for the 2 fps note.
+    ///
+    /// A caret on the image line used to make the key change, which reprojected the whole document;
+    /// and computing the key itself walked the line one character at a time. Both are asserted here
+    /// without a clock: the key is empty on an image line, and a 2 MB payload costs a bounded
+    /// number of scans rather than two million calls.
+    #[test]
+    fn an_image_is_not_part_of_the_reveal_key() {
+        let source = format!("intro\n{}\ntail\n", data_line());
+        let inside = SourceOffset(source.find("base64").expect("the payload"));
+        assert!(
+            inline_reveal_spans_at(&source, 1, inside).is_empty(),
+            "a picture never changes the projection, so it never enters the cache key"
+        );
+        // A caret anywhere on the same line agrees with one anywhere else: no key, no reprojection.
+        let at_end = SourceOffset(source.find("\ntail").expect("the line end"));
+        assert!(inline_reveal_spans_at(&source, 1, at_end).is_empty());
+
+        // The constructs that *do* reveal still enter the key, and nesting still produces both.
+        let nested = "**bold `code` end**";
+        let caret = SourceOffset(nested.find("code").expect("the code span"));
+        let spans = inline_reveal_spans_at(nested, 0, caret);
+        assert_eq!(spans.len(), 2, "bold and the code inside it: {spans:?}");
+        assert_eq!(spans[0], SourceOffset(0)..SourceOffset(nested.len()));
+        let link = "a [label](https://example.test) b";
+        let caret = SourceOffset(link.find("example").expect("the target"));
+        assert_eq!(
+            inline_reveal_spans_at(link, 0, caret),
+            vec![SourceOffset(2)..SourceOffset(link.len() - 2)]
+        );
+    }
+
+    /// A payload line is answered in a bounded number of scans, not one call per character.
+    ///
+    /// Wall-clock, so it is a release-only ceiling like the projection budget: `cargo test` runs
+    /// unoptimised. 8 ms is one half of a frame at 60 Hz, which leaves the rest of the frame its
+    /// budget — the number is a ceiling with a wide margin, and the minimum of several runs is the
+    /// measurement.
+    #[test]
+    #[ignore = "wall-clock budget: run in release, see docs/working/inkvault-iteration-109-worklog.md"]
+    fn the_reveal_key_of_a_two_megabyte_line_stays_inside_a_frame() {
+        let source = format!("intro\n{}\ntail\n", data_line());
+        let caret = SourceOffset(source.find("base64").expect("the payload"));
+        let mut best = std::time::Duration::from_secs(u64::MAX);
+        for _ in 0..5 {
+            let started = std::time::Instant::now();
+            let spans = inline_reveal_spans_at(&source, 1, caret);
+            best = best.min(started.elapsed());
+            assert!(spans.is_empty());
+        }
+        assert!(
+            best.as_millis() < 8,
+            "the reveal key of a 2 MB line took {best:?}; it runs on every frame"
         );
     }
 
