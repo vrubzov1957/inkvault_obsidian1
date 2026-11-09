@@ -104,6 +104,7 @@
   "Core Plugins": "Встроенные плагины",
   "Correct as I type": "Исправлять при вводе",
   "Could not add “{word}”: {error}": "Не удалось добавить «{word}»: {error}",
+  "Could not keep the unsaved text of {name}: {error}": "Не удалось сохранить несохранённый текст заметки {name}: {error}",
   "Could not queue durable save; tab remains open": "Не удалось поставить надёжное сохранение в очередь; вкладка остаётся открытой",
   "Could not queue external-file save": "Не удалось поставить сохранение внешнего файла в очередь",
   "Could not queue the latest edits for durable save": "Не удалось поставить последние правки на надёжное сохранение",

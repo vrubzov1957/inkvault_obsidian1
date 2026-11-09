@@ -1,5 +1,40 @@
 # Changelog
 
+## Iteration 110 — a picture is one keystroke, a deleted note is not a phantom, and a Git case book — 2026-11-09
+
+Two reader-reported defects, one reference document, and the gap tests the document named.
+
+- **`Backspace` on a collapsed picture deletes the whole picture (`ADR-0252`).** It deleted one byte,
+  so `![alt](photo.png)` became `![alt](photo.pn` — no longer an image, so the projection re-read it as
+  text; for a `data:` payload a 1.9 MB base64 line became a 1.9 MB *word*, which cannot wrap, which is
+  why the editor then crawled. `ui/window/atomic_inline.rs` asks the projection for the construct's
+  whole `VisualRun::Image` span and removes it, for `Backspace`, for `Delete`, and for a selection that
+  intersects it (strictly — a selection ending exactly where the picture begins does not touch it).
+  Images are asked before the table rule, because an image inside a cell is an image first. The arrow
+  keys step over a picture as one object; source mode keeps byte-by-byte editing. Thirteen tests over
+  real `DisplayMap`s.
+- **A note deleted in Finder no longer leaves a phantom that owns its path (`ADR-0251`).** The rescue
+  into `.inkvault/trash/` is unchanged and still by design. What was missing was the *end* of the
+  `Missing` state: the document kept the path, so the next new note was given it and opened showing the
+  deleted note's buffer, and the row could be neither renamed nor trashed ("File operation blocked by
+  unresolved note state"). Naming now consults live documents as well as the disk; a file operation
+  drops the tombstone instead of being refused by it; a dirty buffer is written into the trash first; a
+  file that reappears at a tombstone's path loads as its own document. The refusal decision is now the
+  pure `file_operation_gate`, so `Conflict` refuses and `Missing` does not — a distinction that was
+  wrong for a whole release because it was untestable inside the window.
+- **`docs/architecture/inkvault-git-lifecycle-edge-cases-v1.md`** — ten invariants, 37 numbered cases
+  (in-app trash, external delete, rename, move, restore/purge, conflict/tombstone/scope), each with its
+  disk/index/`HEAD`/trash/document outcome and the test that proves it, plus a case→test table.
+- **Three documented gaps closed, two recorded as decisions.** A pinned tab showing a trashed note is
+  closed (`tabs_after_file_removal`, five tests); a failed trash commit rolls the whole gesture back
+  (`a_failed_trash_commit_puts_the_note_back_and_leaves_the_trash_empty`, a real `pre-commit` hook);
+  and an empty repository's rename is pinned — it answers `Dirty`, commits the note and moves it, so the
+  repository's first two commits are the rename's own, and `NoCommits` is a defensive arm the preflight
+  cannot reach. A9 (no-repository trash) and A10 (Cryptomator) stay manual: the only way to test
+  `trash::delete` is to litter the reader's own Trash.
+- **`i18n`**: `Could not keep the unsaved text of {name}: {error}` added to the Russian catalogue
+  (`--check` and `--coverage` pass, 805 ids).
+
 ## Iteration 109 — sidebar rename gestures, `.gitignore`, chords, pasted images and a Dock menu — 2026-11-09
 
 Ten items from the reader. Four repairs, four features, one research note, and one failing test.

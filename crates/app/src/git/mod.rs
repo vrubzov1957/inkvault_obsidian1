@@ -36,6 +36,7 @@ pub use command::{git_lfs_available, git_lfs_download_url, git_lfs_missing_guida
 pub use trash::{
     RepoDiskReport, TRASH_MAX_BYTES, TrashEntry, format_bytes, now_unix_ms,
     remove_empty_directories, repo_disk_report, trash_members, trash_paths_with_commit,
+    write_buffer_into_trash,
 };
 pub use worker::{
     FileStatus, GitChange, GitHistoryEntry, GitNotice, GitRepoState, GitRequest, GitResult,

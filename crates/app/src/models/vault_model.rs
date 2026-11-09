@@ -487,14 +487,7 @@ impl VaultModel {
     }
 
     pub fn remove_files_from_navigation(&mut self, removed: &HashSet<FileId>) {
-        self.tabs.retain(|tab| {
-            tab.current_file
-                .is_none_or(|file_id| !removed.contains(&file_id))
-        });
-        for tab in &mut self.tabs {
-            tab.back.retain(|file_id| !removed.contains(file_id));
-            tab.forward.retain(|file_id| !removed.contains(file_id));
-        }
+        self.tabs = tabs_after_file_removal(std::mem::take(&mut self.tabs), removed);
         if self
             .active_tab
             .is_some_and(|active| !self.tabs.iter().any(|tab| tab.id == active))
@@ -503,7 +496,66 @@ impl VaultModel {
         }
         self.sync_active_document();
     }
+}
 
+/// The tabs that survive `removed`.
+///
+/// A tab showing a removed file is closed **even when it is pinned**. A lock means "do not close this
+/// because the reader navigated somewhere else"; it does not mean "keep showing a file that no longer
+/// exists". Honouring the lock here would leave a tab that shows a dead file *and* refuses to close —
+/// the reader could not dismiss it at all, which is worse than the thing the lock protects (iteration
+/// 110, case A6). History entries for a removed file are dropped from the tabs that survive, for the
+/// same reason: walking back must not reopen what the trash holds.
+#[must_use]
+fn tabs_after_file_removal(
+    mut tabs: Vec<NavigationTab>,
+    removed: &HashSet<FileId>,
+) -> Vec<NavigationTab> {
+    tabs.retain(|tab| {
+        tab.current_file
+            .is_none_or(|file_id| !removed.contains(&file_id))
+    });
+    for tab in &mut tabs {
+        tab.back.retain(|file_id| !removed.contains(file_id));
+        tab.forward.retain(|file_id| !removed.contains(file_id));
+    }
+    tabs
+}
+
+/// The tombstones no tab shows (iteration 110, item 2).
+///
+/// A `Missing` document is what a note deleted outside the app leaves behind: the file is gone, the
+/// buffer is still here, and the document still owns the path. It is a tombstone, and it is *visible*
+/// only through a tab — so once no tab shows it, nothing can act on it again and nothing should keep
+/// its name reserved. The caller drops these, which is also what frees the path for the naming rule.
+///
+/// `back` and `forward` count as references: a document the reader can walk back to is still on
+/// screen in the only sense that matters — they can reach it.
+#[must_use]
+pub fn unreferenced_tombstones(
+    documents: &HashMap<DocumentId, Document>,
+    tabs: &[NavigationTab],
+) -> Vec<DocumentId> {
+    let referenced = tabs
+        .iter()
+        .flat_map(|tab| {
+            tab.current_file
+                .into_iter()
+                .chain(tab.back.iter().copied())
+                .chain(tab.forward.iter().copied())
+        })
+        .collect::<HashSet<_>>();
+    documents
+        .iter()
+        .filter_map(|(document_id, document)| {
+            (matches!(document.disk.save_state, SaveState::Missing { .. })
+                && !referenced.contains(&document.file_id))
+            .then_some(*document_id)
+        })
+        .collect()
+}
+
+impl VaultModel {
     pub fn prune_unreferenced_clean_documents(&mut self) -> Vec<DocumentId> {
         let referenced = self
             .tabs
@@ -1051,5 +1103,132 @@ mod tests {
         assert!(!move_tab_in(&mut tabs, TabId(2), 2));
         assert!(!move_tab_in(&mut tabs, TabId(99), 0));
         assert_eq!(order(&tabs), vec![TabId(1), TabId(3), TabId(2)]);
+    }
+
+    /// A document in a given save state, for the tombstone rule.
+    fn document(file: u64, path: &str, state: SaveState) -> Document {
+        let text = "body";
+        let mut document = Document::from_decoded(
+            FileId(file),
+            VaultRelativePath(path.into()),
+            None,
+            inkvault_core::document::DecodedText {
+                text: text.into(),
+                line_ending: inkvault_core::document::LineEnding::Lf,
+                had_utf8_bom: false,
+            },
+            inkvault_core::save::ContentFingerprint::from_bytes(text.as_bytes()),
+            inkvault_core::vault::storage::StorageVersion::Plain(
+                inkvault_core::save::ContentFingerprint::from_bytes(text.as_bytes()),
+            ),
+        );
+        document.disk.save_state = state;
+        document
+    }
+
+    fn missing() -> SaveState {
+        SaveState::Missing {
+            local_revision: inkvault_core::Revision(0),
+            dirty: true,
+        }
+    }
+
+    /// A `Missing` document is a tombstone — and a tombstone the reader can see is not dropped: the
+    /// tab is the only thing that makes it reachable (iteration 110, item 2).
+    #[test]
+    fn a_missing_document_a_tab_shows_is_not_dropped() {
+        let mut documents = HashMap::new();
+        documents.insert(DocumentId(1), document(7, "gone.md", missing()));
+        let tabs = vec![tab(1, Some(7), false)];
+        assert!(unreferenced_tombstones(&documents, &tabs).is_empty());
+    }
+
+    #[test]
+    fn a_missing_document_no_tab_shows_is_a_tombstone() {
+        let mut documents = HashMap::new();
+        documents.insert(DocumentId(1), document(7, "gone.md", missing()));
+        let tabs = vec![tab(1, Some(8), false)];
+        assert_eq!(
+            unreferenced_tombstones(&documents, &tabs),
+            vec![DocumentId(1)]
+        );
+    }
+
+    /// The history counts: a document the reader can walk back to is reachable, so its name stays
+    /// reserved and its buffer stays alive.
+    #[test]
+    fn a_tombstone_reachable_through_the_history_is_still_referenced() {
+        let mut documents = HashMap::new();
+        documents.insert(DocumentId(1), document(7, "gone.md", missing()));
+        let mut history = tab(1, Some(8), false);
+        history.back.push(FileId(7));
+        assert!(unreferenced_tombstones(&documents, &[history]).is_empty());
+    }
+
+    /// A clean document is not a tombstone: it has a file, and the ordinary prune decides about it.
+    #[test]
+    fn a_clean_document_is_never_a_tombstone() {
+        let mut documents = HashMap::new();
+        documents.insert(DocumentId(1), document(7, "note.md", SaveState::Clean));
+        assert!(unreferenced_tombstones(&documents, &[]).is_empty());
+    }
+
+    fn removal(file: u64) -> HashSet<FileId> {
+        HashSet::from([FileId(file)])
+    }
+
+    /// Case A6: trashing the note a **pinned** tab shows closes that tab.
+    ///
+    /// The lock says "do not close this because the reader navigated elsewhere". It cannot mean
+    /// "keep showing a file the trash now holds": that tab would show a dead file *and* refuse to
+    /// close, so the reader could not get rid of it at all.
+    #[test]
+    fn trashing_a_note_closes_the_pinned_tab_that_showed_it() {
+        let tabs = vec![tab(1, Some(7), true), tab(2, Some(8), false)];
+        let survivors = tabs_after_file_removal(tabs, &removal(7));
+        assert_eq!(survivors.len(), 1);
+        assert_eq!(survivors[0].id, TabId(2));
+    }
+
+    /// The same rule, seen from the other side: a pinned tab showing something else is untouched, so
+    /// the rule is about the *file*, not about locks.
+    #[test]
+    fn trashing_one_note_leaves_a_pinned_tab_on_another_file_alone() {
+        let tabs = vec![tab(1, Some(7), true), tab(2, Some(8), true)];
+        let survivors = tabs_after_file_removal(tabs, &removal(9));
+        assert_eq!(
+            survivors.iter().map(|tab| tab.id).collect::<Vec<_>>(),
+            vec![TabId(1), TabId(2)]
+        );
+        assert!(survivors.iter().all(|tab| tab.locked));
+    }
+
+    /// Walking back must not reopen what the trash holds, so the removed file leaves the history too.
+    #[test]
+    fn a_removed_file_leaves_the_history_of_the_tabs_that_survive() {
+        let mut survivor = tab(1, Some(8), false);
+        survivor.back = vec![FileId(7), FileId(6)];
+        survivor.forward = vec![FileId(7)];
+        let survivors = tabs_after_file_removal(vec![survivor], &removal(7));
+        assert_eq!(survivors.len(), 1);
+        assert_eq!(survivors[0].back, vec![FileId(6)]);
+        assert!(survivors[0].forward.is_empty());
+    }
+
+    /// An empty tab (no file yet) has no file to match, so it is never closed by a removal.
+    #[test]
+    fn an_empty_tab_survives_every_removal() {
+        let tabs = vec![tab(1, None, false), tab(2, Some(7), false)];
+        let survivors = tabs_after_file_removal(tabs, &removal(7));
+        assert_eq!(survivors.len(), 1);
+        assert_eq!(survivors[0].id, TabId(1));
+    }
+
+    /// Trashing the last note leaves no tabs at all — which is a state the caller must handle, and
+    /// which this function is allowed to return.
+    #[test]
+    fn removing_every_open_file_leaves_no_tabs() {
+        let tabs = vec![tab(1, Some(7), true), tab(2, Some(7), false)];
+        assert!(tabs_after_file_removal(tabs, &removal(7)).is_empty());
     }
 }

@@ -424,6 +424,40 @@ fn ensure_trash_dir(root: &Path) -> Result<(), String> {
         .map_err(|error| format!("could not create {TRASH_DIR}: {error}"))
 }
 
+/// Write a buffer that exists only in memory into the trash, under a trashed file's own name.
+///
+/// The rescue above copies what `HEAD` holds. A note deleted outside the app may also have had
+/// **unsaved** edits, which exist nowhere but the editor's buffer; this is the one place they can be
+/// kept when the document is let go (iteration 110, item 2). The name is [`trash_name`]'s, so the
+/// entry sorts and lists exactly like a rescued one and `read_dir` order is still time order.
+///
+/// The copy is **not** committed here: it lands under `.inkvault/trash/`, which the timed auto-commit
+/// already treats as vault content, so the next tick commits it with the notes it belongs beside.
+/// Writing it from the UI thread is deliberate — it is the last moment before the document is
+/// dropped, and a worker round-trip would need the buffer held across a frame boundary for no gain.
+pub fn write_buffer_into_trash(
+    root: &Path,
+    original: &str,
+    bytes: &[u8],
+) -> Result<String, String> {
+    ensure_trash_dir(root)?;
+    let mut stamp = now_unix_ms();
+    let name = loop {
+        let name = trash_name(original, stamp);
+        if !root.join(TRASH_DIR).join(&name).exists() {
+            break name;
+        }
+        // Two tombstones dropped in the same millisecond would otherwise share one name, and the
+        // second write would overwrite the first — a loss in the one folder that exists to prevent
+        // one. The stamp is the sort key, so stepping it by a millisecond is invisible in the list.
+        stamp = stamp.saturating_add(1);
+    };
+    let destination = root.join(TRASH_DIR).join(&name);
+    std::fs::write(&destination, bytes)
+        .map_err(|error| format!("could not write {TRASH_DIR}/{name}: {error}"))?;
+    Ok(name)
+}
+
 /// Which of `paths` Git already tracks.
 ///
 /// One `ls-files` for the whole gesture rather than one per file: deleting a folder of thirty notes
@@ -1544,5 +1578,126 @@ mod tests {
         assert_repository_is_clean(&root);
 
         let _ = fs::remove_dir_all(root);
+    }
+
+    /// A buffer written by hand lists exactly like a rescued file, because it is the same kind of
+    /// entry: the reader finds it in the trash mode and restores it to the path it came from.
+    #[test]
+    fn a_buffer_written_into_the_trash_lists_as_that_note() {
+        let root = temp_repo();
+        fs::create_dir_all(&root).expect("scratch dir");
+        let name =
+            write_buffer_into_trash(&root, "Без названия 2.md", "tail of the note".as_bytes())
+                .expect("write the buffer");
+        let listed = list_trash(&root).expect("list the trash");
+        let entry = listed
+            .iter()
+            .find(|entry| entry.name == name)
+            .expect("the buffer is a listed entry");
+        assert_eq!(entry.original, "Без названия 2.md");
+        assert_eq!(entry.bytes, "tail of the note".len() as u64);
+        assert_eq!(
+            fs::read(root.join(TRASH_DIR).join(&name)).expect("read the copy"),
+            "tail of the note".as_bytes()
+        );
+        let _ = fs::remove_dir_all(root);
+    }
+
+    /// Two tombstones dropped in one millisecond must not share a name: the second write would
+    /// overwrite the first, in the one folder whose whole purpose is that nothing is lost.
+    #[test]
+    fn two_buffers_of_one_note_never_share_a_name() {
+        let root = temp_repo();
+        fs::create_dir_all(&root).expect("scratch dir");
+        let first = write_buffer_into_trash(&root, "note.md", b"one").expect("first");
+        let second = write_buffer_into_trash(&root, "note.md", b"two").expect("second");
+        assert_ne!(first, second);
+        assert_eq!(
+            fs::read(root.join(TRASH_DIR).join(&first)).expect("first copy"),
+            b"one"
+        );
+        assert_eq!(
+            fs::read(root.join(TRASH_DIR).join(&second)).expect("second copy"),
+            b"two"
+        );
+        assert_eq!(list_trash(&root).expect("list the trash").len(), 2);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    /// Case A8: the trash commit fails, and the whole gesture rolls back.
+    ///
+    /// The invariant is I10 — a failed operation leaves no trace. A `pre-commit` hook is the honest
+    /// way to fail a commit: it is the failure the app cannot predict, it happens *after* the files
+    /// have moved, and it leaves the index staged exactly as the failed commit found it. Afterwards
+    /// the note must be where it was, the trash folder must be empty, the index must have no staged
+    /// rows, and `HEAD` must not have moved — otherwise the next attempt stacks a second copy beside
+    /// the first, and the reader is left tidying up a gesture that never happened.
+    #[test]
+    fn a_failed_trash_commit_puts_the_note_back_and_leaves_the_trash_empty() {
+        if !git_available() {
+            return;
+        }
+        let root = temp_repo();
+        init_repo(&root);
+        fs::write(root.join("note.md"), "kept text\n").expect("write note");
+        assert_git_ok(&root, &["add", "--", "note.md"]);
+        assert_git_ok(&root, &["commit", "-m", "baseline"]);
+        let head_before =
+            String::from_utf8_lossy(&assert_git_ok(&root, &["rev-parse", "HEAD"]).stdout)
+                .trim()
+                .to_owned();
+
+        // A hook that refuses every commit. It lives outside the repository, so it is not itself a
+        // change row and cannot be confused with vault content.
+        let hooks = std::env::temp_dir().join(format!(
+            "inkvault-failing-hooks-{}-{}",
+            std::process::id(),
+            root.file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_default()
+        ));
+        fs::create_dir_all(&hooks).expect("hooks dir");
+        let hook = hooks.join("pre-commit");
+        fs::write(&hook, "#!/bin/sh\nexit 1\n").expect("write hook");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).expect("chmod hook");
+        }
+        assert_git_ok(
+            &root,
+            &[
+                "config",
+                "core.hooksPath",
+                hooks.to_str().expect("hooks path is utf8"),
+            ],
+        );
+
+        let error = trash_paths_with_commit(&root, &["note.md".to_owned()], now_unix_ms())
+            .expect_err("the hook must fail the commit");
+        assert!(
+            error.contains("rolled back"),
+            "the error must say the move was undone: {error}"
+        );
+
+        assert_eq!(
+            fs::read_to_string(root.join("note.md")).expect("the note is back"),
+            "kept text\n"
+        );
+        let listed = list_trash(&root).expect("list the trash");
+        assert!(
+            listed.is_empty(),
+            "no copy may survive a failed commit: {listed:?}"
+        );
+        assert_repository_is_clean(&root);
+        assert_eq!(
+            String::from_utf8_lossy(&assert_git_ok(&root, &["rev-parse", "HEAD"]).stdout).trim(),
+            head_before,
+            "a failed trash must not move HEAD"
+        );
+        assert_eq!(commit_count(&root), 1, "and must not add a commit");
+
+        let _ = fs::remove_dir_all(root);
+        let _ = fs::remove_dir_all(hooks);
     }
 }

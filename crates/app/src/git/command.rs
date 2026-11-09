@@ -2684,6 +2684,90 @@ mod tests {
         let _ = fs::remove_dir_all(root);
     }
 
+    /// Case C5: a repository with **no commit at all**.
+    ///
+    /// The answer is `Dirty`, not `NoCommits`, and that is deliberate: `git status` reports a staged
+    /// file in an empty repository as `A `, and the preflight asks about changes before it asks about
+    /// history — because "it has uncommitted Git changes" is advice the reader can act on ("commit
+    /// it") and "Git has no commit that holds it" is not.
+    ///
+    /// `Dirty` is a *history-preserving* state, so the rename commits the note and then moves it. In
+    /// an empty repository those are its first two commits, which is the behaviour worth pinning: a
+    /// rename never quietly becomes a disk-only move just because the repository is new. `NoCommits`
+    /// stays a defensive arm — reachable from `has_history`, not from this preflight — and the test
+    /// pins that it still maps to its own sentence rather than being silently dead.
+    #[test]
+    fn an_empty_repository_renames_through_git_and_its_first_commits_are_the_rename() {
+        if !git_available() {
+            return;
+        }
+        let root = temp_repo();
+        init_repo(&root);
+        fs::write(root.join("first.md"), "first note\n").expect("write first");
+        assert_git_ok(&root, &["add", "--", "first.md"]);
+
+        // The path is tracked (the index holds it) and no commit holds it.
+        assert!(
+            !has_history(&root, "first.md").expect("history"),
+            "an empty repository has no commit that holds the path"
+        );
+        // …and the preflight answers `Dirty`, because the index change is asked about first.
+        assert_eq!(
+            rename_history(&root, "first.md").expect("preflight"),
+            RenameHistory::Dirty
+        );
+        assert_eq!(
+            RenameHistory::NoCommits.plain_reason(),
+            Some(PlainRenameReason::NoCommits),
+            "the arm the preflight shadows still maps to its own reason"
+        );
+        assert_eq!(
+            PlainRenameReason::NoCommits.message(),
+            "Git has no commit that holds it"
+        );
+
+        let outcome = rename_file_with_commit(&root, "first.md", "second.md").expect("rename");
+        assert_eq!(outcome, RenameOutcome::Committed);
+        assert!(!root.join("first.md").exists());
+        assert!(root.join("second.md").exists());
+
+        let count =
+            String::from_utf8_lossy(&assert_git_ok(&root, &["rev-list", "--count", "HEAD"]).stdout)
+                .trim()
+                .to_owned();
+        assert_eq!(
+            count, "2",
+            "the note's own commit and the rename commit, and nothing else"
+        );
+        let subjects =
+            String::from_utf8_lossy(&assert_git_ok(&root, &["log", "--format=%s"]).stdout)
+                .to_string();
+        assert!(
+            subjects.contains("Rename > second.md"),
+            "the rename commit is named after its destination: {subjects}"
+        );
+        assert!(
+            subjects.contains("commit uncommitted changes to first.md"),
+            "the note's content is committed before the move: {subjects}"
+        );
+        // `--follow` walks from the new path back through the old one, so the trail is not broken
+        // by the very first commit in the repository.
+        let followed = String::from_utf8_lossy(
+            &assert_git_ok(
+                &root,
+                &["log", "--follow", "--format=%s", "--", "second.md"],
+            )
+            .stdout,
+        )
+        .to_string();
+        assert!(
+            followed.contains("commit uncommitted changes to first.md"),
+            "the history must follow the rename: {followed}"
+        );
+
+        let _ = fs::remove_dir_all(root);
+    }
+
     /// The reader's report (iteration 93, item 1): a new note whose body was pasted from an
     /// existing note, committed by the auto-commit and then renamed, showed the donor's whole
     /// history as its own.

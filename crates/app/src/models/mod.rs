@@ -18,4 +18,4 @@ pub use spelling_state::{
     AcceptOutcome, AcceptRefusal, DismissedWord, PendingRequest, RevertOutcome, ShownProposal,
     SpellingState, SystemPlan,
 };
-pub use vault_model::{TabId, VaultModel};
+pub use vault_model::{TabId, VaultModel, unreferenced_tombstones};

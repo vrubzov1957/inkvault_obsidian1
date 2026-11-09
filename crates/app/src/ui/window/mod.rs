@@ -10,7 +10,7 @@ use crate::{
     font_catalog::{FontCatalogWorker, with_recommended_fonts},
     git::{
         GitRepoState, GitRequest, GitResult, GitWorker, RenameOutcome, now_unix_ms,
-        remove_empty_directories, trash_members, trash_paths_with_commit,
+        remove_empty_directories, trash_members, trash_paths_with_commit, write_buffer_into_trash,
     },
     image_media::LocaliseWorker,
     inline_image::{
@@ -24,7 +24,7 @@ use crate::{
         FindRevealAnchor, FindState, GitUiState, HistoricalPreview, PendingGitCommit,
         PendingSearchJump, SPOTLIGHT_FIELD_ANCHOR, SearchMode, SearchResultRow,
         SearchResultRowKind, SearchState, SpellingState, TabId, VaultModel, WorkspaceBlockTarget,
-        spotlight_results_surface_height,
+        spotlight_results_surface_height, unreferenced_tombstones,
     },
     platform::paths::{
         encrypted_vault_parent_prompt_options, move_prompt_options, plugin_prompt_options,
@@ -4493,6 +4493,22 @@ impl WorkspaceWindow {
                 if unchanged {
                     return;
                 }
+                // A tombstone is settled by the watcher's delta, never by an observation (iteration
+                // 110, item 2). This reply was requested before the file appeared, and the two
+                // possible answers here are both wrong: reloading would silently discard the
+                // reader's unsaved tail, and marking it a conflict would refuse the file operations
+                // the reader is trying to make on a path whose note they already deleted. The
+                // `Created`/`Changed` delta drops the tombstone and the file then loads as its own.
+                if self
+                    .vault
+                    .documents
+                    .get(&document_id)
+                    .is_some_and(|document| {
+                        matches!(document.disk.save_state, SaveState::Missing { .. })
+                    })
+                {
+                    return;
+                }
                 // Cryptomator may re-encrypt identical plaintext (for example after a compatible
                 // client rewrites the object). Refresh the ciphertext token without rebuilding the
                 // editor buffer or its undo history when the decrypted bytes are unchanged.
@@ -4974,7 +4990,26 @@ impl WorkspaceWindow {
                         (doc.relative_path == observation.path).then_some(*id)
                     });
                     if let Some(document_id) = document_id {
-                        self.request_external_observation(document_id, observation.path.clone());
+                        // A tombstone at a path that holds a file again is over: the file is the
+                        // owner now, and the buffer the tombstone was holding goes into the trash if
+                        // it had one (iteration 110, item 2).
+                        if !self.drop_tombstone(document_id) {
+                            self.request_external_observation(
+                                document_id,
+                                observation.path.clone(),
+                            );
+                        }
+                    }
+                }
+                // A path that did not exist a moment ago. The only document that can be waiting for
+                // it is a tombstone, and this is where the reader's report is answered: the new file
+                // must not be read into the deleted note's document.
+                VaultDelta::Created(observation) => {
+                    let document_id = self.vault.documents.iter().find_map(|(id, doc)| {
+                        (doc.relative_path == observation.path).then_some(*id)
+                    });
+                    if let Some(document_id) = document_id {
+                        self.drop_tombstone(document_id);
                     }
                 }
                 VaultDelta::Deleted { path, .. } => {
@@ -5060,7 +5095,7 @@ impl WorkspaceWindow {
                         }
                     }
                 }
-                VaultDelta::Created(_) | VaultDelta::UnsupportedChanged => {}
+                VaultDelta::UnsupportedChanged => {}
             }
         }
     }
@@ -6624,6 +6659,24 @@ impl WorkspaceWindow {
             && !event.keystroke.modifiers.alt
             && !event.keystroke.modifiers.platform
         {
+            // A picture is one object (iteration 110, item 1). Asked **before** the table rule,
+            // because an image inside a cell is an image first; and before the generic arms below,
+            // because those delete a grapheme, which is what turned `![alt](base64…)` into a
+            // megabyte of unwrappable text on one keystroke.
+            if matches!(key, "backspace" | "delete")
+                && self.image_atomic_delete(key == "delete", cx)
+            {
+                cx.stop_propagation();
+                cx.notify();
+                return;
+            }
+            if matches!(key, "left" | "right")
+                && self.image_atomic_step(key == "right", event.keystroke.modifiers.shift)
+            {
+                cx.stop_propagation();
+                cx.notify();
+                return;
+            }
             if matches!(key, "backspace" | "delete")
                 && self.table_atomic_delete(key == "delete", cx)
             {
@@ -7852,48 +7905,75 @@ impl WorkspaceWindow {
         true
     }
 
-    fn begin_file_operation(&mut self, kind: FileOperationKind) {
-        // A refusal here means the rename the reader committed is not going to run, so the optimistic
-        // name it armed must go with it (iteration 79, item 6).
-        if self.external_workspace.is_some() && !matches!(&kind, FileOperationKind::Move { .. }) {
-            self.pending_rename_preview = None;
-            self.show_notice(
-                tr("Mirror filenames are identity-managed; move mirrors/folders instead of renaming or trashing them"),
-            );
-            return;
+    /// Say why a file operation did not start.
+    ///
+    /// The sentences live here, next to `tr`, and nowhere else: the message id *is* the English text,
+    /// so a table of them anywhere else would be a second place for one sentence to live and a second
+    /// place to forget when it changes. `file_gate` decides *which* refusal, and how many notices it
+    /// costs; this decides what they say.
+    fn show_file_operation_refusal(&mut self, reason: FileOperationRefusal) {
+        match reason {
+            FileOperationRefusal::MirrorOwnsFilenames => self.show_notice(tr(
+                "Mirror filenames are identity-managed; move mirrors/folders instead of renaming or trashing them",
+            )),
+            FileOperationRefusal::AnotherOperationPending => {
+                self.show_notice(tr("Another file operation is waiting for save completion"));
+            }
+            FileOperationRefusal::ConflictedAffectedNote => {
+                self.show_notice(tr(
+                    "Resolve missing/conflicted affected notes before the file operation",
+                ));
+                self.show_notice(tr("File operation blocked by unresolved note state"));
+            }
         }
-        if self.pending_file_operation.is_some() || self.pending_vault_switch.is_some() {
-            self.pending_rename_preview = None;
-            self.show_notice(tr("Another file operation is waiting for save completion"));
-            return;
-        }
-        let source = kind.source().clone();
-        let affected_documents = self
-            .vault
-            .documents
-            .iter()
-            .filter_map(|(document_id, document)| {
-                path_is_within(&document.relative_path, &source).then_some(*document_id)
-            })
-            .collect::<Vec<_>>();
+    }
 
-        if affected_documents.iter().any(|document_id| {
-            self.vault
+    fn begin_file_operation(&mut self, kind: FileOperationKind) {
+        // The decision is a pure function over the documents under the source path (iteration 110,
+        // `file_gate`), so that the two states it separates — `Conflict` refuses, `Missing` does not
+        // — can be tested without a window. The window supplies only its two ambient facts and
+        // performs the effects below.
+        let gate = {
+            let documents = self
+                .vault
                 .documents
-                .get(document_id)
-                .is_some_and(|document| {
-                    matches!(
-                        document.disk.save_state,
-                        SaveState::Conflict { .. } | SaveState::Missing { .. }
+                .iter()
+                .map(|(document_id, document)| {
+                    AffectedNote::new(
+                        *document_id,
+                        &document.relative_path,
+                        &document.disk.save_state,
                     )
                 })
-        }) {
-            self.pending_rename_preview = None;
-            self.show_notice(tr(
-                "Resolve missing/conflicted affected notes before the file operation",
-            ));
-            self.show_notice(tr("File operation blocked by unresolved note state"));
-            return;
+                .collect::<Vec<_>>();
+            file_operation_gate(
+                &kind,
+                self.external_workspace.is_some(),
+                self.pending_file_operation.is_some() || self.pending_vault_switch.is_some(),
+                &documents,
+            )
+        };
+        // A refusal here means the rename the reader committed is not going to run, so the optimistic
+        // name it armed must go with it (iteration 79, item 6).
+        let (affected_documents, tombstones) = match gate {
+            FileOperationGate::Refused(reason) => {
+                self.pending_rename_preview = None;
+                self.show_file_operation_refusal(reason);
+                return;
+            }
+            FileOperationGate::Proceed {
+                affected,
+                tombstones,
+            } => (affected, tombstones),
+        };
+
+        // A `Missing` document is a **tombstone**, not a file (iteration 110, item 2). The note was
+        // deleted outside the app, its last committed version is already in `.inkvault/trash`, and
+        // the path holds nothing to rename or trash — so the operation must not be refused on its
+        // account, and the tombstone is dropped here so the gesture settles the path instead of
+        // inheriting it.
+        for document_id in tombstones {
+            self.drop_tombstone(document_id);
         }
 
         let waiting_for_save = affected_documents
@@ -7931,6 +8011,68 @@ impl WorkspaceWindow {
                 break;
             }
         }
+    }
+
+    /// Let a tombstone go: a `Missing` document owns no path and has no file.
+    ///
+    /// The state itself is by design — a note deleted in Finder is rescued into `.inkvault/trash` by
+    /// the auto-commit, and the open document is marked `Missing` so the editor does not write the
+    /// buffer over a file somebody else removed (iteration 83). What was missing is the *end* of that
+    /// state: nothing dropped the document, so it kept owning the path, kept showing its buffer, and
+    /// refused every file operation on the path. This is that end.
+    ///
+    /// A buffer with unsaved edits is the only copy of the reader's tail — the rescue copies what
+    /// `HEAD` holds — so it is written into the same trash folder first, under a trashed file's own
+    /// name. Without a repository there is nowhere to put it, and the tombstone is kept: a buffer is
+    /// not something this app throws away. Returns whether the document was dropped.
+    fn drop_tombstone(&mut self, document_id: DocumentId) -> bool {
+        let Some(document) = self.vault.documents.get(&document_id) else {
+            return false;
+        };
+        let SaveState::Missing { dirty, .. } = document.disk.save_state else {
+            return false;
+        };
+        let path = document.relative_path.clone();
+        let file_id = document.file_id;
+        let has_history = matches!(self.git.repo_state, GitRepoState::Ready);
+        let buffer = if dirty {
+            if !has_history {
+                return false;
+            }
+            Some(document.editor.source())
+        } else {
+            None
+        };
+        if let Some(buffer) = buffer
+            && let Err(error) =
+                write_buffer_into_trash(&self.vault.root.native, path.0.as_str(), buffer.as_bytes())
+        {
+            self.show_notice(tr_args(
+                "Could not keep the unsaved text of {name}: {error}",
+                &[("name", path.file_name()), ("error", &error)],
+            ));
+            return false;
+        }
+        self.vault.documents.remove(&document_id);
+        if self.vault.file_to_document.get(&file_id) == Some(&document_id) {
+            self.vault.file_to_document.remove(&file_id);
+        }
+        self.vault
+            .remove_files_from_navigation(&HashSet::from([file_id]));
+        self.vault.loading_files.remove(&file_id);
+        self.editor.dirty_since.remove(&document_id);
+        self.editor.save_in_flight.remove(&document_id);
+        self.pending_tab_close.remove(&document_id);
+        self.pending_external_exports.remove(&document_id);
+        self.pending_external_save_targets.remove(&document_id);
+        self.pending_external_remove_after_save.remove(&document_id);
+        self.pending_external_discard_after_save
+            .remove(&document_id);
+        self.vault.selected_node = self.vault.active_file();
+        self.editor.invalidate_projection();
+        self.editor_list_document = None;
+        self.mark_session_dirty();
+        true
     }
 
     fn advance_pending_file_operation(&mut self, document_id: DocumentId) {
@@ -16181,6 +16323,19 @@ impl WorkspaceWindow {
         let external_session = self.external_workspace.clone();
         let note_stem = tr("Untitled").to_owned();
         let folder_stem = tr("New Folder").to_owned();
+        // The second naming authority (iteration 110, item 2). A path a live document owns is taken
+        // even when the disk does not hold it: a note deleted in Finder leaves a `Missing` document
+        // behind, and handing its path to the next new note is what made the new note show the
+        // deleted note's buffer and refuse to be renamed or trashed. A tombstone no tab shows is
+        // excluded — it is invisible, and the create gesture drops it on the reconcile that follows.
+        let unreferenced = unreferenced_tombstones(&self.vault.documents, &self.vault.tabs);
+        let reserved = self
+            .vault
+            .documents
+            .iter()
+            .filter(|(document_id, _)| !unreferenced.contains(document_id))
+            .map(|(_, document)| document.relative_path.clone())
+            .collect::<HashSet<_>>();
         thread::spawn(move || {
             let stem = if folder {
                 folder_stem.as_str()
@@ -16212,6 +16367,7 @@ impl WorkspaceWindow {
                         storage.as_ref(),
                         parent.as_ref(),
                         stem,
+                        &reserved,
                     )
                     .map(|relative| (relative, None))
                     .map_err(|error| error.to_string())
@@ -16439,6 +16595,12 @@ impl WorkspaceWindow {
     }
 
     fn prune_unreferenced_clean_documents(&mut self) {
+        // A tombstone no tab shows is invisible, so nothing can ever act on it again (iteration 110,
+        // item 2). Dropping it here is also what frees its path for the naming rule — a reserved path
+        // the reader cannot see would silently skip a name.
+        for document_id in unreferenced_tombstones(&self.vault.documents, &self.vault.tabs) {
+            self.drop_tombstone(document_id);
+        }
         for document_id in self.vault.prune_unreferenced_clean_documents() {
             self.editor.dirty_since.remove(&document_id);
             self.editor.save_in_flight.remove(&document_id);
@@ -26373,11 +26535,14 @@ impl Focusable for WorkspaceWindow {
     }
 }
 
+mod atomic_inline;
+mod file_gate;
 mod formula;
 mod inline_math;
 mod table_edit;
 mod table_keys;
 mod table_layout;
+use file_gate::*;
 use formula::*;
 use inline_math::*;
 use table_layout::*;

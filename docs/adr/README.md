@@ -453,3 +453,12 @@ Changes to the architectural rules in the implementation handbook require an ADR
   on the long side instead of 480, so a picture is stored at the size it is drawn at on a 2× display;
   the ladder, the 2 MB embed ceiling and the two messages are unchanged, and both messages read the
   constant. Amends ADR-0245's number.
+- [ADR-0251](0251-iteration-110-a-path-has-one-owner.md) — a vault-relative path has at most one owner,
+  and a `SaveState::Missing` document is a tombstone that owns no path: naming consults live documents
+  as well as the disk, a file operation drops a tombstone instead of being refused by it, a dirty
+  buffer goes into `.inkvault/trash/` before the drop, and the refusal decision becomes the pure
+  `file_operation_gate`.
+- [ADR-0252](0252-iteration-110-a-picture-is-one-object.md) — a collapsed picture is one object for
+  `Backspace`, `Delete` and the arrow keys: the whole `VisualRun::Image` span is removed or stepped
+  over, a selection that intersects it takes it whole (strictly — a selection ending at its start does
+  not), and images are asked before the table rule.

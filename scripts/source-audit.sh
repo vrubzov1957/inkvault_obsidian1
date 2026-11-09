@@ -14503,6 +14503,216 @@ assert re.search(r"\*\*Status: (SUCCESS|PARTIAL|BLOCKED)\*\*", status_section), 
 assert "## Iteration 109 " in read("CHANGELOG.md"), "the changelog does not carry the iteration"
 PY109E'
 
+# A picture is one object for the keyboard (iteration 110, item 1). The projection already carries the
+# whole construct span; what was missing was a gesture that asked for it, so `Backspace` removed one
+# byte, the line stopped being an image, and a base64 payload became a megabyte of unwrappable text.
+# The guard pins the three things that make the fix what it is: the rule is pure and asks **two**
+# blocks in a direction-dependent order (a caret at a line end belongs to the next block), the
+# selection rule is strict on both sides, and the image arms run **before** the table rule and the
+# generic grapheme arms.
+check "Iteration 110 a picture is one object for backspace, delete and the arrow keys" bash -c 'python3 -S - <<"PY110A"
+from pathlib import Path
+
+
+def read(rel):
+    return Path(rel).read_text(encoding="utf-8")
+
+
+atomic = read("crates/app/src/ui/window/atomic_inline.rs")
+for helper in (
+    "fn image_spans_in(block: &inkvault_core::display_map::VisualBlock) -> Vec<Range<SourceOffset>> {",
+    "fn block_index_at(map: &DisplayMap, caret: usize) -> usize {",
+    "fn image_span_at(map: &DisplayMap, caret: usize, forward: bool) -> Option<Range<SourceOffset>> {",
+    "pub(super) fn image_delete_span(",
+    "pub(super) fn image_step_target(",
+    "pub(super) fn image_atomic_delete(",
+    "pub(super) fn image_atomic_step(",
+):
+    assert helper in atomic, helper
+assert "let order = if forward {" in atomic, (
+    "the block is asked in one fixed order again, so a caret at a line end answers the wrong block"
+)
+assert "span.start.0 <= caret && caret < span.end.0" in atomic, (
+    "the forward test must be half-open: a construct that ends at the caret is not in front of it"
+)
+assert "span.start.0 < caret && caret <= span.end.0" in atomic, (
+    "the backward test must be half-open the other way"
+)
+assert "span.start.0 < to && from < span.end.0" in atomic, (
+    "a selection that ends where a picture begins would delete it"
+)
+assert "touched.then_some(SourceOffset(start)..SourceOffset(end))" in atomic, (
+    "a selection that touches nothing must answer None, not the selection itself"
+)
+for keeper in (
+    "fn a_backspace_after_a_picture_removes_the_whole_construct(",
+    "fn a_backspace_after_a_base64_picture_removes_the_payload_whole(",
+    "fn a_caret_inside_the_payload_deletes_the_construct_in_both_directions(",
+    "fn a_forward_delete_at_the_picture_start_removes_it_whole(",
+    "fn a_selection_over_half_a_picture_deletes_the_picture_whole(",
+    "fn a_selection_ending_where_the_picture_begins_does_not_touch_it(",
+    "fn a_picture_is_stepped_over_as_one_unit(",
+    "fn source_mode_has_no_atomic_picture(",
+):
+    assert keeper in atomic, "the keeper test must stay: " + keeper
+window = read("crates/app/src/ui/window/mod.rs")
+assert window.count("self.image_atomic_delete(") == 1, (
+    "the image delete must be wired exactly once, in the one key handler"
+)
+assert window.count("self.image_atomic_step(") == 1, "the image step must be wired exactly once"
+assert window.index("self.image_atomic_delete(") < window.index("self.table_atomic_delete("), (
+    "an image inside a table cell would be deleted as a cell"
+)
+assert window.index("self.image_atomic_step(") < window.index("self.table_atomic_step("), (
+    "a caret in a cell beside a picture would walk into the payload"
+)
+assert window.index("self.image_atomic_delete(") < window.index("=> document.editor.backspace()"), (
+    "the grapheme arm would take the key first, which is the one-byte delete the reader reported"
+)
+adr = read("docs/adr/0252-iteration-110-a-picture-is-one-object.md")
+assert "## Alternatives considered" in adr, "the record states no alternatives"
+assert "## Consequences" in adr, "the record states no consequences"
+PY110A'
+
+# A path has one owner, and a tombstone owns nothing (iteration 110, item 2). The reader deleted a note
+# in Finder, the rescue copied `HEAD` into `.inkvault/trash` by design, and the `Missing` document then
+# kept the path: the next new note was given it and showed the deleted buffer, and the row could be
+# neither renamed nor trashed. The guard pins the four halves of the answer — two naming authorities,
+# a tombstone that does not refuse, a buffer written into the trash before the drop, and a decision
+# that is a pure function so the `Conflict`/`Missing` split cannot rot untested again.
+check "Iteration 110 a path has one owner and a tombstone owns nothing" bash -c 'python3 -S - <<"PY110B"
+from pathlib import Path
+
+
+def read(rel):
+    return Path(rel).read_text(encoding="utf-8")
+
+
+gate = read("crates/app/src/ui/window/file_gate.rs")
+for item in (
+    "pub(super) fn file_operation_gate(",
+    "pub(super) enum FileOperationRefusal {",
+    "pub(super) enum FileOperationGate {",
+    "SaveState::Conflict { .. } => conflicted = true,",
+    "SaveState::Missing { .. } => tombstones.push(note.document),",
+):
+    assert item in gate, item
+assert "if conflicted {" in gate, (
+    "a conflict must refuse before the tombstones are collected: its resolution may rewrite the file"
+)
+assert gate.index("if mirror_workspace && !matches!(kind, FileOperationKind::Move { .. })") < (
+    gate.index("if conflicted {")
+), "the ambient refusals come first: they are about the gesture, not about the notes"
+assert "tombstones.sort_unstable_by_key(|id| id.0);" in gate, (
+    "the document table is a HashMap, so an unsorted answer differs between runs"
+)
+window = read("crates/app/src/ui/window/mod.rs")
+begin = window[window.index("fn begin_file_operation(&mut self") :]
+begin = begin[: begin.index("fn drop_tombstone")]
+assert "file_operation_gate(" in begin, "the gate is not consulted before a file operation"
+assert "SaveState::Missing" not in begin, (
+    "the refusal is inline again: a tombstone blocks the gesture the reader reported"
+)
+assert "self.drop_tombstone(document_id);" in begin, (
+    "a tombstone under the path is not dropped, so it keeps owning the path"
+)
+drop = window[window.index("fn drop_tombstone(&mut self") :]
+drop = drop[: drop.index("fn advance_pending_file_operation")]
+assert "write_buffer_into_trash(" in drop, (
+    "a dirty buffer is dropped without a copy: the rescue holds HEAD, not the tail"
+)
+assert "if !has_history {" in drop and "return false;" in drop, (
+    "without a repository the tombstone must be kept rather than its buffer thrown away"
+)
+assert "self.vault.documents.remove(&document_id);" in drop, (
+    "the tombstone is not detached, so the path stays owned"
+)
+ops = read("crates/core/src/vault/storage/operations.rs")
+create = ops[ops.index("pub fn create_note_in_storage(") :]
+create = create[: create.index("fn join(")]
+assert "reserved: &HashSet<VaultRelativePath>," in create, (
+    "naming consults the disk only, which is how a new note inherited the path of a deleted one"
+)
+assert create.index("if reserved.contains(&path) {") < create.index("storage.create_file(&path, b\"\")"), (
+    "the reservation must be asked before the filesystem, or the two authorities can disagree"
+)
+assert "&reserved," in window, "the create gesture does not pass the live documents to the naming rule"
+assert "unreferenced_tombstones(&self.vault.documents, &self.vault.tabs)" in window, (
+    "the reserved set must exclude tombstones no tab shows, or a deleted note keeps its name forever"
+)
+model = read("crates/app/src/models/vault_model.rs")
+assert "pub fn unreferenced_tombstones(" in model
+assert "chain(tab.back.iter().copied())" in model and "chain(tab.forward.iter().copied())" in model, (
+    "a document the reader can walk back to is reachable, so its name stays reserved"
+)
+assert "fn tabs_after_file_removal(" in model, (
+    "the locked-tab rule is not its own function, so case A6 cannot be tested without a window"
+)
+trash = read("crates/app/src/git/trash.rs")
+assert "pub fn write_buffer_into_trash(" in trash, "the buffer has nowhere to go"
+for keeper in (
+    "fn a_buffer_written_into_the_trash_lists_as_that_note(",
+    "fn two_buffers_of_one_note_never_share_a_name(",
+    "fn a_failed_trash_commit_puts_the_note_back_and_leaves_the_trash_empty(",
+):
+    assert keeper in trash, "the keeper test must stay: " + keeper
+adr = read("docs/adr/0251-iteration-110-a-path-has-one-owner.md")
+assert "## Alternatives considered" in adr, "the record states no alternatives"
+assert "## Consequences" in adr, "the record states no consequences"
+PY110B'
+
+# The iteration has its documents, and the case book has its cases (iteration 110, item 3). The reader
+# asked for at least twenty Git edge cases so that a conflict has an answer before it happens; a book
+# that quietly loses a case, or an index row whose body was deleted, is exactly the kind of gap the
+# document exists to prevent. The count is the point, so it is asserted rather than trusted.
+check "Iteration 110 the iteration has its documents and the case book has its cases" bash -c 'python3 -S - <<"PY110C"
+import re
+from pathlib import Path
+
+
+def read(rel):
+    return Path(rel).read_text(encoding="utf-8")
+
+
+for number, name in {
+    "0251": "0251-iteration-110-a-path-has-one-owner.md",
+    "0252": "0252-iteration-110-a-picture-is-one-object.md",
+}.items():
+    path = Path("docs/adr") / name
+    assert path.is_file(), "missing %s" % path
+    body = path.read_text(encoding="utf-8")
+    assert "- Status: Accepted" in body, "ADR-%s is not a decision record" % number
+    assert "- Date: 2026-11-09" in body, "ADR-%s is undated" % number
+    assert "## Decision" in body and "## Consequences" in body, "ADR-%s is incomplete" % number
+    index = read("docs/adr/README.md")
+    assert "[ADR-%s]" % number in index, "ADR-%s has no index line" % number
+    assert name in index, "the index line does not link to %s" % name
+assert Path("docs/working/inkvault-iteration-110-worklog.md").is_file(), "the worklog is missing"
+report = read("docs/iteration_reports/inkvault-iteration-110-report.md")
+assert "## Status" in report, "the report has no Status section"
+status_section = report.split("## Status", 1)[1].split("\n## ", 1)[0]
+assert re.search(r"\*\*Status: (SUCCESS|PARTIAL|BLOCKED)\*\*", status_section), (
+    "the report does not state a verdict"
+)
+assert "## Iteration 110 " in read("CHANGELOG.md"), "the changelog does not carry the iteration"
+doc = read("docs/architecture/inkvault-git-lifecycle-edge-cases-v1.md")
+index_section = doc.split("## 2. Case index", 1)[1].split("## 3.", 1)[0]
+body_ids = re.findall(r"^\*\*([A-F][0-9]+) — ", doc, re.M)
+assert len(body_ids) >= 20, "the case book needs at least 20 cases, found %d" % len(body_ids)
+assert len(set(body_ids)) == len(body_ids), "a case id is written twice"
+for case in body_ids:
+    assert case in index_section, "case %s has no index row" % case
+assert "## 5. Case → test map" in doc, "the case-to-test map is missing"
+test_map = doc.split("## 5. Case → test map", 1)[1]
+assert len(re.findall(r"^\| [A-F][0-9]+ \|", test_map, re.M)) >= 20, (
+    "the case-to-test map is shorter than the case book"
+)
+for invariant in ("**I1**", "**I8**", "**I10**"):
+    assert invariant in doc, "the invariant %s is not stated" % invariant
+PY110C'
+
+
+
 # --- Worker: report and stop -------------------------------------------------
 #
 # A worker has run its stripe and printed nothing. The sentinel carries the number of guards
