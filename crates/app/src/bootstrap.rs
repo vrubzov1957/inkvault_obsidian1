@@ -1,4 +1,5 @@
 use crate::{
+    commands::{OpenRecentVault1, OpenRecentVault2, OpenRecentVault3},
     models::AppModel,
     theme,
     ui::{LandingWindow, SettingsWindow, WorkspaceWindow},
@@ -299,6 +300,55 @@ pub struct WorkspaceInit {
     pub warm_tree_reconcile: bool,
 }
 
+/// The Dock menu: the three most recent vaults, then the manager.
+///
+/// macOS has a Dock menu for every application; InkVault had none, so the only way back to a vault
+/// was to raise the main window first. The three slots are unit actions because a GPUI payload
+/// action carries a JSON schema and a `build` parser for the keymap, and nothing here is ever
+/// serialized. Labels are the vault's last path component: the menu is narrow, and the full path is
+/// one hover away in the window title.
+pub fn install_dock_menu(settings: &AppSettings, cx: &App) {
+    let mut items = Vec::new();
+    if let Some(label) = dock_vault_label(settings.recent_vaults.first()) {
+        items.push(gpui::MenuItem::action(label, OpenRecentVault1));
+    }
+    if let Some(label) = dock_vault_label(settings.recent_vaults.get(1)) {
+        items.push(gpui::MenuItem::action(label, OpenRecentVault2));
+    }
+    if let Some(label) = dock_vault_label(settings.recent_vaults.get(2)) {
+        items.push(gpui::MenuItem::action(label, OpenRecentVault3));
+    }
+    if !items.is_empty() {
+        items.push(gpui::MenuItem::separator());
+    }
+    items.push(gpui::MenuItem::action(
+        crate::i18n::tr("Vault Manager…"),
+        crate::commands::OpenVaultManager,
+    ));
+    cx.set_dock_menu(items);
+}
+
+fn dock_vault_label(path: Option<&PathBuf>) -> Option<String> {
+    let path = path?;
+    path.file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .or_else(|| Some(path.display().to_string()))
+}
+
+#[cfg(test)]
+mod dock_menu_tests {
+    use super::*;
+
+    #[test]
+    fn dock_labels_are_the_last_component_and_missing_slots_stay_empty() {
+        assert_eq!(
+            dock_vault_label(Some(&PathBuf::from("/Users/me/Vaults/Notes"))),
+            Some("Notes".to_owned())
+        );
+        assert_eq!(dock_vault_label(None), None);
+    }
+}
+
 pub fn launch(cx: &mut App, options: LaunchOptions) {
     let settings = load_settings();
     theme::initialize(cx, &settings);
@@ -306,6 +356,7 @@ pub fn launch(cx: &mut App, options: LaunchOptions) {
     // registry beside it: it is installed before the first frame, and the language it is given is the
     // *persisted request*, which the layer resolves to a language this build can actually draw.
     crate::i18n::set_language(settings.language);
+    install_dock_menu(&settings, cx);
     // Before any window: a vault lock publishes the port this endpoint listens on, and a record that
     // named a port nobody bound would offer the reader a switch that cannot work (iteration 95).
     crate::activation::install(cx);
@@ -393,6 +444,7 @@ pub fn reopen_main_window(cx: &mut App) {
     // The language travels with the settings for the same reason the vault does: a window that
     // outlived a settings edit must come back in the language the file now asks for.
     crate::i18n::set_language(settings.language);
+    install_dock_menu(&settings, cx);
     open_main_window_with(settings, diagnostics_enabled(), false, cx);
 }
 

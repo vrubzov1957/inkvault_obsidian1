@@ -85,6 +85,12 @@ pub struct PreparedInlineMath {
 
 #[derive(Clone, Debug)]
 pub struct PreparedImage {
+    /// The whole construct in the document (`![alt](target)`).
+    ///
+    /// The row needs it to place the caret: a collapsed image paints no text layout, so the caret
+    /// is drawn at one of the construct's two edges, and only this span says which edge a source
+    /// offset names (iteration 109, item 2b).
+    pub source: Range<SourceOffset>,
     pub target: Range<SourceOffset>,
     pub label: String,
     pub content_key: Option<EmbeddedImageContentKey>,
@@ -699,16 +705,26 @@ pub fn prepare_with_document_language(
             (from < to).then_some((start + from..start + to, kind))
         }));
 
-        if let Some(source_range) = source_range
-            && caret_byte.is_none()
-            && !replacement
-            && source_range.end.0.saturating_sub(source_range.start.0) == value.len()
+        if caret_byte.is_none()
+            && let Some(source_range) = source_range.as_ref()
             && decorations.caret.is_some_and(|caret| {
                 caret.0 >= source_range.start.0 && caret.0 <= source_range.end.0
             })
         {
             let caret = decorations.caret.expect("checked above");
-            caret_byte = Some(start + caret.0 - source_range.start.0);
+            // A run whose visible text is the source verbatim maps the caret byte for byte. Any
+            // other run — a replacement, an image label — draws **one** token for a whole source
+            // span, so the only positions it can show are that token's two ends: an interior
+            // source byte (a byte of a base64 payload, say) has no visible column to stand in.
+            let per_byte = !replacement
+                && source_range.end.0.saturating_sub(source_range.start.0) == value.len();
+            caret_byte = Some(if per_byte {
+                start + caret.0 - source_range.start.0
+            } else if caret.0 >= source_range.end.0 {
+                end
+            } else {
+                start
+            });
         }
     }
 
@@ -794,7 +810,7 @@ fn standalone_image(block: &VisualBlock) -> Option<PreparedImage> {
     for run in &block.runs {
         match run {
             VisualRun::Image {
-                source: _,
+                source,
                 target,
                 label,
                 content_key,
@@ -803,6 +819,7 @@ fn standalone_image(block: &VisualBlock) -> Option<PreparedImage> {
                     return None;
                 }
                 image = Some(PreparedImage {
+                    source: source.clone(),
                     target: target.clone(),
                     label: label.clone(),
                     content_key: *content_key,

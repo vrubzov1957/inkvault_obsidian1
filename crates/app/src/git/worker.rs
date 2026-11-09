@@ -102,6 +102,17 @@ pub enum GitRequest {
     RefreshChanges {
         generation: u64,
     },
+    /// Add or remove the exact `.gitignore` rule for one path (iteration 109, item 5).
+    SetIgnored {
+        generation: u64,
+        path: String,
+        ignored: bool,
+    },
+    /// Reload the explicit path rules in `.gitignore`, so the sidebar knows which action the
+    /// context menu should offer without running Git from the menu itself.
+    IgnoredPaths {
+        generation: u64,
+    },
     SetStaged {
         generation: u64,
         path: String,
@@ -246,6 +257,16 @@ pub enum GitResult {
         result: Result<Vec<GitChange>, String>,
         notice: Option<GitNotice>,
     },
+    Ignored {
+        generation: u64,
+        path: String,
+        ignored: bool,
+        changed: Result<bool, String>,
+    },
+    IgnoredPaths {
+        generation: u64,
+        paths: Result<Vec<String>, String>,
+    },
     TrashList {
         generation: u64,
         entries: Result<Vec<TrashEntry>, String>,
@@ -317,10 +338,20 @@ fn process_request(root: &std::path::Path, request: GitRequest, tx: &Sender<GitR
             generation,
             state: command::probe_repo(root),
         },
-        GitRequest::InitRepo { generation } => GitResult::RepoState {
-            generation,
-            state: command::init_repo(root).unwrap_or_else(GitRepoState::Error),
-        },
+        GitRequest::InitRepo { generation } => {
+            let state = command::init_repo(root).unwrap_or_else(GitRepoState::Error);
+            // A fresh repository starts with the OS-junk rule already in `.gitignore`, so Finder's
+            // bookkeeping never enters history even before the reader ignores anything (ADR-0248).
+            // Best-effort on purpose: the panel filters junk by itself, and a `.gitignore` that could
+            // not be written is not a reason to report a working repository as broken — but it is
+            // worth a line on stderr rather than silence.
+            if matches!(state, GitRepoState::Ready)
+                && let Err(error) = command::ensure_os_junk_ignored(root)
+            {
+                eprintln!("[git] could not write the OS-junk rule into .gitignore: {error}");
+            }
+            GitResult::RepoState { generation, state }
+        }
         GitRequest::StatusFile {
             generation,
             document_id,
@@ -434,6 +465,20 @@ fn process_request(root: &std::path::Path, request: GitRequest, tx: &Sender<GitR
             generation,
             result: command::status_all(root),
             notice: None,
+        },
+        GitRequest::SetIgnored {
+            generation,
+            path,
+            ignored,
+        } => GitResult::Ignored {
+            generation,
+            changed: command::set_path_ignored(root, &path, ignored),
+            path,
+            ignored,
+        },
+        GitRequest::IgnoredPaths { generation } => GitResult::IgnoredPaths {
+            generation,
+            paths: command::read_gitignore_paths(root),
         },
         GitRequest::SetStaged {
             generation,

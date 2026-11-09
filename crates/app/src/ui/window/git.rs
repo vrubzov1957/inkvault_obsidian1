@@ -11,6 +11,7 @@ use crate::git::GitNotice;
 use crate::git::PlainRenameReason;
 use crate::git::TrashAction;
 use crate::git::is_git_lfs_missing_error;
+use crate::git::is_repository_control_path;
 use crate::i18n::{tr, tr_args};
 
 /// Which setup question the file sidebar asks (iteration 104, item 4).
@@ -142,6 +143,91 @@ impl WorkspaceWindow {
     /// keeps the flag honest for the surfaces that ask it directly.
     pub(super) fn blur_git_history_filter(&mut self) {
         self.git_history_filter.focused = false;
+    }
+
+    /// Close the history popup, and end a historical preview only when one is on screen.
+    ///
+    /// This is the popup's Cancel (and its close cross). Under read-only the button used to toggle
+    /// the *reading mode* instead, so pressing Cancel with no preview changed the shell and left the
+    /// popup open — the reader's report (iteration 109, item 3). Closing the popup is the one answer
+    /// that is true in every state: with a preview it also returns the note to the working copy;
+    /// without one it only takes the popup away. Git history browsing itself is not gated by the
+    /// read-only setting: `request_git_preview` writes nothing until the reader asks to restore, and
+    /// that restore refuses in read-only through the editor transaction.
+    /// Reload the explicit path rules in `.gitignore`.
+    ///
+    /// The answer is a snapshot of the file, not a Git process per row: the context menu has to
+    /// know which action it offers before it is built, and a menu that opened a frame late while
+    /// `check-ignore` ran would be a worse answer than one built from the file the reader just
+    /// edited.
+    pub(super) fn request_ignored_paths(&mut self) {
+        if !matches!(self.git.repo_state, GitRepoState::Ready) {
+            return;
+        }
+        let generation = self.git.next_generation();
+        if self
+            .git_worker
+            .requests
+            .try_send(GitRequest::IgnoredPaths { generation })
+            .is_ok()
+        {
+            self.git.ignored_generation = generation;
+        }
+    }
+
+    /// The one `.gitignore` action that is true for `path`.
+    ///
+    /// The sidebar carries an invisible ignored state per relative path; the menu asks it instead
+    /// of offering both rows. Adding when no rule names the path, removing when one does — the
+    /// default is Add, which is also the answer while the snapshot is still loading.
+    pub(super) fn tree_path_is_ignored(&self, path: &VaultRelativePath) -> bool {
+        self.git.ignored_paths.contains(path.0.as_str())
+    }
+
+    /// Add or remove the exact `.gitignore` rule for one sidebar path.
+    ///
+    /// The worker does the file write, so a right-click never blocks the frame (iteration 109,
+    /// item 5). The menu picks the direction from [`Self::tree_path_is_ignored`].
+    pub(super) fn set_tree_path_ignored(
+        &mut self,
+        path: VaultRelativePath,
+        ignored: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if !matches!(self.git.repo_state, GitRepoState::Ready) {
+            self.show_notice(tr("Git is not available for this vault"));
+            cx.notify();
+            return;
+        }
+        if self.git.operation_in_flight {
+            self.show_notice(tr("Another Git operation is already running"));
+            cx.notify();
+            return;
+        }
+        let generation = self.git.next_generation();
+        if self
+            .git_worker
+            .requests
+            .try_send(GitRequest::SetIgnored {
+                generation,
+                path: path.0.to_string(),
+                ignored,
+            })
+            .is_ok()
+        {
+            self.git.operation_generation = generation;
+            self.git.operation_in_flight = true;
+        } else {
+            self.show_notice(tr("Git worker is busy; .gitignore was not changed"));
+        }
+        cx.notify();
+    }
+
+    pub(super) fn close_git_history(&mut self, cx: &mut Context<Self>) {
+        self.git.history_open = false;
+        self.blur_git_history_filter();
+        self.close_git_preview();
+        cx.notify();
     }
 
     pub(super) fn close_git_preview(&mut self) -> bool {
@@ -509,6 +595,7 @@ impl WorkspaceWindow {
                 };
                 self.git.clear_file_state();
                 if matches!(state, GitRepoState::Ready) {
+                    self.request_ignored_paths();
                     self.git.status_refresh_due = Some(Instant::now());
                     self.git.changes_refresh_due = Some(Instant::now());
                     self.git.next_auto_commit_due = None;
@@ -641,6 +728,69 @@ impl WorkspaceWindow {
                     Err(message) => {
                         self.git.error = Some(message.clone());
                         self.show_notice(format!("Git commit failed: {message}"));
+                    }
+                }
+            }
+            GitResult::Ignored {
+                generation,
+                path,
+                ignored,
+                changed,
+            } => {
+                if generation != self.git.operation_generation {
+                    return;
+                }
+                self.git.operation_in_flight = false;
+                match changed {
+                    Ok(true) => {
+                        // Update the invisible state immediately, then let the worker re-read the
+                        // file. The immediate update makes a second right-click agree with the
+                        // first one even before the reload lands; the reload is the authority for
+                        // hand-edited rules and for another window's write.
+                        let mut paths = (*self.git.ignored_paths).clone();
+                        if ignored {
+                            paths.insert(path);
+                        } else {
+                            paths.remove(&path);
+                        }
+                        self.git.ignored_paths = Arc::new(paths);
+                        self.request_ignored_paths();
+                        self.show_notice(if ignored {
+                            tr("Added to .gitignore")
+                        } else {
+                            tr("Removed from .gitignore")
+                        });
+                        // The status list is derived from Git, and the rule just changed which
+                        // paths Git reports. Ask for a fresh sweep instead of editing it locally.
+                        self.git.last_status_signature = None;
+                        self.git.changes_refresh_due = Some(Instant::now());
+                    }
+                    Ok(false) => self.show_notice(if ignored {
+                        tr("Already in .gitignore")
+                    } else {
+                        tr("Not in .gitignore")
+                    }),
+                    Err(message) => {
+                        self.git.error = Some(message.clone());
+                        self.show_notice(format!("Git ignore failed: {message}"));
+                    }
+                }
+                cx.notify();
+            }
+            GitResult::IgnoredPaths { generation, paths } => {
+                if generation != self.git.ignored_generation {
+                    return;
+                }
+                match paths {
+                    Ok(paths) => {
+                        self.git.ignored_paths = Arc::new(paths.into_iter().collect());
+                        cx.notify();
+                    }
+                    // A repository whose `.gitignore` cannot be read keeps the last good snapshot.
+                    // The menu then offers the action that snapshot describes rather than guessing.
+                    Err(message) => {
+                        self.git.error = Some(message);
+                        cx.notify();
                     }
                 }
             }
@@ -1333,8 +1483,9 @@ impl WorkspaceWindow {
                 self.git.restore_after_preview = None;
                 let generation = self.git.next_generation();
                 self.git.preview_generation = generation;
-                self.show_notice(format!(
-                    "Restored Git version from {restored_at}; not committed"
+                self.show_notice(tr_args(
+                    "Restored Git version from {restored_at}; not committed",
+                    &[("restored_at", &restored_at)],
                 ));
             }
             Err(error) => {
@@ -1353,6 +1504,9 @@ impl WorkspaceWindow {
         self.read_aloud_settings_open = false;
         self.sidebar_panel_mode = SidebarPanelMode::GitChanges;
         self.git.changes_refresh_due = Some(Instant::now());
+        // A rule may have been added by hand since the last snapshot. Entering the panel is the
+        // natural refresh point, and the request is read-only.
+        self.request_ignored_paths();
         // Entering the panel is the reader's request to see the list, so the active file is revealed
         // once more (iteration 79, item 4).
         self.git_changes_revealed_path = None;
@@ -1453,7 +1607,7 @@ impl WorkspaceWindow {
     pub(super) fn render_git_changes_sidebar(&mut self, cx: &mut Context<Self>) -> gpui::Div {
         let changes = self.git.changes.clone();
         let filter = self.git_changes_filter.folded();
-        let rows = git_change_rows(&changes, &filter);
+        let rows = git_change_rows(&changes, &filter, self.git_show_media);
         // A row that leaves the list cannot clear its own hover: the pointer never leaves it, it is
         // simply gone (the file was staged into the other section, committed, or reverted). Dropping
         // the hover with it keeps the `+` from outliving the file it belongs to.
@@ -1801,6 +1955,42 @@ impl WorkspaceWindow {
         // sidebar's, which is how one shared control came to be painted at three heights.
         let filter_field = self.render_filter_field(FilterTarget::GitChanges, cx);
         let scrollbar = self.render_scrollbar(ScrollbarKind::GitChanges, cx);
+        let show_media = self.git_show_media;
+        let media_toggle = div()
+            .flex()
+            .items_center()
+            .gap_2()
+            .px_2()
+            .py_1()
+            .rounded_sm()
+            .cursor_pointer()
+            .hover(|style| style.bg(BG_HOVER))
+            .child(
+                div()
+                    .size(rems(13.0 / 16.0))
+                    .rounded_sm()
+                    .border_1()
+                    .border_color(BORDER)
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .when(show_media, |checkbox| {
+                        checkbox
+                            .bg(ACCENT)
+                            .child(icons::icon(icons::CHECK, 10.0, TEXT))
+                    }),
+            )
+            .child(
+                div()
+                    .text_size(ui_text_px(&self.app.settings, 10.0))
+                    .text_color(TEXT_MUTED)
+                    .child(tr("Show media")),
+            )
+            .id("git-show-media")
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.git_show_media = !this.git_show_media;
+                cx.notify();
+            }));
 
         div()
             .size_full()
@@ -1814,6 +2004,7 @@ impl WorkspaceWindow {
                     .border_color(BORDER)
                     .child(filter_field),
             )
+            .child(div().flex_none().px_2().pt_1().child(media_toggle))
             .child(div().flex_none().px_2().py_2().child(commit_button))
             .child(
                 div()
@@ -2472,16 +2663,7 @@ impl WorkspaceWindow {
                     .flex()
                     .items_center()
                     .text_size(ui_text_px(&self.app.settings, 10.5))
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        if this.editor_is_historical_preview() {
-                            this.close_git_preview();
-                        }
-                        if this.app.settings.reading_mode {
-                            this.toggle_reading_mode(cx);
-                        } else {
-                            cx.notify();
-                        }
-                    }))
+                    .on_click(cx.listener(|this, _, _, cx| this.close_git_history(cx)))
                     .child(tr("Cancel")),
             );
         } else if self.active_git_file_changed() {
@@ -2517,12 +2699,7 @@ impl WorkspaceWindow {
                 .flex()
                 .items_center()
                 .justify_center()
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.git.history_open = false;
-                    this.blur_git_history_filter();
-                    this.close_git_preview();
-                    cx.notify();
-                }))
+                .on_click(cx.listener(|this, _, _, cx| this.close_git_history(cx)))
                 .child(icons::icon(icons::CLOSE, 13.0, ICON_MUTED)),
         );
 
@@ -2810,6 +2987,7 @@ fn plain_rename_reason_label(reason: PlainRenameReason) -> &'static str {
         PlainRenameReason::Untracked => tr("it is not committed to Git yet"),
         PlainRenameReason::NoCommits => tr("Git has no commit that holds it"),
         PlainRenameReason::GitFailed => tr("Git could not complete the move"),
+        PlainRenameReason::Ignored => tr("it is in .gitignore"),
     }
 }
 
@@ -2906,9 +3084,16 @@ impl GitChangeRow {
 /// "stage all"/"unstage all" controls never disappear and the panel keeps a stable shape. A filter
 /// that matches nothing yields no rows at all — an empty list, not two empty sections.
 #[must_use]
-fn git_change_rows(changes: &[GitChange], filter: &str) -> Vec<GitChangeRow> {
+fn git_change_rows(changes: &[GitChange], filter: &str, show_media: bool) -> Vec<GitChangeRow> {
     let needle = filter.trim().to_lowercase();
-    let matches = |path: &str| needle.is_empty() || path.to_lowercase().contains(&needle);
+    let matches = |path: &str| {
+        // The repository's own control files belong to the note-shaped half: `.gitignore` is a
+        // vault file the reader writes and the timer commits beside the notes, so a "Show media"
+        // switch that hid it would hide the one file that decides what the repository holds
+        // (ADR-0248).
+        (show_media || is_note_or_json(path) || is_repository_control_path(path))
+            && (needle.is_empty() || path.to_lowercase().contains(&needle))
+    };
     let staged = changes
         .iter()
         .enumerate()
@@ -2936,6 +3121,20 @@ fn git_change_rows(changes: &[GitChange], filter: &str) -> Vec<GitChangeRow> {
         section: GitSection::Changes,
     }));
     rows
+}
+
+/// Whether a changed path belongs to the note-shaped half of the repository.
+///
+/// The Git panel's "Show media" switch is off by default only in the sense that it starts on; when
+/// the reader turns it off, the question is "which rows are prose?" and the answer is the two
+/// extensions this app treats as documents. Everything else — pictures, PDFs, lock files, build
+/// output — stays out of a panel that is about writing.
+#[must_use]
+fn is_note_or_json(path: &str) -> bool {
+    std::path::Path::new(path)
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .is_some_and(|extension| matches!(extension.to_ascii_lowercase().as_str(), "md" | "json"))
 }
 
 /// The history rows the popup shows for `entries` under `filter` (iteration 91, item 1).
@@ -3031,7 +3230,7 @@ mod tests {
             change("staged.md", true, false, false),
             change("unstaged.md", false, true, false),
         ];
-        let rows = git_change_rows(&changes, "");
+        let rows = git_change_rows(&changes, "", true);
         assert_eq!(
             paths_of(&changes, &rows),
             vec!["== Staged", "staged.md", "== Changes", "unstaged.md"]
@@ -3043,7 +3242,7 @@ mod tests {
     #[test]
     fn a_file_both_staged_and_edited_appears_in_both_sections() {
         let changes = vec![change("both.md", true, true, false)];
-        let rows = git_change_rows(&changes, "");
+        let rows = git_change_rows(&changes, "", true);
         assert_eq!(
             paths_of(&changes, &rows),
             vec!["== Staged", "both.md", "== Changes", "both.md"]
@@ -3055,12 +3254,12 @@ mod tests {
     #[test]
     fn an_empty_section_keeps_its_header_and_a_miss_shows_nothing() {
         let changes = vec![change("only.md", false, true, false)];
-        let rows = git_change_rows(&changes, "");
+        let rows = git_change_rows(&changes, "", true);
         assert_eq!(
             paths_of(&changes, &rows),
             vec!["== Staged", "== Changes", "only.md"]
         );
-        assert!(git_change_rows(&changes, "nope").is_empty());
+        assert!(git_change_rows(&changes, "nope", true).is_empty());
     }
 
     /// The filter is a case-insensitive substring over the whole path, not the file name alone.
@@ -3070,16 +3269,63 @@ mod tests {
             change("Notes/Idea.md", false, true, false),
             change("other.md", false, true, false),
         ];
-        let rows = git_change_rows(&changes, "idea");
+        let rows = git_change_rows(&changes, "idea", true);
         assert_eq!(
             paths_of(&changes, &rows),
             vec!["== Staged", "== Changes", "Notes/Idea.md"]
         );
         // A folder prefix matches too.
-        let rows = git_change_rows(&changes, "notes/");
+        let rows = git_change_rows(&changes, "notes/", true);
         assert_eq!(
             paths_of(&changes, &rows),
             vec!["== Staged", "== Changes", "Notes/Idea.md"]
+        );
+    }
+
+    /// Turning media off leaves the note-shaped half: Markdown and JSON rows only.
+    #[test]
+    fn hidden_media_keeps_only_markdown_and_json() {
+        let changes = vec![
+            change("notes/idea.md", false, true, false),
+            change("data.json", false, true, false),
+            change("media/photo.PNG", false, true, false),
+            change("archive.zip", false, true, false),
+        ];
+        let rows = git_change_rows(&changes, "", false);
+        assert_eq!(
+            paths_of(&changes, &rows),
+            vec!["== Staged", "== Changes", "notes/idea.md", "data.json"]
+        );
+        // The switch is a display choice, not a filter: turning it back on restores every row.
+        let rows = git_change_rows(&changes, "", true);
+        assert_eq!(
+            rows.iter()
+                .filter(|row| matches!(row, GitChangeRow::File { .. }))
+                .count(),
+            4
+        );
+    }
+
+    /// The repository's own control files are part of the note-shaped half: turning media off must
+    /// not hide the one file that decides what the repository holds (ADR-0248).
+    #[test]
+    fn hidden_media_keeps_the_repository_control_files() {
+        let changes = vec![
+            change("note.md", false, true, false),
+            change(".gitignore", false, true, false),
+            change(".gitattributes", false, true, false),
+            change("media/photo.png", false, true, false),
+        ];
+        let rows = git_change_rows(&changes, "", false);
+        assert_eq!(
+            paths_of(&changes, &rows),
+            vec![
+                "== Staged",
+                "== Changes",
+                "note.md",
+                ".gitignore",
+                ".gitattributes"
+            ]
         );
     }
 
@@ -3220,7 +3466,7 @@ mod hover_tests {
     #[test]
     fn staging_a_file_moves_its_row_but_not_its_identity() {
         let mut changes = vec![change("a.md", false, true), change("b.md", false, true)];
-        let rows = git_change_rows(&changes, "");
+        let rows = git_change_rows(&changes, "", true);
         assert_eq!(
             rows[2].hover_target(&changes),
             Some(GitHoverTarget::File {
@@ -3230,7 +3476,7 @@ mod hover_tests {
         );
         changes[0].staged = true;
         changes[0].unstaged = false;
-        let rows = git_change_rows(&changes, "");
+        let rows = git_change_rows(&changes, "", true);
         let position = rows
             .iter()
             .position(|row| {

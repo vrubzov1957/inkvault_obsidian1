@@ -1,5 +1,107 @@
 # Changelog
 
+## Iteration 109 — sidebar rename gestures, `.gitignore`, chords, pasted images and a Dock menu — 2026-11-09
+
+Ten items from the reader. Four repairs, four features, one research note, and one failing test.
+
+- **Double and triple click in the sidebar's rename lane now select a word and the whole name.** Both
+  the tree and the flat list went through `apply_rename_pointer_press` without looking at
+  `click_count`, so every press only placed the caret. The gesture is now one pure function,
+  `apply_rename_pointer_selection`, and the second press selects `rename_word_range` while the third
+  selects `0..len` (ADR-0240's neighbour `rename_helpers.rs`; test:
+  `a_second_press_selects_a_word_and_a_third_selects_the_whole_name`).
+- **Two notices were outside the translation catalog.** The Git restore notice
+  (`Restored Git version from …; not committed`) and the plugin notice's `one Undo step` are now
+  `tr_args` messages, and `ru.json` covers both (`i18n_catalog.py --check` and `--coverage` pass).
+- **Cancel in the read-only Git popup closes the popup instead of toggling reading mode.**
+  `close_git_history` is now the one exit: it closes the popup and closes a historical preview when
+  one is shown, and never changes `reading_mode`.
+- **Media auto-commit is off by default (`ADR-0238`).** `git_auto_commit_media` was on since
+  iteration 104, which put large LFS objects into every automatic commit for readers who had only
+  asked for a text safety net. The default is now `false`; an existing `true` survives, and the
+  settings copy says "Off by default".
+- **Right-click → Add to / Remove from `.gitignore` (`ADR-0239`).** The rule is root-anchored
+  (`/notes/draft.md`), written by the Git worker, and both rows are idempotent. More importantly,
+  `rename_history` asks `git check-ignore` first: an ignored file now takes the plain filesystem
+  rename, with no `git mv`, commit or restore prompt.
+- **`Cmd/Ctrl+K` arms a chord; `Cmd/Ctrl+L` lowercases and `Cmd/Ctrl+U` uppercases the selection
+  (`ADR-0240`).** The prefix is one bit of window state, not a keymap binding, and a chord that is not
+  a continuation clears the bit and runs normally — typing is never swallowed. The transform is one
+  undoable transaction.
+- **A pasted image is a question, asked in a centred modal (`ADR-0241`).** The existing paste path now
+  reads `ClipboardEntry::Image` before text. Four choices apply to every image in the paste: copy to
+  `media/` and link, embed as base64, link to the source file, or insert only the name. `file://` is
+  offered only when the clipboard also names an existing file; pixel-only clips say so.
+- **The Dock menu lists the three most recent vaults and Vault Manager (`ADR-0242`).** It is installed
+  from `AppSettings::recent_vaults` at launch and after a vault is remembered; choosing one switches
+  the current window through the same path as the vault switcher.
+- **Restore retries a signal-killed commit once.** The flaky trash test failed with
+  `Git exited with status signal: 9 (SIGKILL)`, which is the OS ending Git rather than Git refusing.
+  The restore now re-checks the index and retries the commit once; a second signal still rolls back.
+  The root cause is a transient external kill, not reproduced in isolation (see the iteration report).
+
+### Corrections from the reader's test pass
+
+- **A file copied in Finder now reaches the paste card (`ADR-0243`).** GPUI reads the pasteboard's
+  string before its image flavours, and Finder publishes the file name as a string, so the picture
+  never appeared as `ClipboardEntry::Image`. The macOS pasteboard's `NSFilenamesPboardType` list is
+  read directly; image files are sniffed by magic bytes and keep their original name and path.
+- **`media/` is created only when it is missing.** A folder that already exists is the ordinary
+  case; the first version matched only `AlreadyExists` and reported `Collision` as "could not create
+  the media folder". The tree snapshot decides, and a `Collision` from the create is still success.
+- **Media names are the reader's names (`ADR-0243`).** `photo.jpg` stays `photo.jpg`; a same-name
+  paste with identical bytes reuses the existing file and says so; different bytes get `-2`, `-3`, …
+  A bitmap with no name uses `pasted-<stamp>-<index>-<hash>.<ext>`. There is no folder-wide hash scan.
+  Two identical files in one paste reuse one media file, and the base64 choice is refused above the
+  2 MB source limit (the row is disabled; the media copy remains available).
+- **The `</>` control stays on the picture after the source is expanded.** The revealed-source path
+  built the picture without controls, so the only way back was to move the caret off the line. Both
+  picture shapes now carry the control.
+- **`Cmd/Ctrl+K`, `L`/`U` keeps the transformed run selected.** The batch transaction mapped both
+  ends of a selection covering the edit to the end of the replacement, collapsing it; the window now
+  selects the replacement range explicitly, as Sublime does.
+- **The context menu offers one `.gitignore` action, not two (`ADR-0244`).** `.gitignore`'s explicit
+  paths are loaded into an invisible per-path set when the repository is ready and when the Git
+  panel opens; the menu shows Add when the path is absent and Remove when it is present.
+- **The Git changes panel has a default-on "Show media" switch (`ADR-0244`).** Off keeps only `.md`
+  and `.json` rows. It is a display choice: the tree and `git status` are unchanged.
+- **Keyboard layouts:** the app has no general layout translation for shortcuts. The keymap matches
+  the character GPUI derives for the physical key, with a `key_char` fallback and the one existing
+  empty-key binding for the Russian `ё` code-block chord (ADR-0062). `Cmd+K`/`L`/`U` therefore still
+  requires the layout that produces those characters; no new multilingual layer was added.
+
+### Second pass — the reader's follow-up
+
+- **A pasted picture is embedded as a 480-pixel preview (`ADR-0245`).** A two-megabyte photograph used
+  to become 2.7 MB of base64 inside the note, and every projection, save and diff afterwards paid for
+  pixels the editor throws away at paint time. The preview is the picture at the size the editor
+  draws: untouched when it already fits (so no generation loss and GIF animation survives), lossless
+  WebP when it has alpha (PNG as the encoder's fallback), JPEG at quality 82 otherwise. The 2 MB
+  embed ceiling now measures the preview — which is what the note receives — so the base64 row is
+  always offered, and a conversion says so: "Embedded a 480 px preview (38.2 KB)".
+- **The caret can be placed after a picture (`ADR-0246`).** `ImageSubject` carries its source span,
+  `image_caret_side` answers the construct's two edges with an inclusive end, and the picture row
+  registers its own rectangle at prepaint so a press past the picture resolves to the end rather than
+  to the construct's start. `image_display_size` is computed once per row, so the drawn rect and the
+  hit rect cannot disagree. An interior caret (inside the payload) is drawn at the start.
+- **A 2 MB base64 note projects within one frame (`ADR-0247`).** `project_line` located the image
+  target and then searched the two-megabyte line for it a second time (35 ms of a 40 ms projection),
+  and `split_table_cells` scanned every line pair byte by byte to answer "no table" (~2 ms per call on
+  a 2 MB line). Both are arithmetic now — the leading whitespace is measured, and a line without `|`
+  is answered in one pass. Measured in release: 21–25 ms → well under 16 ms, pinned by an ignored
+  wall-clock test.
+- **`.gitignore` is committed with the notes, and OS junk is never a row (`ADR-0248`).** One
+  predicate marks `.gitignore`/`.gitattributes` as repository control files: never routed through
+  LFS, committed by the timer, and shown with the note-shaped half even when "Show media" is off.
+  `status_all` drops `.DS_Store`, `Thumbs.db` and `desktop.ini` in any folder, so the panel, the timed
+  commit, the trash rescue and the rename preflight all agree — the row is hidden, not deleted. A
+  fresh repository writes a managed block naming them into `.gitignore`, built from the same list the
+  filter uses.
+- **A `data:` image stays one picture while the caret is on it.** The golden test that encoded the
+  old reveal rule was corrected: a base64 payload no longer turns into an editable column under the
+  caret, which is what put a megabyte through shaping on every frame. A file image still reveals, and
+  reading the document as source still shows the bytes.
+
 ## Iteration 108 — the memory-leak audit's findings are closed — 2026-11-08
 
 From `docs/working/inkvault-iteration-108-worklog-leak-audit.md`, a three-day profile of build `0.1.0-106` (947 MB footprint,

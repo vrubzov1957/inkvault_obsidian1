@@ -25,15 +25,31 @@ pub(super) fn apply_rename_pointer_press(
     cursor: usize,
     event: &MouseDownEvent,
 ) {
+    apply_rename_pointer_selection(edit, cursor, event.click_count, event.modifiers.shift);
+}
+
+/// The selection one press of the pointer makes inside the rename lane.
+///
+/// The lane is an editor showing what the reader is typing, so it owes the gestures every other
+/// input owes (iteration 109, item 1): a second press selects the word under the pointer, a third
+/// selects the whole name, and a press with `Shift` extends from the caret the gesture started at.
+/// Split from [`apply_rename_pointer_press`] because the count and the modifier are the whole rule
+/// and a test can drive them without building a platform `MouseDownEvent`.
+pub(super) fn apply_rename_pointer_selection(
+    edit: &mut RenameEdit,
+    cursor: usize,
+    click_count: usize,
+    shift: bool,
+) {
     let cursor = clamp_char_boundary(&edit.value, cursor);
-    if event.click_count >= 3 {
+    if click_count >= 3 {
         edit.selection_anchor = Some(0);
         edit.cursor = edit.value.len();
-    } else if event.click_count == 2 {
+    } else if click_count == 2 {
         let range = rename_word_range(&edit.value, cursor);
         edit.selection_anchor = Some(range.start);
         edit.cursor = range.end;
-    } else if event.modifiers.shift {
+    } else if shift {
         if edit.selection_anchor.is_none() {
             edit.selection_anchor = Some(clamp_char_boundary(&edit.value, edit.cursor));
         }
@@ -298,6 +314,42 @@ mod tests {
         // Mid-composition answers: an empty stem, and a stem the commit will refuse anyway.
         assert!(!rename_target_conflicts(&tree, &source, "   ", true));
         assert!(!rename_target_conflicts(&tree, &source, "a/b", true));
+    }
+
+    /// The sidebar rename lane selects like every other input (iteration 109, item 1): one press
+    /// places the caret, two select the word under the pointer, three select the whole name.
+    #[test]
+    fn a_second_press_selects_a_word_and_a_third_selects_the_whole_name() {
+        let mut edit = edit_at(1);
+        edit.value = "my note.md".into();
+        apply_rename_pointer_selection(&mut edit, 4, 1, false);
+        assert_eq!(edit.selection_anchor, Some(4));
+        assert_eq!(edit.cursor, 4);
+        assert_eq!(
+            rename_selection_range(&edit),
+            None,
+            "one press only places the caret"
+        );
+
+        apply_rename_pointer_selection(&mut edit, 4, 2, false);
+        assert_eq!(
+            rename_selection_range(&edit),
+            Some(3..7),
+            "two presses pick the word"
+        );
+
+        apply_rename_pointer_selection(&mut edit, 4, 3, false);
+        assert_eq!(
+            rename_selection_range(&edit),
+            Some(0..10),
+            "three pick the name"
+        );
+
+        // Shift still extends from where the previous gesture left the caret.
+        edit.selection_anchor = None;
+        edit.cursor = 3;
+        apply_rename_pointer_selection(&mut edit, 7, 1, true);
+        assert_eq!(rename_selection_range(&edit), Some(3..7));
     }
 
     /// A second `Shift+Up` keeps the anchor where the gesture started instead of dragging it along.

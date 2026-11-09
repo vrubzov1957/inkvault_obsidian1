@@ -407,3 +407,40 @@ Changes to the architectural rules in the implementation handbook require an ADR
   the prepared-block and shaped-line caches drop the active document's entries from earlier revisions
   when the revision moves, so their limits bound distinct blocks rather than how long the reader has
   been typing.
+- [ADR-0238](0238-iteration-109-media-auto-commit-is-opt-in.md) — media joins automatic commits only
+  when the reader turns the switch on; the iteration-104 default was opt-out only in name and pushed
+  large Git LFS objects into commits made for Markdown.
+- [ADR-0239](0239-iteration-109-gitignore-is-edited-from-the-tree.md) — two idempotent sidebar rows
+  write a root-anchored rule through the Git worker, and `rename_history` asks `git check-ignore`
+  first so an ignored file takes the plain filesystem rename.
+- [ADR-0240](0240-iteration-109-cmd-k-arms-a-window-chord.md) — `Cmd/Ctrl+K` is one bit of window
+  state rather than a keymap binding; a non-continuation clears it and runs normally, and the case
+  transform is one undoable transaction.
+- [ADR-0241](0241-iteration-109-a-pasted-image-is-a-question.md) — a clipboard image opens a centred,
+  occluding four-choice card; `file://` is enabled only when the clipboard also names an existing
+  file, and only formats the editor can draw are accepted.
+- [ADR-0242](0242-iteration-109-the-dock-menu-holds-three-unit-actions.md) — the Dock lists three
+  recent vaults as three unit actions (no payload schema) and switches the current window through
+  the vault-switcher path.
+- [ADR-0243](0243-iteration-109-a-pasted-file-keeps-its-name.md) — a file copied in Finder reaches
+  the paste card with its original name and path, `media/` already existing is success, and
+  same-name identical bytes are reused while same-name different bytes get `-2`; supersedes the
+  generated-name clause of ADR-0241.
+- [ADR-0244](0244-iteration-109-gitignore-state-is-loaded-not-guessed.md) — `.gitignore` is loaded
+  once into an invisible per-path set, so the context menu offers exactly Add or Remove, and the Git
+  panel gains a default-on "Show media" switch; supersedes the two-row clause of ADR-0239.
+- [ADR-0245](0245-iteration-109-a-pasted-picture-is-embedded-as-a-preview.md) — a pasted picture is
+  embedded as a preview of at most 480 px on the long side: untouched when it already fits, lossless
+  WebP when it has alpha (PNG fallback), JPEG at 82 otherwise, and the 2 MB ceiling is measured on
+  what really enters the note.
+- [ADR-0246](0246-iteration-109-a-picture-row-answers-its-two-caret-edges.md) — a picture row
+  registers its own rectangle at prepaint and answers the two edges of the construct, with an
+  inclusive end, so the caret can be placed after a picture and a press on it names the edge it
+  aimed at.
+- [ADR-0247](0247-iteration-109-the-projection-is-arithmetic-on-the-payload.md) — the projection
+  measures the payload's leading whitespace instead of searching for it again and answers "no table"
+  in one pass, which is the difference between 21–25 ms and well under one frame on a 2 MB line.
+- [ADR-0248](0248-iteration-109-gitignore-is-a-vault-file-and-os-junk-is-not-a-row.md) — one
+  predicate marks `.gitignore`/`.gitattributes` as repository control files (committed with the
+  notes, never through LFS, shown with the note-shaped half), `status_all` drops OS-junk rows, and a
+  fresh repository writes the managed junk block into `.gitignore`.

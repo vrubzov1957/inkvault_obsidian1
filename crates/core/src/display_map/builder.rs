@@ -505,11 +505,13 @@ fn build_visual_block(
                     text: line.raw.to_owned(),
                     style: TextStyleId::Code,
                 }],
-                None if raw_reveal => project_line_revealed(
-                    line.raw,
-                    line.start,
-                    if show_source { None } else { reveal_cursor },
-                ),
+                None if raw_reveal => {
+                    if show_source {
+                        project_line_as_source(line.raw, line.start)
+                    } else {
+                        project_line_revealed(line.raw, line.start, reveal_cursor)
+                    }
+                }
                 None => project_line(line.raw, line.start),
             }
         };
@@ -612,6 +614,14 @@ fn classify_markdown_tables(lines: &[SourceLine<'_>]) -> Vec<Option<TableLineInf
 /// Split a pipe-table row while ignoring escaped pipes and pipes inside inline code spans. The
 /// returned byte ranges are trimmed cell contents and exclude optional outer pipes.
 fn split_table_cells(line: &str) -> Option<Vec<std::ops::Range<usize>>> {
+    // No pipe at all is no table, and `memchr` answers that in one pass over the line instead of
+    // the byte-at-a-time scan below. It matters because this runs for the header *and* the
+    // separator of every adjacent line pair on every projection: on a two-megabyte line — a pasted
+    // base64 image — the loop cost 2 ms per call, which is most of a frame for a question whose
+    // answer is "no" (measured, iteration 109).
+    if !line.as_bytes().contains(&b'|') {
+        return None;
+    }
     let mut segments = Vec::new();
     let mut start = 0usize;
     let mut escaped = false;
@@ -1489,10 +1499,39 @@ fn project_line_revealed(
     project_line_with_reveal(line, base, RevealMode::active(reveal_cursor))
 }
 
+/// The one exception to "a caret on a line reveals its Markdown": a `data:` image payload.
+///
+/// A pasted base64 image is not prose. Revealing its target puts a multi-megabyte string through
+/// projection, preparation and shaping on every frame the caret is on the row, and the reader sees
+/// the editor fall to a few frames per second while the picture itself is the only thing they asked
+/// to see. The image therefore stays an atomic [`VisualRun::Image`] while editing; the caret maps to
+/// the label's two edges, and the raw source is available through the image's own source control.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DataImageReveal {
+    Collapsed,
+    Revealed,
+}
+
 #[derive(Clone, Copy, Debug)]
 struct RevealMode {
     line_active: bool,
     cursor: Option<SourceOffset>,
+    data_images: DataImageReveal,
+}
+
+/// The mode used when the reader explicitly asks for the whole document as source (`</>` in the
+/// header). There the pixels are not drawn at all, so the source has to be real text even when it is
+/// a base64 payload; this is the one path allowed to pay for it.
+fn project_line_as_source(line: &str, base: usize) -> Vec<VisualRun> {
+    project_line_with_reveal(
+        line,
+        base,
+        RevealMode {
+            line_active: true,
+            cursor: None,
+            data_images: DataImageReveal::Revealed,
+        },
+    )
 }
 
 impl RevealMode {
@@ -1500,6 +1539,7 @@ impl RevealMode {
         Self {
             line_active: false,
             cursor: None,
+            data_images: DataImageReveal::Collapsed,
         }
     }
 
@@ -1507,6 +1547,7 @@ impl RevealMode {
         Self {
             line_active: true,
             cursor,
+            data_images: DataImageReveal::Collapsed,
         }
     }
 
@@ -1822,15 +1863,16 @@ pub fn lone_embedded_image(line: &str) -> Option<LoneEmbeddedImage> {
     for run in project_line(line, 0) {
         match run {
             VisualRun::Image {
+                source,
                 target,
                 label,
                 content_key,
-                ..
             } => {
                 if found.is_some() {
                     return None;
                 }
                 found = Some(LoneEmbeddedImage {
+                    source: source.start.0..source.end.0,
                     target: target.start.0..target.end.0,
                     label,
                     content_key,
@@ -1846,6 +1888,13 @@ pub fn lone_embedded_image(line: &str) -> Option<LoneEmbeddedImage> {
 /// See [`lone_embedded_image`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LoneEmbeddedImage {
+    /// The whole construct (`![alt](target)`) inside the source line.
+    ///
+    /// The renderer needs it to answer the one question a collapsed run cannot: which of the
+    /// construct's two edges the caret is at. A caret *inside* the payload has no visible column,
+    /// so the row draws it at an edge, and choosing the edge needs the construct's own span rather
+    /// than the line's — a line may be indented, and its trailing newline is not part of the picture.
+    pub source: std::ops::Range<usize>,
     /// The bytes of the target inside the source line, trimmed of surrounding whitespace.
     pub target: std::ops::Range<usize>,
     /// The label the projection would draw for the collapsed image (`IMAGE · alt`).
@@ -1891,14 +1940,23 @@ fn project_markdown_link_or_image(
     let target_close = target_start + text[target_start..].find(')')?;
     let end = target_close + 1;
     let reveal_markers = reveal.reveals(base + cursor, base + end);
-    if image && !reveal_markers {
-        let label = text[open..label_close].trim();
-        let target = text[target_start..target_close].trim();
-        let trimmed_start = text[target_start..target_close]
-            .find(target)
-            .map_or(target_start, |relative| target_start + relative);
+    let label = text[open..label_close].trim();
+    let target = text[target_start..target_close].trim();
+    // A data URI is an image and not an editable sentence. Keeping it collapsed while the caret is
+    // on the line is what keeps a pasted megabyte out of shaping and out of every frame; the two
+    // edges of the construct are still addressable, so the caret can sit before or after it.
+    let data_image = image && target.starts_with("data:image/");
+    if image
+        && (!reveal_markers || (data_image && reveal.data_images == DataImageReveal::Collapsed))
+    {
+        // Where the trimmed target starts inside the untrimmed one, by arithmetic rather than by a
+        // search: `find` would search a two-megabyte haystack for a two-megabyte needle, which is
+        // the single most expensive thing this function can do (measured at 35 ms of a 40 ms
+        // projection for a pasted 2 MB image). The offset is the leading whitespace's length.
+        let raw_target = &text[target_start..target_close];
+        let trimmed_start = target_start + (raw_target.len() - raw_target.trim_start().len());
         let display_label = if label.is_empty() {
-            if target.starts_with("data:image/") {
+            if data_image {
                 "IMAGE".to_owned()
             } else {
                 format!("IMAGE · {target}")
@@ -2482,6 +2540,152 @@ mod cell_reveal_tests {
                 .any(|run| matches!(run, VisualRun::Replacement { .. })),
             "the `<br>` tag must stay a replacement run: {:?}",
             map.blocks[2].runs
+        );
+    }
+}
+
+/// The projection's one exception to "a caret on a line reveals its Markdown" (iteration 109).
+///
+/// A `data:` image payload is not prose. Revealing it puts a multi-megabyte string through
+/// projection, preparation and shaping on every frame the caret is on the row, which is the
+/// reader's "two frames per second while scrolling past a pasted picture". The rule is asserted
+/// here, in the module that owns it, because the app's render path cannot test it: by the time the
+/// renderer runs, the projection has already decided, and a regression that revealed the payload
+/// again would show up as a slow frame on a machine nobody is measuring.
+#[cfg(test)]
+mod data_image_reveal_tests {
+    use super::*;
+
+    /// A two-megabyte payload, which is the size the reader pasted.
+    const PAYLOAD_BYTES: usize = 2 * 1024 * 1024;
+
+    fn data_line() -> String {
+        format!("![](data:image/png;base64,{})", "A".repeat(PAYLOAD_BYTES))
+    }
+
+    fn run_text(run: &VisualRun) -> Option<&str> {
+        match run {
+            VisualRun::Text { text, .. } => Some(text),
+            VisualRun::Replacement { label, .. } | VisualRun::Image { label, .. } => Some(label),
+            VisualRun::Hidden { .. } | VisualRun::HiddenHighlight { .. } => None,
+        }
+    }
+
+    fn assert_no_payload_in_the_runs(block: &VisualBlock) {
+        for run in &block.runs {
+            let Some(text) = run_text(run) else { continue };
+            assert!(
+                !text.contains("base64"),
+                "a payload reached a visual run, so every frame would shape it: {run:?}"
+            );
+        }
+        assert!(
+            block.visible_text().len() <= 128,
+            "the row's visible text is the picture, not its bytes: {} bytes",
+            block.visible_text().len()
+        );
+    }
+
+    /// The caret on the line does **not** reveal a `data:` payload; the row stays one picture.
+    #[test]
+    fn a_data_image_stays_collapsed_while_the_caret_is_on_its_line() {
+        let source = format!("intro\n{}\ntail\n", data_line());
+        let caret = SourceOffset(source.find("data:").expect("the payload"));
+        let map = build_display_map_with_cursor(&source, Revision(1), 1, Some(caret));
+        let block = &map.blocks[1];
+        assert_no_payload_in_the_runs(block);
+        assert_eq!(block.visible_text(), "IMAGE");
+        let image = block
+            .runs
+            .iter()
+            .find_map(|run| match run {
+                VisualRun::Image {
+                    source,
+                    target,
+                    content_key,
+                    ..
+                } => Some((source.clone(), target.clone(), *content_key)),
+                _ => None,
+            })
+            .expect("the row is still one image run");
+        // The construct and the target keep their own source ranges, so the renderer can resolve
+        // the picture and place the caret at either edge without ever holding the payload.
+        assert_eq!(&source[image.0.start.0..image.0.end.0], data_line());
+        assert!(source[image.1.start.0..image.1.end.0].starts_with("data:image/png;base64,"));
+        assert!(
+            image.2.is_some(),
+            "a data URI carries its own content key, which is what the image cache is keyed by"
+        );
+    }
+
+    /// The exception is exactly one kind of target: a file link still reveals under the caret.
+    ///
+    /// Without this the rule would be "an image never reveals", which would take editing away from
+    /// the ordinary `![](media/photo.png)` line — the case the reveal rule was written for.
+    #[test]
+    fn a_file_image_still_reveals_its_source_under_the_caret() {
+        let source = "intro\n![](media/photo.png)\ntail\n";
+        let caret = SourceOffset(source.find("media/").expect("the target"));
+        let map = build_display_map_with_cursor(source, Revision(1), 1, Some(caret));
+        assert_eq!(map.blocks[1].visible_text(), "![](media/photo.png)");
+        assert!(
+            !map.blocks[1]
+                .runs
+                .iter()
+                .any(|run| matches!(run, VisualRun::Image { .. })),
+            "the caret turned the run into editable text: {:?}",
+            map.blocks[1].runs
+        );
+    }
+
+    /// Reading the whole document as source is the one path allowed to pay for the payload.
+    ///
+    /// The reader asked for the bytes; there is no picture in that mode, so the bytes are what the
+    /// row must show. The rule is asserted rather than assumed because it is the *only* path that
+    /// can still put a megabyte through shaping, and the report says so.
+    #[test]
+    fn reading_the_document_as_source_reveals_the_payload() {
+        let source = format!("{}\n", data_line());
+        let map = build_display_map_with_source_mode(source.as_str(), Revision(1), 0, None, true);
+        assert!(
+            map.blocks[0].visible_text().contains("base64"),
+            "source mode shows the source"
+        );
+        assert!(
+            !map.blocks[0]
+                .runs
+                .iter()
+                .any(|run| matches!(run, VisualRun::Image { .. })),
+            "a document read as source has no pictures at all"
+        );
+    }
+
+    /// The projection is O(payload) once per edit, not once per frame — and it stays inside one
+    /// frame for a two-megabyte payload.
+    ///
+    /// This is a wall-clock assertion, so it is stated as a ceiling with a wide margin and it is
+    /// `#[ignore]`d: `cargo test` runs unoptimised, where the same work costs an order of magnitude
+    /// more, and a timing test that fails on a loaded CI machine teaches nobody anything. Run it
+    /// with `cargo test -p inkvault-core --release -- --ignored`.
+    ///
+    /// The **minimum** of several runs is the measurement, not the mean: a scheduler that takes the
+    /// core away mid-projection says nothing about the projection, and every machine this runs on
+    /// has such moments.
+    #[test]
+    #[ignore = "wall-clock budget: run in release, see docs/working/inkvault-iteration-109-worklog.md"]
+    fn projecting_a_two_megabyte_payload_stays_within_one_frame() {
+        let source = format!("intro\n{}\ntail\n", data_line());
+        let caret = SourceOffset(source.find("data:").expect("the payload"));
+        let mut best = std::time::Duration::from_secs(u64::MAX);
+        for _ in 0..5 {
+            let started = std::time::Instant::now();
+            let map = build_display_map_with_cursor(&source, Revision(1), 1, Some(caret));
+            best = best.min(started.elapsed());
+            assert_eq!(map.blocks[1].visible_text(), "IMAGE");
+        }
+        assert!(
+            best.as_millis() < 16,
+            "one projection of a 2 MB image line took {best:?}, which is a whole frame"
         );
     }
 }

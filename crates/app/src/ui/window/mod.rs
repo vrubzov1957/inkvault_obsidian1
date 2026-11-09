@@ -91,8 +91,8 @@ use crate::{
 use async_channel::{Receiver, Sender};
 use gpui::{
     Animation, AnimationExt, AnyElement, AnyWindowHandle, App, AppContext, BorderStyle, Bounds,
-    ClipboardItem, Context, Corners, CursorStyle, DefiniteLength, DispatchPhase, Edges,
-    ElementInputHandler, Entity, EntityInputHandler, FocusHandle, Focusable, FontWeight,
+    ClipboardEntry, ClipboardItem, Context, Corners, CursorStyle, DefiniteLength, DispatchPhase,
+    Edges, ElementInputHandler, Entity, EntityInputHandler, FocusHandle, Focusable, FontWeight,
     HighlightStyle, Hsla, KeyDownEvent, ListAlignment, ListOffset, ListScrollEvent, ListState,
     MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, Render, Rgba,
     ScrollWheelEvent, ShapedLine, SharedString, StatefulInteractiveElement, StyledText, TextAlign,
@@ -1662,6 +1662,24 @@ struct EditorPointerRowLayout {
     /// for the row. Shared with the row's own render rather than copied, and immutable once that
     /// frame's prepaint has filled it.
     cells: Rc<RefCell<Vec<EditorPointerCellLayout>>>,
+    /// Where this row's picture was painted, when the row is a picture rather than text.
+    ///
+    /// A picture row has no text layout at all, so the pointer has nothing to measure against: the
+    /// rectangle recorded here is what lets a click name the construct's left or right edge instead
+    /// of always naming its start (iteration 109, item 2b).
+    image: Option<EditorPointerImageLayout>,
+}
+
+/// One picture row, as the pointer needs it: which construct it paints, and where it painted it
+/// relative to the row's own left edge.
+#[derive(Clone, Debug)]
+struct EditorPointerImageLayout {
+    /// The construct's own bytes in the source (`![alt](target)`).
+    source: Range<SourceOffset>,
+    /// The picture's left edge, measured from the row's left edge (the row's Markdown indent).
+    left: f32,
+    /// The picture's painted width.
+    width: f32,
 }
 
 /// One cell of a rendered Markdown table row, as the pointer needs it: where the cell was painted,
@@ -1705,6 +1723,10 @@ struct PendingEditorBlockLayout {
     /// which happens during prepaint — after `render_editor_block` has already returned. Each cell
     /// writes its own entry there, and the row's capture reads the list in the same prepaint.
     cells: Rc<RefCell<Vec<EditorPointerCellLayout>>>,
+    /// The picture this row paints, when it paints one instead of text. Its geometry is known at
+    /// render time — unlike a cell's, which is only known at prepaint — because the row computes the
+    /// picture's size itself.
+    image: Option<EditorPointerImageLayout>,
 }
 
 impl PendingEditorBlockLayout {
@@ -1715,6 +1737,17 @@ impl PendingEditorBlockLayout {
             layout: Some(layout),
             visible_offset,
             cells: Rc::new(RefCell::new(Vec::new())),
+            image: None,
+        }
+    }
+
+    /// A row that is one picture: no text layout, and the rectangle the picture occupies.
+    fn picture(image: EditorPointerImageLayout) -> Self {
+        Self {
+            layout: None,
+            visible_offset: 0,
+            cells: Rc::new(RefCell::new(Vec::new())),
+            image: Some(image),
         }
     }
 }
@@ -2468,6 +2501,8 @@ pub struct WorkspaceWindow {
     /// the seeding happens on a `&self` render path that only ever *reads* the answer afterwards.
     image_network_policy: RefCell<HashMap<DocumentId, inkvault_core::vault::NetworkImagePolicy>>,
     image_localise_pending: Option<ImageLocalisePending>,
+    /// A clipboard image paste waiting for the reader's choice (iteration 109, item 7).
+    image_paste_prompt: Option<ImagePastePrompt>,
     plugin_catalog: PluginCatalog,
     plugin_worker: PluginWorker,
     read_aloud: ReadAloudState,
@@ -2645,6 +2680,13 @@ pub struct WorkspaceWindow {
     /// which reads as the list jumping to the top. Cleared when the panel opens and when follow is
     /// switched off, so entering the panel still reveals the file once.
     git_changes_revealed_path: Option<String>,
+    /// Whether the Git changes panel lists media (pictures, PDFs, archives) beside notes.
+    ///
+    /// Starts on: a media file that changed is a change the reader made, and hiding it by default
+    /// would make the panel disagree with `git status`. The switch is for the reader who uses the
+    /// panel as a writing queue and wants the note-shaped rows alone; when off, only `.md` and
+    /// `.json` survive.
+    git_show_media: bool,
     editor_surface: Entity<EditorSurface>,
     editor_list: ListState,
     editor_list_document: Option<DocumentId>,
@@ -2821,6 +2863,10 @@ pub struct WorkspaceWindow {
     caret_visible: bool,
     next_caret_toggle: Instant,
     rename_edit: Option<RenameEdit>,
+    /// `Cmd/Ctrl+K` was the last chord, so the next chord is read as its continuation
+    /// (iteration 109, item 6). One bit: the prefix itself does nothing, and a chord that is not a
+    /// continuation clears it and runs normally.
+    pending_chord: bool,
     expected_self_rename: Option<ExpectedSelfRename>,
     pending_rename_preview: Option<PendingRenamePreview>,
     pending_git_rename: Option<PendingGitRenameDecision>,
@@ -3015,6 +3061,12 @@ use debug::DebugFrame;
 // Network images (iteration 82, item H): the per-note prompt, the three answers, and the rewrite
 // that lands when the reader asks for local copies. Inherent methods resolve by type, so nothing
 // needs importing; the pending-job record is named here because the field holds it.
+mod chord;
+use chord::*;
+
+mod image_paste;
+use image_paste::*;
+
 mod image_prompt;
 use image_prompt::ImageLocalisePending;
 
@@ -3052,6 +3104,9 @@ impl WorkspaceWindow {
         let network_proxy = app.settings.read_aloud.network_proxy.clone();
         if external_workspace.is_none() {
             app.settings.remember_vault(init.root.native.clone());
+            // The Dock's three recent slots follow the same list the landing page shows, so a
+            // freshly opened vault appears there without a relaunch (iteration 109, item 8).
+            crate::bootstrap::install_dock_menu(&app.settings, cx);
         }
         // Bootstrap already resolved the per-vault presentation before creating this window.
         // Do not reapply a special external-vault override here or the first frame would differ
@@ -3303,6 +3358,7 @@ impl WorkspaceWindow {
             image_localise_worker,
             image_network_policy: RefCell::new(HashMap::new()),
             image_localise_pending: None,
+            image_paste_prompt: None,
             plugin_catalog,
             plugin_worker,
             read_aloud: ReadAloudState::with_follow(read_aloud_follow),
@@ -3395,6 +3451,7 @@ impl WorkspaceWindow {
             vertical_tab_rows: Rc::new(RefCell::new(Vec::new())),
             git_hovered: None,
             git_changes_revealed_path: None,
+            git_show_media: true,
             editor_surface,
             editor_list: ListState::new(0, ListAlignment::Top, px(EDITOR_LIST_OVERDRAW_PX)),
             editor_list_document: None,
@@ -3447,6 +3504,7 @@ impl WorkspaceWindow {
             caret_visible: true,
             next_caret_toggle: Instant::now() + CARET_BLINK,
             rename_edit: None,
+            pending_chord: false,
             expected_self_rename: None,
             pending_rename_preview: None,
             pending_git_rename: None,
@@ -6263,6 +6321,15 @@ impl WorkspaceWindow {
 
     fn on_key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         self.reset_caret_blink();
+        // The image-paste card is modal and one-shot: nothing behind it may see a key until it is
+        // answered, and Escape is its cancel (iteration 109, item 7).
+        if self.image_paste_prompt.is_some() {
+            if event.keystroke.key == "escape" {
+                self.cancel_image_paste(cx);
+            }
+            cx.stop_propagation();
+            return;
+        }
         // The two encrypted-vault dialogs are modal, so they are asked first — before the lightbox
         // and before every other surface, because the topmost surface is the one the key belongs to
         // (the rule the command palette, the find bar and the rename prompt already follow).
@@ -6410,6 +6477,45 @@ impl WorkspaceWindow {
         }
 
         let key = event.keystroke.key.as_str();
+        // The `Cmd/Ctrl+K` chord (iteration 109, item 6). Reaching here means every text surface
+        // above has declined the key, so the chord belongs to the editor. The prefix arms the next
+        // chord and does nothing else; a chord that is not `Cmd/Ctrl+L` or `Cmd/Ctrl+U` clears the
+        // state and falls through to its ordinary meaning, which is the property the reader asked
+        // for by name ("не прерывая ввод"). Shift and Alt are part of the continuation test, so a
+        // chord that carried them is *not* swallowed.
+        let keystroke = &event.keystroke;
+        if self.pending_chord {
+            self.pending_chord = false;
+            if key == "escape" {
+                cx.stop_propagation();
+                cx.notify();
+                return;
+            }
+            if let Some(transform) = chord_case_transform(
+                key,
+                keystroke.modifiers.platform,
+                keystroke.modifiers.control,
+                keystroke.modifiers.alt,
+                keystroke.modifiers.shift,
+            ) {
+                self.transform_selection_case(transform, cx);
+                cx.stop_propagation();
+                cx.notify();
+                return;
+            }
+        }
+        if is_chord_prefix(
+            key,
+            keystroke.modifiers.platform,
+            keystroke.modifiers.control,
+            keystroke.modifiers.alt,
+            keystroke.modifiers.shift,
+        ) {
+            self.pending_chord = true;
+            cx.stop_propagation();
+            cx.notify();
+            return;
+        }
         if self.git.history_open
             && matches!(key, "up" | "down")
             && self.step_git_history_preview(key == "down", cx)
@@ -13118,6 +13224,43 @@ impl WorkspaceWindow {
         .detach();
     }
 
+    /// The Dock menu's recent slots, all through one implementation.
+    fn open_recent_vault(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(path) = self.app.settings.recent_vaults.get(index).cloned() else {
+            return;
+        };
+        // A Dock click switches this window, exactly like the vault switcher. `open_path` belongs to
+        // the landing window, which has no vault of its own to replace.
+        self.request_vault_switch(path, window.window_handle(), cx);
+    }
+
+    fn on_open_recent_vault_1(
+        &mut self,
+        _: &OpenRecentVault1,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_recent_vault(0, window, cx);
+    }
+
+    fn on_open_recent_vault_2(
+        &mut self,
+        _: &OpenRecentVault2,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_recent_vault(1, window, cx);
+    }
+
+    fn on_open_recent_vault_3(
+        &mut self,
+        _: &OpenRecentVault3,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_recent_vault(2, window, cx);
+    }
+
     fn on_open_vault(&mut self, _: &OpenVault, window: &mut Window, cx: &mut Context<Self>) {
         self.begin_open_vault(window, cx);
     }
@@ -15482,7 +15625,40 @@ impl WorkspaceWindow {
             cx.notify();
             return false;
         }
-        let Some(plain_text) = cx.read_from_clipboard().and_then(|item| item.text()) else {
+        let Some(item) = cx.read_from_clipboard() else {
+            return false;
+        };
+        // An image paste is a question before it is an insertion (iteration 109, item 7). The same
+        // clipboard read that answers `text()` also carries `ClipboardEntry::Image`, so this is not
+        // a second mechanism: it is the first branch of the one paste path.
+        //
+        // A file copied in Finder is the exception GPUI's clipboard cannot represent: the pasteboard
+        // carries the file's **name** as a string, which wins over the TIFF/PNG flavours, so the
+        // image never reaches `entries()`. The file list is read from the same pasteboard directly;
+        // when it names image files those are preferred, because they have the original name and
+        // path that a bitmap-only paste does not.
+        let mut images: Vec<PastedImage> = crate::rich_clipboard::clipboard_file_paths()
+            .iter()
+            .filter_map(|path| PastedImage::from_file(path).ok())
+            .collect();
+        if images.is_empty() {
+            let name_hint = item.text();
+            images = item
+                .entries()
+                .iter()
+                .filter_map(|entry| match entry {
+                    ClipboardEntry::Image(image) => {
+                        PastedImage::from_clipboard(image, name_hint.clone())
+                    }
+                    ClipboardEntry::String(_) => None,
+                })
+                .collect();
+        }
+        if !images.is_empty() {
+            self.begin_image_paste(images, cx);
+            return true;
+        }
+        let Some(plain_text) = item.text() else {
             return false;
         };
         if plain_text.is_empty() {
@@ -17574,14 +17750,11 @@ impl WorkspaceWindow {
                                     if let Some(edit) = this.rename_edit.as_mut().filter(|edit| {
                                         edit.file_id == id && edit.surface == RenameSurface::Tree
                                     }) {
-                                        if event.modifiers.shift && edit.selection_anchor.is_none()
-                                        {
-                                            edit.selection_anchor = Some(edit.cursor);
-                                        } else if !event.modifiers.shift {
-                                            edit.selection_anchor = None;
-                                        }
-                                        edit.cursor = clamp_char_boundary(&edit.value, cursor);
-                                        rename_finish_selection(edit, event.modifiers.shift);
+                                        // The same gesture the editor and every other text field
+                                        // performs: two presses select a word, three the whole name
+                                        // (iteration 109, item 1).
+                                        apply_rename_pointer_press(edit, cursor, event);
+                                        rename_finish_pointer_selection(edit);
                                         this.reset_caret_blink();
                                     }
                                     window.focus(&this.focus_handle);
@@ -18080,13 +18253,9 @@ impl WorkspaceWindow {
                                 if let Some(edit) = this.rename_edit.as_mut().filter(|edit| {
                                     edit.file_id == id && edit.surface == RenameSurface::Flat
                                 }) {
-                                    if event.modifiers.shift && edit.selection_anchor.is_none() {
-                                        edit.selection_anchor = Some(edit.cursor);
-                                    } else if !event.modifiers.shift {
-                                        edit.selection_anchor = None;
-                                    }
-                                    edit.cursor = clamp_char_boundary(&edit.value, cursor);
-                                    rename_finish_selection(edit, event.modifiers.shift);
+                                    // Same rule as the tree lane (iteration 109, item 1).
+                                    apply_rename_pointer_press(edit, cursor, event);
+                                    rename_finish_pointer_selection(edit);
                                     this.reset_caret_blink();
                                 }
                                 window.focus(&this.focus_handle);
@@ -25309,7 +25478,7 @@ impl WorkspaceWindow {
                             Self::settings_row(
                                 &self.app.settings,
                                 tr("Media in automatic commits"),
-                                tr("On by default. Notes and the vault file stay ordinary Git; every \
+                                tr("Off by default. Notes and the vault file stay ordinary Git; every \
                                  other file is media and is committed through Git LFS. With this on, \
                                  media joins the automatic commit; with it off, you commit media \
                                  yourself — also through Git LFS."),
@@ -26747,6 +26916,9 @@ impl Render for EditorSurface {
                 .as_ref()
                 .map(|pending| pending.cells.clone())
                 .unwrap_or_default();
+            let pointer_image = text_layout
+                .as_ref()
+                .and_then(|pending| pending.image.clone());
             let pointer_capture_layout = pointer_layout.clone();
             let ready_layout = pointer_layout;
             let capture_cells = pointer_cells;
@@ -26777,6 +26949,7 @@ impl Render for EditorSurface {
                             layout: pointer_capture_layout.clone(),
                             visible_offset: pointer_visible_offset,
                             cells: capture_cells.clone(),
+                            image: pointer_image.clone(),
                         });
                         if let Some(layout) = ready_layout.as_ref() {
                             capture_layouts.borrow_mut().push(EditorBlockLayout {
@@ -27290,6 +27463,7 @@ impl Render for WorkspaceWindow {
             let settings_overlay = self.render_settings_overlay(cx);
             let external_close_prompt = self.render_external_close_prompt(cx);
             let git_rename_prompt = self.render_git_rename_prompt(cx);
+            let image_paste_prompt = self.render_image_paste_prompt(cx);
             // Last in the stack: the fullscreen viewer is opened *on* a picture the reader is
             // already looking at, so it is above every surface that picture was painted in.
             let image_viewer = self.render_image_viewer(window, cx);
@@ -27364,6 +27538,7 @@ impl Render for WorkspaceWindow {
                     .child(settings_overlay)
                     .child(external_close_prompt)
                     .child(git_rename_prompt)
+                    .when_some(image_paste_prompt, |root, prompt| root.child(prompt))
                     .child(image_viewer),
             )
         };
@@ -27462,6 +27637,9 @@ impl Render for WorkspaceWindow {
             .on_action(cx.listener(Self::on_open_settings))
             .on_action(cx.listener(Self::on_about_inkvault))
             .on_action(cx.listener(Self::on_open_vault_manager))
+            .on_action(cx.listener(Self::on_open_recent_vault_1))
+            .on_action(cx.listener(Self::on_open_recent_vault_2))
+            .on_action(cx.listener(Self::on_open_recent_vault_3))
             .on_action(cx.listener(Self::on_zoom_in))
             .on_action(cx.listener(Self::on_zoom_out))
             .on_action(cx.listener(Self::on_zoom_reset))

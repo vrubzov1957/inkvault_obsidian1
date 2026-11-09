@@ -69,6 +69,10 @@ content to Markdown synchronously on the standard paste path.
 - `crates/app/src/rich_clipboard.rs` carries one module, `macos_pasteboard`, that reads
   `NSPasteboardTypeHTML` and falls back to `NSPasteboardTypeRTF`. It is the only `unsafe` in the
   workspace, and the only thing it does with that allowance is name two `extern` statics.
+
+  > Iteration 109 added a second expression to the same module: the Finder file list is an untyped
+  > AppKit property list, so it needs its own `unsafe` block. The audit pins both expressions and
+  > both symbol sets (ADR-0243); the module, not the workspace, still owns the exception.
 - The workspace lint becomes `unsafe_code = "deny"` so that one module can opt back in with
   `#![allow(unsafe_code)]`. `forbid` cannot be relaxed by an inner attribute; `deny` can. Every
   other crate and module still denies.

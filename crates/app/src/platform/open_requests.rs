@@ -59,7 +59,7 @@ pub fn file_urls_to_paths(urls: impl IntoIterator<Item = String>) -> Vec<PathBuf
 /// does not name a local file is dropped rather than guessed at — a remote authority such as
 /// `file://fileserver/share/note.md` is not something this process can open, and silently rewriting
 /// it into a local path would produce a confusing "file not found" much later.
-fn file_url_to_path(url: &str) -> Option<PathBuf> {
+pub(crate) fn file_url_to_path(url: &str) -> Option<PathBuf> {
     let trimmed = url.trim();
     if trimmed.is_empty() {
         return None;

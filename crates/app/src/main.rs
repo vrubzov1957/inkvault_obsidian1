@@ -27,6 +27,7 @@ mod git;
 // English needs no catalog and every other language falls back to it message by message.
 mod i18n;
 mod image_media;
+mod image_preview;
 mod inline_image;
 mod keymap;
 mod minimap;

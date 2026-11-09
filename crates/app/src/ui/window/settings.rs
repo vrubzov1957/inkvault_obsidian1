@@ -3557,7 +3557,7 @@ impl SettingsWindow {
                         Self::setting_row(
                             &self.settings,
                             tr("Media in automatic commits"),
-                            tr("On by default. Notes and the vault file stay ordinary Git; every other \
+                            tr("Off by default. Notes and the vault file stay ordinary Git; every other \
                              file is media and is committed through Git LFS. With this on, media joins \
                              the automatic commit; with it off, you commit media yourself — also through \
                              Git LFS."),

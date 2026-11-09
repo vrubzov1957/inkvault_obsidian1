@@ -492,16 +492,17 @@ pub struct AppSettings {
     /// Whether the timed auto-commit also records media — every file that is not a note and not the
     /// vault's own configuration.
     ///
-    /// **On by default** since iteration 104: the timer is there to protect the reader's work, and a
-    /// pasted picture is work. Media only ever travels through Git LFS (`is_media_path` in
-    /// `git/command.rs` is the one rule, and the managed `.gitattributes` block is written from it),
-    /// so the default cannot fold raw blobs into history. With this off, media is left for the reader
-    /// to stage and commit deliberately — and those commits go through LFS as well.
+    /// **Off by default** since iteration 109 (iteration 104 had made it on). The timer protects the
+    /// reader's notes, and a media file can be large: a pasted picture or a video is work the reader
+    /// may not want in history yet, and a 15-minute timer that silently records it is a surprise.
+    /// Media only ever travels through Git LFS (`is_media_path` in `git/command.rs` is the one rule,
+    /// and the managed `.gitattributes` block is written from it), so turning this on cannot fold raw
+    /// blobs into history; it only decides whether the timer picks media up at all.
     ///
     /// A plain `bool` with the container's serde default, so a file that never carried the field
-    /// reads the current default — on. That is deliberate: a reader who reported "media never gets
-    /// committed" is not helped by a migration that keeps the old off for exactly the files that
-    /// existed. Turning it off is stored as `false` like any other preference and stays off.
+    /// reads the current default — off. That is deliberate: a reader upgrading from an earlier build
+    /// gets the calm default rather than an automatic commit of every picture they ever pasted.
+    /// Turning it on is stored as `true` like any other preference and stays on.
     pub git_auto_commit_media: bool,
     /// Show physical source-line numbers in the editor gutter.
     pub show_line_numbers: bool,
@@ -600,7 +601,7 @@ impl Default for AppSettings {
             activity_rail_system_order: Vec::new(),
             activity_rail_plugin_order: Vec::new(),
             git_auto_commit_interval_minutes: 0,
-            git_auto_commit_media: true,
+            git_auto_commit_media: false,
             show_line_numbers: false,
             limit_editor_width: true,
             show_markdown_source: true,
@@ -1683,28 +1684,28 @@ mod tests {
         assert_eq!(settings.git_auto_commit_interval_minutes, 24 * 60);
     }
 
-    /// Media joins the automatic commit by default (iteration 104, item 4): the reader reported that
-    /// pictures never reached a commit, and a default of "off" was half of why. A file written
-    /// before the field existed reads the new default, and turning it off is stored and survives.
+    /// Media stays out of the automatic commit unless the reader turns it on (iteration 109, item
+    /// 4). A file written before the field existed reads the current default (off), and an explicit
+    /// `true` is stored and survives — so the choice is a preference, not a migration.
     #[test]
-    fn media_auto_commit_defaults_on_and_off_survives_a_round_trip() {
-        assert!(AppSettings::default().git_auto_commit_media);
+    fn media_auto_commit_defaults_off_and_on_survives_a_round_trip() {
+        assert!(!AppSettings::default().git_auto_commit_media);
         let older = r#"{"schema": 1, "git_auto_commit_interval_minutes": 15}"#;
         let settings: AppSettings = serde_json::from_str(older).expect("older settings parse");
         assert_eq!(settings.git_auto_commit_interval_minutes, 15);
         assert!(
-            settings.git_auto_commit_media,
+            !settings.git_auto_commit_media,
             "a file written before the choice existed starts on the current default"
         );
-        let explicit = r#"{"schema": 1, "git_auto_commit_media": false}"#;
+        let explicit = r#"{"schema": 1, "git_auto_commit_media": true}"#;
         let settings: AppSettings = serde_json::from_str(explicit).expect("explicit setting");
         assert!(
-            !settings.git_auto_commit_media,
-            "turning media out of the automatic commit survives"
+            settings.git_auto_commit_media,
+            "turning media into the automatic commit survives"
         );
         let encoded = serde_json::to_string(&settings).expect("serialize settings");
         let decoded: AppSettings = serde_json::from_str(&encoded).expect("deserialize settings");
-        assert!(!decoded.git_auto_commit_media);
+        assert!(decoded.git_auto_commit_media);
     }
 
     #[test]

@@ -1352,6 +1352,43 @@ impl WorkspaceWindow {
                         )
                         .child(div().h(rems(1.0 / 16.0)).my_1().bg(BORDER));
                 }
+                // `.gitignore` is a repository rule, so the row exists only while the vault has a
+                // repository. Exactly **one** row is offered, chosen from the invisible per-path
+                // state loaded from `.gitignore`: Add when no rule names the path, Remove when one
+                // does. Two rows left the reader unable to tell which state the file was in and
+                // made one of them always a no-op.
+                let ignore_path = if self.external_workspace.is_none()
+                    && matches!(self.git.repo_state, GitRepoState::Ready)
+                {
+                    self.vault
+                        .tree
+                        .node(file_id)
+                        .map(|node| node.relative_path.clone())
+                } else {
+                    None
+                };
+                if let Some(path) = ignore_path {
+                    if self.tree_path_is_ignored(&path) {
+                        panel = panel.child(
+                            item_base("context-remove-gitignore")
+                                .child(tr("Remove from .gitignore"))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.context_menu = None;
+                                    this.set_tree_path_ignored(path.clone(), false, cx);
+                                })),
+                        );
+                    } else {
+                        panel = panel.child(
+                            item_base("context-add-gitignore")
+                                .child(tr("Add to .gitignore"))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.context_menu = None;
+                                    this.set_tree_path_ignored(path.clone(), true, cx);
+                                })),
+                        );
+                    }
+                    panel = panel.child(div().h(rems(1.0 / 16.0)).my_1().bg(BORDER));
+                }
                 panel = panel.child(
                     item_base("context-new-note")
                         .child(tr("New Note"))

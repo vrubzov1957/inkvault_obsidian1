@@ -1881,6 +1881,7 @@ fn pointer_row(bounds: Bounds<Pixels>, block_index: usize) -> EditorPointerRowLa
         layout: None,
         visible_offset: 0,
         cells: Rc::new(RefCell::new(Vec::new())),
+        image: None,
     }
 }
 

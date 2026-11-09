@@ -107,8 +107,18 @@ fn rtf_to_html(rtf: &str) -> Option<String> {
 #[cfg(target_os = "macos")]
 mod macos_pasteboard {
     #![allow(unsafe_code)]
+    // `NSFilenamesPboardType` is deprecated in favour of per-item `public.file-url` pasteboard
+    // items, but Finder still publishes the deprecated key for a multi-file copy and it is the only
+    // flavour that carries the paths rather than opaque file-reference URLs.
+    #![allow(deprecated)]
 
-    use objc2_app_kit::{NSPasteboard, NSPasteboardTypeHTML, NSPasteboardTypeRTF};
+    use crate::platform::open_requests::file_url_to_path;
+    use objc2_app_kit::{
+        NSFilenamesPboardType, NSPasteboard, NSPasteboardTypeFileURL, NSPasteboardTypeHTML,
+        NSPasteboardTypeRTF,
+    };
+    use objc2_foundation::{NSArray, NSString};
+    use std::path::PathBuf;
 
     /// A pasteboard flavour this module knows how to read as UTF-8 text.
     #[derive(Clone, Copy, Debug)]
@@ -136,6 +146,52 @@ mod macos_pasteboard {
             .stringForType(data_type)
             .map(|value| value.to_string())
     }
+
+    /// The files a Finder copy put on the pasteboard, in the order the Finder listed them.
+    ///
+    /// GPUI reads a string before an image, and a copied file carries its **name** as a string and
+    /// its bytes as TIFF/PNG flavours. `read_from_clipboard` therefore answers with the name and the
+    /// image never arrives. The file list is the missing half: `NSFilenamesPboardType` is the
+    /// pasteboard's own array of absolute paths, which is exactly what a paste of a copied file
+    /// needs, and `public.file-url` is the fallback for a single file from an app that only writes
+    /// the modern flavour.
+    pub(super) fn file_paths() -> Vec<PathBuf> {
+        let pasteboard = NSPasteboard::generalPasteboard();
+        let mut paths = Vec::new();
+        unsafe {
+            if let Some(list) = pasteboard.propertyListForType(NSFilenamesPboardType)
+                && let Some(list) = list.downcast_ref::<NSArray>()
+            {
+                for entry in list.iter() {
+                    if let Some(path) = entry.downcast_ref::<NSString>() {
+                        paths.push(PathBuf::from(path.to_string()));
+                    }
+                }
+            }
+            if paths.is_empty()
+                && let Some(url) = pasteboard.stringForType(NSPasteboardTypeFileURL)
+                && let Some(path) = file_url_to_path(&url.to_string())
+            {
+                paths.push(path);
+            }
+        }
+        paths
+    }
+}
+
+/// Absolute paths of files copied in the operating system's file manager.
+///
+/// Empty off macOS: the other platforms' paste paths do not expose a file list this module can
+/// read synchronously, and inventing one would be a second paste mechanism. The caller still
+/// accepts an image flavour where the platform carries one.
+#[cfg(target_os = "macos")]
+pub fn clipboard_file_paths() -> Vec<std::path::PathBuf> {
+    macos_pasteboard::file_paths()
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn clipboard_file_paths() -> Vec<std::path::PathBuf> {
+    Vec::new()
 }
 
 /// Linux rich read, through the desktop clipboard tools.

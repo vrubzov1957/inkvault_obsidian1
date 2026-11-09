@@ -1468,8 +1468,18 @@ assert rich.count("#![allow(unsafe_code)]") == 1, "exactly one module may opt in
 start = rich.index("mod macos_pasteboard {")
 body = rich[start:rich.index("\n}\n", start)]
 assert "#![allow(unsafe_code)]" in body, "the allowance must sit on the pasteboard module"
-assert body.count("unsafe {") == 1, "the exception must stay a single expression"
+# Iteration 109 added the file-list read beside the flavour read: both are AppKit entry points in
+# the same module, and both need an `unsafe` expression for the same reason (the pasteboard type is
+# an `extern` static, and the property list is untyped). Pin both counts and both symbol sets so a
+# third expression, or a move to another module, still fails here rather than at review time.
+assert body.count("unsafe {") == 2, "the pasteboard exception must stay exactly two expressions"
 assert "NSPasteboardTypeHTML" in body and "NSPasteboardTypeRTF" in body
+assert "propertyListForType(NSFilenamesPboardType)" in body, (
+    "the second expression exists for the Finder file list"
+)
+assert "NSPasteboardTypeFileURL" in body, (
+    "the second expression covers the modern single-file fallback"
+)
 
 # The media session allowance is bounded the same way: one inner attribute, on the macOS module, and
 # no unsafe code anywhere in the platform-neutral half of the file. Without this second half a
@@ -1787,7 +1797,7 @@ check "Iteration 15 architecture and report are bundled" bash -c 'test -f docs/a
 
 
 # Iteration 16: warning cleanup + narrow local WASM DocumentTransform plugin foundation.
-check "Iteration 15 warning-only minimap/image leftovers are removed" bash -c '! grep -q -e "visual_start_ratio_for_source_line" -e "visual_end_ratio_for_source_line" -e "source_line_for_visual_ratio" crates/app/src/minimap/model.rs && ! gq -A8 "pub struct PreparedImage" crates/app/src/ui/editor_block.rs | grep -q "pub source:"'
+check "Iteration 15 warning-only minimap/image leftovers are removed" bash -c '! grep -q -e "visual_start_ratio_for_source_line" -e "visual_end_ratio_for_source_line" -e "source_line_for_visual_ratio" crates/app/src/minimap/model.rs && gq -A8 "pub struct PreparedImage" crates/app/src/ui/editor_block.rs | grep -q "pub source:" && grep -q "image.source.start.0..image.source.end.0" crates/app/src/ui/window/editor_render.rs'
 check "plugin runtime is an isolated crate with no app/core/GPUI dependency" bash -c 'test -f crates/plugin-runtime/src/lib.rs && gq -q "wasmtime.workspace = true" crates/plugin-runtime/Cargo.toml && ! gq -Eq "inkvault-core|inkvault-app|inkvault-search-index|gpui" crates/plugin-runtime/Cargo.toml'
 check "DocumentTransform WIT is one-shot value-in value-out with no live document authority" bash -c 'gq -q "run: func(input: transform-input)" wit/document-transform.wit && ! grep -q -e "resource document" -e "apply-edits" -e "snapshot:" wit/document-transform.wit && cmp -s wit/document-transform.wit sdk/wit/document-transform.wit'
 check "host owns transform identity revision validation and one-transaction mutation" bash -c 'gq -q "pub expected_revision: Revision" crates/app/src/plugins/transform.rs && gq -q "pub document_id: DocumentId" crates/app/src/plugins/transform.rs && gq -q "apply_batch_as_transaction" crates/core/src/document/editor_adapter.rs && gq -q "stale_or_overlapping_batch_is_inert" crates/core/src/document/editor_adapter.rs'
@@ -2640,7 +2650,7 @@ check "Iteration 39 architecture decision and report are bundled" bash -c 'test 
 # Iteration 40: stable edit scroll ownership, independent minimap click/drag/wheel semantics,
 # system-language spelling, selection replacement, index-health repair/telemetry and sidebar state.
 check "Iteration 40 edit reveal follows viewport edges without recentering or restoring the virtual title" bash -c 'gq -q "queue_active_caret_reveal_after_layout()" crates/app/src/ui/window && gq -q "edit_reveal_never_recenters_a_caret_that_is_already_visible" crates/app/src/ui/window && ! gq -q "pending_caret_reveal_center_when_low" crates/app/src/models/editor_view_state.rs crates/app/src/ui/window && ! gq -q "caret_visibility_scroll_delta_with_policy" crates/app/src/ui/window && gq -q "preserve_scroll" crates/app/src/ui/window && gq -q "smallest coherent invalidation" crates/app/src/ui/window'
-check "Iteration 40 native text input and paste replace the active editor selection" bash -c 'gq -q "fn editor_platform_replacement_range" crates/app/src/ui/window && gq -q "platform_text_input_prefers_nonempty_editor_selection_over_collapsed_native_range" crates/app/src/ui/window && gq -A45 "fn paste_editor_clipboard" crates/app/src/ui/window | grep -q "document.editor.insert" && gq -A45 "fn paste_editor_clipboard" crates/app/src/ui/window | grep -q "platform_edit_applied"'
+check "Iteration 40 native text input and paste replace the active editor selection" bash -c 'gq -q "fn editor_platform_replacement_range" crates/app/src/ui/window && gq -q "platform_text_input_prefers_nonempty_editor_selection_over_collapsed_native_range" crates/app/src/ui/window && gq -A140 "fn paste_editor_clipboard" crates/app/src/ui/window | grep -q "document.editor.insert" && gq -A140 "fn paste_editor_clipboard" crates/app/src/ui/window | grep -q "platform_edit_applied"'
 # A selection is an anchor and a head, and the head is not always the larger offset: a drag from
 # right to left or `Shift+Left` leave the anchor past the head, and an unnormalized anchor..head is
 # an inverted range `replace` refuses -- which a paste or an Enter then swallowed as a no-op. The
@@ -2675,7 +2685,7 @@ check "Iteration 41 minimap and spelling edits preserve completed-frame and revi
 check "Iteration 41 caret and input features include downstream wrap affinity" bash -c 'gq -q "fn caret_position_for_index" crates/app/src/ui/window && gq -q "animate_far_offscreen_enter_to_caret" crates/app/src/ui/window && gq -q "guessesForWordRange" crates/app/src/platform/macos.rs && gq -q "focus_editor_body_start" crates/app/src/ui/window && gq -q "apply_markdown_wrap(\"*\"" crates/app/src/ui/window'
 check "Iteration 73 the caret-anchored suggestion popup is gone and only the pointer menu remains" bash -c '! gq -q "fn request_spell_suggestions" crates/app/src/ui/window && ! gq -q "suggestion_requests" crates/app/src/spellcheck.rs && ! gq -q "SuggestWord" crates/app/src/platform/windows.rs && ! gq -q "INKVAULT_SPELLCHECK_WORD" crates/app/src/platform/macos.rs && gq -q "fn request_context_menu_spelling" crates/app/src/ui/window && gq -q "INKVAULT_SPELLCHECK_PATH" crates/app/src/platform/macos.rs'
 check "Iteration 41 architecture decision and handbook amendments are bundled" bash -c 'test -f docs/adr/0032-iteration-41-search-editor-geometry-and-runtime-coherence.md && gq -q "ADR-0032" docs/adr/README.md && gq -q "35.19. Iteration 41" docs/architecture/inkvault-implementation-foundation-handbook-v1.md && gq -q "35.20. Iteration 41" docs/architecture/inkvault-implementation-foundation-handbook-v1.md'
-check "Iteration 41 plain paste, trim and Flat rename preserve input/view ownership" bash -c 'gq -q "fn normalize_editor_paste_text" crates/app/src/ui/window && gq -A35 "fn paste_editor_clipboard" crates/app/src/ui/window | grep -q "normalize_editor_paste_text" && gq -q "normalize_rename_stem" crates/app/src/ui/window && gq -q "RenameSurface::Flat" crates/app/src/ui/window && gq -q "folder_max_width = (sidebar_width / 3.0)" crates/app/src/ui/window'
+check "Iteration 41 plain paste, trim and Flat rename preserve input/view ownership" bash -c 'gq -q "fn normalize_editor_paste_text" crates/app/src/ui/window && gq -A140 "fn paste_editor_clipboard" crates/app/src/ui/window | grep -q "normalize_editor_paste_text" && gq -q "normalize_rename_stem" crates/app/src/ui/window && gq -q "RenameSurface::Flat" crates/app/src/ui/window && gq -q "folder_max_width = (sidebar_width / 3.0)" crates/app/src/ui/window'
 check "Iteration 41 watcher hints survive reconcile for loaded-document verification and reindex" bash -c 'gq -q "VaultWatcherReconciled" crates/app/src/app_events.rs && gq -q "revalidate_loaded_documents_from_hints" crates/app/src/ui/window && gq -A80 "fn start_watcher_service" crates/app/src/ui/window | grep -q "hinted_paths" && gq -q "fn reindex_vault_deltas" crates/app/src/ui/window'
 check "Iteration 41 popup and Git-history controls keep pointer and list ownership explicit" bash -c 'gq -q "vault-switcher-backdrop" crates/app/src/ui/window && gq -q "fn close_vault_switcher" crates/app/src/ui/window && gq -q "ScrollbarKind::GitHistory" crates/app/src/ui/window && gq -q "live_position_for_historical_offset" crates/app/src/ui/window'
 check "Iteration 41/43 Read Aloud minimize and navigation preserve live TTS state and prefetch" bash -c 'test -f crates/app/assets/icons/read-aloud-minimize.svg && gq -q "icons/read-aloud-minimize.svg" crates/app/src/assets.rs && gq -q "READ_ALOUD_MINIMIZE" crates/app/src/ui/icons.rs && gq -q "fn minimize_read_aloud_panel" crates/app/src/ui/window && gq -q "seek_preserving_buffer" crates/app/src/plugins/read_aloud.rs && gq -q "fn move_read_aloud" crates/app/src/ui/window && gq -q "WorkerRequest::SkipTo" crates/app/src/plugins/read_aloud.rs && gq -q "read-aloud-spoken-file" crates/app/src/ui/window'
@@ -9640,11 +9650,15 @@ PY85D'
 # a vault config written by a sidebar toggle. The timer now records notes and the vault config by
 # default, media only on request, and the trash always: a filter that skipped everything under
 # `.inkvault/` would undo iteration 83's rescued deletion.
+#
+# Iteration 109 folded the always-committed paths into one branch (the vault config, the repository's
+# control files and the trash) and moved the junk test into the shared `is_os_junk_path` predicate —
+# the same one `status_all` filters rows with, so the file and the filter cannot disagree (ADR-0248).
 check "Iteration 85 the timed auto-commit commits notes and config, media only on request" bash -c 'python3 -S - <<"PY85E"
 text = open("crates/app/src/git/command.rs").read()
 start = text.index("fn auto_commit_keeps(path: &str, scope: AutoCommitScope) -> bool {")
 body = text[start : text.index("\n}", start)]
-junk = body.index("OS_JUNK_FILES.contains")
+junk = body.index("is_os_junk_path(path)")
 config = body.index("path == VAULT_CONFIG_PATH")
 trash = body.index("path.starts_with(\".inkvault/trash/\")")
 note = body.index("is_note_path(path)")
@@ -9652,15 +9666,22 @@ scope = body.index("scope == AutoCommitScope::NotesConfigAndMedia")
 assert junk < config < note < scope, (
     "the rule must answer junk first, then the always-committed paths, then the scope"
 )
-assert "return false" in body, "OS junk is the one unconditional refusal"
+assert "return false" in body[junk:config], "OS junk is the one unconditional refusal"
 assert body.rstrip().endswith("scope == AutoCommitScope::NotesConfigAndMedia"), (
     "the scope comparison must be the final answer"
 )
-assert body.count("return true;") == 2, (
-    "only the vault config/trash branch and the note branch may answer early: a third early answer "
-    "is exactly the mutation the media tests were written to catch"
-)
+always = body[config:note]
+for needle in ("is_repository_control_path(path)", "path.starts_with(\".inkvault/trash/\")"):
+    assert needle in always, (
+        "the always-committed branch must name " + needle + ": a repository control file left to "
+        "the scope is the reader report about `.gitignore`"
+    )
 assert trash < note, "a rescued copy is content whatever its extension"
+assert body.count("return true;") == 2, (
+    "only the always-committed branch (vault config, control files, trash) and the note branch may "
+    "answer early: a third early answer is exactly the mutation the media tests were written to catch"
+)
+assert body.count("return false;") == 1, "one unconditional refusal, and only for junk"
 listing = text[text.index("const OS_JUNK_FILES"):]
 listing = listing[: listing.index(";")]
 for name in (".DS_Store", "Thumbs.db", "desktop.ini"):
@@ -9717,8 +9738,8 @@ PY85F'
 check "Iteration 85 media in automatic commits is a settings row on both surfaces" bash -c 'python3 -S - <<"PY85G"
 core = open("crates/core/src/session.rs").read()
 assert "pub git_auto_commit_media: bool," in core, "the preference must be a settings field"
-assert "git_auto_commit_media: true," in core, "and it must default to on (iteration 104)"
-assert "fn media_auto_commit_defaults_on_and_off_survives_a_round_trip" in core
+assert "git_auto_commit_media: false," in core, "and it must default to off (iteration 109)"
+assert "fn media_auto_commit_defaults_off_and_on_survives_a_round_trip" in core
 standalone = open("crates/app/src/ui/window/settings.rs").read()
 assert "settings-window-git-auto-commit-media" in standalone, (
     "the settings window must offer the row"
@@ -14126,6 +14147,293 @@ assert re.search(r"\*\*Status: (SUCCESS|PARTIAL|BLOCKED)\*\*", status_section), 
 )
 assert "## Iteration 108 " in read("CHANGELOG.md"), "the changelog does not carry the iteration"
 PY108E'
+
+# A pasted picture is embedded as a **preview**: a two-megabyte photograph became 2.7 MB of base64
+# inside the note, and every projection, save and diff afterwards paid for pixels the editor throws
+# away at paint time. The ladder is decided by the picture — untouched when it already fits, lossless
+# WebP when it has alpha (PNG as the fallback), JPEG otherwise — and the ceiling is the reader's 480
+# px on the long side (ADR-0245).
+check "Iteration 109 a pasted picture is embedded as a preview" bash -c 'python3 -S - <<"PY109A"
+from pathlib import Path
+
+
+def read(rel):
+    return Path(rel).read_text(encoding="utf-8")
+
+
+src = read("crates/app/src/image_preview.rs")
+assert "pub const PREVIEW_MAX_EDGE: u32 = 480;" in src, (
+    "the ceiling is the reader requirement: at most 480 px on the long side"
+)
+fn = src[src.index("pub fn preview_for_embedding(") : src.index("fn image_format_of(")]
+fits = fn.index("width.max(height) <= PREVIEW_MAX_EDGE")
+decode_at = fn.index("let decoded = decode(bytes, image_format)?;")
+assert fits < decode_at, (
+    "a picture that already fits must answer before anything decodes or re-encodes it: a "
+    "generation loss on a 200 px diagram saves nothing and costs the reader pixels"
+)
+assert "reencoded: false" in fn[fits:decode_at], "the untouched path has to say it converted nothing"
+assert "reencoded: true" in fn[decode_at:], "a converted preview has to say so"
+alpha = fn.index("resized.color().has_alpha()")
+webp = fn.index("WebPEncoder::new_lossless")
+jpeg = fn.index("JpegEncoder::new_with_quality")
+assert alpha < webp < jpeg, (
+    "the alpha channel decides first: lossless WebP for transparency, and JPEG only for an opaque "
+    "picture, because this crate cannot write a lossy WebP"
+)
+assert "Ok(()) if !webp.is_empty() => (webp, ImageFormat::Webp)" in fn, (
+    "an encoder that writes nothing has to fall through to the next container, not return empty bytes"
+)
+assert "image::codecs::png::PngEncoder::new(&mut png)" in fn, "PNG is the alpha fallback"
+assert "JPEG_QUALITY" in fn[jpeg:], "the JPEG is written at the pinned quality"
+assert "PREVIEW_MAX_EDGE,\n        PREVIEW_MAX_EDGE," in fn, (
+    "the resize is capped on both axes by the same number: the ceiling is the long side"
+)
+assert "crate::inline_image::MAX_IMAGE_DIMENSION" in src, (
+    "the preview decodes under the inline-image worker own ceilings rather than a second set"
+)
+assert "crate::inline_image::MAX_DECODED_IMAGE_BYTES" in src, (
+    "a crafted payload must not ask for an unbounded bitmap on the paste thread"
+)
+paste = read("crates/app/src/ui/window/image_paste.rs")
+assert "preview_for_embedding(&image.bytes, image.format)" in paste, (
+    "the paste path embeds the preview, not the picture the reader copied"
+)
+assert "bytes.len() > MAX_BASE64_EMBED_BYTES" in paste, (
+    "the 2 MB ceiling is measured on what really enters the note"
+)
+for keeper in (
+    "fn a_large_photo_becomes_a_480_pixel_jpeg",
+    "fn a_transparent_image_keeps_its_transparency",
+    "fn an_image_that_already_fits_is_left_untouched",
+    "fn an_undecodable_payload_answers_nothing",
+    "fn a_tall_picture_is_capped_by_its_long_side",
+):
+    assert keeper in src, "the keeper test must stay: " + keeper
+PY109A'
+
+# A picture row paints no text layout, so there is no glyph index to hang a caret on and no glyph
+# geometry to answer a press. The row therefore has to register its own rectangle during prepaint and
+# answer the two edges of the construct — before `![` and after `)` — from the picture middle. Without
+# it the caret could not be placed after a picture with no newline below it, which is the reader's
+# report (ADR-0246).
+check "Iteration 109 a picture answers which of its two edges a caret is on" bash -c 'python3 -S - <<"PY109B"
+from pathlib import Path
+
+
+def read(rel):
+    return Path(rel).read_text(encoding="utf-8")
+
+
+render = read("crates/app/src/ui/window/editor_render.rs")
+enum_at = render.index("enum ImageCaretSide {")
+assert "Before," in render[enum_at : render.index("}", enum_at)], "a construct has two edges"
+side = render[render.index("fn image_caret_side(") : render.index("/// The source line as the image")]
+assert "caret.0 < source.start || caret.0 > source.end" in side, (
+    "a caret outside the construct is not on either edge"
+)
+assert "caret.0 >= source.end" in side and "ImageCaretSide::After" in side, (
+    "the end of the construct is inclusive: a caret placed right after `)` is after the picture"
+)
+bar_at = render.index("fn image_caret_bar(")
+bar = render[bar_at : render.index("\nfn ", bar_at)]
+assert "ImageCaretSide::Before => 0.0" in bar, "the left edge is the construct start"
+assert "ImageCaretSide::After => (width - 1.0).max(0.0)" in bar, (
+    "the right edge stays inside the picture own box, so the row clip cannot hide it"
+)
+assert "EditorPointerImageLayout" in render, (
+    "a picture row has to register the rectangle a press is measured against"
+)
+pointer = read("crates/app/src/ui/window/editor_pointer.rs")
+scan = pointer.index("pub(super) fn source_offset_for_pointer_row(")
+row_fn = pointer[scan : pointer.index("\n}", pointer.index("PointerScope::WholeRow", scan))]
+image_at = row_fn.index("row.image.as_ref()")
+assert image_at < row_fn.index("PointerScope::WholeRow"), (
+    "the picture rectangle answers before the text layout, because a picture row has none"
+)
+answer = pointer[pointer.index("pub(super) fn image_source_offset_for_pointer(") :]
+answer = answer[: answer.index("\n}")]
+assert "row_left + image.left + image.width / 2.0" in answer, (
+    "the dividing line is the picture own middle, the rule every collapsed run uses"
+)
+assert "image.source.start" in answer and "image.source.end" in answer, (
+    "the only two answers are the construct edges"
+)
+for keeper in (
+    "fn a_picture_has_exactly_two_caret_edges",
+    "fn a_press_on_a_picture_names_the_edge_it_aimed_at",
+    "fn a_megabyte_payload_is_quoted_as_an_excerpt",
+    "fn an_excerpt_never_splits_a_character",
+):
+    assert keeper in render or keeper in pointer, "the keeper test must stay: " + keeper
+PY109B'
+
+# The 2 MB base64 note ran at 2 fps. The render path already short-circuits on the content key; the
+# cost was the projection itself, which searched a two-megabyte line for a target it had already
+# located and scanned every line pair for table pipes. Both are arithmetic now, and the budget is a
+# test rather than a claim (ADR-0247).
+check "Iteration 109 a multi-megabyte payload projects within one frame" bash -c 'python3 -S - <<"PY109C"
+from pathlib import Path
+
+text = Path("crates/core/src/display_map/builder.rs").read_text(encoding="utf-8")
+assert "let raw_target = &text[target_start..target_close];" in text, (
+    "the target slice is already in hand; searching the haystack for it again was the 2 fps bug"
+)
+assert "target_start + (raw_target.len() - raw_target.trim_start().len())" in text, (
+    "the leading whitespace is measured arithmetically, not found by a second scan"
+)
+assert "text[target_start..target_close].find(target)" not in text, (
+    "the self-search must not come back: it is quadratic in the payload length"
+)
+cells = text[text.index("fn split_table_cells(line: &str)") :]
+cells = cells[: cells.index("\n}")]
+pipe = cells.index("if !line.as_bytes().contains(&b\x27|\x27)")
+body = cells.index("let mut segments = Vec::new();")
+assert pipe < body, (
+    "a line with no pipe cannot be a table row: the early return has to come before the scan"
+)
+assert "fn projecting_a_two_megabyte_payload_stays_within_one_frame" in text, (
+    "the budget is a test, not a claim"
+)
+assert "#[ignore" in text[text.index("fn projecting_a_two_megabyte_payload_stays_within_one_frame") - 400 : text.index("fn projecting_a_two_megabyte_payload_stays_within_one_frame")], (
+    "the wall-clock budget is ignored by default: a shared CI machine must not fail on scheduling"
+)
+for keeper in (
+    "fn a_data_image_stays_collapsed_while_the_caret_is_on_its_line",
+    "fn a_file_image_still_reveals_its_source_under_the_caret",
+    "fn reading_the_document_as_source_reveals_the_payload",
+):
+    assert keeper in text, "the keeper test must stay: " + keeper
+PY109C'
+
+# The reader saw `.gitignore` in the panel — and saw `.DS_Store` beside it. The file is a repository
+# control file: it is committed with the notes, it never travels through LFS, and it is shown with the
+# note-shaped half. OS junk is the opposite: `status_all` drops it, so no surface can offer it, and a
+# fresh repository writes the rule into `.gitignore` so it never enters history either (ADR-0248).
+check "Iteration 109 OS junk is never a change row and .gitignore is committed with the notes" bash -c 'python3 -S - <<"PY109D"
+from pathlib import Path
+
+
+def read(rel):
+    return Path(rel).read_text(encoding="utf-8")
+
+
+text = read("crates/app/src/git/command.rs")
+assert "pub const GITIGNORE_PATH: &str = \".gitignore\";" in text, (
+    "the ignore file is named once, not spelled at every call site"
+)
+junk = text[text.index("fn is_os_junk_path(path: &str) -> bool {") :]
+junk = junk[: junk.index("\n}")]
+assert "path.rsplit(\x27/\x27)" in junk and "OS_JUNK_FILES.contains(&name)" in junk, (
+    "junk is compared by whole file name, in any folder"
+)
+status = text[text.index("pub fn status_all(") : text.index("fn parse_status_changes(")]
+parse_at = status.index("parse_status_changes(&output.stdout)?")
+retain_at = status.index("changes.retain(|change| !is_os_junk_path(&change.path));")
+ok_at = status.index("Ok(changes)")
+assert parse_at < retain_at < ok_at, (
+    "the filter belongs to status_all, so the list, the commit, the rescue and the rename preflight "
+    "all see the same repository: a display-only filter would let Commit all record a hidden file"
+)
+control = text[text.index("pub fn is_repository_control_path(path: &str) -> bool {") :]
+control = control[: control.index("\n}")]
+assert "path == GITIGNORE_PATH || path == GIT_ATTRIBUTES_PATH" in control, (
+    "one predicate answers for both control files, so LFS routing, the timer and the panel cannot "
+    "disagree"
+)
+media = text[text.index("fn is_media_path(path: &str) -> bool {") :]
+media = media[: media.index("\n}")]
+assert "!is_repository_control_path(path)" in media, (
+    "a control file routed through LFS breaks a clone before it can read the rule that says so"
+)
+keeps = text[text.index("fn auto_commit_keeps(path: &str, scope: AutoCommitScope) -> bool {") :]
+keeps = keeps[: keeps.index("\n}")]
+assert "is_repository_control_path(path)" in keeps, (
+    "the timer commits .gitignore with the notes; leaving it to the scope is the reader report"
+)
+block = text[text.index("fn os_junk_ignore_block() -> String {") :]
+block = block[: block.index("\n}")]
+assert "for name in OS_JUNK_FILES" in block, (
+    "the written block is built from the same list the filter uses: two lists would drift"
+)
+ensure = text[text.index("pub fn ensure_os_junk_ignored(root: &Path)") :]
+ensure = ensure[: ensure.index("\n}")]
+assert "if updated == existing {" in ensure, "the write is idempotent: a second pass changes nothing"
+worker = read("crates/app/src/git/worker.rs")
+init = worker[worker.index("GitRequest::InitRepo { generation } =>") :]
+init = init[: init.index("GitResult::RepoState")]
+assert "ensure_os_junk_ignored(root)" in init, (
+    "a fresh repository starts with the rule, so junk never enters history even before the reader "
+    "ignores anything"
+)
+assert "matches!(state, GitRepoState::Ready)" in init, (
+    "a repository that was not created has nothing to write into"
+)
+panel = read("crates/app/src/ui/window/git.rs")
+rows = panel[panel.index("fn git_change_rows(") :]
+rows = rows[: rows.index("\n}")]
+assert "is_repository_control_path(path)" in rows, (
+    "with media off the panel must still show the file that decides what the repository holds"
+)
+for keeper in (
+    "fn auto_commit_never_records_the_finders_own_files",
+    "fn os_junk_is_never_a_change_row",
+    "fn the_managed_gitignore_is_committed_with_the_notes",
+    "fn the_junk_rule_is_written_once_and_keeps_the_readers_lines",
+    "fn a_junk_rule_deleted_by_hand_returns",
+    "fn a_truncated_block_never_eats_the_readers_rules",
+):
+    assert keeper in text, "the keeper test must stay: " + keeper
+assert "fn hidden_media_keeps_the_repository_control_files" in panel, (
+    "the panel rule has its own test"
+)
+PY109D'
+
+# The decision records, the worklog and the report are the iteration's durable output; a build whose
+# ADR was written but never indexed, or whose report states no verdict, is a build that cannot be
+# audited next time.
+check "Iteration 109 the decision records, worklog and report are bundled" bash -c 'python3 -S - <<"PY109E"
+from pathlib import Path
+import re
+
+
+def read(rel):
+    return Path(rel).read_text(encoding="utf-8")
+
+
+adrs = {
+    "0238": "0238-iteration-109-media-auto-commit-is-opt-in.md",
+    "0239": "0239-iteration-109-gitignore-is-edited-from-the-tree.md",
+    "0240": "0240-iteration-109-cmd-k-arms-a-window-chord.md",
+    "0241": "0241-iteration-109-a-pasted-image-is-a-question.md",
+    "0242": "0242-iteration-109-the-dock-menu-holds-three-unit-actions.md",
+    "0243": "0243-iteration-109-a-pasted-file-keeps-its-name.md",
+    "0244": "0244-iteration-109-gitignore-state-is-loaded-not-guessed.md",
+    "0245": "0245-iteration-109-a-pasted-picture-is-embedded-as-a-preview.md",
+    "0246": "0246-iteration-109-a-picture-row-answers-its-two-caret-edges.md",
+    "0247": "0247-iteration-109-the-projection-is-arithmetic-on-the-payload.md",
+    "0248": "0248-iteration-109-gitignore-is-a-vault-file-and-os-junk-is-not-a-row.md",
+}
+index = read("docs/adr/README.md")
+for number, name in adrs.items():
+    path = Path("docs/adr") / name
+    assert path.is_file(), "missing %s" % path
+    body = path.read_text(encoding="utf-8")
+    assert "- Status: Accepted" in body, "ADR-%s is not a decision record" % number
+    assert "- Date: 2026-11-09" in body, "ADR-%s is undated" % number
+    assert "## Decision" in body and "## Consequences" in body, "ADR-%s is incomplete" % number
+    assert "[ADR-%s]" % number in index, "ADR-%s has no index line" % number
+    assert name in index, "the index line does not link to %s" % name
+assert Path("docs/working/inkvault-iteration-109-worklog.md").is_file(), "the worklog is missing"
+report = read("docs/iteration_reports/inkvault-iteration-109-report.md")
+assert "## Status" in report, "the report has no Status section"
+# Pinned inside the Status section, not anywhere in the file: prose elsewhere may quote the form.
+status_section = report.split("## Status", 1)[1].split("\n## ", 1)[0]
+assert re.search(r"\*\*Status: (SUCCESS|PARTIAL|BLOCKED)\*\*", status_section), (
+    "the report does not state a verdict"
+)
+assert "## Iteration 109 " in read("CHANGELOG.md"), "the changelog does not carry the iteration"
+PY109E'
 
 # --- Worker: report and stop -------------------------------------------------
 #

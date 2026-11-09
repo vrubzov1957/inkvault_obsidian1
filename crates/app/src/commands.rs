@@ -23,6 +23,13 @@ actions!(
         // menu item is native on macOS, and the same window is reachable from Settings everywhere.
         AboutInkVault,
         OpenVaultManager,
+        // The Dock menu's recent vaults (iteration 109, item 8). Three unit actions rather than one
+        // action with an index payload: a GPUI payload action needs `Deserialize` + `JsonSchema`
+        // and a `build` that parses JSON, while a menu item only needs a type to dispatch. Three
+        // slots is what the Dock shows without a submenu of its own.
+        OpenRecentVault1,
+        OpenRecentVault2,
+        OpenRecentVault3,
         ZoomIn,
         ZoomOut,
         ZoomReset,

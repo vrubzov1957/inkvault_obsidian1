@@ -583,7 +583,7 @@ fn highlight_delimiters_hide_without_destroying_nested_strong_projection() {
 }
 
 #[test]
-fn data_image_collapses_until_caret_enters_its_exact_source_range() {
+fn a_data_image_stays_collapsed_even_with_the_caret_inside_its_source_range() {
     use inkvault_core::display_map::build_display_map_with_cursor;
 
     let source = "    ![](data:image/png;base64,AAAA)";
@@ -641,15 +641,30 @@ fn data_image_collapses_until_caret_enters_its_exact_source_range() {
         .expect("changed content key");
     assert_ne!(first_key, changed_key);
 
+    // The rule changed in iteration 109: a `data:` payload stays **one picture** even when the
+    // caret is inside its source range. Revealing it put megabytes through projection, preparation
+    // and shaping on every frame the caret was on the row, and the reader saw a base64 column
+    // instead of the picture they pasted. Two paths keep this an exception rather than a rule about
+    // images: a file target still reveals under the caret, and reading the document as source still
+    // shows the bytes (both covered in `display_map::builder`'s own tests).
     let image_cursor = SourceOffset(source.find("base64").unwrap());
     let revealed = build_display_map_with_cursor(source, Revision(32), 0, Some(image_cursor));
     assert!(
-        !revealed.blocks[0]
+        revealed.blocks[0]
             .runs
             .iter()
-            .any(|run| matches!(run, VisualRun::Image { .. }))
+            .any(|run| matches!(run, VisualRun::Image { .. })),
+        "a caret inside a data payload must not turn the picture into a base64 column"
     );
-    assert_eq!(revealed.blocks[0].visible_text(), source);
+    let visible = revealed.blocks[0].visible_text();
+    assert!(
+        visible.contains("IMAGE"),
+        "the row still paints the picture: {visible:?}"
+    );
+    assert!(
+        !visible.contains("base64"),
+        "the payload never reaches the row's text: {visible:?}"
+    );
 }
 
 #[test]

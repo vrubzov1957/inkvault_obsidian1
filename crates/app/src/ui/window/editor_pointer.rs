@@ -91,6 +91,16 @@ pub(super) fn source_offset_for_pointer_row(
         );
         return pointer_cell_source_offset(mapped, cell);
     }
+    // A picture row before anything else: it has no text layout, so the row's own picture
+    // rectangle is the only geometry that can answer "which side of the image did you press"
+    // (iteration 109, item 2b).
+    if let Some(image) = row.image.as_ref() {
+        return image_source_offset_for_pointer(
+            image,
+            f32::from(row.bounds.left()),
+            f32::from(point.x),
+        );
+    }
     source_offset_for_pointer(
         block,
         row.layout.as_ref(),
@@ -98,6 +108,32 @@ pub(super) fn source_offset_for_pointer_row(
         point,
         PointerScope::WholeRow,
     )
+}
+
+/// The source offset a press on a picture row names.
+///
+/// A picture row paints one atomic construct and no text layout, so the pointer has exactly two
+/// answers: before the construct and after it. The dividing line is the picture's own middle —
+/// the same rule [`visible_byte_to_source`](inkvault_core::display_map::visible_byte_to_source)
+/// applies to every other collapsed run, where a visible byte in the first half of a label is the
+/// construct's start and one in the second half is its end.
+///
+/// Anything left of the picture (the Markdown indent) is before it and anything right of it (the
+/// rest of the column) is after it, which falls out of the same comparison: the middle is inside
+/// the picture's own span.
+///
+/// Split from the geometry so it can be tested without a window: everything here is arithmetic.
+pub(super) fn image_source_offset_for_pointer(
+    image: &EditorPointerImageLayout,
+    row_left: f32,
+    x: f32,
+) -> SourceOffset {
+    let middle = row_left + image.left + image.width / 2.0;
+    if x < middle {
+        image.source.start
+    } else {
+        image.source.end
+    }
 }
 
 /// Confine a cell's mapped byte to the cell's own source span.
@@ -488,6 +524,50 @@ mod tests {
         assert_eq!(
             pointer_source_offset(&block, 5, 2, 0, PointerEdge::Within),
             SourceOffset(4)
+        );
+    }
+
+    /// A press on a picture names one of the construct's two edges, and the middle of the picture
+    /// is the dividing line (iteration 109, item 2b).
+    ///
+    /// This is the reader's "I cannot put the caret after the image": a picture row registers no
+    /// text layout, so the old answer was always the construct's start. The rule is the same one
+    /// [`inkvault_core::display_map::visible_byte_to_source`] applies to every other collapsed run
+    /// — the first half of the token is its start, the second half its end — measured on the
+    /// picture's own painted rectangle instead of on a label's bytes.
+    #[test]
+    fn a_press_on_a_picture_names_the_edge_it_aimed_at() {
+        let image = EditorPointerImageLayout {
+            source: SourceOffset(20)..SourceOffset(60),
+            left: 10.0,
+            width: 200.0,
+        };
+        let row_left = 100.0;
+        // Left of the picture entirely (the row's Markdown indent) is before it.
+        assert_eq!(
+            image_source_offset_for_pointer(&image, row_left, 105.0),
+            SourceOffset(20)
+        );
+        // The picture's own first half is still before it.
+        assert_eq!(
+            image_source_offset_for_pointer(&image, row_left, 109.0 + 90.0),
+            SourceOffset(20)
+        );
+        // Its second half is after it — the position the reader could not reach.
+        assert_eq!(
+            image_source_offset_for_pointer(&image, row_left, 109.0 + 110.0),
+            SourceOffset(60)
+        );
+        // And so is the empty column to its right.
+        assert_eq!(
+            image_source_offset_for_pointer(&image, row_left, 900.0),
+            SourceOffset(60)
+        );
+        // Exactly the middle belongs to the end: a press at the midpoint is a press on the second
+        // half, which is what `visible_byte_to_source` answers for a replacement too.
+        assert_eq!(
+            image_source_offset_for_pointer(&image, row_left, 210.0),
+            SourceOffset(60)
         );
     }
 

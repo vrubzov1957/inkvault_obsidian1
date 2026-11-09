@@ -659,7 +659,14 @@ pub fn status_all(root: &Path) -> Result<Vec<GitChange>, String> {
     if !output.status.success() {
         return Err(stderr_message(&output));
     }
-    parse_status_changes(&output.stdout)
+    let mut changes = parse_status_changes(&output.stdout)?;
+    // OS junk never becomes a row (ADR-0248). `git status` reports `.DS_Store` as untracked until a
+    // rule names it, and a panel whose first row is Finder's bookkeeping is the reader's report. The
+    // filter lives here rather than in the panel so that every consumer — the list, the commit, the
+    // trash rescue, the rename preflight — sees the same repository; a display-only filter would
+    // leave "Commit all" able to record the very file the reader cannot see.
+    changes.retain(|change| !is_os_junk_path(&change.path));
+    Ok(changes)
 }
 
 fn parse_status_changes(bytes: &[u8]) -> Result<Vec<GitChange>, String> {
@@ -942,14 +949,31 @@ pub enum AutoCommitScope {
 }
 
 /// Files the timed auto-commit never commits on its own, whatever the scope: the Finder's and
-/// Windows' own bookkeeping. The vault scanner already refuses to list these as files.
+/// Windows' own bookkeeping. The vault scanner already refuses to list these as files, and
+/// [`status_all`] refuses to report them as changes, so no panel can offer one (ADR-0248).
 const OS_JUNK_FILES: &[&str] = &[".DS_Store", "Thumbs.db", "desktop.ini"];
+
+/// The line that opens the OS-junk block InkVault writes into `.gitignore`.
+const OS_JUNK_IGNORE_MARKER: &str = "# InkVault: OS junk is never part of the vault";
+
+/// The line that closes that block.
+const OS_JUNK_IGNORE_END: &str = "# InkVault: OS junk is never part of the vault — end";
+
+/// The comment that explains the block to a reader who opens the file in another editor.
+const OS_JUNK_IGNORE_NOTE: &str =
+    "# Finder, Explorer and GNOME leave these next to the notes; they are not notes.";
 
 /// The vault's own configuration file, relative to the vault root.
 const VAULT_CONFIG_PATH: &str = ".inkvault/vault.json";
 
 /// The file Git reads to decide which paths go to LFS.
 pub const GIT_ATTRIBUTES_PATH: &str = ".gitattributes";
+
+/// The file Git reads to decide which paths are not part of the repository at all.
+///
+/// A vault file like any other as far as the reader is concerned: it is listed in the tree, it is
+/// committed with the notes, and it is never routed through LFS (ADR-0248).
+pub const GITIGNORE_PATH: &str = ".gitignore";
 
 /// The line that marks the block InkVault wrote, so a second pass never duplicates it.
 const MEDIA_LFS_MARKER: &str = "# InkVault: media through Git LFS";
@@ -1038,6 +1062,28 @@ impl CommitOutcome {
     }
 }
 
+/// Whether a status path is one of the operating system's own bookkeeping files.
+///
+/// A whole-name comparison, so `.DS_Store` in a subfolder is the same answer as `.DS_Store` at the
+/// root, while a note that happens to be called `desktop.ini` is still a note — the rule is about
+/// the name Finder, Explorer and GNOME each write, and nothing else.
+fn is_os_junk_path(path: &str) -> bool {
+    path.rsplit('/')
+        .next()
+        .is_some_and(|name| OS_JUNK_FILES.contains(&name))
+}
+
+/// Whether a path is one of the repository's own control files.
+///
+/// `.gitignore` and `.gitattributes` are not content: Git reads them to decide what the repository
+/// *is*. Three rules ask this question — "does this travel through LFS", "may the timer commit it",
+/// "does the panel show it beside the notes" — and they must not disagree, so all three ask this one
+/// function (ADR-0248).
+#[must_use]
+pub fn is_repository_control_path(path: &str) -> bool {
+    path == GITIGNORE_PATH || path == GIT_ATTRIBUTES_PATH
+}
+
 /// Whether a status row is a note the timer always records.
 fn is_note_path(path: &str) -> bool {
     path.rsplit_once('.')
@@ -1055,34 +1101,35 @@ fn is_note_path(path: &str) -> bool {
 /// for" and "is this routed to the filter" cannot disagree. `path` is vault-relative and uses `/`,
 /// as `git status --porcelain=v2` reports it.
 fn is_media_path(path: &str) -> bool {
-    !is_note_path(path)
-        && path != VAULT_CONFIG_PATH
-        && path != GIT_ATTRIBUTES_PATH
-        && path != ".gitignore"
+    !is_note_path(path) && path != VAULT_CONFIG_PATH && !is_repository_control_path(path)
 }
 
 /// Whether the timed auto-commit must leave this path alone.
 ///
 /// Three answers, in order:
 ///
-/// 1. **OS junk is never committed.** A whole-name comparison, so a note that happens to be called
-///    `desktop.ini` is still a note.
-/// 2. **Notes, the vault config and the trash are always committed.** The trash is the important one:
-///    a rescued deletion pairs a note's last version with its removal (iteration 83), and a filter
-///    that skipped `.inkvault/` wholesale would quietly undo it.
+/// 1. **OS junk is never committed.** [`status_all`] already drops these rows, so no list this
+///    function is handed can contain one; the check stays because this is also the scope rule, and a
+///    caller that built its own list must get the same answer rather than a second opinion.
+/// 2. **Notes, the vault config, the repository's control files and the trash are always
+///    committed.** The control files are `.gitignore` and `.gitattributes`: they are written by the
+///    app and they are what makes a clone behave like the vault it came from, so leaving them in the
+///    panel forever — the default scope's answer for anything that is not a note — was a bug the
+///    reader reported. The trash is the other important one: a rescued deletion pairs a note's last
+///    version with its removal (iteration 83), and a filter that skipped `.inkvault/` wholesale would
+///    quietly undo it.
 /// 3. **Everything else follows the scope.** With [`AutoCommitScope::NotesAndConfig`] the timer
 ///    leaves media — and the imported `.obsidian/*.json`, a helper script, anything else that is not
 ///    a note — in the panel for the reader to commit deliberately. This is the rule that stops a
 ///    15-minute timer from folding a 40 MB picture into history on its own.
 fn auto_commit_keeps(path: &str, scope: AutoCommitScope) -> bool {
-    if path
-        .rsplit('/')
-        .next()
-        .is_some_and(|name| OS_JUNK_FILES.contains(&name))
-    {
+    if is_os_junk_path(path) {
         return false;
     }
-    if path == VAULT_CONFIG_PATH || path.starts_with(".inkvault/trash/") {
+    if path == VAULT_CONFIG_PATH
+        || is_repository_control_path(path)
+        || path.starts_with(".inkvault/trash/")
+    {
         return true;
     }
     if is_note_path(path) {
@@ -1555,6 +1602,14 @@ pub enum RenameHistory {
     Untracked,
     /// Tracked, but no commit is reachable (a shallow or empty repository).
     NoCommits,
+    /// The path is matched by `.gitignore` (iteration 109, item 5).
+    ///
+    /// Checked **before** tracking state on purpose. A file that was committed once and then added
+    /// to `.gitignore` is still tracked, so `git mv` would happily carry it — but the reader has just
+    /// said this path is not theirs to version, and a rename that silently records a commit for it is
+    /// the conflict the task names. The rename therefore happens on disk, and the notice says why
+    /// the history stayed behind. See ADR-0240.
+    Ignored,
 }
 
 impl RenameHistory {
@@ -1589,6 +1644,7 @@ impl RenameHistory {
             Self::Dirty => Some(PlainRenameReason::Dirty),
             Self::Untracked => Some(PlainRenameReason::Untracked),
             Self::NoCommits => Some(PlainRenameReason::NoCommits),
+            Self::Ignored => Some(PlainRenameReason::Ignored),
         }
     }
 }
@@ -1604,6 +1660,8 @@ pub enum PlainRenameReason {
     NoCommits,
     /// Git was asked and failed anyway (a lock, a race, a hook): the move still happened.
     GitFailed,
+    /// The path is in `.gitignore`, so the rename never asked Git to carry it (iteration 109).
+    Ignored,
 }
 
 impl PlainRenameReason {
@@ -1615,6 +1673,7 @@ impl PlainRenameReason {
             Self::Untracked => "it is not committed to Git yet",
             Self::NoCommits => "Git has no commit that holds it",
             Self::GitFailed => "Git could not complete the move",
+            Self::Ignored => "it is in .gitignore",
         }
     }
 }
@@ -1634,6 +1693,12 @@ pub enum RenameOutcome {
 
 /// Decide, before anything moves, how this path's rename can be performed.
 pub fn rename_history(root: &Path, path: &str) -> Result<RenameHistory, String> {
+    // The ignore rule is asked first, and it is the whole answer: a path the reader has excluded
+    // from Git must not produce a commit on rename, even when Git already tracks it because it was
+    // committed before the rule was added (iteration 109, item 5; ADR-0240).
+    if path_is_ignored(root, path)? {
+        return Ok(RenameHistory::Ignored);
+    }
     let status = status_file(root, path)?;
     if status.untracked {
         return Ok(RenameHistory::Untracked);
@@ -1900,12 +1965,298 @@ pub fn read_historical_file(root: &Path, path: &str, oid: &str) -> Result<String
         .map_err(|_| "Historical note content is not valid UTF-8".to_owned())
 }
 
+/// The `/.gitignore` pattern that names exactly `path` at the repository root.
+///
+/// Root-anchored on purpose: a bare `note.md` would ignore a file of that name in every folder, and
+/// the reader right-clicked one row. The leading slash is Git's own syntax for "from the repository
+/// root", not an absolute filesystem path.
+#[must_use]
+pub fn gitignore_pattern(path: &str) -> String {
+    let trimmed = path.trim_end_matches('/').replace('\\', "/");
+    format!("/{trimmed}")
+}
+
+/// Whether Git's own ignore machinery says `path` is ignored.
+///
+/// Asked of Git rather than re-implemented: the syntax includes globs, negation, nested
+/// `.gitignore` files and `core.excludesFile`, and a second implementation would disagree with the
+/// first one in exactly the cases that matter.
+pub fn path_is_ignored(root: &Path, path: &str) -> Result<bool, String> {
+    let mut command = git_command(root);
+    // `git_command` exports `GIT_LITERAL_PATHSPECS=1` so no other call treats a note name as a glob.
+    // `check-ignore` is the exception: it takes pathnames rather than pathspecs, and Git rejects that
+    // mode with `pathspec magic not supported by this command`. Its arguments are already literal,
+    // so removing the variable loses nothing.
+    command.env_remove("GIT_LITERAL_PATHSPECS");
+    // `--no-index` is load-bearing. By default `check-ignore` answers "not ignored" for a path Git
+    // tracks, which is precisely the case this feature exists for: the reader added the rule after
+    // the file had been committed. The question is "does a pattern match", not "does Git ignore it".
+    command.args(["check-ignore", "--no-index", "--quiet", "--"]);
+    command.arg(path);
+    let output = run(command)?;
+    match output.status.code() {
+        // 0 = ignored, 1 = not ignored. Any other code is a real failure (a missing repository, a
+        // broken config) and is reported rather than read as "not ignored".
+        Some(0) => Ok(true),
+        Some(1) => Ok(false),
+        _ => Err(stderr_message(&output)),
+    }
+}
+
+/// The paths `.gitignore` names explicitly, as the sidebar's invisible per-path state.
+///
+/// Only exact path rules are returned: a line containing `*`, `?`, `[` or `!` describes a pattern,
+/// not the one row the context menu is about, and the menu's Add/Remove action edits exact rules.
+/// Leading `/` is Git's root anchor, not part of the path; a trailing `/` names a folder and is
+/// stripped for the same reason. The list is a snapshot of the file, not an answer from
+/// `check-ignore`: a broad rule that happens to match a path must not offer to remove a line that
+/// is not that path's own (ADR-0239).
+#[must_use]
+pub fn gitignore_paths(existing: &str) -> Vec<String> {
+    existing
+        .lines()
+        .filter_map(|line| {
+            let trimmed = line.trim();
+            if trimmed.is_empty()
+                || trimmed.starts_with('#')
+                || trimmed.starts_with('!')
+                || trimmed.contains(['*', '?', '[', ']'])
+            {
+                return None;
+            }
+            let path = trimmed
+                .trim_start_matches('/')
+                .trim_end_matches('/')
+                .replace('\\', "/");
+            (!path.is_empty()).then_some(path)
+        })
+        .collect()
+}
+
+/// Read the repository's `.gitignore` and return the paths it names.
+///
+/// A missing file is an empty list, not an error: a repository can exist before its first ignore
+/// rule does, which is also the default state the context menu has to answer "Add" in.
+pub fn read_gitignore_paths(root: &Path) -> Result<Vec<String>, String> {
+    match std::fs::read_to_string(root.join(GITIGNORE_PATH)) {
+        Ok(text) => Ok(gitignore_paths(&text)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+        Err(error) => Err(format!("could not read .gitignore: {error}")),
+    }
+}
+
+/// Add or remove the exact root-anchored pattern for `path` in the repository's `.gitignore`.
+///
+/// Returns whether the file changed. A tracked file is **not** untracked here: `.gitignore` never
+/// affects paths Git already knows, so adding a committed file only stops future untracked copies
+/// from being picked up. The rename path honours the rule by skipping Git entirely (ADR-0240).
+pub fn set_path_ignored(root: &Path, path: &str, ignored: bool) -> Result<bool, String> {
+    let file = root.join(GITIGNORE_PATH);
+    let existing = match std::fs::read_to_string(&file) {
+        Ok(text) => text,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(error) => return Err(format!("could not read .gitignore: {error}")),
+    };
+    let updated = edit_gitignore(&existing, path, ignored);
+    if updated == existing {
+        return Ok(false);
+    }
+    std::fs::write(&file, updated)
+        .map_err(|error| format!("could not write .gitignore: {error}"))?;
+    Ok(true)
+}
+
+/// The pure half of [`set_path_ignored`]: one exact pattern added or removed, every other line kept.
+///
+/// Removal matches the root-anchored form this function writes, its bare spelling, and the folder
+/// spelling with a trailing slash — so a rule a reader typed by hand is removable from the same menu.
+/// A broader rule (`media/`, `*.png`) is never touched: it is not this path's row.
+#[must_use]
+pub fn edit_gitignore(existing: &str, path: &str, ignored: bool) -> String {
+    let pattern = gitignore_pattern(path);
+    let bare = pattern.trim_start_matches('/').to_owned();
+    let folder = format!("{bare}/");
+    let mut lines: Vec<String> = existing
+        .lines()
+        .filter(|line| {
+            let trimmed = line.trim();
+            !(trimmed == pattern || trimmed == bare || trimmed == folder)
+        })
+        .map(str::to_owned)
+        .collect();
+    if ignored {
+        if lines.iter().any(|line| line.trim() == pattern) {
+            return existing.to_owned();
+        }
+        lines.push(pattern);
+    } else if lines.len() == existing.lines().count() {
+        // Nothing matched. Return the bytes that were already there rather than normalizing them.
+        return existing.to_owned();
+    }
+    while lines.last().is_some_and(|line| line.trim().is_empty()) {
+        lines.pop();
+    }
+    if lines.is_empty() {
+        return String::new();
+    }
+    let mut out = lines.join("\n");
+    out.push('\n');
+    out
+}
+
+/// The `.gitignore` block InkVault owns, as it is written to disk.
+///
+/// Three names, one per operating system's habit: Finder writes `.DS_Store` beside every folder it
+/// has looked at, Explorer writes `Thumbs.db` and `desktop.ini`, GNOME writes nothing but a vault can
+/// arrive from any of them. The list is [`OS_JUNK_FILES`] — the same names the panel filters — so the
+/// file and the filter cannot disagree about what junk is.
+fn os_junk_ignore_block() -> String {
+    let mut out = String::new();
+    out.push_str(OS_JUNK_IGNORE_MARKER);
+    out.push('\n');
+    out.push_str(OS_JUNK_IGNORE_NOTE);
+    out.push('\n');
+    for name in OS_JUNK_FILES {
+        out.push_str(name);
+        out.push('\n');
+    }
+    out.push_str(OS_JUNK_IGNORE_END);
+    out.push('\n');
+    out
+}
+
+/// Whether a line inside the managed block is one the app wrote.
+fn is_os_junk_block_line(line: &str) -> bool {
+    let trimmed = line.trim();
+    trimmed.is_empty() || trimmed.starts_with('#') || OS_JUNK_FILES.contains(&trimmed)
+}
+
+/// `text` with its InkVault-managed OS-junk block replaced by the current rule.
+///
+/// Pure, so the edit is testable without a repository. The block is found by its markers and
+/// rewritten as a whole — that is how a rule a reader deleted by hand comes back, and how a build
+/// that grows the list stops carrying the old one. Everything outside the block keeps its order and
+/// its text.
+///
+/// A block whose close marker was deleted by hand ends at the first line the app did not write, so
+/// the reader's own rules below it are never swallowed. Such a line is then re-emitted *after* the
+/// fresh block: it moves, and nothing is lost.
+fn managed_ignore(text: &str) -> String {
+    let lines: Vec<&str> = text.lines().collect();
+    let mut kept: Vec<&str> = Vec::new();
+    let mut index = 0;
+    while index < lines.len() {
+        let trimmed = lines[index].trim();
+        if trimmed == OS_JUNK_IGNORE_END {
+            // A close marker whose open marker is gone. Dropping it keeps the file from growing a
+            // second orphan every time this runs.
+            index += 1;
+            continue;
+        }
+        if trimmed != OS_JUNK_IGNORE_MARKER {
+            kept.push(lines[index]);
+            index += 1;
+            continue;
+        }
+        index += 1;
+        while index < lines.len() {
+            let candidate = lines[index].trim();
+            if candidate == OS_JUNK_IGNORE_END {
+                index += 1;
+                break;
+            }
+            if candidate == OS_JUNK_IGNORE_MARKER {
+                break;
+            }
+            if !is_os_junk_block_line(lines[index]) {
+                break;
+            }
+            index += 1;
+        }
+    }
+    while kept.last().is_some_and(|line| line.trim().is_empty()) {
+        kept.pop();
+    }
+    let mut out = kept.join("\n");
+    if !out.is_empty() {
+        out.push('\n');
+        out.push('\n');
+    }
+    out.push_str(&os_junk_ignore_block());
+    out
+}
+
+/// Write the OS-junk rule into the repository's `.gitignore`, returning whether the file changed.
+///
+/// Called when a repository is created (the Git worker's `InitRepo`), so a fresh vault carries the
+/// rule from its first commit. It is deliberately **not** called on every status pass: the panel's
+/// guarantee is the filter in [`status_all`], and a read that rewrites a file the reader may have
+/// curated is a surprise, not a service. A vault whose repository predates this build keeps working
+/// and gains the rule the first time the reader ignores anything through the sidebar.
+pub fn ensure_os_junk_ignored(root: &Path) -> Result<bool, String> {
+    let file = root.join(GITIGNORE_PATH);
+    let existing = match std::fs::read_to_string(&file) {
+        Ok(text) => text,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(error) => return Err(format!("could not read .gitignore: {error}")),
+    };
+    let updated = managed_ignore(&existing);
+    if updated == existing {
+        return Ok(false);
+    }
+    std::fs::write(&file, updated)
+        .map_err(|error| format!("could not write .gitignore: {error}"))?;
+    Ok(true)
+}
+
 #[cfg(test)]
 mod tests {
     use super::super::test_support::{assert_git_ok, git_available, init_repo, temp_repo};
     use super::super::worker::GitNotice;
     use super::*;
     use std::fs;
+
+    /// The ignore editor writes one exact root-anchored rule and leaves every other line alone
+    /// (iteration 109, item 5).
+    #[test]
+    fn a_gitignore_rule_is_root_anchored_and_removed_without_touching_its_neighbours() {
+        assert_eq!(gitignore_pattern("media/pic.png"), "/media/pic.png");
+        assert_eq!(gitignore_pattern("folder/"), "/folder");
+
+        let added = edit_gitignore("# mine\n*.log\n", "media/pic.png", true);
+        assert_eq!(added, "# mine\n*.log\n/media/pic.png\n");
+        // Adding it twice is the same file, not a duplicate line.
+        assert_eq!(edit_gitignore(&added, "media/pic.png", true), added);
+
+        let removed = edit_gitignore(&added, "media/pic.png", false);
+        assert_eq!(removed, "# mine\n*.log\n");
+        // A pattern written by hand (without the leading slash) is removable too.
+        assert_eq!(
+            edit_gitignore("media/pic.png\nkeep.md\n", "media/pic.png", false),
+            "keep.md\n"
+        );
+        // A broader rule that also matches the path is not this row's to delete.
+        assert_eq!(
+            edit_gitignore("media/\n", "media/pic.png", false),
+            "media/\n"
+        );
+    }
+
+    #[test]
+    fn only_exact_gitignore_paths_become_the_invisible_state() {
+        let text = "# comment\n/photo.jpg\nnotes/\n*.log\n!keep.log\nplain.md\n";
+        assert_eq!(
+            gitignore_paths(text),
+            vec![
+                "photo.jpg".to_owned(),
+                "notes".to_owned(),
+                "plain.md".to_owned()
+            ]
+        );
+        // A missing file is the default (nothing ignored), not an error.
+        let root = temp_repo();
+        assert_eq!(read_gitignore_paths(&root).unwrap(), Vec::<String>::new());
+    }
 
     /// The auto-commit notice is **typed**, not a sentence (iteration 97, item 2a).
     ///
@@ -2130,6 +2481,32 @@ mod tests {
         )
         .to_string();
         assert_eq!(still_staged.trim(), "existing.md");
+
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn an_ignored_note_is_never_renamed_through_git() {
+        if !git_available() {
+            return;
+        }
+        let root = temp_repo();
+        init_repo(&root);
+
+        fs::write(root.join("loose.md"), "ignored body\n").expect("write note");
+        assert_git_ok(&root, &["add", "--", "loose.md"]);
+        assert_git_ok(&root, &["commit", "-m", "track before the rule"]);
+        fs::write(root.join(".gitignore"), "/loose.md\n").expect("write gitignore");
+        assert_git_ok(&root, &["add", "--", ".gitignore"]);
+        assert_git_ok(&root, &["commit", "-m", "ignore loose"]);
+
+        // Git still tracks the path because it was committed before the rule; the ignore rule must
+        // win anyway, or the rename would produce a commit for a file the reader excluded.
+        let history = rename_history(&root, "loose.md");
+        assert!(
+            matches!(history, Ok(RenameHistory::Ignored)),
+            "an ignored path must not enter the commit branch: {history:?}"
+        );
 
         let _ = fs::remove_dir_all(root);
     }
@@ -2363,6 +2740,10 @@ mod tests {
 
     /// The reader's report: the timed auto-commit produced commits that contained no note — a
     /// `.DS_Store` left by the Finder was enough to fire one.
+    ///
+    /// The second half is the iteration-109 follow-up: the row must not reach the panel either. It
+    /// is filtered in [`status_all`], so the list, the commit and the trash rescue all agree, and
+    /// the file stays on the disk where the Finder put it — hidden, not deleted (ADR-0248).
     #[test]
     fn auto_commit_never_records_the_finders_own_files() {
         if !git_available() {
@@ -2389,20 +2770,150 @@ mod tests {
             baseline,
             "the tick must not create a commit at all"
         );
-        let still_dirty = String::from_utf8_lossy(
-            &assert_git_ok(
-                &root,
-                &["status", "--porcelain=v2", "--untracked-files=all"],
-            )
-            .stdout,
-        )
-        .to_string();
+        let rows = status_all(&root).expect("status");
         assert!(
-            still_dirty.contains(".DS_Store"),
-            "the skipped row must stay in the panel, not vanish: {still_dirty:?}"
+            rows.iter().all(|change| change.path != ".DS_Store"),
+            "a tracked, modified `.DS_Store` must not become a panel row: {rows:?}"
+        );
+        assert!(
+            root.join(".DS_Store").exists(),
+            "the row is hidden from the panel, not deleted from the disk"
         );
 
         let _ = fs::remove_dir_all(root);
+    }
+
+    /// The panel never lists the operating system's bookkeeping, tracked or not.
+    #[test]
+    fn os_junk_is_never_a_change_row() {
+        if !git_available() {
+            return;
+        }
+        let root = temp_repo();
+        init_repo(&root);
+        fs::write(root.join("note.md"), "content\n").expect("write note");
+        fs::write(root.join(".DS_Store"), b"finder").expect("write finder file");
+        fs::create_dir_all(root.join("notes")).expect("create folder");
+        fs::write(root.join("notes/Thumbs.db"), b"thumbs").expect("write thumbs file");
+
+        let rows = status_all(&root).expect("status");
+        let paths: Vec<&str> = rows.iter().map(|change| change.path.as_str()).collect();
+        assert_eq!(
+            paths,
+            vec!["note.md"],
+            "only the note is a change: junk never becomes a row"
+        );
+
+        let _ = fs::remove_dir_all(root);
+    }
+
+    /// `.gitignore` is a vault file the reader writes and the timer commits — beside the notes, not
+    /// left in the panel forever because it is neither a note nor the vault config.
+    #[test]
+    fn the_managed_gitignore_is_committed_with_the_notes() {
+        if !git_available() {
+            return;
+        }
+        let root = temp_repo();
+        init_repo(&root);
+        fs::write(root.join("note.md"), "content\n").expect("write note");
+        assert!(
+            ensure_os_junk_ignored(&root).expect("write the junk rule"),
+            "a repository without a .gitignore gains one"
+        );
+
+        let outcome = auto_commit(&root, AutoCommitScope::NotesAndConfig);
+        assert!(
+            outcome.committed,
+            "a note and a .gitignore are work to record"
+        );
+
+        let tracked =
+            String::from_utf8_lossy(&assert_git_ok(&root, &["ls-files"]).stdout).to_string();
+        assert!(
+            tracked.lines().any(|line| line == ".gitignore"),
+            "the ignore file must be in the commit, not in the working tree: {tracked:?}"
+        );
+        let rows = status_all(&root).expect("status");
+        assert!(
+            rows.is_empty(),
+            "the tick must leave the repository clean: {rows:?}"
+        );
+
+        let _ = fs::remove_dir_all(root);
+    }
+
+    /// The managed block is written once and is idempotent; a reader's own rules are not touched.
+    #[test]
+    fn the_junk_rule_is_written_once_and_keeps_the_readers_lines() {
+        let first = managed_ignore("");
+        assert!(first.contains(OS_JUNK_IGNORE_MARKER));
+        for name in OS_JUNK_FILES {
+            assert!(
+                first.lines().any(|line| line.trim() == *name),
+                "{name} must be named in the block: {first:?}"
+            );
+        }
+        assert_eq!(
+            managed_ignore(&first),
+            first,
+            "a second pass changes nothing"
+        );
+
+        let with_rules = managed_ignore("*.log\n/notes/draft.md\n");
+        assert!(
+            with_rules.starts_with("*.log\n/notes/draft.md\n"),
+            "{with_rules:?}"
+        );
+        assert!(with_rules.contains(OS_JUNK_IGNORE_MARKER));
+        assert_eq!(managed_ignore(&with_rules), with_rules);
+    }
+
+    /// A rule the reader deleted from the block comes back: the block is the app's, and it is
+    /// rewritten as a whole rather than patched.
+    #[test]
+    fn a_junk_rule_deleted_by_hand_returns() {
+        let damaged = format!("{OS_JUNK_IGNORE_MARKER}\n.DS_Store\n{OS_JUNK_IGNORE_END}\n");
+        let repaired = managed_ignore(&damaged);
+        for name in OS_JUNK_FILES {
+            assert!(
+                repaired.lines().any(|line| line.trim() == *name),
+                "{name} must be back: {repaired:?}"
+            );
+        }
+        assert_eq!(
+            block_count(&repaired),
+            1,
+            "one block, not two: {repaired:?}"
+        );
+    }
+
+    /// A block that lost its close marker stops at the first line the app did not write, so the
+    /// reader's rules below it are moved rather than swallowed.
+    #[test]
+    fn a_truncated_block_never_eats_the_readers_rules() {
+        let truncated = format!("{OS_JUNK_IGNORE_MARKER}\n.DS_Store\n/keep.md\n");
+        let repaired = managed_ignore(&truncated);
+        assert!(
+            repaired.lines().any(|line| line.trim() == "/keep.md"),
+            "the reader's rule must survive: {repaired:?}"
+        );
+        assert_eq!(
+            block_count(&repaired),
+            1,
+            "the block is replaced, not duplicated: {repaired:?}"
+        );
+    }
+
+    /// How many open markers the text holds.
+    ///
+    /// A line comparison rather than `matches(..).count()`: the close marker *starts with* the open
+    /// marker's text, so a substring count answers two for one block — the assertion would pass on
+    /// nothing and fail on the correct file.
+    fn block_count(text: &str) -> usize {
+        text.lines()
+            .filter(|line| line.trim() == OS_JUNK_IGNORE_MARKER)
+            .count()
     }
 
     /// The vault config is content the reader wants in history, and it is also the file the app

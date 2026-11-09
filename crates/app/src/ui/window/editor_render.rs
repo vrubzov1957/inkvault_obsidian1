@@ -620,11 +620,91 @@ pub(super) struct EditorColumnWidths {
 ///
 /// [`VisualRun::Image`]: inkvault_core::display_map::VisualRun::Image
 struct ImageSubject {
+    /// The whole construct in the **document** (`![alt](target)`), so a pointer can resolve to the
+    /// byte before or after the picture even while the run itself is atomic.
+    source: Range<usize>,
     /// The target's bytes in the **document**, so `source.get(..)` resolves it in either state: the
     /// run already holds document offsets, and the lone-embed rule answers line-relative ones.
     target: Range<usize>,
     label: String,
     content_key: Option<inkvault_core::display_map::EmbeddedImageContentKey>,
+}
+
+/// Which edge of an image row the caret occupies.
+///
+/// A picture row paints no text layout, so there is no glyph index to ask. The source construct has
+/// exactly two useful edges for a writing caret: before `![` and after the closing `)`. An interior
+/// source offset belongs to the payload and is drawn at the start, because a base64 column is not a
+/// place the reader can meaningfully put a caret.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ImageCaretSide {
+    Before,
+    After,
+}
+
+fn image_caret_side(
+    source: &Range<usize>,
+    caret: Option<inkvault_core::SourceOffset>,
+) -> Option<ImageCaretSide> {
+    let caret = caret?;
+    if caret.0 < source.start || caret.0 > source.end {
+        return None;
+    }
+    Some(if caret.0 >= source.end {
+        ImageCaretSide::After
+    } else {
+        ImageCaretSide::Before
+    })
+}
+
+/// The source line as the image's `</>` strip should draw it.
+///
+/// A two-megabyte base64 payload is not a useful quotation: drawing it makes the strip itself the
+/// slowest row on screen and gives the reader no readable bytes. The excerpt keeps both ends — the
+/// Markdown delimiters and the closing parenthesis are what tell the reader this is an image — and
+/// says exactly how much was omitted. It is deliberately a display-only rule; the editor's text
+/// path never receives this string.
+fn image_source_excerpt(text: &str, max_bytes: usize) -> String {
+    if text.len() <= max_bytes {
+        return text.to_owned();
+    }
+    let head = max_bytes * 3 / 4;
+    let tail = max_bytes.saturating_sub(head + 1);
+    let head = text.floor_char_boundary(head);
+    let tail = text.ceil_char_boundary(text.len().saturating_sub(tail));
+    format!(
+        "{}… [{} bytes omitted] …{}",
+        &text[..head],
+        tail.saturating_sub(head),
+        &text[tail..]
+    )
+}
+
+/// The caret a picture row paints, at one of the construct's two edges.
+///
+/// A picture row paints no text layout, so there is no glyph to hang a caret on and no glyph index
+/// to ask. The two edges of the construct are the only positions a reader can aim at, and drawing
+/// the caret there is what makes the end of a picture reachable: without it the row showed no caret
+/// at all, so the reader could not tell whether a click past the picture had put the caret after it
+/// — the iteration-109 report, item 2b.
+///
+/// One line tall and one pixel wide, like every text row's caret: the row is a picture, but the
+/// caret is still a caret, and a full-height bar over a photograph would be a scrollbar.
+fn image_caret_bar(side: ImageCaretSide, width: f32, line_height: f32) -> gpui::Div {
+    let left = match side {
+        ImageCaretSide::Before => 0.0,
+        // Inside the picture's own box, so a picture that fills the column cannot push its caret
+        // past the row's clip. The last pixel column of a photograph is not a place the reader is
+        // reading.
+        ImageCaretSide::After => (width - 1.0).max(0.0),
+    };
+    div()
+        .absolute()
+        .top(rems(0.0 / 16.0))
+        .left(px(left))
+        .w(px(1.0))
+        .h(px(line_height.max(1.0)))
+        .bg(TEXT)
 }
 
 /// The scrim behind an image row's control pill.
@@ -654,6 +734,12 @@ const IMAGE_CONTROL_GLYPH: Rgba = Rgba {
     a: 0.94,
 };
 
+/// The most source bytes an image's `</>` strip draws before summarising the payload.
+///
+/// Eight KiB is already far more than one code strip can show, and it keeps a two-megabyte image
+/// under the same frame budget as a small one.
+const IMAGE_SOURCE_STRIP_MAX_BYTES: usize = 8 * 1024;
+
 /// The raw source line of an image row, drawn above the picture (iteration 97, item 7b).
 ///
 /// Deliberately **not** `font_px_for_mode`: that helper exists so a caret row never jumps when
@@ -666,6 +752,7 @@ fn image_source_strip(
     font_scale: f32,
     indent: f32,
 ) -> gpui::Div {
+    let text = image_source_excerpt(text, IMAGE_SOURCE_STRIP_MAX_BYTES);
     use inkvault_core::display_map::TextStyleId;
     div()
         .w_full()
@@ -746,6 +833,31 @@ fn image_display_scale(
         .min(max_height / natural_height.max(1.0))
         .min(1.0)
         .clamp(0.01, 1.0)
+}
+
+/// The rectangle one picture is drawn at, or `None` while there is no picture to draw.
+///
+/// Computed **once** per row and read by two consumers: the element that paints the picture, and
+/// the pointer layout that answers "which edge of the picture did the reader click". A second
+/// computation at either site would be a second answer to the same question, and the first time
+/// they disagreed the caret would land on the wrong side of a picture the reader could see.
+fn image_display_size(
+    preview: &InlineImageState,
+    max_width: f32,
+    max_height: f32,
+) -> Option<(f32, f32)> {
+    let InlineImageState::Ready { width, height, .. } = preview else {
+        return None;
+    };
+    let natural_width = (*width).max(1) as f32;
+    let natural_height = (*height).max(1) as f32;
+    // One number for both axes: the ceiling is a number of text lines, and the width is whatever
+    // that height allows (ADR-0097's rule, still read here by the guard that pins it).
+    let image_scale = image_display_scale(natural_width, natural_height, max_width, max_height);
+    Some((
+        (natural_width * image_scale).max(1.0),
+        (natural_height * image_scale).max(1.0),
+    ))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -841,12 +953,18 @@ pub(super) fn render_editor_block(
     // because a document read as source has no pictures at all, by definition.
     let image_subject = match standalone_image.as_ref() {
         Some(image) => Some(ImageSubject {
+            source: image.source.start.0..image.source.end.0,
             target: image.target.start.0..image.target.end.0,
             label: image.label.clone(),
             content_key: image.content_key,
         }),
         None if !show_source && prepared.caret_here => {
             inkvault_core::display_map::lone_embedded_image(source_line).map(|lone| ImageSubject {
+                // The construct's own span, not the block's: the block may be indented and its
+                // trailing newline is not part of the picture, so a caret at the line's end must
+                // read as "after the picture" rather than "inside it".
+                source: block.source.start.0 + lone.source.start
+                    ..block.source.start.0 + lone.source.end,
                 target: block.source.start.0 + lone.target.start
                     ..block.source.start.0 + lone.target.end,
                 label: lone.label,
@@ -862,6 +980,20 @@ pub(super) fn render_editor_block(
     // one, and only the pin turns the strip on.
     let revealed_image = standalone_image.is_none() && image_subject.is_some() && source_pinned;
     let inline_preview = image_subject.as_ref().and_then(|image| {
+        let owner = InlineImageOwner {
+            document_id,
+            revision,
+            line_index: block.line_index,
+        };
+        // A projected content key exists exactly for a `data:` URI, and it is the identity the
+        // cache already holds. Ask it **before** resolving the target: resolving copies the whole
+        // base64 string into a new `InlineImageSource`, which on a two-megabyte image is a
+        // megabyte-scale allocation on every frame even when the decoded picture is ready.
+        if let Some(key) = image.content_key
+            && let Some(state) = inline_image_cache.borrow_mut().get(key, owner)
+        {
+            return Some(state);
+        }
         let target = source.get(image.target.clone())?;
         // A remote target is only resolvable once this note has said yes to the network. `None` is
         // the honest answer before that: the row paints its `IMAGE · …` label, exactly as it does
@@ -871,11 +1003,6 @@ pub(super) fn render_editor_block(
             return None;
         }
         let key = source_of_bytes.cache_key(image.content_key);
-        let owner = InlineImageOwner {
-            document_id,
-            revision,
-            line_index: block.line_index,
-        };
         if let Some(state) = inline_image_cache.borrow_mut().get(key, owner) {
             return Some(state);
         }
@@ -958,6 +1085,23 @@ pub(super) fn render_editor_block(
         editor_block::indent_guide_count(source_line)
     };
     let image_indent = editor_block::indent_guide_step(indent_space_advance) * indent_guides as f32;
+    // The rectangle the picture is drawn in, resolved once (see [`image_display_size`]).
+    let picture_size = inline_preview.as_ref().and_then(|preview| {
+        image_display_size(
+            preview,
+            (readable_width - image_indent).max(32.0),
+            image_ceiling_px(reading_mode, font_scale),
+        )
+    });
+    // Which edge of the picture the caret is at, when this row holds it (iteration 109, item 2b).
+    //
+    // Two questions, asked separately on purpose. `caret_source` is the stable answer to "where is
+    // the caret"; `caret_byte` is the blink gate, which is `None` for half of every second. A
+    // position that flickered with the blink would make the caret jump between the picture's two
+    // edges, so the edge is resolved from the source offset and only the *paint* is gated.
+    let image_caret = prepared
+        .caret_byte
+        .and_then(|_| image_caret_side(&image_subject.as_ref()?.source, prepared.caret_source));
     // The picture this row draws, or `None` when there is nothing to draw (a target that names no
     // decodable image, or a note that has not allowed the network yet).
     //
@@ -973,9 +1117,6 @@ pub(super) fn render_editor_block(
                 width,
                 height,
             } => {
-                let natural_width = width.max(1) as f32;
-                let natural_height = height.max(1) as f32;
-                let max_width = (readable_width - image_indent).max(32.0);
                 // The height ceiling is a number of **text lines**, not a pixel constant
                 // (iteration 97, item 3b). It was `420.0 * ui_zoom`, which is 14 lines: a portrait
                 // was therefore squeezed to a third of the column while Obsidian drew the same file
@@ -986,11 +1127,7 @@ pub(super) fn render_editor_block(
                 // 24 lines is a little over one screenful of text: enough that a 500x643 portrait
                 // draws at its natural size in a normal column, and small enough that a 4000 px tall
                 // scan still arrives as a picture rather than as a wall.
-                let max_height = image_ceiling_px(reading_mode, font_scale);
-                let image_scale =
-                    image_display_scale(natural_width, natural_height, max_width, max_height);
-                let display_width = (natural_width * image_scale).max(1.0);
-                let display_height = (natural_height * image_scale).max(1.0);
+                let (display_width, display_height) = picture_size?;
                 let render_image = image.clone();
                 let group = SharedString::from(format!("image-controls-{}-{index}", document_id.0));
                 let controls = with_controls.then(|| {
@@ -1109,6 +1246,18 @@ pub(super) fn render_editor_block(
                             )
                             .when_some(controls, |picture_box, controls| {
                                 picture_box.child(controls)
+                            })
+                            // The caret, over the picture: a press past the middle of the image puts
+                            // the caret after the construct, and without a caret the row gave no
+                            // sign that it had (iteration 109, item 2b). Drawn last so the control
+                            // pill can never cover the position the reader is typing at.
+                            .when_some(image_caret, |picture_box, side| {
+                                picture_box.child(image_caret_bar(
+                                    side,
+                                    display_width,
+                                    editor_block::line_height_px_for_mode(style, reading_mode)
+                                        * font_scale,
+                                ))
                             }),
                     )
             }
@@ -1608,6 +1757,7 @@ pub(super) fn render_editor_block(
                 layout: None,
                 visible_offset: 0,
                 cells: cell_geometries,
+                image: None,
             });
             // The strip is the scroll surface: it is the one element whose bounds are the table's
             // *content* width, so a wheel over any visible part of the row lands on it, and the
@@ -2064,6 +2214,22 @@ pub(super) fn render_editor_block(
         // line above it (iteration 97, item 7b). The strip is drawn here rather than by the text
         // machinery because the projection replaced the line with the picture: there is no text row
         // to hang it on, so it is a plain quotation of the source line.
+        //
+        // The row registers the picture's rectangle with the pointer layout, because this row has
+        // no text layout for the pointer to measure against: without it a click anywhere on the
+        // picture resolved to the construct's start, which is why the caret could never be put
+        // *after* an image (iteration 109, item 2b).
+        if let Some(subject) = image_subject.as_ref()
+            && let Some((width, _)) = picture_size
+        {
+            text_layout = Some(PendingEditorBlockLayout::picture(
+                EditorPointerImageLayout {
+                    source: SourceOffset(subject.source.start)..SourceOffset(subject.source.end),
+                    left: image_indent,
+                    width,
+                },
+            ));
+        }
         let mut row = div().w_full().flex().flex_col();
         if source_pinned {
             row = row.child(image_source_strip(
@@ -2455,7 +2621,11 @@ pub(super) fn render_editor_block(
     // would cover it; and the list's height arithmetic is captured at prepaint, so a row that paints
     // outside its own box desynchronises the scrollbar. The consequence is that pinning the strip
     // grows the row by one text line instead of overlaying — stated in the report (worklog, D4).
-    let picture_below = if revealed_image { picture(false) } else { None };
+    // The picture under a revealed source keeps its `</>` control. Dropping it here was the
+    // reader's "the code icon disappeared": once the control had pinned the strip, the only way
+    // back was to move the caret off the line, which is exactly the gesture the pin exists to
+    // avoid. The control is part of the picture in both shapes, so the toggle is always reachable.
+    let picture_below = if revealed_image { picture(true) } else { None };
     let inner = inner.when_some(picture_below, |row, picture| {
         div().w_full().flex().flex_col().child(row).child(picture)
     });
@@ -2655,5 +2825,84 @@ mod tests {
         // positive scale rather than an invisible picture.
         assert!(image_display_scale(0.0, 0.0, 700.0, 696.0) > 0.0);
         assert!(image_display_scale(100.0, 100.0, 0.0, 0.0) > 0.0);
+    }
+
+    /// A picture row has exactly two caret positions, and the construct's own span says which.
+    ///
+    /// This is the row the reader could not put a caret after: the projection collapses the image
+    /// into one token, so there is no glyph index to ask and the caret is drawn at an edge. The
+    /// edge is decided from the source offset, and an offset *inside* the payload is drawn at the
+    /// start — a base64 column has no visible column to stand in.
+    #[test]
+    fn a_picture_has_exactly_two_caret_edges() {
+        let source = 10..40;
+        assert_eq!(
+            image_caret_side(&source, Some(inkvault_core::SourceOffset(10))),
+            Some(ImageCaretSide::Before),
+            "the byte before `![` is the construct's start"
+        );
+        assert_eq!(
+            image_caret_side(&source, Some(inkvault_core::SourceOffset(40))),
+            Some(ImageCaretSide::After),
+            "the byte after the closing `)` is the construct's end"
+        );
+        assert_eq!(
+            image_caret_side(&source, Some(inkvault_core::SourceOffset(25))),
+            Some(ImageCaretSide::Before),
+            "a caret inside the payload has no visible column and is drawn at the start"
+        );
+        assert_eq!(
+            image_caret_side(&source, Some(inkvault_core::SourceOffset(9))),
+            None
+        );
+        assert_eq!(
+            image_caret_side(&source, Some(inkvault_core::SourceOffset(41))),
+            None
+        );
+        assert_eq!(image_caret_side(&source, None), None);
+    }
+
+    /// The `</>` strip quotes both ends of a two-megabyte payload and never the middle.
+    ///
+    /// The budget the iteration names is a frame budget, and the strip is one of the two places
+    /// that used to draw the whole payload (the other is the projection, which now keeps a `data:`
+    /// image collapsed while editing). A regression here is invisible on a small picture and
+    /// catastrophic on a large one, so the assertion is about the *cap*, not about a rendering.
+    #[test]
+    fn a_megabyte_payload_is_quoted_as_an_excerpt() {
+        let head = "![x](data:image/png;base64,";
+        let payload = "A".repeat(2 * 1024 * 1024);
+        let line = format!("{head}{payload})");
+        let excerpt = image_source_excerpt(&line, IMAGE_SOURCE_STRIP_MAX_BYTES);
+        assert!(
+            excerpt.len() <= IMAGE_SOURCE_STRIP_MAX_BYTES + 64,
+            "the strip must not draw the payload: {} bytes",
+            excerpt.len()
+        );
+        assert!(excerpt.starts_with(head), "the opening Markdown survives");
+        assert!(excerpt.ends_with(')'), "the closing parenthesis survives");
+        assert!(
+            excerpt.contains("bytes omitted"),
+            "the excerpt says how much it left out"
+        );
+        // A short line is quoted whole: the excerpt is a ceiling, not a transformation.
+        assert_eq!(image_source_excerpt("![x](a.png)", 64), "![x](a.png)");
+    }
+
+    /// The excerpt's cut points are byte offsets into UTF-8, so they move to a character boundary.
+    ///
+    /// A payload is ASCII base64, but the *label* is prose in whatever language the note is in — and
+    /// a `str` slice at a byte that lands inside a Cyrillic letter panics. The rule is the same one
+    /// the spell-check popup and the find bar use: a boundary moves to the next character, never
+    /// splits one.
+    #[test]
+    fn an_excerpt_never_splits_a_character() {
+        let line = format!("![Заголовок]({})", "я".repeat(4096));
+        let excerpt = image_source_excerpt(&line, 100);
+        assert!(excerpt.starts_with("![Заголовок]("));
+        assert!(excerpt.is_char_boundary(0) && excerpt.is_char_boundary(excerpt.len()));
+        // `str::from_utf8` on the excerpt's own bytes is implied by it being a `String`; the real
+        // assertion is that building it did not panic and that both ends are intact.
+        assert!(excerpt.ends_with(')'));
     }
 }

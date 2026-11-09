@@ -617,16 +617,34 @@ pub fn restore_from_trash(root: &Path, entry: &TrashEntry, now_ms: u128) -> Resu
         return Ok(());
     }
 
-    let mut commit = git_command(root);
-    commit.args(["commit", "--only", "-m"]);
-    commit.arg(format!(
-        "Restore {}\n\nInkVault-Restore: {}\nInkVault-Restore-At: {now_ms}\n",
-        entry.original, entry.original
-    ));
-    commit.arg("--");
-    commit.arg(&source);
-    commit.arg(&entry.original);
-    let committed = run(commit)?;
+    let build_commit = || {
+        let mut commit = git_command(root);
+        commit.args(["commit", "--only", "-m"]);
+        commit.arg(format!(
+            "Restore {}\n\nInkVault-Restore: {}\nInkVault-Restore-At: {now_ms}\n",
+            entry.original, entry.original
+        ));
+        commit.arg("--");
+        commit.arg(&source);
+        commit.arg(&entry.original);
+        commit
+    };
+    let committed = run(build_commit())?;
+    if committed.status.success() {
+        return Ok(());
+    }
+    // A status with no exit code is a signal, not Git refusing. The commit may even have landed
+    // before the process died; ask the index before doing anything, then try exactly once more.
+    // This is the only retry in the trash path: a second signal is treated as a real failure, and
+    // the rollback still puts the note back where it was.
+    let committed = if committed.status.code().is_none() {
+        if !has_staged_change(root, &[source.as_str(), entry.original.as_str()])? {
+            return Ok(());
+        }
+        run(build_commit())?
+    } else {
+        committed
+    };
     if committed.status.success() {
         return Ok(());
     }

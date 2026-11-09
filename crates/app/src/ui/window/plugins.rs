@@ -357,7 +357,10 @@ impl WorkspaceWindow {
                 } else {
                     summary
                 };
-                self.show_notice(format!("{label} · one Undo step"));
+                self.show_notice(crate::i18n::tr_args(
+                    "{label} · one Undo step",
+                    &[("label", &label)],
+                ));
             }
             Some(Ok(None)) => self.show_notice(tr("Plugin transform produced no source change")),
             Some(Err(error)) => {

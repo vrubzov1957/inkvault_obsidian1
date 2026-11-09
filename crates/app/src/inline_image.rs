@@ -17,8 +17,13 @@ use std::{
 };
 
 const MAX_ENCODED_DATA_URI_BYTES: usize = 32 * 1024 * 1024;
-const MAX_IMAGE_DIMENSION: u32 = 8192;
-const MAX_DECODED_IMAGE_BYTES: usize = 64 * 1024 * 1024;
+/// The widest a decoded picture may be, on either axis.
+///
+/// Shared with [`crate::image_preview`]: a pasted picture is decoded by both modules, and a second
+/// ceiling would be a second answer to "how large may a picture be" — the one thing a crafted file
+/// is looking for.
+pub(crate) const MAX_IMAGE_DIMENSION: u32 = 8192;
+pub(crate) const MAX_DECODED_IMAGE_BYTES: usize = 64 * 1024 * 1024;
 pub const INLINE_IMAGE_CACHE_MAX_BYTES: usize = 128 * 1024 * 1024;
 /// A local file is read whole, so its size is checked before the read rather than after.
 const MAX_LOCAL_IMAGE_BYTES: u64 = MAX_ENCODED_DATA_URI_BYTES as u64;

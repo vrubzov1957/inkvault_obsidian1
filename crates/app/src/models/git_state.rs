@@ -1,6 +1,10 @@
 use crate::git::{FileStatus, GitChange, GitHistoryEntry, GitRepoState, TrashEntry};
 use inkvault_core::{DocumentId, Revision};
-use std::{collections::HashMap, sync::Arc, time::Instant};
+use std::{
+    collections::{HashMap, HashSet},
+    sync::Arc,
+    time::Instant,
+};
 
 #[derive(Clone, Debug)]
 pub struct ActiveGitFileStatus {
@@ -39,6 +43,10 @@ pub struct GitUiState {
     pub changes_loading: bool,
     pub changes: Arc<[GitChange]>,
     pub changes_refresh_due: Option<Instant>,
+    /// The paths `.gitignore` names explicitly. The sidebar's context menu uses this as an
+    /// invisible per-file state to decide between Add and Remove; it is never painted.
+    pub ignored_paths: Arc<HashSet<String>>,
+    pub ignored_generation: u64,
     pub next_auto_commit_due: Option<Instant>,
     pub last_status_signature: Option<(DocumentId, Revision, String)>,
     pub active_status: Option<ActiveGitFileStatus>,
@@ -85,6 +93,8 @@ impl Default for GitUiState {
             changes_loading: false,
             changes: Arc::from([]),
             changes_refresh_due: None,
+            ignored_paths: Arc::new(HashSet::new()),
+            ignored_generation: 0,
             next_auto_commit_due: None,
             last_status_signature: None,
             active_status: None,
@@ -140,6 +150,8 @@ impl GitUiState {
         self.changes_loading = false;
         self.changes = Arc::from([]);
         self.changes_refresh_due = None;
+        self.ignored_paths = Arc::new(HashSet::new());
+        self.ignored_generation = 0;
         self.next_auto_commit_due = None;
         self.trash_entries = Arc::from([]);
         self.trash_loading = false;
