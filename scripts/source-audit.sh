@@ -1853,7 +1853,7 @@ check "the editor page controls live in the top command bar instead of a floatin
 check "editor scrollbar position and drag use whole-document source authority" bash -c 'gq -q "fn scrollbar_progress_from_units" crates/app/src/ui/window && gq -q "block_index_for_source_line" crates/app/src/ui/window && gq -q "document_scrollbar_progress_uses_stable_whole_document_units" crates/app/src/ui/window && ! gq -q "\.scroll_px_offset_for_scrollbar()" crates/app/src/ui/window && test "$(count_lines "\.max_offset_for_scrollbar()" crates/app/src/ui/window)" -eq 1 && gq -q "fn editor_list_measured_scroll_px" crates/app/src/ui/window'
 check "reading mode applies CommonMark soft and hard line-break semantics" bash -c 'gq -q "build_reading_display_map" crates/core/src/display_map/builder.rs && gq -q "reading_hard_break_marker" crates/core/src/display_map/builder.rs && gq -q "reading_mode_collapses_commonmark_soft_line_breaks_to_spaces" crates/core/tests/display_map_golden.rs && gq -q "reading_mode_preserves_commonmark_hard_line_breaks_without_markers" crates/core/tests/display_map_golden.rs'
 check "focus control uses a borderless two-diagonal-arrow icon" bash -c 'gq -q "M10 14 5.5 18.5" crates/app/assets/icons/focus-expand.svg && gq -q "M14 10 18.5 5.5" crates/app/assets/icons/focus-expand.svg && ! gq -A30 "fn render_editor_focus_control" crates/app/src/ui/window | grep -q "border_1"'
-check "scroll-to-top uses a short cancellable animation" bash -c 'gq -q "SCROLL_TO_TOP_FRAMES" crates/app/src/ui/window && gq -q "SCROLL_TO_TOP_FRAME" crates/app/src/ui/window && gq -A80 "fn scroll_editor_to_top" crates/app/src/ui/window | grep -q "Timer::after" && gq -A80 "fn scroll_editor_to_top" crates/app/src/ui/window | grep -q "powi(3)"'
+check "scroll-to-top uses a short cancellable animation" bash -c 'gq -q "SCROLL_TO_TOP_FRAMES" crates/app/src/ui/window && gq -q "SCROLL_TO_TOP_FRAME" crates/app/src/ui/window && gq -A80 "fn scroll_editor_to_top" crates/app/src/ui/window | grep -q "background_executor().timer(SCROLL_TO_TOP_FRAME)" && gq -A80 "fn scroll_editor_to_top" crates/app/src/ui/window | grep -q "powi(3)"'
 check "minimap defaults compact with readable-column gutters and distinct code blocks" bash -c 'gq -q "MINIMAP_DEFAULT_WIDTH: f32 = 48.0" crates/core/src/session.rs && gq -q "MINIMAP_WIDTH_MIN: f32 = 40.0" crates/core/src/session.rs && gq -q "MINIMAP_CODE_BG" crates/app/src/ui/minimap.rs && gq -q "text_texture_keeps_readable_column_gutters_instead_of_stretching_edge_to_edge" crates/app/src/minimap/rasterizer.rs'
 check "fenced syntax covers Rust Java Python and other aliases without a new syntax dependency" bash -c 'gq -q "Some(\"java\")" crates/app/src/ui/syntax.rs && gq -q "Some(\"python\")" crates/app/src/ui/syntax.rs && gq -q "Some(\"rust\")" crates/app/src/ui/syntax.rs && gq -q "java_python_and_sql_fences_receive_language_specific_spans" crates/app/src/ui/syntax.rs && ! gq -Eq "syntect|tree-sitter-(rust|java|python)" Cargo.toml'
 check "Finder-style labels persist outside vault and follow rename delete lifecycle" bash -c 'test -f crates/core/src/vault/decorations.rs && gq -q "ProjectDirs::from(\"io\", \"inkvault\", \"InkVault\")" crates/core/src/vault/decorations.rs && gq -q "AtomicWriteFile::open" crates/core/src/vault/decorations.rs && gq -q "rewrite_path_prefix" crates/app/src/ui/window && gq -q "remove_path_prefix" crates/app/src/ui/window && gq -q "context-tree-label-picker" crates/app/src/ui/window'
@@ -1896,7 +1896,7 @@ check "plugin execution worker warms enabled components and reuses one WASI link
 check "editor font metrics are cached inside the isolated editor surface" bash -c 'gq -q "struct EditorFontMetricsCache" crates/app/src/ui/window && gq -q "struct EditorSurface" crates/app/src/ui/window && gq -q "fn editor_text_metrics" crates/app/src/ui/window && gq -q "self.editor_text_metrics(workspace, window, document_code_like)" crates/app/src/ui/window && ! gq -q "self.editor_text_metrics(window)" crates/app/src/ui/window'
 check "editor ListState scroll invalidates a child entity instead of WorkspaceWindow" bash -c 'gq -q "editor_surface: Entity<EditorSurface>" crates/app/src/ui/window && gq -q "cx.observe(&workspace, |_, _, cx| cx.notify())" crates/app/src/ui/window && gq -A320 "impl Render for EditorSurface" crates/app/src/ui/window | grep -q "let editor_list = list(workspace.editor_list.clone()" && gq -A90 "fn render_editor(&mut self" crates/app/src/ui/window | grep -q "child(editor_surface)" && ! gq -A90 "fn render_editor(&mut self" crates/app/src/ui/window | grep -q "let editor_list = list"'
 check "static editor row preparation uses a bounded generation-keyed cache" bash -c 'gq -q "EDITOR_PREPARED_BLOCK_CACHE_LIMIT: usize = 2048" crates/app/src/ui/window && gq -q "struct EditorPreparedBlockCache" crates/app/src/ui/window && gq -q "fn editor_block_has_dynamic_decorations" crates/app/src/ui/window && gq -q "projection_generation" crates/app/src/ui/window && gq -q "EDITOR_PREPARED_BLOCK_CACHE_LIMIT \* 4" crates/app/src/ui/window && gq -q "if self.entries.len() < EDITOR_PREPARED_BLOCK_CACHE_LIMIT" crates/app/src/ui/window'
-check "static single-line rows reuse bounded GPUI shaped lines and direct paint" bash -c 'gq -q "EDITOR_SHAPED_LINE_CACHE_LIMIT: usize = 1024" crates/app/src/ui/window && gq -q "struct EditorShapedLineCache" crates/app/src/ui/window && gq -q "fn editor_block_is_shaped_line_eligible" crates/app/src/ui/window && gq -q "shape_editor_static_line" crates/app/src/ui/window && gq -q "text_system().shape_line" crates/app/src/ui/window && gq -q "paint_line.paint_background" crates/app/src/ui/window && gq -q "paint_line.paint(canvas_bounds.origin" crates/app/src/ui/window && gq -q "EditorTextLayout::Rich" crates/app/src/ui/window'
+check "static single-line rows reuse bounded GPUI shaped lines and direct paint" bash -c 'gq -q "EDITOR_SHAPED_LINE_CACHE_LIMIT: usize = 1024" crates/app/src/ui/window && gq -q "struct EditorShapedLineCache" crates/app/src/ui/window && gq -q "fn editor_block_is_shaped_line_eligible" crates/app/src/ui/window && gq -q "shape_editor_static_line" crates/app/src/ui/window && gq -q "text_system().shape_line" crates/app/src/ui/window && gq -q "paint_line.paint_background" crates/app/src/ui/window && gq -q "paint_line.paint(" crates/app/src/ui/window && gq -q "canvas_bounds.origin" crates/app/src/ui/window && gq -q "EditorTextLayout::Rich" crates/app/src/ui/window'
 check "editor scroll prelude has no whole-projection sizing scan" bash -c 'python3 -S - <<"PY2"
 from pathlib import Path
 s = __import__("window_source").text()
@@ -2165,7 +2165,7 @@ PY2'
 check "Iteration 26 virtual filename title is bold across editing states" bash -c 'gq -q "fn inline_title_styled_text" crates/app/src/ui/window && gq -A55 "fn inline_title_styled_text" crates/app/src/ui/window | grep -q "FontWeight::BOLD" && test "$(count_lines "inline_title_styled_text" crates/app/src/ui/window)" -ge 4'
 check "Iteration 26 empty tab strip and tree surfaces own double-click creation" bash -c 'gq -q "tab-strip-empty-area" crates/app/src/ui/window && gq -q "file-tree-empty-surface" crates/app/src/ui/window && gq -q "fn open_empty_tab" crates/app/src/models/vault_model.rs crates/app/src/ui/window && test "$(count_lines "click_count >= 2" crates/app/src/ui/window)" -ge 2'
 check "Iteration 26 tree empty-surface renderer keeps GPUI stateful return type" grep -r -Fq 'fn render_tree(&mut self, cx: &mut Context<Self>) -> gpui::Stateful<gpui::Div>' crates/app/src/ui/window
-check "Iteration 26 document menu is anchored below its topbar trigger" bash -c 'gq -A80 "fn render_context_menu" crates/app/src/ui/window | grep -q "NORMAL_TOPBAR_HEIGHT + EDITOR_TOOLBAR_CONTROL_GAP" && gq -A80 "fn render_context_menu" crates/app/src/ui/window | grep -q "anchor(Corner::TopRight)"'
+check "Iteration 26 document menu is anchored below its topbar trigger" bash -c 'gq -A80 "fn render_context_menu" crates/app/src/ui/window | grep -q "NORMAL_TOPBAR_HEIGHT + EDITOR_TOOLBAR_CONTROL_GAP" && gq -A80 "fn render_context_menu" crates/app/src/ui/window | grep -q "anchor(Anchor::TopRight)"'
 check "Iteration 26 minimap viewport highlight keeps stable source-unit extent during selection repaint" bash -c 'python3 -S - <<"PY2"
 from pathlib import Path
 s=__import__("window_source").text()
@@ -5687,7 +5687,7 @@ assert "this.confirm_code_copy(copy_document, index, cx);" in row, (
 )
 confirm = body("confirm_code_copy")
 assert "self.code_copied = Some(CodeCopyConfirmation {" in confirm, confirm
-assert "Timer::after(CODE_COPY_CONFIRMATION_TTL).await;" in confirm, "the label reverts on a timer"
+assert ".timer(CODE_COPY_CONFIRMATION_TTL)" in confirm, "the label reverts on a timer"
 assert "confirmation.token == token" in confirm, "an older timer cannot clear a newer confirmation"
 assert "const CODE_COPY_CONFIRMATION_TTL: Duration = Duration::from_millis(3000);" in source
 PY58H'
@@ -6692,7 +6692,7 @@ assert "(click_fraction-visible_fraction/2.0).clamp(0.0,1.0)" in track, track
 # bottom of the note through `apply_scrollbar_progress` -- the same path a drag takes directly.
 animate = tight(body(s, "animate_editor_scroll_to_progress"))
 assert "forstepin1..=frames{" in animate, animate
-assert "Timer::after(EDITOR_SCROLL_TWEEN_FRAME).await;" in animate, animate
+assert "cx.background_executor().timer(EDITOR_SCROLL_TWEEN_FRAME).await;" in animate, animate
 assert "letframes=EDITOR_SCROLL_TWEEN_FRAMES;" in animate, (
     "the click must use the editor own tween length, not a second animation"
 )
@@ -12920,7 +12920,7 @@ menu = overlays[start : overlays.index("\n    pub(super) fn ", start)]
 # it inside the window, flipping it above the pointer when there is no room below.
 assert "anchored()" in menu
 assert ".position(menu.position)" in menu
-assert "anchor(Corner::TopRight)" in menu, (
+assert "anchor(Anchor::TopRight)" in menu, (
     "the document menu hangs from the top bar by its right edge, under the button that opened it"
 )
 assert ".child(anchor_position.child(panel))" in menu, (

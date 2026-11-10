@@ -873,7 +873,7 @@ impl WorkspaceWindow {
                 .is_some_and(|document| document.editor.set_cursor(placed, false).is_ok());
             self.reset_caret_blink();
         }
-        window.focus(&self.focus_handle);
+        window.focus(&self.focus_handle, cx);
         cx.notify();
     }
 
@@ -2182,7 +2182,7 @@ impl WorkspaceWindow {
         const PLAYER_TIMELINE_BUCKETS: usize = 120;
         let bucket_count = count.clamp(1, PLAYER_TIMELINE_BUCKETS);
         let mut timeline = div()
-            .flex_grow()
+            .flex_grow_1()
             .flex_shrink_0()
             .flex_basis(rems(168.0 / 16.0))
             .h(rems(18.0 / 16.0))

@@ -11,6 +11,7 @@ pub fn install(cx: &mut App) {
     cx.set_menus(vec![
         Menu {
             name: "InkVault".into(),
+            disabled: false,
             items: vec![
                 // First, where macOS puts it: About, then Settings, then the rest (iteration 104,
                 // item 2). The item opens InkVault's own About window rather than AppKit's standard
@@ -29,6 +30,7 @@ pub fn install(cx: &mut App) {
         },
         Menu {
             name: tr("Edit").into(),
+            disabled: false,
             items: vec![
                 MenuItem::action(tr("Find in Note"), FindInFile),
                 MenuItem::action(tr("Open Link"), OpenLink),
@@ -40,6 +42,7 @@ pub fn install(cx: &mut App) {
         },
         Menu {
             name: tr("View").into(),
+            disabled: false,
             items: vec![
                 MenuItem::action(tr("Focus Editor"), ToggleEditorFocus),
                 MenuItem::separator(),

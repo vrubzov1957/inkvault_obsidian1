@@ -462,3 +462,7 @@ Changes to the architectural rules in the implementation handbook require an ADR
   `Backspace`, `Delete` and the arrow keys: the whole `VisualRun::Image` span is removed or stepped
   over, a selection that intersects it takes it whole (strictly — a selection ending at its start does
   not), and images are asked before the table rule.
+- [ADR-0253](0253-iteration-111-gpui-is-the-pinned-pre-snapshot.md) — GPUI is the pinned `gpui-pre`
+  0.3.9 snapshot, not the retired 0.2.2 release: the library is still `gpui`, the platform crate
+  supplies the only constructor, tree-sitter pins stay, and `fxc` is still required on Windows.
+  Supersedes the stay-on-0.2.2 decision of the GPUI upgrade supplement.

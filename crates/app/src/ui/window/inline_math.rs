@@ -260,8 +260,11 @@ pub(super) fn inline_math_overlay(
                     // `paint_image` answers whether the image could be uploaded this frame; a
                     // picture that is not ready yet simply does not appear, and the next frame tries
                     // again — the same contract the block-formula row accepts.
+                    let image_bounds =
+                        gpui::Bounds::new(Point::new(left, top), size(px(width), px(height)));
                     let _ = window.paint_image(
-                        gpui::Bounds::new(Point::new(left, top), size(px(width), px(height))),
+                        image_bounds,
+                        image_bounds,
                         Default::default(),
                         picture.image.clone(),
                         0,

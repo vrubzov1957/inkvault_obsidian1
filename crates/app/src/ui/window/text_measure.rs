@@ -30,7 +30,7 @@ pub(super) fn shaped_single_line_width(
     )
 }
 
-/// UTF-8-safe trailing ellipsis for the GPUI 0.2.2 text-overflow workaround above. The caller
+/// UTF-8-safe trailing ellipsis for the GPUI text-overflow workaround above. The caller
 /// supplies the actual pixel budget; binary search keeps shaping bounded even for deep paths.
 pub(super) fn trailing_ellipsis_to_width(
     window: &mut Window,

@@ -198,7 +198,7 @@ def _png(width: int, height: int, bgra: bytes) -> bytes:
 def click(x: float, y: float) -> dict:
     """Click at a client position, through the OS rather than the bridge.
 
-    GPUI 0.2.2 answers `Window::dispatch_event` with a private type, so a synthetic mouse event
+    GPUI 0.3.9 answers `Window::dispatch_event` with a private type, so a synthetic mouse event
     cannot be built outside the dependency. Sending the real thing is also the stronger test: it
     goes through the same hit testing, the same focus rules and the same window activation that a
     reader's click does.

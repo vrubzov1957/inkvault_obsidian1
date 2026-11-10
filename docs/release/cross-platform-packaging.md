@@ -157,7 +157,8 @@ rights and no registry changes.
 
 ### Shader compilation and the Windows SDK
 
-GPUI 0.2.2 compiles its shaders with `fxc.exe` from the Windows SDK while building for Windows, and
+GPUI's Windows backend (`gpui-pre-windows` 0.3.9) compiles its shaders with `fxc.exe` from the
+Windows SDK while building for Windows, and
 its own build script only looks in `$GPUI_FXC_PATH`, on `PATH`, and at one hard-coded SDK version. A
 normal developer shell has no SDK `bin` directory on `PATH`, so the build fails from inside a
 dependency with `Failed to find fxc.exe`, which says nothing about the cause.
@@ -212,7 +213,7 @@ So the app draws its own, in `crates/app/src/ui/window.rs`:
 - `floating_windows_caption` pins the same cluster to the top-right corner of the landing, vault
   manager and settings windows, which have no topbar of their own. Their roots are `relative`, so
   the cluster floats above the content instead of displacing it.
-- The maximize glyph follows `Window::is_maximized()`, read per frame: gpui 0.2.2 has no window-state
+- The maximize glyph follows `Window::is_maximized()`, read per frame: gpui has no window-state
   callback on Windows, but maximizing resizes the client area, and that resize repaints us.
 
 macOS is untouched by all of it. Its traffic lights are drawn by the system inside the 76px pad at
@@ -292,7 +293,7 @@ Set `INKVAULT_INSTALL_DIR` to change the destination or `INKVAULT_RELEASE_TAG` t
 
 Iteration 51 registers `.md` / `.markdown` as a system association, resolving the deferral Iteration 23 recorded (ADR-0044). Opening a Markdown file from the file manager opens it in the managed external-file workspace: an opaque mirror is created with a unique id, the session metadata links it back to the original, and the original is only written on an explicit save. Direct executable file arguments keep working the same way through ADR-0010.
 
-The two pieces the deferral was waiting for now exist. First, the platform callback: for GPUI 0.2.2, macOS Finder/LaunchServices file opens are delivered through `Application::on_open_urls`, not merely command-line arguments, and it is registered on the `Application` value in `crates/app/src/main.rs` before `run`. The callback is handed no `App` and no window and may run on the platform thread, so it only converts the values to paths and queues them in `crates/app/src/platform/open_requests.rs`. Second, the routing: the workspace pump drains that queue and imports into the live window when it already owns the managed external workspace — the process already holds that vault's lock, so no second lock is acquired — and otherwise hands the request to the ordinary external-file entry point, which still fails closed if the lock is held.
+The two pieces the deferral was waiting for now exist. First, the platform callback: GPUI 0.3.9 delivers macOS Finder/LaunchServices file opens through `Application::on_open_urls`, not merely command-line arguments, and it is registered on the `Application` value in `crates/app/src/main.rs` before `run`. The callback is handed no `App` and no window and may run on the platform thread, so it only converts the values to paths and queues them in `crates/app/src/platform/open_requests.rs`. Second, the routing: the workspace pump drains that queue and imports into the live window when it already owns the managed external workspace — the process already holds that vault's lock, so no second lock is acquired — and otherwise hands the request to the ordinary external-file entry point, which still fails closed if the lock is held.
 
 Where the association is declared:
 

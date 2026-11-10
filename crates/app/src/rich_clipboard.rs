@@ -1,10 +1,10 @@
 //! Rich clipboard ingestion without introducing a second HTML/DOM runtime into the editor.
 //!
-//! GPUI 0.2.x exposes text and images on `ClipboardItem`, but not arbitrary MIME payloads, so the
-//! editor paste path asks the platform for the clipboard's `text/html` flavour and converts the
-//! common rich-text subset to Markdown. Plain text stays the hard fallback: a read that fails,
-//! returns nothing, or converts to the text the clipboard already offers must never make paste
-//! unusable or reformat something the user expected to land verbatim.
+//! GPUI exposes text, images and external file paths on `ClipboardItem`, but not arbitrary MIME
+//! payloads, so the editor paste path asks the platform for the clipboard's `text/html` flavour
+//! and converts the common rich-text subset to Markdown. Plain text stays the hard fallback: a read
+//! that fails, returns nothing, or converts to the text the clipboard already offers must never make
+//! paste unusable or reformat something the user expected to land verbatim.
 //!
 //! Iteration 41 took this module out of the paste path because the platform read spawned a helper
 //! process on the foreground input handler -- about 120 ms per read on macOS, paid on *every*
@@ -98,10 +98,11 @@ fn rtf_to_html(rtf: &str) -> Option<String> {
 
 /// The single place in this workspace that is allowed to use `unsafe`.
 ///
-/// GPUI 0.2.2's `ClipboardItem` carries text and images only, so the clipboard's HTML flavour has
-/// to come from AppKit directly. The alternative was `/usr/bin/osascript`, which measured ~120 ms
-/// per read because it starts an AppleScript interpreter and marshals the payload through a
-/// `data HTML` hex envelope; this reads the same pasteboard in tens of microseconds. The exception
+/// GPUI's `ClipboardItem` carries text, images and external file paths, but no HTML flavour, so
+/// the clipboard's HTML flavour has to come from AppKit directly. The alternative was
+/// `/usr/bin/osascript`, which measured ~120 ms per read because it starts an AppleScript
+/// interpreter and marshals the payload through a `data HTML` hex envelope; this reads the same
+/// pasteboard in tens of microseconds. The exception
 /// is a whole module rather than a single function so the audit can pin it by path, and
 /// `unsafe_code` stays `deny` in every other crate and module of the workspace.
 #[cfg(target_os = "macos")]

@@ -734,7 +734,9 @@ impl SettingsWindow {
         self.theme_status = Some("Reloading local theme files…".into());
         cx.notify();
         cx.spawn(async move |this, cx| {
-            let task = gpui::background_executor().spawn(async { theme::loader::load_registry() });
+            let task = cx
+                .background_executor()
+                .spawn(async { theme::loader::load_registry() });
             let bundle = task.await;
             let diagnostic_count = bundle.diagnostics.len();
             let _ = this.update(cx, move |settings, cx| {
@@ -776,7 +778,8 @@ impl SettingsWindow {
                 });
                 return;
             };
-            let task = gpui::background_executor()
+            let task = cx
+                .background_executor()
                 .spawn(async move { theme::loader::install_theme_file(&selected) });
             let result = task.await;
             let _ = this.update(cx, move |settings, cx| {
@@ -930,7 +933,7 @@ impl SettingsWindow {
         self.plugin_status = Some(format!("Storing {label} in the OS credential store…"));
         cx.notify();
         cx.spawn(async move |this, cx| {
-            let task = gpui::background_executor().spawn(async move {
+            let task = cx.background_executor().spawn(async move {
                 tts_host::store_secret(&plugin_id, &slot, &secret)
                     .map_err(|error| error.to_string())
             });
@@ -961,7 +964,7 @@ impl SettingsWindow {
         self.plugin_status = Some(format!("Clearing {label}…"));
         cx.notify();
         cx.spawn(async move |this, cx| {
-            let task = gpui::background_executor().spawn(async move {
+            let task = cx.background_executor().spawn(async move {
                 tts_host::delete_secret(&plugin_id, &slot).map_err(|error| error.to_string())
             });
             let result = task.await;
@@ -1006,7 +1009,7 @@ impl SettingsWindow {
                 return;
             };
             let background_store = store.clone();
-            let task = gpui::background_executor().spawn(async move {
+            let task = cx.background_executor().spawn(async move {
                 let result = background_store.install(&selected);
                 let catalog = background_store.discover();
                 (result, catalog)
@@ -1025,8 +1028,7 @@ impl SettingsWindow {
                 });
                 cx.notify();
             });
-            let _ = cx
-                .update(|cx| Self::publish_plugin_catalog(target_workspace, workspace_catalog, cx));
+            cx.update(|cx| Self::publish_plugin_catalog(target_workspace, workspace_catalog, cx));
         })
         .detach();
     }
@@ -1041,7 +1043,7 @@ impl SettingsWindow {
         cx.spawn(async move |this, cx| {
             let background_store = store.clone();
             let id_for_task = plugin_id.clone();
-            let task = gpui::background_executor().spawn(async move {
+            let task = cx.background_executor().spawn(async move {
                 let result: Result<(), String> = if enabled {
                     let catalog = background_store.discover();
                     let component = catalog
@@ -1097,8 +1099,7 @@ impl SettingsWindow {
                 });
                 cx.notify();
             });
-            let _ = cx
-                .update(|cx| Self::publish_plugin_catalog(target_workspace, workspace_catalog, cx));
+            cx.update(|cx| Self::publish_plugin_catalog(target_workspace, workspace_catalog, cx));
         })
         .detach();
     }
@@ -1113,7 +1114,7 @@ impl SettingsWindow {
         cx.spawn(async move |this, cx| {
             let background_store = store.clone();
             let id_for_task = plugin_id.clone();
-            let task = gpui::background_executor().spawn(async move {
+            let task = cx.background_executor().spawn(async move {
                 let result = background_store.uninstall(&id_for_task);
                 let catalog = background_store.discover();
                 (result, catalog)
@@ -1129,8 +1130,7 @@ impl SettingsWindow {
                 });
                 cx.notify();
             });
-            let _ = cx
-                .update(|cx| Self::publish_plugin_catalog(target_workspace, workspace_catalog, cx));
+            cx.update(|cx| Self::publish_plugin_catalog(target_workspace, workspace_catalog, cx));
         })
         .detach();
     }
@@ -1511,7 +1511,7 @@ impl SettingsWindow {
             self.font_filter_drag_anchor = Some(anchor);
         }
         self.font_filter.focused = true;
-        window.focus(&self.font_filter_focus);
+        window.focus(&self.font_filter_focus, cx);
         self.restart_font_filter_blink(cx);
     }
 
@@ -1682,7 +1682,9 @@ impl SettingsWindow {
         self.font_filter_blink_running = true;
         cx.spawn(async move |this, cx| {
             loop {
-                Timer::after(Duration::from_millis(500)).await;
+                cx.background_executor()
+                    .timer(Duration::from_millis(500))
+                    .await;
                 let keep_going = this
                     .update(cx, |settings, cx| {
                         if !settings.font_filter.focused || settings.font_picker.is_none() {
@@ -1983,7 +1985,8 @@ impl SettingsWindow {
         };
         self.repo_size_in_flight = true;
         cx.spawn(async move |this, cx| {
-            let task = gpui::background_executor()
+            let task = cx
+                .background_executor()
                 .spawn(async move { crate::git::repo_disk_report(&root) });
             let report = task.await;
             let _ = this.update(cx, move |settings, cx| {
@@ -2027,8 +2030,9 @@ impl SettingsWindow {
         };
         self.last_commit_in_flight = true;
         cx.spawn(async move |this, cx| {
-            let task =
-                gpui::background_executor().spawn(async move { crate::git::head_commit(&root) });
+            let task = cx
+                .background_executor()
+                .spawn(async move { crate::git::head_commit(&root) });
             let answer = task.await;
             let _ = this.update(cx, move |settings, cx| {
                 settings.last_commit_in_flight = false;
@@ -2082,7 +2086,7 @@ impl SettingsWindow {
             // `git init` answers in tens of milliseconds; five tries cover a loaded disk without
             // turning the row into a permanent poll.
             for _ in 0..SETTINGS_GIT_INIT_POLLS {
-                gpui::background_executor()
+                cx.background_executor()
                     .timer(Duration::from_millis(SETTINGS_GIT_INIT_POLL_MS))
                     .await;
                 let answered = this.update(cx, |settings, cx| {
@@ -2333,7 +2337,7 @@ impl SettingsWindow {
                         this.font_filter.clear();
                         this.font_filter_list_query.clear();
                         this.font_filter.focused = true;
-                        window.focus(&this.font_filter_focus);
+                        window.focus(&this.font_filter_focus, cx);
                         this.restart_font_filter_blink(cx);
                     }))
                     .child(family),

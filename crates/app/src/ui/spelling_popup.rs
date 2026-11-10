@@ -135,9 +135,10 @@ impl PopupInputs<'_> {
 
     /// The label a screen reader would announce (handbook §11.5).
     ///
-    /// Kept as a string rather than attached to an element because GPUI 0.2.2 has no accessibility
-    /// role to attach it to — the handbook anticipates exactly that and accepts it, on the grounds
-    /// that every gesture here is reachable from the keyboard. It is not *drawn*: the drawn surface is
+    /// Kept as a string rather than attached to an element because this popup has no element role
+    /// of its own, so GPUI's accessibility tree has nothing to attach it to — the handbook
+    /// anticipates exactly that and accepts it, on the grounds that every gesture here is reachable
+    /// from the keyboard. It is not *drawn*: the drawn surface is
     /// one line by the reader's own instruction, and a third muted line of prose under it was the old
     /// popup's actual appearance, which is one of the things this replaced.
     #[must_use]

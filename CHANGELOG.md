@@ -1,5 +1,42 @@
 # Changelog
 
+## Iteration 111 — GPUI 0.3.9, the maintained snapshot — 2026-11-10
+
+The whole interface layer moves from the retired `gpui 0.2.2` release to the pinned `gpui-pre`
+0.3.9 line (`ADR-0253`). This is a port, not a redesign: no window looks or behaves differently, and
+no feature is added.
+
+- **Dependencies.** `gpui = { package = "gpui-pre", version = "=0.3.9" }`,
+  `gpui-platform = { package = "gpui-pre-platform", version = "=0.3.9", features = ["font-kit",
+  "x11", "wayland"] }`. The library is still named `gpui`, so imports are unchanged and there is one
+  GPUI in the graph. `tree-sitter 0.26.13` / `tree-sitter-md 0.5.3` stay: 0.3.9 does not depend on
+  them and they already build and pass.
+- **Entry point.** `Application::new()` is gone; `main.rs` builds through
+  `gpui_platform::application()`. The `on_open_urls`/`on_reopen` callbacks and `run` keep their shape.
+- **The eleven API replacements, at the call sites, with no compatibility shim:**
+  `gpui::Timer::after(d)` → `cx.background_executor().timer(d).await` (5 sites);
+  `gpui::background_executor()` → `cx.background_executor()`; `Corner` → `Anchor`;
+  `Menu` gained `disabled: false`; `.flex_grow()` → `.flex_grow_1()`;
+  `max_offset_for_scrollbar()` is now a `Point<Pixels>` (the scrollbar reads `.y`);
+  `window.focus(&handle)` → `window.focus(&handle, cx)`; `paint_image(bounds, corners, …)` →
+  `paint_image(bounds, image_bounds, corners, …)`; `ShapedLine::paint/paint_background` gained
+  `TextAlign` and an alignment width (`TextAlign::default(), None`); `ClipboardEntry::ExternalPaths`
+  is a new arm in the rich-paste match; and `AsyncApp::update` no longer returns a `Result`.
+- **Windows.** `fxc.exe` is still required: it is in `gpui-pre-windows/build.rs`, not in the core
+  crate, so `scripts/windows_fxc.sh`, the Justfile export and CI's SDK step stay. The Windows-only
+  source (`window.is_maximized`, `window.window_handle`, `WindowControlArea`, `window_control_area`)
+  was checked against 0.3.9, and none of the changed APIs is platform-gated.
+- **Metadata.** `iteration = 111` in `Cargo.toml` (the file still said 106 while HEAD and the ADRs
+  said 110). Version stays `CARGO_PKG_VERSION` + iteration through `INKVAULT_VERSION`.
+- **Docs.** `docs/adr/0253-…`, `docs/working/inkvault-iteration-111-worklog.md`,
+  `docs/working/inkvault-iteration-111-worklog-migration-scope.md` (API table and manual checklist), and banners on the
+  foundation research and the GPUI upgrade supplement, whose "stay on 0.2.2" decision is superseded.
+- **Verification.** `cargo check --workspace --all-targets --all-features`, `cargo fmt --all --check`,
+  `cargo clippy --workspace --all-targets --all-features -- -D warnings` and
+  `cargo test --workspace --locked` pass. A full Windows build was **not** run: cross-checking on
+  macOS stops in `openssl-sys`, which needs a Windows Perl/MSVC toolchain. The release workflow still
+  owns that build.
+
 ## Iteration 110 — a picture is one keystroke, a deleted note is not a phantom, and a Git case book — 2026-11-09
 
 Two reader-reported defects, one reference document, and the gap tests the document named.

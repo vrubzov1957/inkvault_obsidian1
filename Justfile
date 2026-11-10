@@ -1,7 +1,8 @@
 set shell := ["bash", "-eu", "-o", "pipefail", "-c"]
 
-# GPUI 0.2.2 compiles its shaders with `fxc.exe` from the Windows SDK while building for Windows,
-# and only looks for it in `$GPUI_FXC_PATH`, on `PATH` and at one hard-coded SDK version. Exporting
+# GPUI's Windows backend (gpui-pre 0.3.9) compiles its shaders with `fxc.exe` from the Windows SDK
+# while building for Windows, and only looks for it in `$GPUI_FXC_PATH`, on `PATH` and at one
+# hard-coded SDK version. Exporting
 # the resolved path once, here, is what makes *every* recipe that compiles GPUI work on a host the
 # dependency does not know: `just test` and `just clippy` compile it too, and a per-recipe prefix on
 # the four recipes that happened to be edited is how that gap stayed invisible. The script prints
@@ -26,7 +27,7 @@ python := "bash ./scripts/run-python.sh"
 default:
     @just --list
 
-# The version this tree is: `0.1.0-103`, or `0.1.0` when the manifest names no positive iteration.
+# The version this tree is: `0.1.0-111`, or `0.1.0` when the manifest names no positive iteration.
 version:
     @{{python}} ./scripts/project_version.py
 

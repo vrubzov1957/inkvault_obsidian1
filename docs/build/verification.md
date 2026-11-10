@@ -350,7 +350,7 @@ just check
 just package-macos
 ```
 
-If native diagnostics expose a GPUI 0.2.2 incompatibility, keep the exact diagnostics and follow the handbook upstream/ADR process instead of changing the pinned foundation dependency opportunistically.
+If native diagnostics expose a GPUI 0.3.9 incompatibility, keep the exact diagnostics and follow the handbook upstream/ADR process instead of changing the pinned foundation dependency opportunistically.
 
 For this hotfix, make the first run with a backtrace enabled so any remaining lifecycle fault is actionable:
 
@@ -377,7 +377,7 @@ Use a disposable Git-backed vault with one clean and one modified note, at least
 13. Repeat state restoration after forced termination, but first stop interaction for more than one checkpoint interval. Verify the latest completed checkpoint restores. Then force-quit inside the one-second checkpoint window and confirm the documented bounded loss window rather than assuming zero-loss persistence.
 14. Confirm a legacy Iteration 10 session file still opens normally: missing `selection_anchor_offset` must behave as insertion caret only.
 15. Capture a fresh macOS screenshot of the toolbar/history popup and one editor screenshot containing both actual indentation and a soft-wrapped continuation row.
-16. **Crash regression:** cold-start directly into a note with long wrapped text/list items. The app must not panic in `gpui-0.2.2/src/elements/text.rs`. Before interacting, resize the window enough to rewrap the note, then click/drag the caret and use Up/Down. This exercises list-row construction, prepaint, cache publication and event-time geometry in sequence.
+16. **Crash regression:** cold-start directly into a note with long wrapped text/list items. The app must not panic in `gpui-pre-0.3.9/src/elements/text.rs`. Before interacting, resize the window enough to rewrap the note, then click/drag the caret and use Up/Down. This exercises list-row construction, prepaint, cache publication and event-time geometry in sequence.
 17. During Japanese IME testing, switch notes or otherwise invalidate the old composition range, then continue/cancel the platform composition. A rejected stale range must not destroy redo state or leave a phantom composition transaction.
 18. **Caret-follow scrolling:** place the caret near the bottom edge of a long note and hold Down. The editor viewport must advance by the minimum pixel amount needed to keep the shaped caret visible; repeat while moving through multiple soft-wrapped rows of the same logical source line. Hold Up at the top edge and verify symmetric upward scrolling. Also cross logical-line boundaries with Left/Right and confirm the caret never disappears outside the viewport.
 19. **Fenced-code focus stability:** use a one-line and a multi-line fenced code block. Move the caret into and out of the block repeatedly. The background must remain one connected rounded surface with the same outer top/bottom spacing in both states; focus may reveal/hide the raw fence markers/info string, but must not create detached blank strips or remove the outer corners.

@@ -1085,7 +1085,7 @@ impl WorkspaceWindow {
             editor_font_size: self.app.settings.font_size,
         };
         // The one line the popup draws has no room for a keystroke hint, and the handbook's
-        // accessibility label (§11.5) has no element role to attach to in GPUI 0.2.2. A tooltip is
+        // accessibility label (§11.5) has no element role to attach to. A tooltip is
         // the surface that is actually available: it says the same sentence, it costs no height, and
         // it is the only place the reader can find out that ⌥↩ applies the plan now rather than
         // waiting for the boundary.

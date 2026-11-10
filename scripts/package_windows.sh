@@ -211,7 +211,7 @@ if [ "$verify_only" -eq 0 ]; then
     # because cargo itself is a Windows program here, and under WSL that is not a no-op.
     export CARGO_TARGET_DIR="$(to_native_path "$root/target")"
 
-    # GPUI 0.2.2 compiles its shaders with `fxc.exe` from the Windows SDK, and only looks for it in
+    # GPUI 0.3.9 compiles its shaders with `fxc.exe` from the Windows SDK, and only looks for it in
     # three fixed places that a stock SDK installation matches none of. Resolved here so a host with
     # any installed SDK builds, rather than failing with "Failed to find fxc.exe" from inside a
     # dependency's build script. The Justfile exports the same value for every other recipe.

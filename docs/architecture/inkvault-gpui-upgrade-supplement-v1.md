@@ -1,9 +1,16 @@
 # InkVault — gpui upgrade supplement v1
 
-**Дата:** 2026-10-09
-**Статус:** решение по InkVault + руководство по gpui для новых проектов
+**Дата:** 2026-10-09 (дополнено 2026-11-10)
+**Статус:** Часть 1 **заменена** [ADR-0253](../adr/0253-iteration-111-gpui-is-the-pinned-pre-snapshot.md); Часть 2 — руководство по gpui для новых проектов
 **Основание:** `inkvault-foundation-research-v2.md` (§4.1, §5.1, §28), ADR-0038, ADR-0043, handbook §35.
-**Что меняет в основном research:** только обоснование в §5.1 и один новый источник в той же таблице. Решение (exact pin) не меняется. Подробно в §1.3.
+**Что меняет в основном research:** только обоснование в §5.1 и один новый источник в той же таблице. Подробно в §1.3.
+
+> **Баннер (2026-11-10, итерация 111).** Решение Части 1 «остаёмся на `gpui = 0.2.2`» больше не
+> действует: InkVault переведён на `gpui-pre` **0.3.9** и `gpui-pre-platform` **0.3.9** (exact pins),
+> см. ADR-0253. Часть 1 сохранена как история решения и его триггеров; Часть 2 остаётся полезным
+> руководством, но её примеры версий (0.3.8) и таблицу §2.6 надо читать с поправкой на 0.3.9.
+> Триггер §1.4 «требование продукта» сработал: читатель попросил полный переход, а не потому, что
+> 0.2.2 перестала собираться.
 
 ---
 
@@ -11,7 +18,7 @@
 
 ## 1.1. Принято
 
-1. **InkVault остаётся на опубликованном `gpui = "=0.2.2"` (crates.io, exact pin).** Переход на Zed (git rev) или на снимок `gpui-pre` сейчас не делаем. Пересмотр — только по триггерам из §1.4.
+1. ~~**InkVault остаётся на опубликованном `gpui = "=0.2.2"` (crates.io, exact pin).**~~ **Заменено ADR-0253:** InkVault на `gpui-pre = "=0.3.9"` + `gpui-pre-platform = "=0.3.9"`. Абзац оставлен как запись исходного решения.
 2. **Отдельно и срочно (не gpui):** `wasmtime = "=48.0.1"` → `"=48.0.5"` отдельным PR. Версия 48.0.1 затронута пятью RustSec-записями (см. §1.2, п. 7).
 
 ## 1.2. Почему
@@ -159,11 +166,11 @@ diff -rq zed-check/crates/gpui/src gpui-pre-0.3.8/src
 |---|---|
 | Прототип, личный проект, быстрый старт | B (`gpui-pre`) с проверкой SHA |
 | Продукт с политикой «только официальный источник» | A (git rev тега) |
-| InkVault сейчас | 0.2.2 из crates.io (Часть 1) |
+| InkVault сейчас | `gpui-pre` 0.3.9 из crates.io (ADR-0253) |
 
 ## 2.6. Отличия свежего gpui/Zed от gpui 0.2.2 (проверено по исходникам)
 
-| Область | gpui 0.2.2 (crates.io, 2025-10) | Zed v1.23.2 / снимок 0.3.8 | Что это значит на практике |
+| Область | gpui 0.2.2 (crates.io, 2025-10) | Zed v1.23.2 / снимок 0.3.9 | Что это значит на практике |
 |---|---|---|---|
 | Источник | опубликован один крейт `gpui` | git-монорепо (A) или крейты `gpui-pre-*` (B) | вариант A требует git-зависимостей и `[patch]` |
 | Структура | платформы внутри `gpui` | `gpui` + `gpui_platform` + `gpui_macos`/`linux`/`windows`/`wgpu`/`web`/`apple` | ищите платформенный код в другом крейте |
@@ -171,14 +178,14 @@ diff -rq zed-check/crates/gpui/src gpui-pre-0.3.8/src
 | Рендер macOS | blade-graphics | собственный Metal-путь в `gpui_macos`, без blade | все замеры старой версии не переносятся |
 | Рендер Linux | blade | wgpu через `gpui_wgpu` | новая зависимость, проверить драйверы GPU на целевых машинах |
 | Рендер Windows | DirectX + fxc | DirectX + fxc (`gpui_windows/build.rs`) | `GPUI_FXC_PATH` по-прежнему нужен |
-| Таймеры | `gpui::Timer::after` | `gpui::Timer` не экспортируется; `cx.background_executor().timer(d)` возвращает `Task<()>` | пять вызовов `Timer::after` в InkVault надо заменить |
+| Таймеры | `gpui::Timer::after` | `gpui::Timer` не экспортируется; `cx.background_executor().timer(d)` возвращает `Task<()>` | вызовы `Timer::after` в InkVault заменены (итерация 111) |
 | `on_reopen` | inert на Linux/Windows | реализован на всех бэкендах | снимается ограничение §35 |
 | Tooltip | нет задержки | `tooltip_show_delay` и `hoverable_tooltip` | placement всё ещё не настраивается |
 | Clipboard | `String`, `Image` | `String`, `Image`, `ExternalPaths` | HTML по-прежнему только через платформенный код |
 | `taffy` | `=0.9.0` | `=0.13.0` (workspace main) | layout поведения может отличаться |
 | `ListScrollEvent` | поля `visible_range`, `count`, `is_scrolled` | добавлено `is_following_tail` | для читателей полей несущественно |
 | Форки | нет | Zed-форки `font-kit`, `xim`, `scap`, `async-tar`, `wasm_thread` | добавить в `deny.toml` |
-| Toolchain | 1.98.0 (InkVault) | 1.98.1 (main) | сверить на SHA |
+| Toolchain | 1.98.0 (InkVault) | 1.98.1 (main) | InkVault запинен на 1.99.1 через `scripts/cargo_toolchain.sh` |
 | Лицензия графа | Apache-2.0 | Apache-2.0 у платформенного графа; `ui`, `theme`, `terminal`, `component` — GPL-3.0-or-later | не тянуть Zed-UI в закрытый код |
 
 ## 2.7. Грабли, проверенные на исходниках

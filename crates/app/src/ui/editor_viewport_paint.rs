@@ -7,7 +7,9 @@
 //! element path.
 
 use crate::render_telemetry::{self, Counter, Stage};
-use gpui::{Bounds, ContentMask, IntoElement, Pixels, Point, ShapedLine, canvas, prelude::*, px};
+use gpui::{
+    Bounds, ContentMask, IntoElement, Pixels, Point, ShapedLine, TextAlign, canvas, prelude::*, px,
+};
 use std::{cell::RefCell, rc::Rc, sync::Arc};
 
 #[derive(Clone)]
@@ -124,10 +126,22 @@ pub fn overlay(scene: ViewportScene) -> impl IntoElement {
                                 row.bounds.origin.y,
                             ),
                         };
-                        let _ = row
-                            .line
-                            .paint_background(origin, row.line_height, window, cx);
-                        let _ = row.line.paint(origin, row.line_height, window, cx);
+                        let _ = row.line.paint_background(
+                            origin,
+                            row.line_height,
+                            TextAlign::default(),
+                            None,
+                            window,
+                            cx,
+                        );
+                        let _ = row.line.paint(
+                            origin,
+                            row.line_height,
+                            TextAlign::default(),
+                            None,
+                            window,
+                            cx,
+                        );
                     }
                 },
             );

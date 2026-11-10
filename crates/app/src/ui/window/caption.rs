@@ -20,7 +20,7 @@ use super::*;
 pub(super) fn windows_caption_cluster(window: &Window) -> Option<gpui::Div> {
     #[cfg(target_os = "windows")]
     {
-        // Read per frame rather than cached: gpui 0.2.2 has no window-state callback on Windows, but
+        // Read per frame rather than cached: gpui has no window-state callback on Windows, but
         // maximizing resizes the client area, and that resize repaints us -- so the glyph is correct
         // on the very frame the window changes state.
         let maximize_icon = if window.is_maximized() {

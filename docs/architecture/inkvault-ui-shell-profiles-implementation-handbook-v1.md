@@ -531,4 +531,4 @@ Paths are relative to the supplied source pack. Use symbol search rather than co
 | Flat list/minimap | `mod.rs` flat renderer, `crates/app/src/ui/minimap.rs`, ADR-0088 |
 | Notices/conflicts | `show_notice`, `crates/app/src/ui/conflict_banner.rs` |
 
-The source pack uses GPUI `0.2.2` and `atomic-write-file = 0.3.1`; this handbook does not add dependencies.
+The source pack uses GPUI `0.3.9` (`gpui-pre`, ADR-0253) and `atomic-write-file = 0.3.1`; this handbook does not add dependencies.

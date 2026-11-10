@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 #
-# Print the path to `fxc.exe`, the shader compiler GPUI 0.2.2 runs while building for Windows.
+# Print the path to `fxc.exe`, the shader compiler GPUI's Windows backend (`gpui-pre-windows`
+# 0.3.9) runs while building for Windows.
 #
 # GPUI's own build script only looks in three places: `$GPUI_FXC_PATH`, `where.exe fxc.exe`, and one
 # hard-coded Windows SDK version. The middle one fails because no SDK `bin` directory is on `PATH` in

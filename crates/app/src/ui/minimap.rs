@@ -237,7 +237,7 @@ pub fn render(
 
             // `editor-minimap` already owns BG_EDITOR, so custom paint does not submit a redundant
             // background quad. Besides saving one quad per frame, this avoids passing a semantic
-            // ThemeColorToken directly to `fill` (GPUI 0.2.2 accepts concrete Hsla/Rgba there).
+            // ThemeColorToken directly to `fill` (GPUI accepts concrete Hsla/Rgba there).
             if let Some(image) = image {
                 let clip_bounds = window.content_mask().bounds.intersect(&bounds);
                 window.with_content_mask(
@@ -253,8 +253,14 @@ pub fn render(
                             gpui::Point::new(bounds.origin.x, bounds.origin.y + px(y)),
                             size(bounds.size.width, px(map_height.max(1.0))),
                         );
-                        let _ =
-                            window.paint_image(image_bounds, Default::default(), image, 0, false);
+                        let _ = window.paint_image(
+                            image_bounds,
+                            image_bounds,
+                            Default::default(),
+                            image,
+                            0,
+                            false,
+                        );
                         render_telemetry::increment(Counter::MinimapPaintOps);
                         render_telemetry::increment(Counter::KnownPaintOps);
                     },

@@ -84,11 +84,9 @@ pub fn install(cx: &mut App) {
     // foreground thread, which is the only thread allowed to touch them.
     cx.spawn(async move |cx| {
         while let Ok(vault) = requests.recv().await {
-            // `Err` means the app is gone, so there is no window left to raise and no point in
-            // waiting for the next request.
-            if cx.update(|cx| activate_vault_window(cx, &vault)).is_err() {
-                return;
-            }
+            // GPUI 0.3 cancels this task with the app; there is no window left to raise once
+            // the app is gone, so there is no error to wait for here.
+            cx.update(|cx| activate_vault_window(cx, &vault));
         }
     })
     .detach();

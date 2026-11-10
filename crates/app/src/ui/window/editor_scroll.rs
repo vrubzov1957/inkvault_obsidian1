@@ -531,7 +531,7 @@ pub(super) fn stable_fraction_within_block(
 ///
 /// **The sign is part of the contract, and it is positive.** `ListOffset::offset_in_item` is the
 /// distance from the block's own top to the viewport's top — a magnitude *into* the block, never out
-/// of it. GPUI 0.2.2 assumes exactly that, in five places at once:
+/// of it. GPUI assumes exactly that, in five places at once:
 ///
 /// * `list.rs:333` — `cursor.start().height + current_offset.offset_in_item`;
 /// * `list.rs:467` — `summary.height + logical_scroll_top.offset_in_item - drag_offset`;

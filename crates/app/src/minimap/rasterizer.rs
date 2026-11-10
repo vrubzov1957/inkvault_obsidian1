@@ -4,7 +4,7 @@ use super::model::{
 };
 use inkvault_core::{DocumentId, Revision};
 
-/// Colors are stored in BGRA byte order because GPUI 0.2.2's `RenderImage` contract consumes
+/// Colors are stored in BGRA byte order because GPUI's `RenderImage` contract consumes
 /// cached image bytes in BGRA format.
 #[derive(Clone, Copy, Debug)]
 pub struct MinimapPalette {

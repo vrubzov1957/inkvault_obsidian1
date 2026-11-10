@@ -344,7 +344,7 @@ impl WorkspaceWindow {
             bounds: Rc::new(RefCell::new(None)),
         });
         let focus = self.focus_handle.clone();
-        let _ = window.update(cx, |_, window, _| window.focus(&focus));
+        let _ = window.update(cx, |_, window, app| window.focus(&focus, app));
         cx.notify();
     }
 

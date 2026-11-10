@@ -6,7 +6,7 @@
 
 use super::*;
 use crate::i18n::tr;
-use gpui::{Corner, RenderImage, anchored, point};
+use gpui::{Anchor, RenderImage, anchored, point};
 
 /// The element id of one profile row in the document menu. Static per profile, so the id is a
 /// constant the tests and the guards can name rather than a formatted string.
@@ -362,7 +362,9 @@ impl WorkspaceWindow {
         };
         let pending_key = tooltip.key.clone();
         cx.spawn(async move |this, cx| {
-            Timer::after(Duration::from_millis(450)).await;
+            cx.background_executor()
+                .timer(Duration::from_millis(450))
+                .await;
             let _ = this.update(cx, move |workspace, cx| {
                 if workspace.file_tooltip_generation != generation
                     || workspace.file_tooltip_pending_key.as_deref() != Some(pending_key.as_str())
@@ -497,7 +499,7 @@ impl WorkspaceWindow {
             return div();
         };
 
-        // GPUI 0.2.2's stock tooltip is pointer-anchored and only edge-flips, so file rows use a
+        // GPUI's stock tooltip is pointer-anchored and only edge-flips, so file rows use a
         // tiny workspace-owned overlay instead. Sidebar tooltips prefer the empty area immediately
         // to the right of the sidebar; breadcrumbs prefer the row below. Only when that placement
         // cannot fit do we fall back above/right, which keeps the hovered filename unobscured.
@@ -707,7 +709,7 @@ impl WorkspaceWindow {
             // The document ellipsis lives inside the fixed top command bar, so its menu hangs from the
             // bar's bottom edge — with its *right* edge under the button, because the button is at the
             // end of the bar and a left-anchored menu would run off the window.
-            ContextMenuTarget::Document => anchored().anchor(Corner::TopRight).position(point(
+            ContextMenuTarget::Document => anchored().anchor(Anchor::TopRight).position(point(
                 menu.position.x + px(30.0 * zoom),
                 px((NORMAL_TOPBAR_HEIGHT + EDITOR_TOOLBAR_CONTROL_GAP) * zoom),
             )),
@@ -1429,7 +1431,7 @@ impl WorkspaceWindow {
                                         SidebarFileView::Flat => RenameSurface::Flat,
                                     };
                                     this.begin_rename_on(file_id, surface);
-                                    window.focus(&this.focus_handle);
+                                    window.focus(&this.focus_handle, cx);
                                     cx.notify();
                                 }),
                             ))
@@ -1783,6 +1785,7 @@ impl WorkspaceWindow {
                             |_, _, _| (),
                             move |bounds, _, window, _| {
                                 let _ = window.paint_image(
+                                    bounds,
                                     bounds,
                                     Default::default(),
                                     image.clone(),

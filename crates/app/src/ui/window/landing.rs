@@ -334,7 +334,7 @@ impl LandingWindow {
             let path = busy.path.clone();
             let owner = busy.owner.clone();
             let acknowledged =
-                gpui::background_executor()
+                cx.background_executor()
                     .spawn(async move { crate::activation::request_activation(&owner, &path) })
                     .await;
             if acknowledged {
@@ -520,7 +520,8 @@ impl LandingWindow {
 
         let settings = self.settings.clone();
         let diagnostics = self.diagnostics;
-        let task = gpui::background_executor()
+        let task = cx
+            .background_executor()
             .spawn(async move { bootstrap::prepare_workspace(path, false) });
         cx.spawn(async move |this, cx| match task.await {
             Ok(init) => {
@@ -582,7 +583,7 @@ impl LandingWindow {
         self.create_encrypted = Some(CreateEncryptedState::new());
         self.restart_create_caret_blink(cx);
         let focus = self.ensure_focus_handle(cx);
-        window.focus(&focus);
+        window.focus(&focus, cx);
         cx.notify();
     }
 
@@ -604,7 +605,7 @@ impl LandingWindow {
         self.create_caret_blink_running = true;
         cx.spawn(async move |this, cx| {
             loop {
-                Timer::after(CARET_BLINK).await;
+                cx.background_executor().timer(CARET_BLINK).await;
                 let keep_going = this
                     .update(cx, |landing, cx| {
                         if landing.create_encrypted.is_none() {
@@ -676,7 +677,7 @@ impl LandingWindow {
             state.active_mut().set_selection(usize::MAX, usize::MAX);
         }
         let focus = self.ensure_focus_handle(cx);
-        window.focus(&focus);
+        window.focus(&focus, cx);
         self.restart_create_caret_blink(cx);
     }
 
@@ -705,7 +706,7 @@ impl LandingWindow {
         let settings = self.settings.clone();
         let diagnostics = self.diagnostics;
         let source_window = window.window_handle();
-        let task = gpui::background_executor().spawn(async move {
+        let task = cx.background_executor().spawn(async move {
             bootstrap::create_encrypted_workspace(parent, name, passphrase, confirmation)
         });
         cx.spawn(async move |this, cx| match task.await {
@@ -934,7 +935,7 @@ impl LandingWindow {
         let settings = self.settings.clone();
         let diagnostics = self.diagnostics;
         cx.spawn(async move |_, cx| {
-            let _ = cx.update(|app| {
+            cx.update(|app| {
                 bootstrap::prepare_and_open_auxiliary(path, settings, diagnostics, false, app);
             });
         })

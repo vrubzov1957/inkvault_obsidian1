@@ -52,7 +52,7 @@ mod ui;
 mod version;
 
 use bootstrap::LaunchOptions;
-use gpui::{App, Application};
+use gpui::App;
 use std::path::PathBuf;
 
 fn main() {
@@ -95,7 +95,9 @@ fn main() {
         }
     }
     render_telemetry::init_from_env();
-    let application = Application::new().with_assets(assets::Assets);
+    // GPUI 0.3.x builds an application through the platform crate: `gpui::Application::new()`
+    // named a renderer directly, and the platform is now chosen by `gpui_platform` for the host.
+    let application = gpui_platform::application().with_assets(assets::Assets);
     // A registered `.md` association delivers the open through the platform, not through `argv`:
     // macOS LaunchServices posts `application:openURLs:`, and Windows and the Linux desktop do the
     // equivalent. GPUI's callback is handed no `App` and no window and may run on the platform

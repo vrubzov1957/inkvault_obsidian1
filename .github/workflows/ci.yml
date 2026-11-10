@@ -54,7 +54,7 @@ jobs:
       - name: Install the pinned toolchain
         shell: bash
         run: rustup show
-      # GPUI 0.2.2 compiles its shaders with `fxc.exe` while building for Windows, and only looks for
+      # GPUI 0.3.9 compiles its shaders with `fxc.exe` while building for Windows, and only looks for
       # it in three fixed places that a stock runner matches none of, so without this the Windows job
       # fails inside the dependency with "Failed to find fxc.exe". No-op off Windows.
       - name: Resolve the Windows SDK shader compiler

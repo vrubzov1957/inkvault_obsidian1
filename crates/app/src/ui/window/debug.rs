@@ -73,7 +73,7 @@ pub(super) fn apply_window_command(
         Command::State | Command::Quit => {
             serde_json::json!({"ok": false, "error": "this command is executed on the entity"})
         }
-        // Clicks are the driver's job: GPUI 0.2.2 answers `dispatch_event` with a private result
+        // Clicks are the driver's job: GPUI answers `dispatch_event` with a private result
         // type (`gpui::window::DispatchEventResult` is not exported), so a click cannot be
         // synthesized from this crate — the call does not even compile with the result dropped,
         // which iteration 93 measured directly rather than assumed. The driver sends a real pointer

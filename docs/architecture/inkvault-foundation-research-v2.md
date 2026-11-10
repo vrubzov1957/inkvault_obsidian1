@@ -7,13 +7,21 @@
 **Приоритет платформ:** macOS → Windows → Linux  
 **Базовая продуктовая гипотеза:** локальный Markdown-vault с UX, близким к Obsidian, но с нативным редактором и системно низкой задержкой на больших vault'ах.
 
+> **Баннер (2026-11-10, итерация 111).** GPUI-часть этого документа обновлена: вместо
+> `gpui = 0.2.2` проект использует `gpui-pre = 0.3.9` и `gpui-pre-platform = 0.3.9` (exact pins), см.
+> [ADR-0253](../adr/0253-iteration-111-gpui-is-the-pinned-pre-snapshot.md). `floem-editor-core`, rope,
+> tree-sitter, SQLite, watcher и остальной стек не менялись. Строки с `0.2.2` ниже — запись
+> исходного решения и источников на 2026-09-03, а не текущая версия.
+
 > Основа v2: исходная постановка/problem pack, `inkvault-novice-research-v1.md`, `inkvault-foundation-research-v1.md` и независимый `inkvault-foundation-research-review-v1.md`. Review не принят автоматически: каждое существенное изменение ниже либо подтверждено первичным источником, либо разрешено через исходные продуктовые ограничения и стоимость поддержки для команды 1–2 человека.
 
 ## Changelog v1 → v2
 
 ### Оставлено
 
-- **GPUI остаётся основным UI-кандидатом**, но только через Phase 0 feasibility gate; использовать опубликованный `gpui 0.2.2`, exact pin и committed `Cargo.lock`.
+- **GPUI остаётся основным UI-кандидатом**, но только через Phase 0 feasibility gate;
+  ~~использовать опубликованный `gpui 0.2.2`~~ — с итерации 111 используется `gpui-pre 0.3.9`
+  (ADR-0253), exact pin и committed `Cargo.lock` сохранены.
 - **Не писать buffer/cursor/selection/undo с нуля:** `floem-editor-core 0.2.0` остаётся базой editor semantics за собственным адаптером.
 - **`DisplayMap` остаётся ключевой собственной подсистемой** для source↔visual mapping, hidden delimiters, replacement objects, caret/selection/hit-testing.
 - **Canonical document coordinate = UTF-8 byte offset.** UTF-16 и tree-sitter `Point` — адаптерные/производные координаты.
@@ -62,7 +70,7 @@
 
 Согласованный stack:
 
-- **UI / windowing / GPU rendering / text shaping / platform input:** `gpui = 0.2.2` из crates.io, exact pin.
+- **UI / windowing / GPU rendering / text shaping / platform input:** `gpui-pre = 0.3.9` из crates.io (ADR-0253; изначально было `gpui = 0.2.2`), exact pin.
 - **Editor semantics:** `floem-editor-core = 0.2.0` за тонким InkVault adapter: buffer, revisions/deltas, undo/redo, cursor/selection, movement, line endings.
 - **Rope:** transitive `lapce-xi-rope = 0.3.2`, доступный через `floem_editor_core::xi_rope`; не добавлять direct `0.4.0` рядом.
 - **Markdown syntax model:** `tree-sitter = 0.26.13` + `tree-sitter-md = 0.5.3` с feature `parser`; default API — `MarkdownParser` + `MarkdownTree`.
@@ -349,13 +357,13 @@ Large-note fixture:
 
 # 4. Framework decision: GPUI vs Floem vs webview
 
-## 4.1. Вариант A — GPUI 0.2.2 + floem-editor-core — **рекомендован**
+## 4.1. Вариант A — GPUI (`gpui-pre` 0.3.9) + floem-editor-core — **рекомендован**
 
 ### Почему
 
 - GPUI создан для GPU-accelerated desktop UI и проверен классом приложения Zed: большой editor, file tree, много state, низкая latency.
 - Он предоставляет low-level control, необходимый для нестандартного `DisplayMap`.
-- На 2026-09-03 официальный crate `gpui 0.2.2` опубликован на crates.io.
+- На 2026-09-03 официальный crate `gpui 0.2.2` опубликован на crates.io; с итерации 111 используется maintained-снимок `gpui-pre 0.3.9` (ADR-0253).
 - Не нужно переиспользовать GPL application/editor code Zed.
 - `floem-editor-core` позволяет не писать самый скучный и багогенный кусок text editor semantics самостоятельно.
 
@@ -426,7 +434,7 @@ GPUI считается финально утверждённым **только
 
 | Подсистема | Рекомендация | Зафиксированная версия | License / замечание |
 |---|---|---:|---|
-| UI | `gpui` | `=0.2.2` | Apache-2.0; crates.io release, не current `zed/main` |
+| UI | `gpui-pre` (lib `gpui`) + `gpui-pre-platform` | `=0.3.9` | Apache-2.0; registry-снимок `zed/main`, не `zed/main` напрямую (ADR-0253) |
 | Editor semantics | `floem-editor-core` | `=0.2.0` | MIT |
 | Rope | через `floem_editor_core::xi_rope` | transitive `0.3.2` | **не** добавлять direct `0.4.0` в Phase 0 |
 | Incremental parser | `tree-sitter` | `=0.26.13` | MIT; current stable checked 2026-09-03 |
@@ -450,7 +458,8 @@ GPUI считается финально утверждённым **только
 Foundation policy:
 
 ```toml
-gpui = "=0.2.2"
+gpui = { package = "gpui-pre", version = "=0.3.9" }
+gpui-platform = { package = "gpui-pre-platform", version = "=0.3.9" }
 ```
 
 - committed `Cargo.lock`;
@@ -2193,7 +2202,7 @@ Best-effort iCloud Drive как обычная folder path — текущий co
 
 ## 30.5. Accessibility depth
 
-Нужно проверить реальным prototype, какой минимум GPUI 0.2.2 даёт для screen readers/focus/text services и сколько custom editor semantics нужно expose. Это release-readiness question, а не повод заранее менять framework.
+Нужно проверить реальным prototype, какой минимум GPUI даёт для screen readers/focus/text services и сколько custom editor semantics нужно expose. Это release-readiness question, а не повод заранее менять framework.
 
 ## 30.6. Advanced filesystem semantics
 
@@ -2300,9 +2309,10 @@ Best-effort iCloud Drive как обычная folder path — текущий co
 
 ## GPUI
 
-**Decision:** `gpui 0.2.2` registry exact pin, feasibility-gated.
+**Decision:** `gpui-pre 0.3.9` registry exact pin, feasibility-gated (ADR-0253; originally
+`gpui 0.2.2`).
 
-**Reason:** low-level control and editor-class performance profile match product thesis; dependency on GPUI stays confined to app layer.
+**Reason:** low-level control and editor-class performance profile match product thesis; dependency on GPUI stays confined to app layer. The 0.3.9 line is the maintained snapshot, while 0.2.2 is no longer republished.
 
 ## Editor semantics / rope
 

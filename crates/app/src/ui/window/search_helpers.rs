@@ -129,11 +129,11 @@ pub(super) fn rebase_source_ranges_after_edit(
     Arc::from(rebased)
 }
 
-// GPUI 0.2.2 maps `text_ellipsis()` to its truncating text-overflow path. On macOS
+// GPUI maps `text_ellipsis()` to its truncating text-overflow path. On macOS
 // that path can leave a font run ending in the middle of a multi-byte UTF-8 codepoint
 // while a container is being resized, which panics inside the platform text system.
 // Dynamic labels therefore use `overflow_hidden()` + `whitespace_nowrap()` while this
-// workspace is pinned to GPUI 0.2.2. This preserves one-line clipping without asking
+// workspace pins GPUI exactly. This preserves one-line clipping without asking
 // GPUI to rewrite the text/run lengths during live sidebar resizing.
 
 pub(super) fn normalize_editor_paste_text(text: &str) -> String {

@@ -19,6 +19,7 @@ inkvault-core = { path = "../core", default-features = false }
 inkvault-plugin-runtime = { path = "../plugin-runtime" }
 inkvault-search-index = { path = "../search-index" }
 gpui.workspace = true
+gpui-platform.workspace = true
 blake3.workspace = true
 zeroize.workspace = true
 async-channel.workspace = true
@@ -36,11 +37,11 @@ tungstenite = { version = "=0.30.0", default-features = false, features = ["hand
 
 [target.'cfg(target_os = "macos")'.dependencies]
 security-framework = "=3.7.0"
-# Read the clipboard's HTML flavour in-process. GPUI 0.2.2's `ClipboardItem` carries text and
-# images only, and the AppleScript bridge that used to stand in for it costs ~120 ms per read --
-# far too slow for the foreground paste handler.
+# Read the clipboard's HTML flavour in-process. GPUI's `ClipboardItem` carries text, images and
+# external file paths, but no HTML flavour, and the AppleScript bridge that used to stand in for it
+# costs ~120 ms per read -- far too slow for the foreground paste handler.
 #
-# `objc2-app-kit` is already in the dependency graph (blade-graphics uses it), so this adds no
+# `objc2-app-kit` is already in the dependency graph (`gpui-pre-macos` uses it), so this adds no
 # crate: with `default-features = false` the only AppKit surface compiled in is `NSPasteboard`,
 # `NSSpellChecker` and their `objc2-foundation` prerequisites. The crate's `default` feature is the
 # whole of AppKit and would pull in objc2-cloud-kit, objc2-core-data, objc2-core-graphics,

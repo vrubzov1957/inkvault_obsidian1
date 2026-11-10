@@ -579,11 +579,11 @@ pub fn prepare_external_and_open(
     });
     cx.spawn(async move |cx| match task.await {
         Ok(init) => {
-            let _ = cx.update(|cx| open_workspace(init, settings, diagnostics, true, cx));
+            cx.update(|cx| open_workspace(init, settings, diagnostics, true, cx));
         }
         Err(message) => {
             tracing::error!(error = %message, "external-file bootstrap failed");
-            let _ = cx.update(|cx| open_landing_with_error(settings, diagnostics, message, cx));
+            cx.update(|cx| open_landing_with_error(settings, diagnostics, message, cx));
         }
     })
     .detach();
@@ -626,13 +626,13 @@ fn prepare_and_open_with_window_role(
         .spawn(async move { prepare_workspace(path, clear_cache) });
     cx.spawn(async move |cx| match task.await {
         Ok(init) => {
-            let _ = cx.update(|cx| {
+            cx.update(|cx| {
                 open_workspace(init, settings, diagnostics, owns_main_window_state, cx);
             });
         }
         Err(message) => {
             tracing::error!(error = %message, "vault bootstrap failed");
-            let _ = cx.update(|cx| {
+            cx.update(|cx| {
                 open_landing_with_error_role(
                     settings,
                     diagnostics,

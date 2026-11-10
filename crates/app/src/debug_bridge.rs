@@ -6,7 +6,7 @@
 //!
 //! ## Why a socket and not a test harness
 //!
-//! GPUI 0.2.2 exposes `Window::dispatch_keystroke` and `Window::dispatch_event`, which is exactly
+//! GPUI exposes `Window::dispatch_keystroke` and `Window::dispatch_event`, which is exactly
 //! "press this key" and "click here" to the window's own dispatch path: the keymap, the action
 //! handlers, the text-input handler, all of it. A socket is the thinnest way to reach those from
 //! outside the process without making the app depend on a test framework, and it survives the case

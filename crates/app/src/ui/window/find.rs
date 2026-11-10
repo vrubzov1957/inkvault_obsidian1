@@ -870,7 +870,7 @@ impl WorkspaceWindow {
         }
         self.search.input_focused = false;
         self.release_filter_fields();
-        window.focus(&self.focus_handle);
+        window.focus(&self.focus_handle, cx);
         self.reset_caret_blink();
         cx.notify();
     }

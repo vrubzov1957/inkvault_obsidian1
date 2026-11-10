@@ -96,8 +96,8 @@ use gpui::{
     HighlightStyle, Hsla, KeyDownEvent, ListAlignment, ListOffset, ListScrollEvent, ListState,
     MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, Render, Rgba,
     ScrollWheelEvent, ShapedLine, SharedString, StatefulInteractiveElement, StyledText, TextAlign,
-    TextLayout, TextRun, Timer, UTF16Selection, WeakEntity, Window, WindowControlArea, canvas, div,
-    fill, font, img, list, outline, prelude::*, px, relative, rems, size,
+    TextLayout, TextRun, UTF16Selection, WeakEntity, Window, WindowControlArea, canvas, div, fill,
+    font, img, list, outline, prelude::*, px, relative, rems, size,
 };
 use inkvault_core::{
     DocumentId, FileId, Revision, SourceOffset, Utf16Offset, VaultRelativePath,
@@ -1489,7 +1489,7 @@ impl EditorTextLayout {
     /// Where a line drawn under this layout's glyphs sits, measured from the layout's own top.
     ///
     /// This is not a guess: it is the expression GPUI itself uses to place a run's own underline
-    /// (`paint_line` in `gpui-0.2.2/src/text_system/line.rs`: the glyph baseline plus 61.8% of the
+    /// (`paint_line` in `gpui-pre-0.3.9/src/text_system/line.rs`: the glyph baseline plus 61.8% of the
     /// descent). It is reproduced rather than approximated because a decoration underline and a
     /// link's own underline have to land on the *same* line — two underlines a pixel apart read as
     /// a mistake, and the whole point of painting the wave ourselves is that it looks like the one
@@ -3150,7 +3150,7 @@ impl WorkspaceWindow {
         );
 
         let focus_handle = cx.focus_handle();
-        window.focus(&focus_handle);
+        window.focus(&focus_handle, cx);
         let workspace_entity = cx.entity();
         let editor_surface =
             cx.new(move |surface_cx| EditorSurface::new(workspace_entity.clone(), surface_cx));
@@ -3180,7 +3180,7 @@ impl WorkspaceWindow {
         let debug_window = window.window_handle();
         cx.spawn(async move |this, cx| {
             loop {
-                Timer::after(EVENT_PUMP).await;
+                cx.background_executor().timer(EVENT_PUMP).await;
                 // Development commands are drained before the tick, so a script's `type` and the
                 // tick that reacts to it are one pump apart instead of one pump plus a frame.
                 while crate::debug_bridge::installed() {
@@ -3996,7 +3996,9 @@ impl WorkspaceWindow {
             token,
         });
         cx.spawn(async move |this, cx| {
-            Timer::after(CODE_COPY_CONFIRMATION_TTL).await;
+            cx.background_executor()
+                .timer(CODE_COPY_CONFIRMATION_TTL)
+                .await;
             let _ = this.update(cx, move |workspace, cx| {
                 if workspace
                     .code_copied
@@ -4030,7 +4032,7 @@ impl WorkspaceWindow {
             let settings = self.app.settings.clone();
             let diagnostics = self.app.diagnostics;
             cx.spawn(async move |_, cx| {
-                let _ = cx.update(|cx| {
+                cx.update(|cx| {
                     bootstrap::prepare_external_and_open(paths, settings, diagnostics, false, cx)
                 });
             })
@@ -6018,11 +6020,11 @@ impl WorkspaceWindow {
             .as_ref()
             .is_some_and(|edit| edit.file_id == file_id)
         {
-            window.focus(&self.focus_handle);
+            window.focus(&self.focus_handle, cx);
             return;
         }
         if self.rename_edit.is_some() && !self.commit_rename() {
-            window.focus(&self.focus_handle);
+            window.focus(&self.focus_handle, cx);
             cx.notify();
             return;
         }
@@ -6040,11 +6042,11 @@ impl WorkspaceWindow {
             // system viewer below, which is the "edit it elsewhere" gesture.
             VaultNodeKind::Image(_) => {
                 self.spawn_open_note(file_id);
-                window.focus(&self.focus_handle);
+                window.focus(&self.focus_handle, cx);
             }
             VaultNodeKind::Markdown => {
                 self.spawn_open_note(file_id);
-                window.focus(&self.focus_handle);
+                window.focus(&self.focus_handle, cx);
             }
         }
         cx.notify();
@@ -6279,7 +6281,9 @@ impl WorkspaceWindow {
         self.disable_read_aloud_follow_for_manual_scroll();
         cx.spawn(async move |this, cx| {
             loop {
-                Timer::after(EDITOR_DRAG_AUTOSCROLL_TICK).await;
+                cx.background_executor()
+                    .timer(EDITOR_DRAG_AUTOSCROLL_TICK)
+                    .await;
                 let Ok(keep_running) = this.update(cx, |workspace, cx| {
                     workspace.tick_editor_drag_autoscroll(generation, cx)
                 }) else {
@@ -7023,7 +7027,9 @@ impl WorkspaceWindow {
         let generation = self.caret_reveal_generation;
         cx.spawn(async move |this, cx| {
             for step in 1..=CARET_ENTER_SCROLL_FRAMES {
-                Timer::after(CARET_ENTER_SCROLL_FRAME).await;
+                cx.background_executor()
+                    .timer(CARET_ENTER_SCROLL_FRAME)
+                    .await;
                 let _ = this.update(cx, move |workspace, cx| {
                     if workspace.caret_reveal_generation != generation
                         || workspace.vault.active_document != Some(document_id)
@@ -8535,7 +8541,7 @@ impl WorkspaceWindow {
         cx: &mut Context<Self>,
     ) {
         self.begin_rename_selected();
-        window.focus(&self.focus_handle);
+        window.focus(&self.focus_handle, cx);
         cx.notify();
     }
 
@@ -8962,7 +8968,7 @@ impl WorkspaceWindow {
             self.search_mouse_selection_anchor_utf16 = Some(anchor);
         }
         self.reset_caret_blink();
-        window.focus(&self.focus_handle);
+        window.focus(&self.focus_handle, cx);
         cx.notify();
     }
 
@@ -9231,7 +9237,7 @@ impl WorkspaceWindow {
             self.filter_mouse_selection_anchor_utf16[target.index()] = Some(anchor);
         }
         self.reset_caret_blink();
-        window.focus(&self.focus_handle);
+        window.focus(&self.focus_handle, cx);
         cx.notify();
     }
 
@@ -11970,7 +11976,9 @@ impl WorkspaceWindow {
         let generation = self.editor_scroll_tween_generation;
         cx.spawn(async move |this, cx| {
             for step in 1..=frames {
-                Timer::after(EDITOR_SCROLL_TWEEN_FRAME).await;
+                cx.background_executor()
+                    .timer(EDITOR_SCROLL_TWEEN_FRAME)
+                    .await;
                 let _ = this.update(cx, move |workspace, cx| {
                     if workspace.editor_scroll_tween_generation != generation {
                         return;
@@ -13274,7 +13282,7 @@ impl WorkspaceWindow {
         // keeps the key material in one place and gives the reader the prompt back with the error.
         let unlocking = Self::path_needs_passphrase(&path);
         self.show_notice(tr("Opening vault…"));
-        let task = gpui::background_executor().spawn(async move {
+        let task = cx.background_executor().spawn(async move {
             match passphrase {
                 Some(passphrase) => {
                     bootstrap::prepare_workspace_with_passphrase(path, false, passphrase)
@@ -14045,7 +14053,7 @@ impl WorkspaceWindow {
         let diagnostics = self.app.diagnostics;
         let target_workspace = window.window_handle();
         cx.spawn(async move |_, cx| {
-            let _ = cx.update(|cx| {
+            cx.update(|cx| {
                 bootstrap::open_vault_manager(settings, diagnostics, target_workspace, cx)
             });
         })
@@ -14066,7 +14074,7 @@ impl WorkspaceWindow {
         let available_fonts = self.available_fonts.clone();
         let target_workspace = window.window_handle();
         cx.spawn(async move |_, cx| {
-            let _ = cx.update(|cx| {
+            cx.update(|cx| {
                 bootstrap::open_settings_window(
                     settings,
                     tree_sort,
@@ -14477,7 +14485,7 @@ impl WorkspaceWindow {
     /// scrollable distance at all? Zero means every measured row fits, so a bar built from a
     /// one-frame-old capture — an edit's new row not yet painted — has nothing to describe.
     fn editor_list_measured_scroll_px(&self) -> f32 {
-        f32::from(self.editor_list.max_offset_for_scrollbar().height)
+        f32::from(self.editor_list.max_offset_for_scrollbar().y)
     }
 
     fn editor_scrollbar_target_offset(
@@ -14985,7 +14993,9 @@ impl WorkspaceWindow {
         let frames = EDITOR_SCROLL_TWEEN_FRAMES;
         cx.spawn(async move |this, cx| {
             for step in 1..=frames {
-                Timer::after(EDITOR_SCROLL_TWEEN_FRAME).await;
+                cx.background_executor()
+                    .timer(EDITOR_SCROLL_TWEEN_FRAME)
+                    .await;
                 let _ = this.update(cx, move |workspace, cx| {
                     if workspace.editor_scroll_tween_generation != generation {
                         return;
@@ -15137,7 +15147,7 @@ impl WorkspaceWindow {
     fn on_quick_open(&mut self, _: &QuickOpen, window: &mut Window, cx: &mut Context<Self>) {
         self.reset_caret_blink();
         if self.rename_edit.is_some() && !self.commit_rename() {
-            window.focus(&self.focus_handle);
+            window.focus(&self.focus_handle, cx);
             cx.notify();
             return;
         }
@@ -15159,13 +15169,13 @@ impl WorkspaceWindow {
         self.search.spotlight_results_height.reset();
         self.spotlight_results_content_height.set(0.0);
         self.refresh_spotlight_fast();
-        window.focus(&self.focus_handle);
+        window.focus(&self.focus_handle, cx);
         cx.notify();
     }
     fn activate_global_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.reset_caret_blink();
         if self.rename_edit.is_some() && !self.commit_rename() {
-            window.focus(&self.focus_handle);
+            window.focus(&self.focus_handle, cx);
             cx.notify();
             return;
         }
@@ -15183,7 +15193,7 @@ impl WorkspaceWindow {
         self.search.clear_global_results();
         self.search.changed_at = Some(Instant::now());
         self.refresh_global_search_fast();
-        window.focus(&self.focus_handle);
+        window.focus(&self.focus_handle, cx);
         cx.notify();
     }
 
@@ -15792,7 +15802,7 @@ impl WorkspaceWindow {
                     ClipboardEntry::Image(image) => {
                         PastedImage::from_clipboard(image, name_hint.clone())
                     }
-                    ClipboardEntry::String(_) => None,
+                    ClipboardEntry::String(_) | ClipboardEntry::ExternalPaths(_) => None,
                 })
                 .collect();
         }
@@ -17919,7 +17929,7 @@ impl WorkspaceWindow {
                                         rename_finish_pointer_selection(edit);
                                         this.reset_caret_blink();
                                     }
-                                    window.focus(&this.focus_handle);
+                                    window.focus(&this.focus_handle, cx);
                                     cx.notify();
                                 });
                             },
@@ -18420,7 +18430,7 @@ impl WorkspaceWindow {
                                     rename_finish_pointer_selection(edit);
                                     this.reset_caret_blink();
                                 }
-                                window.focus(&this.focus_handle);
+                                window.focus(&this.focus_handle, cx);
                                 cx.notify();
                             });
                         },
@@ -18665,7 +18675,7 @@ impl WorkspaceWindow {
                         if this.rename_edit.as_ref().is_some_and(|edit| {
                             edit.file_id == id && edit.surface == RenameSurface::Flat
                         }) {
-                            window.focus(&this.focus_handle);
+                            window.focus(&this.focus_handle, cx);
                             return;
                         }
                         this.begin_tree_drag_candidate(id, event.position, SidebarFileView::Flat);
@@ -19796,7 +19806,7 @@ impl WorkspaceWindow {
             // The drop gap, in the orientation of the surface it is drawn on: a **horizontal** line,
             // because this list stacks its rows and the gap between two of them is horizontal
             // (iteration 98, item 4). It is a 1 px accent bar inside the row rather than a border,
-            // because gpui 0.2.2's `Styled` has no per-side border colour and a `border_t_1` would
+            // because gpui's `Styled` has no per-side border colour and a `border_t_1` would
             // recolour the row's other edges too.
             let insertion = self.tab_insertion(tab_id);
             let row = div()
@@ -20226,7 +20236,7 @@ impl WorkspaceWindow {
         self.reset_caret_blink();
         // The click was a navigation request, so the keyboard belongs to the editor afterwards —
         // the same hand-off a file-tree click performs.
-        window.focus(&self.focus_handle);
+        window.focus(&self.focus_handle, cx);
         cx.notify();
     }
 
@@ -21400,7 +21410,7 @@ impl WorkspaceWindow {
                                 this.search.input_focused = false;
                                 this.search.pending_jump = None;
                                 this.reset_caret_blink();
-                                window.focus(&this.focus_handle);
+                                window.focus(&this.focus_handle, cx);
                                 cx.notify();
                             }))
                             .child(icons::icon(icons::ARROW_LEFT, 15.0, ICON_MUTED)),
@@ -22127,7 +22137,7 @@ impl WorkspaceWindow {
                         .border_color(BORDER)
                         // The reorder insertion line (iteration 73, item 8): a 1 px accent bar drawn
                         // inside the tab's leading edge, as an absolute child rather than a border —
-                        // gpui 0.2.2's `Styled` has no per-side border *colour*, so a `border_l_1`
+                        // gpui's `Styled` has no per-side border *colour*, so a `border_l_1`
                         // would repaint the tab's own right border accent too. An absolute child also
                         // costs no layout, so the strip does not shuffle while the pointer moves.
                         .relative()
@@ -22738,7 +22748,7 @@ impl WorkspaceWindow {
         let start_offset_px = f32::from(start.offset_in_item).abs();
         cx.spawn(async move |this, cx| {
             for step in 1..=SCROLL_TO_TOP_FRAMES {
-                Timer::after(SCROLL_TO_TOP_FRAME).await;
+                cx.background_executor().timer(SCROLL_TO_TOP_FRAME).await;
                 let _ = this.update(cx, move |workspace, cx| {
                     if workspace.scroll_to_top_generation != generation {
                         return;
@@ -23088,7 +23098,7 @@ impl WorkspaceWindow {
                     }
                     if changed {
                         this.reset_caret_blink();
-                        window.focus(&this.focus_handle);
+                        window.focus(&this.focus_handle, cx);
                         cx.notify();
                     }
                 }),
@@ -23193,6 +23203,7 @@ impl WorkspaceWindow {
                                     size: size(px(displayed_w), px(displayed_h)),
                                 };
                                 let _ = window.paint_image(
+                                    bounds,
                                     fitted,
                                     Default::default(),
                                     painted.clone(),
@@ -24298,7 +24309,7 @@ impl WorkspaceWindow {
                     let end = this.vault_switcher_query.encode_utf16().count();
                     this.set_vault_switcher_selection(end, end);
                     this.reset_caret_blink();
-                    window.focus(&this.focus_handle);
+                    window.focus(&this.focus_handle, cx);
                     cx.notify();
                 }),
             )
@@ -27273,7 +27284,7 @@ impl Render for EditorSurface {
             .on_mouse_down(
                 MouseButton::Left,
                 move |event: &MouseDownEvent, window, app| {
-                    window.focus(&down_focus);
+                    window.focus(&down_focus, app);
                     let Some(row) =
                         editor_pointer_row_for_point(&down_rows.borrow(), event.position)
                     else {
@@ -27392,7 +27403,7 @@ impl Render for EditorSurface {
             .on_mouse_down(
                 MouseButton::Right,
                 move |event: &MouseDownEvent, window, app| {
-                    window.focus(&context_focus);
+                    window.focus(&context_focus, app);
                     let rows = context_rows.clone();
                     let map = context_map.clone();
                     let _ = context_weak.update(app, |workspace, cx| {

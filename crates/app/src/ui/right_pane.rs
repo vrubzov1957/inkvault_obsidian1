@@ -88,7 +88,7 @@ pub fn outline_row_indent(level: u8) -> f32 {
 /// width that `AppSettings::normalize` would silently change on the next load.
 ///
 /// The drag is expressed as a delta rather than as an absolute pointer position: `MouseMoveEvent`
-/// carries no window size (`gpui-0.2.2/src/interactive.rs`), and a right-docked pane's width is
+/// carries no window size (`gpui-pre-0.3.9/src/interactive.rs`), and a right-docked pane's width is
 /// `window_width - pointer_x`. The left sidebar can use an absolute x because its origin is the
 /// window's left edge; this pane cannot, so `begin_right_pane_resize` captures the pointer and the
 /// width and the arithmetic here is relative to that capture.

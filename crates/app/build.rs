@@ -4,7 +4,7 @@
 //!
 //! `[workspace.package] version` and `[workspace.metadata.inkvault] iteration` in the root
 //! `Cargo.toml` are the only two numbers in the repository (ADR-0221). This script joins them into
-//! `0.1.0-103` and hands **that one string** to the compiler as `INKVAULT_VERSION`, so `version.rs`
+//! `0.1.0-111` and hands **that one string** to the compiler as `INKVAULT_VERSION`, so `version.rs`
 //! reads `env!` and spells nothing:
 //!
 //! * the release half is `CARGO_PKG_VERSION`, which Cargo already resolved from the workspace;

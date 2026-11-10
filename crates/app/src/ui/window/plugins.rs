@@ -261,7 +261,7 @@ impl WorkspaceWindow {
         self.show_notice(tr("Preparing complete transform preview…"));
         cx.notify();
         cx.spawn(async move |this, cx| {
-            let task = gpui::background_executor().spawn(async move {
+            let task = cx.background_executor().spawn(async move {
                 let started = Instant::now();
                 let diff = crate::plugins::transform::build_preview_diff(source.as_ref(), &edits);
                 (diff, started.elapsed())

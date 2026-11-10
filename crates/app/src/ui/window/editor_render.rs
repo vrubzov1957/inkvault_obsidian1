@@ -148,8 +148,9 @@ pub(super) fn editor_shaped_number_canvas(
                 ),
                 bounds.origin.y,
             );
-            let _ = line.paint_background(origin, line_height, window, cx);
-            let _ = line.paint(origin, line_height, window, cx);
+            let _ =
+                line.paint_background(origin, line_height, TextAlign::default(), None, window, cx);
+            let _ = line.paint(origin, line_height, TextAlign::default(), None, window, cx);
         },
     )
     .size_full()
@@ -172,8 +173,22 @@ pub(super) fn editor_shaped_line_canvas(
             *prepaint_bounds.borrow_mut() = Some(canvas_bounds);
         },
         move |canvas_bounds, _, window, cx| {
-            let _ = paint_line.paint_background(canvas_bounds.origin, line_height, window, cx);
-            let _ = paint_line.paint(canvas_bounds.origin, line_height, window, cx);
+            let _ = paint_line.paint_background(
+                canvas_bounds.origin,
+                line_height,
+                TextAlign::default(),
+                None,
+                window,
+                cx,
+            );
+            let _ = paint_line.paint(
+                canvas_bounds.origin,
+                line_height,
+                TextAlign::default(),
+                None,
+                window,
+                cx,
+            );
         },
     )
     .w_full()
@@ -463,7 +478,7 @@ pub(super) fn render_inline_title_block(
                             apply_rename_pointer_press(edit, cursor, event);
                             this.reset_caret_blink();
                         }
-                        window.focus(&this.focus_handle);
+                        window.focus(&this.focus_handle, cx);
                         cx.notify();
                     });
                 },
@@ -543,7 +558,7 @@ pub(super) fn render_inline_title_block(
                             apply_rename_pointer_press(edit, cursor, event);
                         }
                         this.reset_caret_blink();
-                        window.focus(&this.focus_handle);
+                        window.focus(&this.focus_handle, cx);
                         cx.notify();
                     });
                 },
@@ -1216,6 +1231,7 @@ pub(super) fn render_editor_block(
                                     move |bounds, _, window, _| {
                                         let _ = window.paint_image(
                                             bounds,
+                                            bounds,
                                             Default::default(),
                                             render_image.clone(),
                                             0,
@@ -1408,6 +1424,7 @@ pub(super) fn render_editor_block(
                                     |_, _, _| (),
                                     move |bounds, _, window, _| {
                                         let _ = window.paint_image(
+                                            bounds,
                                             bounds,
                                             Default::default(),
                                             render_image.clone(),
