@@ -53,6 +53,27 @@ pub const PREVIEW_MAX_EDGE: u32 = 960;
 /// while a note's inline preview only has to look sharp in a column.
 pub const MEDIA_MAX_EDGE: u32 = 1536;
 
+/// The container a media copy should be written as (iteration 113).
+///
+/// The paste modal used to convert without asking: transparency became WebP and everything else
+/// JPEG, both capped at [`MEDIA_MAX_EDGE`]. That is still `Auto`, and it stays the default; `Webp`
+/// and `Jpeg` are the reader's explicit answer, applied even to a picture that already fits, because
+/// asking for WebP and getting the source PNG back would be a control that does nothing.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ImageIngestFormat {
+    /// WebP for transparency, JPEG otherwise, and the source bytes when it already fits.
+    #[default]
+    Auto,
+    /// Lossless WebP: the only WebP container this build can write.
+    Webp,
+    /// JPEG at [`JPEG_QUALITY`]. Transparency is flattened onto white, because JPEG has no alpha.
+    Jpeg,
+}
+
+impl ImageIngestFormat {
+    pub const ALL: [Self; 3] = [Self::Auto, Self::Webp, Self::Jpeg];
+}
+
 /// The JPEG quality a photographic preview is written at.
 ///
 /// 82 is the usual "no visible artefacts at this size" point for a 960 px picture: the ringing that
@@ -73,6 +94,12 @@ pub struct ImagePreview {
 }
 
 impl ImagePreview {
+    /// The file extension this container is written with, so a copy's name follows its bytes.
+    #[must_use]
+    pub fn extension(&self) -> &'static str {
+        extension_for(self.format)
+    }
+
     #[must_use]
     pub fn mime(&self) -> &'static str {
         match self.format {
@@ -103,6 +130,149 @@ pub fn preview_for_embedding(bytes: &[u8], format: ImageFormat) -> Option<ImageP
 #[must_use]
 pub fn media_copy(bytes: &[u8], format: ImageFormat) -> Option<ImagePreview> {
     reencoded_at_most(bytes, format, MEDIA_MAX_EDGE)
+}
+
+/// The media copy written as the reader's chosen container (iteration 113).
+///
+/// `Auto` is exactly [`media_copy`]. An explicit container always converts — that is what choosing
+/// it means — and is still capped at [`MEDIA_MAX_EDGE`]. `None` means the source's own bytes should
+/// be used; a format choice must never fail the paste.
+#[must_use]
+pub fn convert_for_media(
+    bytes: &[u8],
+    format: ImageFormat,
+    target: ImageIngestFormat,
+) -> Option<ImagePreview> {
+    match target {
+        ImageIngestFormat::Auto => media_copy(bytes, format),
+        ImageIngestFormat::Webp | ImageIngestFormat::Jpeg => reencoded_as(bytes, format, target),
+    }
+}
+
+/// The `image` format name for a payload's magic bytes, when this build can decode it.
+#[must_use]
+pub fn sniff_format(bytes: &[u8]) -> Option<ImageFormat> {
+    match image::guess_format(bytes).ok()? {
+        image::ImageFormat::Png => Some(ImageFormat::Png),
+        image::ImageFormat::Jpeg => Some(ImageFormat::Jpeg),
+        image::ImageFormat::WebP => Some(ImageFormat::Webp),
+        image::ImageFormat::Gif => Some(ImageFormat::Gif),
+        _ => None,
+    }
+}
+
+/// The extension a container is written with on disk.
+#[must_use]
+pub fn extension_for(format: ImageFormat) -> &'static str {
+    match format {
+        ImageFormat::Png => "png",
+        ImageFormat::Jpeg => "jpg",
+        ImageFormat::Webp => "webp",
+        ImageFormat::Gif => "gif",
+        _ => "png",
+    }
+}
+
+fn reencoded_as(
+    bytes: &[u8],
+    format: ImageFormat,
+    target: ImageIngestFormat,
+) -> Option<ImagePreview> {
+    let image_format = image_format_of(format)?;
+    let (width, height) = probe_dimensions(bytes)?;
+    let fits = width.max(height) <= MEDIA_MAX_EDGE;
+    let already_target = matches!(
+        (target, format),
+        (ImageIngestFormat::Webp, ImageFormat::Webp) | (ImageIngestFormat::Jpeg, ImageFormat::Jpeg)
+    );
+    if fits && already_target {
+        return Some(ImagePreview {
+            bytes: bytes.to_vec(),
+            format,
+            width,
+            height,
+            reencoded: false,
+        });
+    }
+    let decoded = decode(bytes, image_format)?;
+    let resized = if fits {
+        decoded
+    } else {
+        decoded.resize(
+            MEDIA_MAX_EDGE,
+            MEDIA_MAX_EDGE,
+            image::imageops::FilterType::Triangle,
+        )
+    };
+    let width = resized.width();
+    let height = resized.height();
+    if width == 0 || height == 0 {
+        return None;
+    }
+    let encoded = match target {
+        // Lossless only: this crate writes VP8L and nothing else, so an explicit WebP is exact.
+        ImageIngestFormat::Webp => {
+            let rgba = resized.to_rgba8();
+            let mut webp = Vec::new();
+            image::codecs::webp::WebPEncoder::new_lossless(&mut webp)
+                .encode(
+                    rgba.as_raw(),
+                    width,
+                    height,
+                    image::ExtendedColorType::Rgba8,
+                )
+                .ok()
+                .filter(|()| !webp.is_empty())?;
+            ImagePreview {
+                bytes: webp,
+                format: ImageFormat::Webp,
+                width,
+                height,
+                reencoded: true,
+            }
+        }
+        ImageIngestFormat::Jpeg => {
+            let rgb = flatten_onto_white(&resized);
+            let mut jpeg = Vec::new();
+            image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpeg, JPEG_QUALITY)
+                .encode(rgb.as_raw(), width, height, image::ExtendedColorType::Rgb8)
+                .ok()?;
+            if jpeg.is_empty() {
+                return None;
+            }
+            ImagePreview {
+                bytes: jpeg,
+                format: ImageFormat::Jpeg,
+                width,
+                height,
+                reencoded: true,
+            }
+        }
+        // Handled by the `match target` above; listed so a new variant cannot silently take this
+        // branch without its own encoding rule.
+        ImageIngestFormat::Auto => return None,
+    };
+    Some(encoded)
+}
+
+/// JPEG has no alpha channel, so transparency is composited onto white rather than dropped: a
+/// transparent screenshot must not turn black where it was see-through.
+fn flatten_onto_white(image: &image::DynamicImage) -> image::RgbImage {
+    if !image.color().has_alpha() {
+        return image.to_rgb8();
+    }
+    let rgba = image.to_rgba8();
+    image::RgbImage::from_fn(rgba.width(), rgba.height(), |x, y| {
+        let pixel = rgba.get_pixel(x, y);
+        let alpha = u32::from(pixel[3]);
+        let over_white =
+            |channel: u8| ((u32::from(channel) * alpha + 255 * (255 - alpha)) / 255) as u8;
+        image::Rgb([
+            over_white(pixel[0]),
+            over_white(pixel[1]),
+            over_white(pixel[2]),
+        ])
+    })
 }
 
 fn reencoded_at_most(bytes: &[u8], format: ImageFormat, max_edge: u32) -> Option<ImagePreview> {
@@ -363,6 +533,58 @@ mod tests {
             "a picture below the media ceiling is left alone"
         );
         assert_eq!(copy.bytes, small);
+    }
+
+    /// An explicit WebP is written even when the picture already fits, and keeps its alpha
+    /// losslessly (iteration 113).
+    #[test]
+    fn an_explicit_webp_converts_even_a_small_picture() {
+        let source = png_of(400, 200, true);
+        let copy = convert_for_media(&source, ImageFormat::Png, ImageIngestFormat::Webp)
+            .expect("a webp copy");
+        assert!(copy.reencoded, "choosing WebP must not hand the PNG back");
+        assert_eq!(copy.format, ImageFormat::Webp);
+        assert_eq!(copy.extension(), "webp");
+        assert_eq!((copy.width, copy.height), (400, 200));
+        let decoded = decode_preview(&copy);
+        assert!(decoded.color().has_alpha(), "lossless WebP keeps alpha");
+        assert_eq!(decoded.to_rgba8().get_pixel(0, 0)[3], 0);
+    }
+
+    /// JPEG cannot carry transparency, so it is composited onto white instead of lost.
+    #[test]
+    fn an_explicit_jpeg_flattens_transparency_onto_white() {
+        let source = png_of(400, 200, true);
+        let copy = convert_for_media(&source, ImageFormat::Png, ImageIngestFormat::Jpeg)
+            .expect("a jpeg copy");
+        assert_eq!(copy.format, ImageFormat::Jpeg);
+        assert_eq!(copy.extension(), "jpg");
+        let decoded = decode_preview(&copy).to_rgb8();
+        let transparent_pixel = decoded.get_pixel(0, 0);
+        assert!(
+            transparent_pixel.0.iter().all(|channel| *channel > 240),
+            "a transparent pixel becomes white, not black: {transparent_pixel:?}"
+        );
+    }
+
+    /// An explicit format is still a media copy: the 1536 px ceiling applies.
+    #[test]
+    fn an_explicit_format_is_capped_at_the_media_ceiling() {
+        let photo = photo_png_of(2000, 1200);
+        let copy = convert_for_media(&photo, ImageFormat::Png, ImageIngestFormat::Webp)
+            .expect("a webp copy");
+        assert_eq!((copy.width, copy.height), (1536, 922));
+        assert_eq!(copy.format, ImageFormat::Webp);
+    }
+
+    /// `Auto` is the old behaviour, byte for byte: a picture that fits is left alone.
+    #[test]
+    fn auto_is_the_unchanged_media_copy() {
+        let source = png_of(200, 100, false);
+        let copy = convert_for_media(&source, ImageFormat::Png, ImageIngestFormat::Auto)
+            .expect("a media copy");
+        assert!(!copy.reencoded);
+        assert_eq!(copy.bytes, source);
     }
 
     /// The preview is never enlarged: a picture below the ceiling on one side and above it on the

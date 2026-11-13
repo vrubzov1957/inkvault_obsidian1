@@ -128,6 +128,7 @@ impl WorkspaceWindow {
             // resolved from the note is a file written for nobody (iteration 97, item 3c).
             media_dir: media_directory_for(&self.vault.root.native, &note_dir),
             note_dir,
+            format: self.image_ingest_format,
         };
         if self
             .image_localise_worker
@@ -334,6 +335,32 @@ impl WorkspaceWindow {
                         if count == 1 { "" } else { "s" }
                     )),
             )
+            // One chip that cycles, rather than three more buttons: the row is a sentence first,
+            // and the format only qualifies the Save answer. The label always says the current
+            // choice, so the next click is predictable (iteration 113).
+            .child(image_prompt_button(
+                "image-prompt-format",
+                &format!(
+                    "{}: {}",
+                    tr("Save as"),
+                    super::image_paste::image_ingest_label(self.image_ingest_format)
+                ),
+                false,
+                cx.listener(|this, _, _, cx| {
+                    this.image_ingest_format = match this.image_ingest_format {
+                        crate::image_preview::ImageIngestFormat::Auto => {
+                            crate::image_preview::ImageIngestFormat::Webp
+                        }
+                        crate::image_preview::ImageIngestFormat::Webp => {
+                            crate::image_preview::ImageIngestFormat::Jpeg
+                        }
+                        crate::image_preview::ImageIngestFormat::Jpeg => {
+                            crate::image_preview::ImageIngestFormat::Auto
+                        }
+                    };
+                    cx.notify();
+                }),
+            ))
             .child(image_prompt_button(
                 "image-prompt-ignore",
                 tr("Ignore"),

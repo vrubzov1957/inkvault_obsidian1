@@ -24,7 +24,9 @@
 
 use super::*;
 use crate::image_media::{MEDIA_DIRECTORY, relative_vault_link};
-use crate::image_preview::{PREVIEW_MAX_EDGE, preview_for_embedding};
+use crate::image_preview::{
+    ImageIngestFormat, MEDIA_MAX_EDGE, PREVIEW_MAX_EDGE, convert_for_media, preview_for_embedding,
+};
 use gpui::ImageFormat;
 use inkvault_core::vault::{
     VaultNodeKind,
@@ -452,13 +454,13 @@ impl WorkspaceWindow {
         // side, transparent pictures become lossless WebP and the rest JPEG q82 (iteration 112,
         // item 11). A picture that already fits keeps its own bytes. The result is also what the
         // name's extension follows, so the file on disk and its MIME agree.
-        let stored = crate::image_preview::media_copy(&image.bytes, image.format);
+        let stored = convert_for_media(&image.bytes, image.format, self.image_ingest_format);
         let bytes: &[u8] = stored
             .as_ref()
             .map_or(image.bytes.as_slice(), |copy| copy.bytes.as_slice());
         let extension = stored
             .as_ref()
-            .map_or_else(|| image.extension(), |copy| extension_of(copy.format));
+            .map_or_else(|| image.extension(), |copy| copy.extension());
         for attempt in 1..=1000 {
             let name = if attempt == 1 {
                 format!("{stem}.{extension}")
@@ -516,6 +518,56 @@ impl WorkspaceWindow {
     }
 
     /// The centred, occluding decision card. `None` when there is no paste waiting.
+    /// The container the media copy is written as (iteration 113).
+    ///
+    /// A one-off choice for this gesture, kept for the rest of the window session so a reader who
+    /// wants JPEG for every screenshot answers once. `Auto` is the default and the behaviour the
+    /// paste had before the control existed, which is why it is first.
+    fn render_image_format_row(&mut self, cx: &mut Context<Self>) -> gpui::Div {
+        let mut choices = div().flex().flex_wrap().items_center().gap_2().child(
+            div()
+                .text_size(ui_text_px(&self.app.settings, 11.0))
+                .text_color(TEXT_MUTED)
+                .child(tr("Save as")),
+        );
+        for format in ImageIngestFormat::ALL {
+            let selected = format == self.image_ingest_format;
+            choices = choices.child(
+                div()
+                    .id(format_id(format))
+                    .px_2()
+                    .py_1()
+                    .rounded_sm()
+                    .border_1()
+                    .border_color(if selected { ACCENT } else { BORDER })
+                    .bg(if selected { BG_SELECTED } else { BG_TAB })
+                    .text_color(if selected { ACCENT } else { TEXT })
+                    .text_size(ui_text_px(&self.app.settings, 11.0))
+                    .cursor_pointer()
+                    .hover(|style| style.bg(BG_HOVER))
+                    .child(image_ingest_label(format))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.image_ingest_format = format;
+                        cx.notify();
+                    })),
+            );
+        }
+        div()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .child(choices)
+            .child(
+                div()
+                    .text_size(ui_text_px(&self.app.settings, 10.5))
+                    .text_color(TEXT_MUTED)
+                    .child(tr_args(
+                        "Media copies are capped at {edge} px. Auto picks WebP for transparency and JPEG otherwise.",
+                        &[("edge", &MEDIA_MAX_EDGE.to_string())],
+                    )),
+            )
+    }
+
     pub(super) fn render_image_paste_prompt(
         &mut self,
         cx: &mut Context<Self>,
@@ -539,6 +591,7 @@ impl WorkspaceWindow {
         };
         // `.id` comes last: on a GPUI element only the id-carrying state is clickable, and every
         // builder call after `child` hands back the stateless `Div`.
+        let row_text_px = ui_text_px(&self.app.settings, 12.0);
         let row = |id: &'static str, label: &str, enabled: bool| {
             let mut element = div()
                 .w_full()
@@ -550,7 +603,7 @@ impl WorkspaceWindow {
                 .flex()
                 .flex_col()
                 .gap_1()
-                .text_size(ui_text_px(&self.app.settings, 12.0))
+                .text_size(row_text_px)
                 .text_color(if enabled { TEXT } else { TEXT_MUTED });
             if enabled {
                 element = element.cursor_pointer().hover(|style| style.bg(BG_HOVER));
@@ -597,6 +650,7 @@ impl WorkspaceWindow {
                                 .text_color(TEXT_MUTED)
                                 .child(summary),
                         )
+                        .child(self.render_image_format_row(cx))
                         .child(
                             row(
                                 "image-paste-media",
@@ -681,23 +735,29 @@ impl WorkspaceWindow {
     }
 }
 
+/// The translated name of a container choice. A literal `tr` per branch is what the catalog
+/// checker requires; the format names are product words, and a locale may keep `WebP` as it is.
+pub(super) fn image_ingest_label(format: ImageIngestFormat) -> &'static str {
+    match format {
+        ImageIngestFormat::Auto => tr("Auto"),
+        ImageIngestFormat::Webp => tr("WebP"),
+        ImageIngestFormat::Jpeg => tr("JPEG"),
+    }
+}
+
+fn format_id(format: ImageIngestFormat) -> &'static str {
+    match format {
+        ImageIngestFormat::Auto => "image-paste-format-auto",
+        ImageIngestFormat::Webp => "image-paste-format-webp",
+        ImageIngestFormat::Jpeg => "image-paste-format-jpeg",
+    }
+}
+
 /// The image format from the file's own magic bytes.
 ///
 /// The extension is a hint, not the answer: a renamed `.png` that is really a JPEG must be written
 /// with `image/jpeg` in a data URI, and the decoder chooses by bytes anyway. `None` is a file the
 /// editor cannot draw, which is refused before the prompt opens.
-/// The extension a format is written with on disk. Kept beside [`PastedImage::extension`] so a
-/// media copy and a direct copy cannot name the same format differently.
-fn extension_of(format: ImageFormat) -> &'static str {
-    match format {
-        ImageFormat::Png => "png",
-        ImageFormat::Jpeg => "jpg",
-        ImageFormat::Webp => "webp",
-        ImageFormat::Gif => "gif",
-        _ => "png",
-    }
-}
-
 fn detect_image_format(bytes: &[u8]) -> Option<ImageFormat> {
     if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
         return Some(ImageFormat::Png);

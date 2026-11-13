@@ -14181,7 +14181,7 @@ src = read("crates/app/src/image_preview.rs")
 assert "pub const PREVIEW_MAX_EDGE: u32 = 960;" in src, (
     "the ceiling is 960 px on the long side (ADR-0250), not 480 and not a second number"
 )
-fn = src[src.index("pub fn preview_for_embedding(") : src.index("fn image_format_of(")]
+fn = src[src.index("fn reencoded_at_most(") : src.index("fn image_format_of(")]
 fits = fn.index("width.max(height) <= max_edge")
 decode_at = fn.index("let decoded = decode(bytes, image_format)?;")
 assert fits < decode_at, (

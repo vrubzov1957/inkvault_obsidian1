@@ -11,6 +11,7 @@
 //!
 //! Fetching itself stays in `inline_image`: one HTTP path, one set of limits, one place to change.
 
+use crate::image_preview::{ImageIngestFormat, convert_for_media, sniff_format};
 use crate::inline_image::{InlineImageSource, fetch_remote_image};
 use inkvault_core::{DocumentId, Revision};
 use std::{
@@ -305,6 +306,10 @@ pub struct LocaliseRequest {
     pub targets: Vec<NetworkImageTarget>,
     pub media_dir: PathBuf,
     pub note_dir: PathBuf,
+    /// The container the downloaded picture is written as (iteration 113). The same choice the
+    /// paste modal offers, so a screenshot saved from the web and one pasted from the clipboard do
+    /// not end up as different formats by accident.
+    pub format: ImageIngestFormat,
 }
 
 #[derive(Clone, Debug)]
@@ -385,10 +390,24 @@ fn localise(request: &LocaliseRequest) -> LocaliseOutcome {
                 continue;
             }
         };
-        let Some(extension) = decodable_extension(&bytes) else {
+        let Some(source_format) = sniff_format(&bytes) else {
             failed += 1;
             first_error.get_or_insert_with(|| "the response was not a decodable image".to_owned());
             continue;
+        };
+        // The chosen container is applied here, on the worker, before the name is picked: the
+        // extension has to follow the bytes that are actually written, not the URL or the source.
+        let converted = convert_for_media(&bytes, source_format, request.format);
+        let (bytes, extension) = match converted {
+            Some(copy) => {
+                let extension = copy.extension();
+                (copy.bytes, extension)
+            }
+            None => {
+                let extension = decodable_extension(&bytes)
+                    .unwrap_or_else(|| crate::image_preview::extension_for(source_format));
+                (bytes, extension)
+            }
         };
         let mut name = media_file_name(&target.url, extension);
         let mut attempt = 1u32;

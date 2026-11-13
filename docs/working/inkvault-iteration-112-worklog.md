@@ -235,3 +235,23 @@ why they failed under Windows' cp1251 default rather than on the code.
 - `file_io::a_storage_read_reports_the_same_mtime_and_size_a_scan_does` — Windows mtime granularity.
 
 Reported as failures, not as passes.
+
+## Reader feedback after the commit (iteration 113 fixes)
+
+- **Image ingest is a choice, not a silent rule.** The paste modal now carries `Save as: Auto /
+  WebP / JPEG` (`image-paste-format-*`), with the 1536 px ceiling stated under it. `Auto` is the
+  old behaviour (lossless WebP for alpha, JPEG otherwise, source bytes when it already fits);
+  `WebP` and `JPEG` always convert, because choosing a container must not hand the source PNG back.
+  JPEG composites transparency onto white instead of dropping it. The choice is session-level and
+  also used by the network-image prompt, which gained a cycling `Save as: …` chip; the downloader
+  converts on its worker before the filename extension is chosen. Base64 embeds keep their 960 px
+  preview rule, unchanged.
+- **The Git question is stacked.** `Initialize Git` and `Ignore` now sit in a column, both
+  full-width, the primary answer first and the decline beneath it (`git-init-vault`,
+  `git-init-vault-ignore`).
+- Tests: `image_preview` 10 (four new: explicit WebP keeps alpha, explicit JPEG flattens to white,
+  explicit format stays capped at 1536, Auto is byte-identical to the old media copy); i18n
+  829 ids; fmt, clippy clean; audit PASS=1025 after the paste-preview guard was pointed at
+  `reencoded_at_most` (the rule moved there when explicit formats were added).
+- Pre-existing, not claimed: `inline_image::tests::encrypted_image_resolution_uses_logical_paths_and_rejects_native_paths`
+  fails on Windows because the test directory name is invalid there (`os error 123`).

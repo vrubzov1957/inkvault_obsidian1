@@ -2535,6 +2535,9 @@ pub struct WorkspaceWindow {
     image_localise_pending: Option<ImageLocalisePending>,
     /// A clipboard image paste waiting for the reader's choice (iteration 109, item 7).
     image_paste_prompt: Option<ImagePastePrompt>,
+    /// The container a pasted or downloaded picture is written as (iteration 113). The paste
+    /// modal's chips set it; it lasts for the window session, like the other ingest choices.
+    image_ingest_format: crate::image_preview::ImageIngestFormat,
     plugin_catalog: PluginCatalog,
     plugin_worker: PluginWorker,
     read_aloud: ReadAloudState,
@@ -3405,6 +3408,7 @@ impl WorkspaceWindow {
             image_network_policy: RefCell::new(HashMap::new()),
             image_localise_pending: None,
             image_paste_prompt: None,
+            image_ingest_format: crate::image_preview::ImageIngestFormat::Auto,
             plugin_catalog,
             plugin_worker,
             read_aloud: ReadAloudState::with_follow(read_aloud_follow),

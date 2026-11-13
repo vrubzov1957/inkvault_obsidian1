@@ -2144,12 +2144,16 @@ impl WorkspaceWindow {
         if action {
             row = row.child(
                 div()
+                    // One below the other, both the width of the card: the initialize answer is
+                    // the primary one, and the decline sits under it rather than beside it
+                    // (iteration 113 feedback).
                     .flex()
-                    .items_center()
+                    .flex_col()
                     .gap_2()
                     .child(
                         div()
                             .id("git-init-vault")
+                            .w_full()
                             .h(rems(28.0 / 16.0))
                             .px_3()
                             .rounded_md()
@@ -2180,6 +2184,7 @@ impl WorkspaceWindow {
                     .child(
                         div()
                             .id("git-init-vault-ignore")
+                            .w_full()
                             .h(rems(28.0 / 16.0))
                             .px_3()
                             .rounded_md()
