@@ -814,9 +814,11 @@ impl WorkspaceWindow {
                     Ok(changes) => {
                         self.git.error = None;
                         self.git.changes = changes.into();
-                        if self.git_changes_list.item_count() != self.git.changes.len() {
-                            self.git_changes_list.reset(self.git.changes.len());
-                        }
+                        // The list's item count is not synced here, deliberately. `git_change_rows`
+                        // adds two section headers, so a reset to `changes.len()` would always be
+                        // short by two, throw the reader to the top, and be undone on the next
+                        // paint — every refresh interval (iteration 112, item 1). The render is the
+                        // one sync point and it restores the scroll position.
                         if self.sidebar_panel_mode == SidebarPanelMode::GitChanges {
                             self.git.changes_refresh_due =
                                 Some(Instant::now() + GIT_CHANGES_REFRESH_INTERVAL);
@@ -2074,6 +2076,11 @@ impl WorkspaceWindow {
             // `Missing` was answered above; the remaining states have nothing to say in the sidebar.
             GitRepoState::Missing | GitRepoState::Probing | GitRepoState::Ready => return None,
         };
+        // "Ignore" answers the initialize question for this vault, so the question is not asked
+        // again. The other states above are facts about the machine and keep their callout.
+        if action && self.git_setup_prompt_dismissed {
+            return None;
+        }
         let mut row = div()
             .mx_2()
             .mb_2()
@@ -2091,30 +2098,66 @@ impl WorkspaceWindow {
         if action {
             row = row.child(
                 div()
-                    .id("git-init-vault")
-                    .h(rems(28.0 / 16.0))
-                    .px_3()
-                    .rounded_md()
-                    .bg(BG_TAB)
-                    .border_1()
-                    // The Git family speaks the theme's accent, not the link role. A hyperlink
-                    // colour means "this text is a link you can open", which no Git control is; the
-                    // accent is the role the rest of the shell already uses for "this is the
-                    // live/primary one of these" (the bottom bar's active toggles, the editor focus
-                    // control).
-                    .border_color(ACCENT)
-                    .text_color(ACCENT)
                     .flex()
                     .items_center()
-                    .justify_center()
-                    .cursor_pointer()
-                    .hover(|style| style.bg(BG_HOVER))
-                    .on_click(cx.listener(|this, _, _, cx| this.initialize_git_repo(cx)))
-                    .child(if self.git.operation_in_flight {
-                        "Initializing…"
-                    } else {
-                        tr("Initialize Git")
-                    }),
+                    .gap_2()
+                    .child(
+                        div()
+                            .id("git-init-vault")
+                            .h(rems(28.0 / 16.0))
+                            .px_3()
+                            .rounded_md()
+                            .bg(BG_TAB)
+                            .border_1()
+                            // The Git family speaks the theme's accent, not the link role. A hyperlink
+                            // colour means "this text is a link you can open", which no Git control is; the
+                            // accent is the role the rest of the shell already uses for "this is the
+                            // live/primary one of these" (the bottom bar's active toggles, the editor focus
+                            // control).
+                            .border_color(ACCENT)
+                            .text_color(ACCENT)
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .cursor_pointer()
+                            .hover(|style| style.bg(BG_HOVER))
+                            .on_click(cx.listener(|this, _, _, cx| this.initialize_git_repo(cx)))
+                            .child(if self.git.operation_in_flight {
+                                tr("Initializing…")
+                            } else {
+                                tr("Initialize Git")
+                            }),
+                    )
+                    // Grey, and not the accent: declining is a legitimate answer, not a warning and
+                    // not a second primary action. It hides the card and says where the question
+                    // can be answered later (iteration 112, item 12).
+                    .child(
+                        div()
+                            .id("git-init-vault-ignore")
+                            .h(rems(28.0 / 16.0))
+                            .px_3()
+                            .rounded_md()
+                            .border_1()
+                            .border_color(BORDER)
+                            .text_color(TEXT_MUTED)
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .cursor_pointer()
+                            .hover(|style| style.bg(BG_HOVER))
+                            .child(tr("Ignore"))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.git_setup_prompt_dismissed = true;
+                                if let Some(presentation) =
+                                    this.vault_metadata.presentation.as_mut()
+                                {
+                                    presentation.git_setup_prompt_dismissed = true;
+                                }
+                                this.persist_vault_metadata();
+                                this.show_notice(tr("Git can be initialized later in Settings"));
+                                cx.notify();
+                            })),
+                    ),
             );
         }
         Some(row)

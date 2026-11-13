@@ -499,8 +499,11 @@ impl LandingWindow {
                 return;
             };
             cx.spawn(async move |this, cx| {
-                let requested = target.update(cx, move |workspace, window, cx| {
-                    workspace.request_vault_switch(path, window.window_handle(), cx);
+                // A choice made in the manager adds a window (iteration 112, item 8). The manager
+                // is the "open a vault" surface, not a switcher for the workspace it was opened
+                // from, and the reader expects the notes they left to still be there.
+                let requested = target.update(cx, move |workspace, _window, cx| {
+                    workspace.request_vault_in_new_window(path, cx);
                 });
                 if requested.is_ok() {
                     let _ = source_window.update(cx, |_, window, _| window.remove_window());

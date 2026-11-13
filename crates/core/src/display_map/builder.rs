@@ -1702,8 +1702,11 @@ fn project_inline(
             text,
             base,
             cursor,
-            "**",
-            TextStyleId::Strong,
+            InlineDelimiter {
+                marker: "**",
+                style: TextStyleId::Strong,
+            },
+            default_style,
             reveal,
             &mut out,
         )
@@ -1712,20 +1715,39 @@ fn project_inline(
                 text,
                 base,
                 cursor,
-                "~~",
-                TextStyleId::Strike,
+                InlineDelimiter {
+                    marker: "~~",
+                    style: TextStyleId::Strike,
+                },
+                default_style,
                 reveal,
                 &mut out,
             )
         })
-        .or_else(|| project_delimited(text, base, cursor, "`", TextStyleId::Code, reveal, &mut out))
         .or_else(|| {
             project_delimited(
                 text,
                 base,
                 cursor,
-                "*",
-                TextStyleId::Emphasis,
+                InlineDelimiter {
+                    marker: "`",
+                    style: TextStyleId::Code,
+                },
+                default_style,
+                reveal,
+                &mut out,
+            )
+        })
+        .or_else(|| {
+            project_delimited(
+                text,
+                base,
+                cursor,
+                InlineDelimiter {
+                    marker: "*",
+                    style: TextStyleId::Emphasis,
+                },
+                default_style,
                 reveal,
                 &mut out,
             )
@@ -2116,15 +2138,24 @@ fn project_math(
     Some(end)
 }
 
+/// One inline delimiter pair: what it looks like in source and what it styles its body as.
+struct InlineDelimiter {
+    marker: &'static str,
+    style: TextStyleId,
+}
+
 fn project_delimited(
     text: &str,
     base: usize,
     cursor: usize,
-    marker: &str,
-    style: TextStyleId,
+    delimiter: InlineDelimiter,
+    // The style the enclosing run already carries, so nesting can combine weights instead of
+    // replacing them (iteration 112, item 5).
+    default_style: TextStyleId,
     reveal: RevealMode,
     out: &mut Vec<VisualRun>,
 ) -> Option<usize> {
+    let InlineDelimiter { marker, style } = delimiter;
     if !text[cursor..].starts_with(marker) {
         return None;
     }
@@ -2157,7 +2188,23 @@ fn project_delimited(
     let end = close + marker.len();
     let reveal_markers = reveal.reveals(base + cursor, base + end);
     push_marker_or_hidden(out, text, cursor, content_start, base, reveal_markers);
-    push_text(out, text, content_start, close, base, style);
+    // The body is projected, not painted flat (iteration 112, item 5): `**bold *title***` holds an
+    // emphasis inside a strong run, and a flat run could only carry one of the two. The recursion
+    // also means the inner delimiter pair is consumed by the inner construct instead of being left
+    // as visible asterisks inside bold text.
+    // A code span owns its bytes literally: `` `$a$` `` is code, not a formula, and `` `**x**` ``
+    // is not bold. Only the emphasis-family spans recurse.
+    if style == TextStyleId::Code {
+        push_text(out, text, content_start, close, base, style);
+    } else {
+        let body_style = nested_text_style(default_style, style);
+        out.extend(project_inline(
+            &text[content_start..close],
+            base + content_start,
+            body_style,
+            reveal,
+        ));
+    }
     push_marker_or_hidden(out, text, close, end, base, reveal_markers);
     Some(end)
 }
@@ -2209,15 +2256,52 @@ fn delimiter_hugs_its_text(text: &str, offset: usize, at_close: bool) -> bool {
 /// The first closing delimiter at or after `content_start`, honouring escapes and the closing
 /// flanking rule.
 fn find_closing_delimiter(text: &str, content_start: usize, marker: &str) -> Option<usize> {
-    let rest = text.get(content_start..)?;
-    rest.match_indices(marker)
-        .map(|(relative, _)| content_start + relative)
-        .find(|candidate| {
-            if is_escaped(text, *candidate) || !delimiter_hugs_its_text(text, *candidate, true) {
-                return false;
+    let mut candidate = content_start;
+    while candidate + marker.len() <= text.len() {
+        // `candidate` is a byte offset and the content is UTF-8: an offset inside a multi-byte
+        // character cannot start a delimiter, and slicing there would panic.
+        if !text.is_char_boundary(candidate) {
+            candidate += 1;
+            continue;
+        }
+        if text[candidate..].starts_with(marker)
+            && !is_escaped(text, candidate)
+            && delimiter_hugs_its_text(text, candidate, true)
+            && (marker != "*" || is_isolated_asterisk(text, candidate))
+        {
+            // A run of three stars closes **both** an inner emphasis and the outer strong:
+            // `**bold *title***`. The outer strong must take the run's **last** two stars, leaving
+            // the first to the inner construct, or the closing `**` would swallow the inner one and
+            // the last star would be left visible as text. When the content holds no such inner
+            // delimiter (`**a***`), the first two stars close the strong and the third is literal.
+            if marker == "**" && text.as_bytes().get(candidate + 2) == Some(&b'*') {
+                let inner = text[content_start..candidate]
+                    .bytes()
+                    .filter(|byte| *byte == b'*')
+                    .count();
+                if inner % 2 == 1 {
+                    candidate += 1;
+                    continue;
+                }
             }
-            marker != "*" || is_isolated_asterisk(text, *candidate)
-        })
+            return Some(candidate);
+        }
+        candidate += 1;
+    }
+    None
+}
+
+/// What a run inside another run is painted as. `*` inside `**` (and the reverse) is both, and a
+/// single id cannot express that, so nesting reaches for the combined one (iteration 112, item 5).
+fn nested_text_style(outer: TextStyleId, inner: TextStyleId) -> TextStyleId {
+    match (outer, inner) {
+        (TextStyleId::Strong, TextStyleId::Emphasis)
+        | (TextStyleId::Emphasis, TextStyleId::Strong)
+        | (TextStyleId::StrongEmphasis, TextStyleId::Emphasis | TextStyleId::Strong) => {
+            TextStyleId::StrongEmphasis
+        }
+        (_, inner) => inner,
+    }
 }
 
 fn is_isolated_asterisk(text: &str, offset: usize) -> bool {

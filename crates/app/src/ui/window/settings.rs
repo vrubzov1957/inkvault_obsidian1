@@ -1237,6 +1237,20 @@ impl SettingsWindow {
         self.set_font_family(target, Self::default_font_family(target).to_owned(), cx);
     }
 
+    /// One press of the code-block font size control: whole points, clamped, applied at once.
+    fn adjust_code_font_offset(&mut self, delta: f32, cx: &mut Context<Self>) {
+        self.settings.code_font_size_offset =
+            (self.settings.code_font_size_offset + delta).clamp(-6.0, 12.0);
+        self.apply_to_workspace(cx);
+        cx.notify();
+    }
+
+    fn reset_code_font_offset(&mut self, cx: &mut Context<Self>) {
+        self.settings.code_font_size_offset = 0.0;
+        self.apply_to_workspace(cx);
+        cx.notify();
+    }
+
     fn reset_font_size(&mut self, target: FontSettingTarget, cx: &mut Context<Self>) {
         match target {
             FontSettingTarget::Interface => self.settings.ui_font_size = DEFAULT_UI_FONT_SIZE,
@@ -2394,6 +2408,49 @@ impl SettingsWindow {
             ))
     }
 
+    /// The code-block font size as an offset from the editor size: − / value / + / reset.
+    ///
+    /// An offset rather than a size of its own, because the code font's relationship to the prose
+    /// around it is the thing the reader is choosing (iteration 112, item 14).
+    fn code_font_offset_control(&self, cx: &mut Context<Self>) -> gpui::Div {
+        let offset = self.settings.code_font_size_offset;
+        let value = if offset == 0.0 {
+            tr("Same as editor").to_owned()
+        } else {
+            format!("{offset:+.0} pt")
+        };
+        div()
+            .flex()
+            .items_center()
+            .gap_2()
+            .child(Self::control_button(
+                &self.settings,
+                "settings-code-font-down",
+                "−",
+                cx.listener(|this, _, _, cx| this.adjust_code_font_offset(-1.0, cx)),
+            ))
+            .child(
+                div()
+                    .w(rems(96.0 / 16.0))
+                    .text_center()
+                    .text_size(ui_text_px(&self.settings, 11.0))
+                    .text_color(TEXT_MUTED)
+                    .child(value),
+            )
+            .child(Self::control_button(
+                &self.settings,
+                "settings-code-font-up",
+                "+",
+                cx.listener(|this, _, _, cx| this.adjust_code_font_offset(1.0, cx)),
+            ))
+            .child(Self::control_button(
+                &self.settings,
+                "settings-code-font-reset",
+                "↺",
+                cx.listener(|this, _, _, cx| this.reset_code_font_offset(cx)),
+            ))
+    }
+
     /// The interface language, as a row of mutually exclusive buttons.
     ///
     /// One button per language the build can draw, each named **in its own language**: a reader who
@@ -3244,6 +3301,11 @@ impl SettingsWindow {
                 } else {
                     tr("Off")
                 };
+                let vault_dictionary_state = if self.settings.vault_spelling_dictionary {
+                    tr("On")
+                } else {
+                    tr("Off")
+                };
                 let ignored_words = crate::spelling::user_dictionary_lines();
                 let ignored_count = ignored_words
                     .lines()
@@ -3336,6 +3398,15 @@ impl SettingsWindow {
                     )
                     .child(div().h(px(1.0)).bg(BORDER))
                     .child(
+                        Self::setting_row(
+                            &self.settings,
+                            tr("Code block font size"),
+                            tr("Offset from the editor size, in points. Code blocks can also be zoomed temporarily with − and + on the block itself."),
+                        )
+                        .child(self.code_font_offset_control(cx)),
+                    )
+                    .child(div().h(px(1.0)).bg(BORDER))
+                    .child(
                         Self::setting_row(&self.settings, tr("Reading mode"), tr("Read-only rendered mode shared with the book control in the workspace toolbar."))
                             .child(Self::control_button(&self.settings, "settings-window-reading", reading, cx.listener(|this, _, _, cx| {
                                 this.settings.reading_mode = !this.settings.reading_mode;
@@ -3425,6 +3496,25 @@ impl SettingsWindow {
                                     }),
                                 )),
                         ),
+                    )
+                    .child(div().h(px(1.0)).bg(BORDER))
+                    .child(
+                        Self::setting_row(
+                            &self.settings,
+                            tr("Vault dictionary"),
+                            tr("Use this vault's own word list (.inkvault/spelling.txt) in addition to the user-wide one, and add new words there. It travels with the vault, so a project's vocabulary stays with its notes."),
+                        )
+                        .child(Self::control_button(
+                            &self.settings,
+                            "settings-window-vault-dictionary",
+                            vault_dictionary_state,
+                            cx.listener(|this, _, _, cx| {
+                                this.settings.vault_spelling_dictionary =
+                                    !this.settings.vault_spelling_dictionary;
+                                this.apply_to_workspace(cx);
+                                cx.notify();
+                            }),
+                        )),
                     )
                     .child(div().h(px(1.0)).bg(BORDER))
                     .child(

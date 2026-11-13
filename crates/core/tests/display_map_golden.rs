@@ -62,6 +62,73 @@ fn a_dollar_sign_that_is_not_math_stays_text() {
     assert_eq!(map.blocks[0].visible_text(), "costs $5 and $6 total");
 }
 
+/// Iteration 112, item 4: the `$` rules the reader compares against Obsidian and CommonMark's
+/// inline-math siblings — a delimiter hugs its formula, does not cross a line, is skipped inside a
+/// code span, and an escaped dollar is money, not math.
+#[test]
+fn dollar_math_follows_the_hugging_and_escaping_rules() {
+    for source in ["a $ x$ b", "a $x $ b", "a $$ b"] {
+        let map = build_display_map(source, Revision(70), 99);
+        assert_eq!(map.blocks[0].visible_text(), source);
+        assert!(
+            !map.blocks[0].runs.iter().any(|run| matches!(
+                run,
+                VisualRun::Text {
+                    style: TextStyleId::Math,
+                    ..
+                }
+            )),
+            "{source:?} must stay prose"
+        );
+    }
+
+    let escaped = build_display_map("costs \\$5 total", Revision(71), 99);
+    assert_eq!(escaped.blocks[0].visible_text(), "costs $5 total");
+    assert!(!escaped.blocks[0].runs.iter().any(|run| matches!(
+        run,
+        VisualRun::Text {
+            style: TextStyleId::Math,
+            ..
+        }
+    )));
+
+    // A code span owns its dollars: `` `$a$` `` is code, never a formula.
+    let code = build_display_map("`$a$`", Revision(72), 99);
+    assert_eq!(code.blocks[0].visible_text(), "$a$");
+    assert!(code.blocks[0].runs.iter().any(|run| matches!(
+        run,
+        VisualRun::Text {
+            style: TextStyleId::Code,
+            ..
+        }
+    )));
+    assert!(!code.blocks[0].runs.iter().any(|run| matches!(
+        run,
+        VisualRun::Text {
+            style: TextStyleId::Math,
+            ..
+        }
+    )));
+
+    // Math and emphasis next to each other do not steal each other's delimiters.
+    let adjacent = build_display_map("$a$**b**", Revision(73), 99);
+    assert_eq!(adjacent.blocks[0].visible_text(), "ab");
+    assert!(adjacent.blocks[0].runs.iter().any(|run| matches!(
+        run,
+        VisualRun::Text {
+            style: TextStyleId::Math,
+            ..
+        }
+    )));
+    assert!(adjacent.blocks[0].runs.iter().any(|run| matches!(
+        run,
+        VisualRun::Text {
+            style: TextStyleId::Strong,
+            ..
+        }
+    )));
+}
+
 #[test]
 fn hides_heading_and_strong_delimiters_off_active_line() {
     let map = build_display_map("# Title\nThis is **bold**.\n", Revision(1), 99);

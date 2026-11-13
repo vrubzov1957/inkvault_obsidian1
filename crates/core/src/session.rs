@@ -416,6 +416,20 @@ pub struct AppSettings {
     pub editor_font_family: String,
     /// Font family used only for fenced code blocks.
     pub code_font_family: String,
+    /// Points added to (or subtracted from) the editor font size for fenced code blocks.
+    ///
+    /// Relative rather than absolute, so changing the editor size keeps the reader's relationship
+    /// between prose and code. `0` means a code block is exactly the editor's size. Additive with
+    /// the container's serde default, so a settings file written before it reads as `0` (iteration
+    /// 112, item 14).
+    pub code_font_size_offset: f32,
+    /// Use the active vault's own spelling dictionary (`<vault>/.inkvault/spelling.txt`) in
+    /// addition to the user-wide one, and write newly added words there.
+    ///
+    /// Off by default, so opening a vault cannot change what the spell-checker accepts until the
+    /// reader asks for it (iteration 112, item 10). The file is one word per line and travels with
+    /// the vault, which is the point: the vocabulary of a project belongs beside its notes.
+    pub vault_spelling_dictionary: bool,
     pub ui_font_size: f32,
     pub tree_font_size: f32,
     /// Application-wide logical zoom. `1.0` is the baseline UI scale.
@@ -582,6 +596,8 @@ impl Default for AppSettings {
             tree_font_family: DEFAULT_TREE_FONT_FAMILY.into(),
             editor_font_family: DEFAULT_EDITOR_FONT_FAMILY.into(),
             code_font_family: DEFAULT_CODE_FONT_FAMILY.into(),
+            code_font_size_offset: 0.0,
+            vault_spelling_dictionary: false,
             ui_font_size: DEFAULT_UI_FONT_SIZE,
             tree_font_size: DEFAULT_TREE_FONT_SIZE,
             ui_zoom: 1.0,
@@ -688,6 +704,13 @@ impl AppSettings {
             self.right_pane_mode = RightPaneMode::Outline;
         }
         self.font_size = self.font_size.clamp(12.0, 28.0);
+        // Whole points, bounded so a code block cannot become unreadable or swallow the window.
+        // `normalize` also repairs a `NaN` from a hand-edited file to the default.
+        self.code_font_size_offset = if self.code_font_size_offset.is_finite() {
+            self.code_font_size_offset.round().clamp(-6.0, 12.0)
+        } else {
+            0.0
+        };
         self.ui_font_size = self.ui_font_size.clamp(10.0, 22.0);
         self.tree_font_size = self.tree_font_size.clamp(10.0, 22.0);
         self.ui_zoom = self.ui_zoom.clamp(UI_ZOOM_MIN, UI_ZOOM_MAX);
@@ -1279,6 +1302,35 @@ mod tests {
         assert!(!session.sidebar_follow_active_file);
         assert_eq!(session.sidebar_tree_top_path, None);
         assert_eq!(session.sidebar_flat_top_path, None);
+    }
+
+    #[test]
+    fn the_code_font_offset_defaults_to_zero_and_normalises_to_whole_points() {
+        let legacy = br#"{"schema":1}"#;
+        let settings: AppSettings = serde_json::from_slice(legacy).expect("legacy settings parse");
+        assert_eq!(settings.code_font_size_offset, 0.0);
+        assert!(!settings.vault_spelling_dictionary);
+
+        let mut rounded = AppSettings {
+            code_font_size_offset: -4.4,
+            ..AppSettings::default()
+        };
+        rounded.normalize();
+        assert_eq!(rounded.code_font_size_offset, -4.0);
+
+        let mut clamped = AppSettings {
+            code_font_size_offset: 99.0,
+            ..AppSettings::default()
+        };
+        clamped.normalize();
+        assert_eq!(clamped.code_font_size_offset, 12.0);
+
+        let mut repaired = AppSettings {
+            code_font_size_offset: f32::NAN,
+            ..AppSettings::default()
+        };
+        repaired.normalize();
+        assert_eq!(repaired.code_font_size_offset, 0.0);
     }
 
     #[test]

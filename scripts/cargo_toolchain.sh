@@ -105,6 +105,52 @@ which_pinned() {
     fi
 }
 
+# Windows has no Perl of its own, and the vendored OpenSSL that `rusqlite`'s
+# `bundled-sqlcipher-vendored-openssl` feature builds is configured by OpenSSL's Perl script. Without
+# a *full* Perl the build dies inside a dependency with `Command 'perl' not found` (iteration 112,
+# `error-111.log`), which names neither the dependency nor the install. Git for Windows does ship a
+# perl, but a stripped one: it fails at `Locale/Maketext/Simple.pm`, so "put the existing perl on
+# PATH" is not a fix. This checks for a Perl that can actually configure OpenSSL, prefers the
+# Strawberry location when it is installed but not on PATH, and otherwise says what to install.
+#
+# It runs only for `--run`, i.e. when something is about to be built, and it is silent on macOS and
+# Linux, which ship a complete Perl.
+ensure_openssl_perl() {
+    case "$(uname -s 2>/dev/null || printf unknown)" in
+    MINGW* | MSYS* | CYGWIN*) ;;
+    *) return 0 ;;
+    esac
+    perl_is_complete() {
+        "$1" -MLocale::Maketext::Simple -e 'print q{}' >/dev/null 2>&1
+    }
+    if command -v perl >/dev/null 2>&1 && perl_is_complete "$(command -v perl)"; then
+        return 0
+    fi
+    local candidate
+    for candidate in /c/Strawberry/perl/bin/perl.exe /c/Strawberry/c/bin/perl.exe; do
+        if [ -x "$candidate" ] && perl_is_complete "$candidate"; then
+            printf 'cargo_toolchain: using %s for the vendored OpenSSL build\n' "$candidate" >&2
+            export PATH="$(dirname "$candidate"):$PATH"
+            return 0
+        fi
+    done
+    cat >&2 <<'PERL'
+cargo_toolchain: no complete Perl found, and the vendored OpenSSL build needs one.
+
+    openssl-sys runs OpenSSL's `Configure`, which is a Perl program. Git for Windows ships a
+    stripped perl that cannot run it, so a full Perl must be installed and on PATH.
+
+    Install it (then re-run this command):
+
+        winget install StrawberryPerl.StrawberryPerl
+
+    Or point PATH at an existing installation:
+
+        export PATH="/c/Strawberry/perl/bin:/c/Strawberry/c/bin:$PATH"
+PERL
+    exit 1
+}
+
 # The answer when rustup cannot name the pinned toolchain: the Windows rustup shims, which are what
 # a WSL shell has instead of a cargo of its own. A chain of tests rather than a `uname` branch:
 # what matters is which path this shell can stat, not which kernel it reports.
@@ -145,6 +191,7 @@ rustc)
     printf '%s\n' "$rustc_bin"
     ;;
 run)
+    ensure_openssl_perl
     # The chosen toolchain's bin directory first, so a build script that calls `rustc` or `cargo`
     # by name gets the same pair this invocation was resolved to.
     case "$cargo_bin" in

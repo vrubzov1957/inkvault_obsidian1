@@ -278,7 +278,9 @@ pub fn color(style: TextStyleId) -> Rgba {
         // `*`/`-` and the `•` the projection substitutes for them read as one accented glyph
         // (iteration 73).
         TextStyleId::ListMarker => ACCENT.into(),
-        TextStyleId::Strong | TextStyleId::Strike => MARKDOWN_STRONG.into(),
+        TextStyleId::Strong | TextStyleId::StrongEmphasis | TextStyleId::Strike => {
+            MARKDOWN_STRONG.into()
+        }
         TextStyleId::Emphasis => MARKDOWN_EMPHASIS.into(),
         TextStyleId::Body => EDITOR_TEXT.into(),
     }
@@ -916,10 +918,10 @@ fn base_highlight(style: TextStyleId) -> HighlightStyle {
         color: Some(Hsla::from(color(style))),
         ..Default::default()
     };
-    if matches!(style, TextStyleId::Strong) {
+    if matches!(style, TextStyleId::Strong | TextStyleId::StrongEmphasis) {
         highlight.font_weight = Some(FontWeight::BOLD);
     }
-    if matches!(style, TextStyleId::Emphasis) {
+    if matches!(style, TextStyleId::Emphasis | TextStyleId::StrongEmphasis) {
         highlight.font_style = Some(FontStyle::Italic);
     }
     // A link is marked by an underline as well as by colour. Colour alone is not a signal every

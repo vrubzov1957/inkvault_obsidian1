@@ -69,7 +69,10 @@ impl WorkspaceWindow {
     /// Returns whether the cached set actually changed, so a caller that wrote the file can tell a
     /// real change from a no-op.
     pub(super) fn refresh_spelling_dictionary(&mut self) -> bool {
-        let claimed = crate::spelling::claimed_words();
+        let claimed = crate::spelling::claimed_words_with_vault(
+            Some(&self.vault.root.native),
+            self.app.settings.vault_spelling_dictionary,
+        );
         let changed = *self.spellcheck_claimed_words != claimed;
         if changed {
             self.spellcheck_claimed_words = Arc::new(claimed);

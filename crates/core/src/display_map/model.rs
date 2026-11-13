@@ -33,6 +33,10 @@ pub enum TextStyleId {
     Heading,
     Strong,
     Emphasis,
+    /// `**bold _and_ italic**` (`***text***`, or italic nested inside strong). A style of its own
+    /// because [`TextStyleId`] is a single value per run: the emphasis run inside a strong run has to
+    /// carry both weights or it would silently drop the outer one (iteration 112, item 5).
+    StrongEmphasis,
     Strike,
     Code,
     Link,

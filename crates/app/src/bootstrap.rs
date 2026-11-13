@@ -1035,6 +1035,22 @@ fn prepare_workspace_from_locked_root(
     })
 }
 
+/// Open a vault in a **second** workspace window, leaving the current one where it is.
+///
+/// The Dock menu and the vault manager ask for this (iteration 112, item 8): the corner selector
+/// replaces the window it is pressed in, because that is what "switch" means there, while a request
+/// that arrives from outside the workspace adds a window instead of moving the reader out of the
+/// one they are working in. Each vault has its own lock, so two windows over two vaults are safe;
+/// two windows over the *same* vault are refused by the lock and by `busy_vault_at`.
+pub(crate) fn open_workspace_window(
+    init: WorkspaceInit,
+    settings: AppSettings,
+    diagnostics: bool,
+    cx: &mut App,
+) {
+    open_workspace(init, settings, diagnostics, false, cx);
+}
+
 fn open_workspace(
     mut init: WorkspaceInit,
     mut settings: AppSettings,

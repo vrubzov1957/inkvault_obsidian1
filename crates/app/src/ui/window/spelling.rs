@@ -694,12 +694,24 @@ impl WorkspaceWindow {
     /// change is being told. The command coalesces, and a result computed against the previous list
     /// is discarded by the next boundary, so no further synchronisation is needed.
     pub(super) fn sync_spelling_user_dictionary(&mut self) -> bool {
-        self.spelling_worker
+        let user_sent = self
+            .spelling_worker
             .try_send(SpellingCommand::ReplaceUserDictionary(
                 inkvault_core::spelling::UserDictionary::from_lines(
                     &crate::spelling::user_dictionary_lines(),
                 ),
-            ))
+            ));
+        // The vault's own words travel in the same message (iteration 112, item 10). `None` is a
+        // real message: “nothing from this vault”, so words from the previous one cannot linger.
+        let vault = self
+            .app
+            .settings
+            .vault_spelling_dictionary
+            .then(|| crate::spelling::vault_dictionary(&self.vault.root.native));
+        let vault_sent = self
+            .spelling_worker
+            .try_send(SpellingCommand::ReplaceVaultDictionary(vault));
+        user_sent && vault_sent
     }
 
     /// Claim `word` for the reader: put it in the user dictionary and make the editor answer again.
@@ -715,7 +727,14 @@ impl WorkspaceWindow {
     /// digits — handbook §7.2) is not something the reader can be left to discover by watching an
     /// underline that never goes away.
     pub(super) fn add_word_to_dictionary(&mut self, word: &str, cx: &mut Context<Self>) {
-        let message = match crate::spelling::add_to_user_dictionary(word) {
+        // With the vault dictionary on, a word is claimed for *this vault*; the user-wide list stays
+        // the reader's own language (iteration 112, item 10).
+        let add_result = if self.app.settings.vault_spelling_dictionary {
+            crate::spelling::add_to_vault_dictionary(&self.vault.root.native, word)
+        } else {
+            crate::spelling::add_to_user_dictionary(word)
+        };
+        let message = match add_result {
             Ok(DictionaryAdd::Added) => {
                 self.refresh_spelling_dictionary();
                 tr_args("“{word}” added to the dictionary", &[("word", word)])

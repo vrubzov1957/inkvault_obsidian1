@@ -51,6 +51,11 @@ pub enum SpellingCommand {
     },
     /// Replace the user dictionary. Coalesced the same way.
     ReplaceUserDictionary(UserDictionary),
+    /// Replace (or clear) the active vault's own dictionary (iteration 112, item 10).
+    ///
+    /// `None` clears it, which is what a vault with the feature off, or a switch to a vault without
+    /// one, sends: the worker never combines a dictionary from a vault it is no longer spelling.
+    ReplaceVaultDictionary(Option<UserDictionary>),
     Shutdown,
 }
 
@@ -206,6 +211,7 @@ struct Batch {
     proposals: Vec<SpellingCommand>,
     reopen: Option<PathBuf>,
     user: Option<UserDictionary>,
+    vault: Option<Option<UserDictionary>>,
     shutdown: bool,
 }
 
@@ -239,12 +245,17 @@ impl Batch {
             }
             SpellingCommand::ReopenVocab { db_path } => self.reopen = Some(db_path),
             SpellingCommand::ReplaceUserDictionary(dictionary) => self.user = Some(dictionary),
+            SpellingCommand::ReplaceVaultDictionary(dictionary) => self.vault = Some(dictionary),
             SpellingCommand::Shutdown => self.shutdown = true,
         }
     }
 
     fn is_empty(&self) -> bool {
-        self.proposals.is_empty() && self.reopen.is_none() && self.user.is_none() && !self.shutdown
+        self.proposals.is_empty()
+            && self.reopen.is_none()
+            && self.user.is_none()
+            && self.vault.is_none()
+            && !self.shutdown
     }
 }
 
@@ -277,6 +288,10 @@ fn worker_loop(
 
     let mut cache = TokenCache::new();
     let mut user = load_user_dictionary();
+    // The active vault's words (iteration 112, item 10). Empty until the workspace names a vault
+    // with the feature on; merged with the user dictionary once per batch that changes either.
+    let mut vault: Option<UserDictionary> = None;
+    let mut effective = merge_dictionaries(&user, vault.as_ref());
     // The abbreviation table (iteration 87, item 11b). Loaded before the first batch and re-read
     // whenever the file's stamp changes, because it is the one table the reader edits *outside* the
     // app — there is no Settings row that would push a `Replace` command the way the user dictionary
@@ -304,8 +319,17 @@ fn worker_loop(
             vocab_path = path;
             reopen = true;
         }
+        let mut dictionary_changed = false;
         if let Some(dictionary) = batch.user.take() {
             user = dictionary;
+            dictionary_changed = true;
+        }
+        if let Some(dictionary) = batch.vault.take() {
+            vault = dictionary;
+            dictionary_changed = true;
+        }
+        if dictionary_changed {
+            effective = merge_dictionaries(&user, vault.as_ref());
         }
         abbreviations.refresh_if_changed();
         if reopen {
@@ -346,7 +370,7 @@ fn worker_loop(
                     &input,
                     dicts,
                     &mut cache,
-                    &user,
+                    &effective,
                     frequency,
                     abbreviations.table(),
                 ),
@@ -354,7 +378,7 @@ fn worker_loop(
                     &input,
                     dicts,
                     &mut cache,
-                    &user,
+                    &effective,
                     &NoVaultFrequency,
                     abbreviations.table(),
                 ),
@@ -370,6 +394,24 @@ fn worker_loop(
     let _ = tx.send_blocking(SpellingEvent::WorkerStopped {
         reason: "shutdown".into(),
     });
+}
+
+/// The two dictionaries as the engine sees them: the user's words, plus the vault's.
+///
+/// Copied rather than borrowed because `propose` takes one `&UserDictionary`; a vault dictionary is
+/// small (the words one project actually uses), and the merge runs only when a batch changes one of
+/// the two files, not per keystroke.
+fn merge_dictionaries(user: &UserDictionary, vault: Option<&UserDictionary>) -> UserDictionary {
+    let Some(vault) = vault else {
+        return user.clone();
+    };
+    let mut merged = user.clone();
+    for word in vault.words() {
+        if !merged.contains_lower(word) {
+            merged.insert(word);
+        }
+    }
+    merged
 }
 
 /// Read the user dictionary. A missing file is an empty dictionary; an unreadable one is a warning

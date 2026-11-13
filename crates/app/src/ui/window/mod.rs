@@ -1413,6 +1413,24 @@ impl EditorTextLayout {
     ///   it resolves a byte sitting exactly on a wrap boundary to the row below -- which is the row
     ///   that boundary opens.
     fn range_row_rects(&self, range: Range<usize>) -> Vec<Bounds<Pixels>> {
+        self.row_rects(range, None)
+    }
+
+    /// [`Self::range_row_rects`] for glyphs painted with `align` inside the layout's own width.
+    ///
+    /// A centred or right-aligned cell measures each row's width from the cell's left edge in
+    /// `range_row_rects`; GPUI's paint shifts the row by `align_width - row_width` (halved for
+    /// centred). The underline has to move with it, or it starts in the empty margin (iteration
+    /// 112, item 3).
+    fn aligned_range_row_rects(
+        &self,
+        range: Range<usize>,
+        align: TextAlign,
+    ) -> Vec<Bounds<Pixels>> {
+        self.row_rects(range, Some(align))
+    }
+
+    fn row_rects(&self, range: Range<usize>, align: Option<TextAlign>) -> Vec<Bounds<Pixels>> {
         let len = self.len();
         let bounds = self.bounds();
         let line_height = self.line_height();
@@ -1463,6 +1481,15 @@ impl EditorTextLayout {
                     boundaries.get(row - 1).copied().unwrap_or(0)
                 };
                 let row_x = line.x_for_index(row_start);
+                // The row's full painted width, which is what the alignment shifts. A segment's own
+                // width is only part of it, so it cannot be derived from `x0..x1`.
+                let row_end = boundaries.get(row).copied().unwrap_or(line.len);
+                let row_width = line.x_for_index(row_end) - row_x;
+                let align_offset = match align {
+                    Some(TextAlign::Center) => (bounds.size.width - row_width) / 2.0,
+                    Some(TextAlign::Right) => bounds.size.width - row_width,
+                    Some(TextAlign::Left) | None => px(0.0),
+                };
                 let top = self
                     .caret_position_for_index(start)
                     .map_or(bounds.top() + line_height * row as f32, |position| {
@@ -1479,7 +1506,7 @@ impl EditorTextLayout {
                 // the row-start term pinned every mid-row rectangle to the row's left edge,
                 // which is where the correction popup hung, and the find outlines with it.
                 Bounds::new(
-                    Point::new(bounds.left() + (x0 - row_x), top),
+                    Point::new(bounds.left() + (x0 - row_x) + align_offset, top),
                     size((x1 - x0).max(px(0.0)), line_height),
                 )
             })
@@ -2487,6 +2514,11 @@ pub struct WorkspaceWindow {
     /// item 1). Session-scoped on purpose: a persistent preference would hide the one notice that
     /// explains why version history is absent, and it can only appear while the state is `Missing`.
     git_missing_notice_dismissed: bool,
+    /// The reader pressed "Ignore" on the sidebar's "initialize Git" card (iteration 112, item 12).
+    ///
+    /// Persisted in this vault's presentation, so the card stays away after a restart and comes
+    /// back only for a vault that has not declined a repository.
+    git_setup_prompt_dismissed: bool,
     /// What the last completed frame shaped at, for the debug bridge's snapshot (iteration 92, item
     /// 4). A `Cell` because `render_editor` samples it while holding a shared borrow of the
     /// workspace for the row builder, and four numbers per frame is not worth a mutable borrow.
@@ -2838,6 +2870,9 @@ pub struct WorkspaceWindow {
     code_copied: Option<CodeCopyConfirmation>,
     /// Monotone source of [`CodeCopyConfirmation::token`].
     code_copy_token: u64,
+    /// Temporary per-block code zoom, keyed by `(document, block index)`. Not persisted: it is a
+    /// reading aid for the block the reader is looking at now (iteration 112, item 14).
+    code_block_zoom: HashMap<(DocumentId, usize), f32>,
     /// Horizontal scroll offset of each rendered table, in pixels, keyed by document and by the
     /// projection's table group (iteration 86, item 3).
     ///
@@ -3306,14 +3341,24 @@ impl WorkspaceWindow {
             focus_active: false,
         });
         // Read once, here: the user dictionary is a file, and every later change goes through
-        // [`Self::refresh_spelling_dictionary`] rather than through a second read.
-        let spelling_claimed_words = crate::spelling::claimed_words();
+        // [`Self::refresh_spelling_dictionary`] rather than through a second read. The vault's own
+        // words join it when the reader enabled them (iteration 112, item 10).
+        let spelling_claimed_words = crate::spelling::claimed_words_with_vault(
+            Some(&init.root.native),
+            app.settings.vault_spelling_dictionary,
+        );
         let spelling_worker = match init.encrypted_cache_key.as_ref() {
             Some(key) => {
                 SpellingWorker::spawn_encrypted(init.index_path.clone(), Zeroizing::new(**key))
             }
             None => SpellingWorker::spawn(init.index_path.clone()),
         };
+        // Read before `init.metadata` is moved into `vault_metadata` below.
+        let git_setup_prompt_dismissed = init
+            .metadata
+            .presentation
+            .as_ref()
+            .is_some_and(|presentation| presentation.git_setup_prompt_dismissed);
         let mut workspace = Self {
             vault: VaultModel::new(
                 init.root,
@@ -3351,6 +3396,7 @@ impl WorkspaceWindow {
             git_worker,
             git,
             git_missing_notice_dismissed: false,
+            git_setup_prompt_dismissed,
             debug_frame: std::cell::Cell::new(DebugFrame::default()),
             minimap_worker,
             inline_image_worker,
@@ -3495,6 +3541,7 @@ impl WorkspaceWindow {
             outline_last_active_row: None,
             code_copied: None,
             code_copy_token: 0,
+            code_block_zoom: HashMap::new(),
             table_scroll_x: HashMap::new(),
             find_input_bounds: Rc::new(RefCell::new([None, None])),
             find_mouse_selection_anchor: None,
@@ -3574,6 +3621,10 @@ impl WorkspaceWindow {
             unlock_prompt: None,
             move_picker: None,
         };
+        // Hand the worker both dictionaries before the first boundary asks it anything. The user
+        // one is re-read here rather than reused because a vault switch opens a new window with its
+        // own vault file (iteration 112, item 10).
+        workspace.sync_spelling_user_dictionary();
         if workspace.vault.tree_sort == TreeSortMode::Manual {
             workspace.ensure_manual_tree_order_seeded();
         }
@@ -3982,6 +4033,28 @@ impl WorkspaceWindow {
     /// task retire its own confirmation only — a second copy started before the first has expired
     /// replaces the slot and bumps the token, so the older timer finds a token it does not own and
     /// leaves the newer label alone.
+    /// One press of a code block's − / + control.
+    ///
+    /// The zoom is remembered by block, so two code blocks in one note can be read at different
+    /// sizes, and it is dropped when it returns to 1.0 so the map holds only deliberate choices.
+    /// `cx.notify()` is what makes the new size visible: nothing here is persisted or saved.
+    fn adjust_code_block_zoom(
+        &mut self,
+        document_id: DocumentId,
+        index: usize,
+        delta: f32,
+        cx: &mut Context<Self>,
+    ) {
+        let key = (document_id, index);
+        let next = (self.code_block_zoom.get(&key).copied().unwrap_or(1.0) + delta).clamp(0.6, 2.0);
+        if (next - 1.0).abs() < f32::EPSILON {
+            self.code_block_zoom.remove(&key);
+        } else {
+            self.code_block_zoom.insert(key, next);
+        }
+        cx.notify();
+    }
+
     fn confirm_code_copy(
         &mut self,
         document_id: DocumentId,
@@ -4593,10 +4666,23 @@ impl WorkspaceWindow {
                 // permanent `indexed 259/259`, which is the one place the eye lands after the mode
                 // icons. The notice channel already has a TTL and already sits over the content
                 // rather than beside the rail, which is what an event wants.
+                let indexed = indexed.to_string();
+                let total = total.to_string();
                 self.show_notice(if failed == 0 {
-                    format!("Indexed {indexed}/{total} notes")
+                    tr_args(
+                        "Indexed {indexed}/{total} notes",
+                        &[("indexed", &indexed), ("total", &total)],
+                    )
                 } else {
-                    format!("Indexed {indexed}/{total} notes · {failed} unreadable")
+                    let failed = failed.to_string();
+                    tr_args(
+                        "Indexed {indexed}/{total} notes · {failed} unreadable",
+                        &[
+                            ("indexed", &indexed),
+                            ("total", &total),
+                            ("failed", &failed),
+                        ],
+                    )
                 });
                 self.index_health_due = Some(Instant::now() + INDEX_HEALTH_RECHECK_DELAY);
             }
@@ -13359,6 +13445,50 @@ impl WorkspaceWindow {
         .detach();
     }
 
+    /// Open `path` in a new window instead of replacing this one (iteration 112, item 8).
+    ///
+    /// Only the vault preparation is shared with the in-window switch: the destination is read off
+    /// the UI thread, and then handed to `bootstrap::open_workspace_window`. An encrypted container
+    /// still needs a password first, and the prompt belongs to a window that exists — so that case
+    /// falls back to the in-window switch rather than opening a passwordless frame.
+    fn request_vault_in_new_window(&mut self, path: std::path::PathBuf, cx: &mut Context<Self>) {
+        if path == self.vault.root.native {
+            self.show_notice(tr("This vault is already open"));
+            cx.notify();
+            return;
+        }
+        if Self::path_needs_passphrase(&path) {
+            self.show_notice(tr("Encrypted vaults open in the current window"));
+            cx.notify();
+            return;
+        }
+        let settings = self.app.settings.clone();
+        let diagnostics = self.app.diagnostics;
+        self.show_notice(tr("Opening vault in a new window…"));
+        cx.spawn(async move |this, cx| {
+            let task = cx
+                .background_executor()
+                .spawn(async move { bootstrap::prepare_workspace(path, false) });
+            match task.await {
+                Ok(init) => {
+                    cx.update(|cx| {
+                        bootstrap::open_workspace_window(init, settings, diagnostics, cx)
+                    });
+                }
+                Err(message) => {
+                    let _ = this.update(cx, |workspace, cx| {
+                        workspace.show_notice(tr_args(
+                            "Could not open vault: {message}",
+                            &[("message", &message)],
+                        ));
+                        cx.notify();
+                    });
+                }
+            }
+        })
+        .detach();
+    }
+
     fn begin_open_vault(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let receiver = cx.prompt_for_paths(vault_prompt_options());
         let window_handle = window.window_handle();
@@ -13375,13 +13505,14 @@ impl WorkspaceWindow {
     }
 
     /// The Dock menu's recent slots, all through one implementation.
-    fn open_recent_vault(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+    fn open_recent_vault(&mut self, index: usize, _window: &mut Window, cx: &mut Context<Self>) {
         let Some(path) = self.app.settings.recent_vaults.get(index).cloned() else {
             return;
         };
-        // A Dock click switches this window, exactly like the vault switcher. `open_path` belongs to
-        // the landing window, which has no vault of its own to replace.
-        self.request_vault_switch(path, window.window_handle(), cx);
+        // A Dock menu entry opens a **new** window (iteration 112, item 8): the Dock is outside the
+        // workspace, so it must not move the reader out of the notes they are working in. The
+        // corner selector keeps replacing its own window, because that is what its label says.
+        self.request_vault_in_new_window(path, cx);
     }
 
     fn on_open_recent_vault_1(
@@ -17706,6 +17837,9 @@ impl WorkspaceWindow {
         let sidebar_width = self.app.settings.sidebar_width;
         let decorations = self.vault.decorations.clone();
         let external_entries = self.external_entry_statuses();
+        // Git-ignored paths, for the muted name (iteration 112, item 13). The set is empty while Git
+        // is disabled or still probing, so the ordinary row colour is what a vault without Git gets.
+        let ignored_paths = self.git.ignored_paths.clone();
         let rows_for_list = rows.clone();
         let tree_dragging = self
             .tree_drag
@@ -17773,6 +17907,7 @@ impl WorkspaceWindow {
             };
             let tree_label = decorations.tree_label(&row.node.relative_path);
             let external_status = external_entry.map(|(status, _)| *status);
+            let ignored = !is_folder && ignored_paths.contains(row.node.relative_path.0.as_str());
 
             let disclosure = if is_folder {
                 div()
@@ -17810,7 +17945,10 @@ impl WorkspaceWindow {
                 // shrink still clips an overlong name before the fixed-size dot reaches the edge.
                 .min_w(rems(0.0 / 16.0))
                 .overflow_hidden()
-                .whitespace_nowrap();
+                .whitespace_nowrap()
+                // A file Git ignores is still listed and still opens; the muted colour says its
+                // changes will not be versioned (iteration 112, item 13).
+                .when(ignored, |label| label.text_color(TEXT_MUTED));
             if let Some(edit) = rename_edit.as_ref().filter(|edit| edit.file_id == id) {
                 if edit.surface == RenameSurface::Tree {
                     let cursor = clamp_char_boundary(&edit.value, edit.cursor);
@@ -18250,6 +18388,7 @@ impl WorkspaceWindow {
         let preview_text_size = rems((tree_font_size * FLAT_TWO_LINE_PREVIEW_SCALE) / 16.0);
         let preview_shape_size = tree_font_size * tree_ui_zoom * FLAT_TWO_LINE_PREVIEW_SCALE;
         let previews = self.flat_preview_cache.clone();
+        let ignored_paths = self.git.ignored_paths.clone();
         let files = list(self.flat_list.clone(), move |index, window, _app| {
             let _telemetry = render_telemetry::scope(Stage::SidebarFlatRowMaterialize);
             render_telemetry::increment(Counter::SidebarFlatRowsMaterialized);
@@ -18306,6 +18445,7 @@ impl WorkspaceWindow {
                 )));
             }
             let tree_label = decorations.tree_label(&node.relative_path);
+            let ignored = ignored_paths.contains(node.relative_path.0.as_str());
             let folder_max_width = (sidebar_width / 3.0).max(0.0);
             let folder_display = folder_name.as_ref().map(|folder| {
                 trailing_ellipsis_to_width(
@@ -18320,7 +18460,8 @@ impl WorkspaceWindow {
                 .min_w(rems(0.0 / 16.0))
                 .flex_1()
                 .overflow_hidden()
-                .whitespace_nowrap();
+                .whitespace_nowrap()
+                .when(ignored, |name| name.text_color(TEXT_MUTED));
             if let Some(edit) = rename_edit
                 .as_ref()
                 .filter(|edit| edit.file_id == id && edit.surface == RenameSurface::Flat)
@@ -26742,6 +26883,10 @@ impl Render for EditorSurface {
         let editor_font_size = workspace.app.settings.font_size;
         let editor_font_family = workspace.app.settings.editor_font_family.clone();
         let code_font_family = workspace.app.settings.code_font_family.clone();
+        // The temporary per-block zoom (iteration 112, item 14). Cloned, like every other value the
+        // row closure reads, so the closure never borrows the workspace during prepaint.
+        let code_font_size_offset = workspace.app.settings.code_font_size_offset;
+        let code_block_zoom = workspace.code_block_zoom.clone();
         let show_line_numbers = workspace.effective_line_numbers();
         let reading_mode = workspace.app.settings.reading_mode;
         let show_source = workspace.app.settings.show_markdown_source;
@@ -27048,7 +27193,12 @@ impl Render for EditorSurface {
                 editor_font_size,
                 &editor_font_family,
                 &code_font_family,
+                code_font_size_offset,
                 reading_mode,
+                code_block_zoom
+                    .get(&(document_id, index))
+                    .copied()
+                    .unwrap_or(1.0),
                 show_source,
                 table_last_row,
                 image_source_pin == Some((document_id, index)),

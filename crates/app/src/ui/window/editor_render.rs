@@ -36,11 +36,19 @@ pub(super) enum DecorationLayer {
 /// The layout's length is read **inside** the paint closure, never here: `TextLayout::len` unwraps
 /// the shaped inner and panics before prepaint, and this function is called while the row is being
 /// built.
-pub(super) fn decoration_paint_overlay(
+/// The same overlay for a layout whose glyphs were painted with `text_align`.
+///
+/// `range_row_rects` measures a run from the layout's `left`, which is where a left-aligned row
+/// starts and **not** where a centred or right-aligned one does. A table cell is the one caller that
+/// aligns, so its underline used to start under the empty margin at the cell's left edge while the
+/// text sat in the middle (iteration 112, item 3). Passing the alignment here shifts each row's
+/// rectangle by the same amount GPUI's own paint uses.
+pub(super) fn decoration_paint_overlay_aligned(
     layout: EditorTextLayout,
     visible_offset: usize,
     paint: &[(Range<usize>, editor_block::DecorationKind)],
     layer: DecorationLayer,
+    align: Option<TextAlign>,
 ) -> Option<AnyElement> {
     let ranges = paint
         .iter()
@@ -67,7 +75,12 @@ pub(super) fn decoration_paint_overlay(
                     if start >= end {
                         continue;
                     }
-                    for rect in layout.range_row_rects(start - span.start..end - span.start) {
+                    let rects = match align {
+                        Some(align) => layout
+                            .aligned_range_row_rects(start - span.start..end - span.start, align),
+                        None => layout.range_row_rects(start - span.start..end - span.start),
+                    };
+                    for rect in rects {
                         if let Some(underline) = editor_block::decoration_underline(*kind) {
                             window.paint_underline(
                                 Point::new(rect.left(), rect.top() + underline_top),
@@ -117,18 +130,30 @@ pub(super) fn decoration_layers(
     visible_offset: usize,
     paint: &[(Range<usize>, editor_block::DecorationKind)],
 ) -> (Option<AnyElement>, Option<AnyElement>) {
+    decoration_layers_aligned(layout, visible_offset, paint, None)
+}
+
+/// The two decoration layers for a layout painted with `text_align` (a table cell).
+pub(super) fn decoration_layers_aligned(
+    layout: &EditorTextLayout,
+    visible_offset: usize,
+    paint: &[(Range<usize>, editor_block::DecorationKind)],
+    align: Option<TextAlign>,
+) -> (Option<AnyElement>, Option<AnyElement>) {
     (
-        decoration_paint_overlay(
+        decoration_paint_overlay_aligned(
             layout.clone(),
             visible_offset,
             paint,
             DecorationLayer::Behind,
+            align,
         ),
-        decoration_paint_overlay(
+        decoration_paint_overlay_aligned(
             layout.clone(),
             visible_offset,
             paint,
             DecorationLayer::Front,
+            align,
         ),
     )
 }
@@ -752,6 +777,10 @@ const IMAGE_CONTROL_GLYPH: Rgba = Rgba {
 /// Eight KiB is already far more than one code strip can show, and it keeps a two-megabyte image
 /// under the same frame budget as a small one.
 const IMAGE_SOURCE_STRIP_MAX_BYTES: usize = 8 * 1024;
+/// The box a small picture is drawn in, so its control pill has room beside it (item 2).
+const SMALL_IMAGE_CANVAS_WIDTH: f32 = 96.0;
+/// The placeholder a picture that cannot be shown occupies, wide enough to read as one.
+const IMAGE_BADGE_MIN_WIDTH: f32 = 220.0;
 
 /// The raw source line of an image row, drawn above the picture (iteration 97, item 7b).
 ///
@@ -778,6 +807,40 @@ fn image_source_strip(
         ))
         .text_color(editor_block::color(TextStyleId::Code))
         .child(text.to_owned())
+}
+
+/// One − or + control of a code block's temporary zoom.
+///
+/// The zoom lives on the window and is keyed by `(document, block)`, so the button only reports
+/// which block it belongs to and which way it moves. It is deliberately not persisted and not
+/// shared: the two blocks of one note can be read at two sizes (iteration 112, item 14).
+fn code_zoom_button(
+    index: usize,
+    label: &'static str,
+    delta: f32,
+    document_id: DocumentId,
+    weak: gpui::WeakEntity<WorkspaceWindow>,
+) -> impl IntoElement {
+    let button_weak = weak;
+    div()
+        .id(SharedString::from(format!("code-zoom-{index}-{label}")))
+        .h(rems(22.0 / 16.0))
+        .w(rems(18.0 / 16.0))
+        .rounded_sm()
+        .flex()
+        .items_center()
+        .justify_center()
+        .text_size(rems(11.0 / 16.0))
+        .text_color(TEXT_MUTED)
+        .cursor_pointer()
+        .hover(|style| style.bg(BG_HOVER).text_color(TEXT))
+        .child(label)
+        .on_click(move |_, _, app| {
+            app.stop_propagation();
+            let _ = button_weak.update(app, |this, cx| {
+                this.adjust_code_block_zoom(document_id, index, delta, cx);
+            });
+        })
 }
 
 /// The height ceiling a picture in the editor is allowed, in pixels.
@@ -888,7 +951,12 @@ pub(super) fn render_editor_block(
     editor_font_size: f32,
     editor_font_family: &str,
     code_font_family: &str,
+    // Extra points for fenced code blocks, relative to the editor size (item 14).
+    code_font_size_offset: f32,
     reading_mode: bool,
+    // The block's temporary − / + zoom. 1.0 for every block the reader has not touched, and for
+    // everything that is not a code block.
+    code_zoom: f32,
     // The document is being read as **source**: every Markdown marker is visible everywhere, so the
     // projection never replaced an image with its source and there is nothing for the image row to
     // add. Read by the image branch alone (iteration 97, item 7).
@@ -949,7 +1017,13 @@ pub(super) fn render_editor_block(
     let is_hidden_only = prepared.is_hidden_only;
     let caret_byte = prepared.caret_byte;
     let hanging_prefix_byte = prepared.hanging_prefix_byte;
-    let font_scale = (editor_font_size / 16.0).clamp(0.75, 1.75) * ui_zoom;
+    // Code blocks carry the reader's offset and their own temporary zoom on top of the editor
+    // scale; nothing else does (iteration 112, item 14).
+    let font_scale =
+        ((editor_font_size + if is_code { code_font_size_offset } else { 0.0 }).max(6.0) / 16.0)
+            .clamp(0.4, 3.0)
+            * ui_zoom
+            * if is_code { code_zoom } else { 1.0 };
     let mut text_layout = None;
     // The source line, read once. Two callers below need it: the indentation guides (source-column
     // geometry) and the image row, which re-derives its own picture from the line when the caret
@@ -1125,6 +1199,17 @@ pub(super) fn render_editor_block(
                 // draws at its natural size in a normal column, and small enough that a 4000 px tall
                 // scan still arrives as a picture rather than as a wall.
                 let (display_width, display_height) = picture_size?;
+                // A small picture gets a wider box, with the control pill beside it rather than
+                // over it (iteration 112, item 2): at 16 px the two 20 px buttons would otherwise
+                // cover the whole picture. The row still takes the box's width, so the text after
+                // the image starts where a wide picture's text would.
+                let canvas_width = if with_controls {
+                    display_width
+                        .max(SMALL_IMAGE_CANVAS_WIDTH)
+                        .min((readable_width - image_indent).max(display_width))
+                } else {
+                    display_width
+                };
                 let render_image = image.clone();
                 let group = SharedString::from(format!("image-controls-{}-{index}", document_id.0));
                 let controls = with_controls.then(|| {
@@ -1223,7 +1308,7 @@ pub(super) fn render_editor_block(
                             .relative()
                             .flex_none()
                             .group(group)
-                            .w(px(display_width))
+                            .w(px(canvas_width))
                             .h(px(display_height))
                             .child(
                                 canvas(
@@ -1277,13 +1362,16 @@ pub(super) fn render_editor_block(
                 // No auto-revealed source here either (the iteration-97 amendment): the row shows
                 // its label, and the code is one press away — the same `</>` the healthy picture
                 // carries, sitting to the right of the label where the reader is already looking.
+                //
+                // The label is a **badge** rather than a line of prose (iteration 112, item 2): a
+                // bordered, rounded box wide enough to read as a placeholder for a picture, with
+                // the `</>` control inside its own 20 px target instead of a one-rem square. It is
+                // the only thing this row draws, so the row's height and the text after it follow
+                // the box rather than the line box.
                 let control_weak = gpui::WeakEntity::clone(weak);
                 let source_label = SharedString::from(tr("Show source"));
                 div()
                     .w_full()
-                    .flex()
-                    .items_center()
-                    .gap_2()
                     .pl(px(image_indent))
                     .font_family(text_font_family.to_owned())
                     .text_size(px(
@@ -1295,36 +1383,53 @@ pub(super) fn render_editor_block(
                     ) * font_scale))
                     .text_color(TEXT_MUTED)
                     .cursor(text_cursor)
-                    .child(tr("IMAGE · preview unavailable"))
                     .child(
                         div()
-                            .id(SharedString::from(format!(
-                                "image-source-failed-{}-{index}",
-                                document_id.0
-                            )))
-                            .size(rems(1.0))
-                            .rounded_sm()
+                            .min_w(rems(IMAGE_BADGE_MIN_WIDTH / 16.0))
+                            .max_w(px(readable_width))
+                            .px_3()
+                            .py_2()
+                            .rounded_md()
+                            .border_1()
+                            .border_color(BORDER)
+                            .bg(BG_CODE)
                             .flex()
                             .items_center()
-                            .justify_center()
-                            .cursor_pointer()
-                            .hover(|style| style.bg(BG_HOVER))
-                            // A press on the control is not a press on the line: without this the
-                            // editor body would move the caret before the click ever lands.
-                            .on_mouse_down(MouseButton::Left, |_, _, app| app.stop_propagation())
-                            .tooltip(move |_, app| {
-                                app.new(|_| ControlTooltip {
-                                    text: source_label.clone(),
-                                })
-                                .into()
-                            })
-                            .on_click(move |_, _, app| {
-                                app.stop_propagation();
-                                let _ = control_weak.update(app, |this, cx| {
-                                    this.toggle_image_source_pin(document_id, index, cx);
-                                });
-                            })
-                            .child(icons::icon(icons::CODE, 12.0, IMAGE_CONTROL_GLYPH)),
+                            .justify_between()
+                            .gap_3()
+                            .child(tr("IMAGE · preview unavailable"))
+                            .child(
+                                div()
+                                    .id(SharedString::from(format!(
+                                        "image-source-failed-{}-{index}",
+                                        document_id.0
+                                    )))
+                                    .size(rems(20.0 / 16.0))
+                                    .rounded_sm()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .cursor_pointer()
+                                    .hover(|style| style.bg(BG_HOVER))
+                                    // A press on the control is not a press on the line: without this the
+                                    // editor body would move the caret before the click ever lands.
+                                    .on_mouse_down(MouseButton::Left, |_, _, app| {
+                                        app.stop_propagation()
+                                    })
+                                    .tooltip(move |_, app| {
+                                        app.new(|_| ControlTooltip {
+                                            text: source_label.clone(),
+                                        })
+                                        .into()
+                                    })
+                                    .on_click(move |_, _, app| {
+                                        app.stop_propagation();
+                                        let _ = control_weak.update(app, |this, cx| {
+                                            this.toggle_image_source_pin(document_id, index, cx);
+                                        });
+                                    })
+                                    .child(icons::icon(icons::CODE, 12.0, IMAGE_CONTROL_GLYPH)),
+                            ),
                     )
             }
         })
@@ -1589,6 +1694,13 @@ pub(super) fn render_editor_block(
                 // text vertically (the row stretches every cell to its full height, so the cell
                 // borders still meet), and its default `align-items: stretch` gives the text the
                 // cell's full width, which is what `text_align` needs to align individual lines.
+                let cell_align = match cell.alignment {
+                    MarkdownTableAlignment::Center => TextAlign::Center,
+                    MarkdownTableAlignment::Right => TextAlign::Right,
+                    MarkdownTableAlignment::Default | MarkdownTableAlignment::Left => {
+                        TextAlign::Left
+                    }
+                };
                 let mut cell_view = div()
                     .w(px(box_widths.get(cell_index).copied().unwrap_or(0.0)))
                     .flex_shrink_0()
@@ -1597,13 +1709,7 @@ pub(super) fn render_editor_block(
                     .flex()
                     .flex_col()
                     .justify_center()
-                    .text_align(match cell.alignment {
-                        MarkdownTableAlignment::Center => TextAlign::Center,
-                        MarkdownTableAlignment::Right => TextAlign::Right,
-                        MarkdownTableAlignment::Default | MarkdownTableAlignment::Left => {
-                            TextAlign::Left
-                        }
-                    });
+                    .text_align(cell_align);
                 if cell_index > 0 {
                     cell_view = cell_view.border_l_1().border_color(BORDER);
                 }
@@ -1694,8 +1800,15 @@ pub(super) fn render_editor_block(
                     // The row's own paint ranges, against this cell's layout. The ranges are
                     // row-relative and each overlay clamps to its own byte space, so the cell never
                     // has to clip them -- it only has to say where its slice begins.
-                    let (behind, front) =
-                        decoration_layers(&layout, visible_offset, &prepared.paint);
+                    // The cell's own alignment, not committed yet: the decoration overlay paints
+                    // the run's underline from the layout's left edge unless it is told where the
+                    // glyphs actually sit (iteration 112, item 3).
+                    let (behind, front) = decoration_layers_aligned(
+                        &layout,
+                        visible_offset,
+                        &prepared.paint,
+                        Some(cell_align),
+                    );
                     let cell_capture = cell_geometries.clone();
                     let captured_source = segment_source.clone();
                     // One line of the cell as its **own** box: the text, the paint layers, and the
@@ -2140,6 +2253,23 @@ pub(super) fn render_editor_block(
                                 .child(language),
                         )
                     })
+                    // The temporary zoom, left of Copy and only for this block (iteration 112,
+                    // item 14). Two small glyph buttons rather than a slider: the row is 22 px
+                    // tall, and a press has to be able to hit either end exactly.
+                    .child(code_zoom_button(
+                        index,
+                        "−",
+                        -0.1,
+                        document_id,
+                        (*weak).clone(),
+                    ))
+                    .child(code_zoom_button(
+                        index,
+                        "+",
+                        0.1,
+                        document_id,
+                        (*weak).clone(),
+                    ))
                     .child(
                         // The control is drawn at its own size and **hit** at a larger one. The
                         // word COPY is only as wide as its glyphs, which is a target a reader has

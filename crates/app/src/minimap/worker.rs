@@ -467,7 +467,10 @@ fn kind_for_style(style: TextStyleId) -> MinimapInkKind {
     match style {
         TextStyleId::Code | TextStyleId::Math => MinimapInkKind::Code,
         TextStyleId::Link | TextStyleId::Heading2 | TextStyleId::Heading3 => MinimapInkKind::Link,
-        TextStyleId::Strong | TextStyleId::Emphasis | TextStyleId::Strike => MinimapInkKind::Accent,
+        TextStyleId::Strong
+        | TextStyleId::StrongEmphasis
+        | TextStyleId::Emphasis
+        | TextStyleId::Strike => MinimapInkKind::Accent,
         TextStyleId::Quote | TextStyleId::Dim | TextStyleId::Frontmatter => MinimapInkKind::Muted,
         TextStyleId::ListMarker => MinimapInkKind::Accent,
         TextStyleId::Heading1 | TextStyleId::Heading | TextStyleId::Body => MinimapInkKind::Text,

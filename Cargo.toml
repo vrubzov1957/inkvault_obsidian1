@@ -20,7 +20,7 @@ rust-version = "1.99"
 license = "LicenseRef-Proprietary"
 authors = ["InkVault contributors"]
 
-# The iteration this tree is (iteration 111, ADR-0221).
+# The iteration this tree is (iteration 112, ADR-0221).
 #
 # This table and `[workspace.package] version` above are the **only** two numbers in the repository:
 # `crates/app/build.rs` joins them into `0.1.0-111` and injects that into the binary, and
@@ -31,7 +31,7 @@ authors = ["InkVault contributors"]
 # "this is a release": the suffix is dropped, the binary reports `0.1.0`, and no consumer can ever
 # see a trailing `-`.
 [workspace.metadata.inkvault]
-iteration = 111
+iteration = 112
 
 [workspace.dependencies]
 # `gpui-pre` is the rolling republish of Zed's `gpui` main branch; its library is named `gpui`,

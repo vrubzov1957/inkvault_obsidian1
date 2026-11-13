@@ -51,6 +51,13 @@ pub struct VaultPresentationSettings {
     ///
     /// [`ShellSoftOverrides`]: crate::shell::ShellSoftOverrides
     pub shell_soft_overrides: ShellSoftOverrides,
+    /// The reader pressed "Ignore" on the sidebar's "Git is available — initialize?" card.
+    ///
+    /// Per vault, because the card is about this folder: declining a repository for one vault says
+    /// nothing about the next one. Additive and defaulted, so a file written before the field
+    /// existed reads as "not dismissed" and an older build ignores the key (iteration 112, item 12).
+    #[serde(default)]
+    pub git_setup_prompt_dismissed: bool,
 }
 
 impl Default for VaultPresentationSettings {
@@ -68,6 +75,7 @@ impl Default for VaultPresentationSettings {
             editor_focus_path: None,
             shell_profile: None,
             shell_soft_overrides: ShellSoftOverrides::default(),
+            git_setup_prompt_dismissed: false,
         }
     }
 }
@@ -88,6 +96,7 @@ impl VaultPresentationSettings {
             editor_focus_path: None,
             shell_profile: None,
             shell_soft_overrides: ShellSoftOverrides::default(),
+            git_setup_prompt_dismissed: false,
         }
     }
 

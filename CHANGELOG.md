@@ -1,5 +1,39 @@
 # Changelog
 
+## Iteration 112 — nested emphasis, a vault dictionary, and a working Windows build — 2026-11-13
+
+A 15-item brief; 11 items landed, one is partial (plugin localisation, deferred by the user) and
+three (multi-line list emphasis, vault-specific Git/tab settings, image compression/download) are
+not done and are named in the iteration report.
+
+- **Windows.** `scripts/cargo_toolchain.sh --run` now verifies a full Perl before cargo: the
+  vendored OpenSSL build needs one, macOS ships it, Windows does not. It prepends Strawberry Perl
+  when present and otherwise prints `winget install StrawberryPerl.StrawberryPerl` (README updated).
+  No pin changed; the check is Windows-only.
+- **Git sidebar.** The 2-second refresh no longer resets the changes list to the top: the old code
+  compared the list count against `changes.len()` although two section headers are always present.
+  The render's count sync is now the single place the count is installed, preserving the scroll top.
+- **Emphasis.** Nested emphasis is projected recursively, a closing `***` gives its last two stars
+  to the outer strong, and `TextStyleId::StrongEmphasis` carries bold+italic
+  (ADR-0254). Code spans stay literal, so `` `$a$` `` is still code.
+- **Inline rules.** `$…$` hugging/escape/same-line rules were already implemented; they are now
+  pinned by tests together with code-span exclusion.
+- **Images.** An unavailable image is a bordered, wider badge whose `</>` control stays available
+  while the source is expanded; pictures narrower than 96 px get a canvas wide enough to keep the
+  control pill beside them.
+- **Tables.** Spell-check underlines in centred/right-aligned cells use the cell's alignment instead
+  of the left edge, through the shared row-rect helper.
+- **Windows and vaults.** The dock menu and the vault manager open a vault in a new window; the
+  corner selector keeps the current one. Encrypted vaults say they open in the current window.
+- **Git UI.** The initialise card gains a grey `Ignore` that is remembered per vault, with a notice
+  pointing to Settings. Files ignored by Git are painted muted in the tree and flat list.
+- **Spelling.** An optional vault dictionary (`.inkvault/spelling.txt`, one word per line) is merged
+  with the user-wide list once per change; Editor settings has a `Vault dictionary` toggle.
+- **Code blocks.** Editor settings gains a code-font point offset (default 0, −6..12) and each block
+  gains a temporary − / + zoom beside COPY, keyed per document and block and never persisted.
+- **i18n.** `Indexed {indexed}/{total} notes`, the unreadable variant, the Ignore notice and the
+  new settings labels are translated (816 ids). Plugin summary text remains guest free text.
+
 ## Iteration 111 — GPUI 0.3.9, the maintained snapshot — 2026-11-10
 
 The whole interface layer moves from the retired `gpui 0.2.2` release to the pinned `gpui-pre`

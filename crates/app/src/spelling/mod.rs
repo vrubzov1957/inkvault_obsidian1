@@ -52,6 +52,57 @@ pub fn abbreviations_path() -> Option<PathBuf> {
     inkvault_core::session::config_dir().map(|dir| dir.join("spelling-abbreviations.tsv"))
 }
 
+/// The active vault's own dictionary (iteration 112, item 10).
+///
+/// Plain text, one word per line, inside the vault's own `.inkvault` directory — beside
+/// `vault.json`, so it is versioned with the notes it belongs to. Deliberately not JSON: this is a
+/// file a reader may open and append to in any editor, and the line format is what makes that safe.
+#[must_use]
+pub fn vault_dictionary_path(vault_root: &std::path::Path) -> PathBuf {
+    vault_root.join(".inkvault").join("spelling.txt")
+}
+
+/// The vault dictionary as text, empty when the file does not exist yet.
+#[must_use]
+pub fn vault_dictionary_lines(vault_root: &std::path::Path) -> String {
+    std::fs::read_to_string(vault_dictionary_path(vault_root)).unwrap_or_default()
+}
+
+/// The vault dictionary as a [`UserDictionary`].
+#[must_use]
+pub fn vault_dictionary(vault_root: &std::path::Path) -> UserDictionary {
+    UserDictionary::from_lines(&vault_dictionary_lines(vault_root))
+}
+
+/// Write the vault dictionary atomically, creating `.inkvault` when this is its first word.
+fn save_vault_dictionary(
+    vault_root: &std::path::Path,
+    dictionary: &UserDictionary,
+) -> Result<(), String> {
+    let path = vault_dictionary_path(vault_root);
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|error| error.to_string())?;
+    }
+    inkvault_core::save::worker::write_copy_atomic(&path, dictionary.to_lines().as_bytes())
+}
+
+/// Claim `word` in the vault dictionary and save it.
+pub fn add_to_vault_dictionary(
+    vault_root: &std::path::Path,
+    word: &str,
+) -> Result<DictionaryAdd, String> {
+    let mut dictionary = vault_dictionary(vault_root);
+    if dictionary.insert(word) {
+        save_vault_dictionary(vault_root, &dictionary)?;
+        return Ok(DictionaryAdd::Added);
+    }
+    Ok(if dictionary.contains_lower(&word.to_lowercase()) {
+        DictionaryAdd::AlreadyKnown
+    } else {
+        DictionaryAdd::NotAWord
+    })
+}
+
 /// The user dictionary as the settings field shows it: one word per line.
 #[must_use]
 pub fn user_dictionary_lines() -> String {
@@ -78,6 +129,23 @@ pub fn user_dictionary() -> UserDictionary {
 #[must_use]
 pub fn claimed_words() -> BTreeSet<String> {
     user_dictionary().words().map(str::to_owned).collect()
+}
+
+/// The words the pass must skip, including the vault's own when the reader enabled them.
+///
+/// `None` for the root means "no vault" (the landing window, a test): only the user-wide list is
+/// claimed. With the option off the vault file is not even read, so a large vault dictionary costs
+/// nothing until it is asked for (iteration 112, item 10).
+#[must_use]
+pub fn claimed_words_with_vault(
+    vault_root: Option<&std::path::Path>,
+    enabled: bool,
+) -> BTreeSet<String> {
+    let mut words = claimed_words();
+    if enabled && let Some(root) = vault_root {
+        words.extend(vault_dictionary(root).words().map(str::to_owned));
+    }
+    words
 }
 
 /// What [`add_to_user_dictionary`] did.
@@ -138,6 +206,71 @@ pub fn remove_from_user_dictionary(word: &str) -> Result<bool, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A throwaway vault root. Removed on drop even when a test fails, so a red run leaves no
+    /// spelling.txt behind in the temp folder.
+    struct TempVault(std::path::PathBuf);
+
+    impl TempVault {
+        fn new(name: &str) -> Self {
+            let root = std::env::temp_dir()
+                .join(format!("inkvault-spelling-{name}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&root);
+            std::fs::create_dir_all(&root).expect("temp vault root");
+            Self(root)
+        }
+    }
+
+    impl Drop for TempVault {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn the_vault_dictionary_is_a_plain_list_under_the_vault_config_folder() {
+        let vault = TempVault::new("path");
+        assert_eq!(
+            vault_dictionary_path(&vault.0),
+            vault.0.join(".inkvault").join("spelling.txt")
+        );
+        assert_eq!(
+            vault_dictionary_lines(&vault.0),
+            "",
+            "missing file is an empty list"
+        );
+    }
+
+    #[test]
+    fn adding_a_word_writes_the_vault_file_and_is_idempotent() {
+        let vault = TempVault::new("add");
+        assert_eq!(
+            add_to_vault_dictionary(&vault.0, "vaultdictionarytestword").expect("add"),
+            DictionaryAdd::Added
+        );
+        assert_eq!(
+            add_to_vault_dictionary(&vault.0, "VaultDictionaryTestWord").expect("add again"),
+            DictionaryAdd::AlreadyKnown,
+            "the list is case-insensitive, like the user-wide one"
+        );
+        let lines = vault_dictionary_lines(&vault.0);
+        assert_eq!(
+            lines.lines().collect::<Vec<_>>(),
+            vec!["vaultdictionarytestword"]
+        );
+    }
+
+    #[test]
+    fn the_vault_words_are_claimed_only_when_the_option_is_on() {
+        let vault = TempVault::new("claimed");
+        add_to_vault_dictionary(&vault.0, "vaultdictionarytestword").expect("add");
+        assert!(
+            !claimed_words_with_vault(Some(&vault.0), false).contains("vaultdictionarytestword"),
+            "with the option off the vault file is not read"
+        );
+        assert!(claimed_words_with_vault(Some(&vault.0), true).contains("vaultdictionarytestword"));
+        assert!(!claimed_words_with_vault(None, true).contains("vaultdictionarytestword"));
+    }
 
     #[test]
     fn the_user_dictionary_lives_outside_any_vault() {

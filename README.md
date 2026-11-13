@@ -182,6 +182,11 @@ flowchart LR
 - **Rust 1.99** — управляется через `rust-toolchain.toml`
 - **`just`** — `cargo install just`
 - **Windows:** Visual Studio Build Tools (C++ и Windows SDK для `fxc.exe`)
+- **Windows:** полный Perl (Strawberry Perl) — `winget install StrawberryPerl.StrawberryPerl`.
+  Вендоренный OpenSSL из `rusqlite`/SQLCipher конфигурируется Perl-скриптом; Perl из Git for Windows
+  не подходит (ему не хватает `Locale::Maketext::Simple`). `scripts/cargo_toolchain.sh --run`
+  проверяет это до вызова cargo, сам подхватывает `C:\Strawberry\perl\bin`, а при отсутствии
+  печатает команду установки.
 
 ### Сборка и запуск
 
