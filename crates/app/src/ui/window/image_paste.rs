@@ -448,11 +448,22 @@ impl WorkspaceWindow {
         used_names: &mut HashSet<String>,
         deduplicated: &mut Vec<String>,
     ) -> Result<String, String> {
+        // Compress once, before the name loop: the media copy is capped at 1536 px on its long
+        // side, transparent pictures become lossless WebP and the rest JPEG q82 (iteration 112,
+        // item 11). A picture that already fits keeps its own bytes. The result is also what the
+        // name's extension follows, so the file on disk and its MIME agree.
+        let stored = crate::image_preview::media_copy(&image.bytes, image.format);
+        let bytes: &[u8] = stored
+            .as_ref()
+            .map_or(image.bytes.as_slice(), |copy| copy.bytes.as_slice());
+        let extension = stored
+            .as_ref()
+            .map_or_else(|| image.extension(), |copy| extension_of(copy.format));
         for attempt in 1..=1000 {
             let name = if attempt == 1 {
-                format!("{stem}.{}", image.extension())
+                format!("{stem}.{extension}")
             } else {
-                format!("{stem}-{attempt}.{}", image.extension())
+                format!("{stem}-{attempt}.{extension}")
             };
             let target = format!("{MEDIA_DIRECTORY}/{name}");
             let path = VaultRelativePath(target.clone().into());
@@ -464,7 +475,7 @@ impl WorkspaceWindow {
                     .vault
                     .storage
                     .read(&path)
-                    .is_ok_and(|loaded| loaded.bytes.as_ref() == image.bytes.as_slice())
+                    .is_ok_and(|loaded| loaded.bytes.as_ref() == bytes)
                 {
                     deduplicated.push(name);
                     return Ok(target);
@@ -479,7 +490,7 @@ impl WorkspaceWindow {
                     .vault
                     .storage
                     .read(&path)
-                    .is_ok_and(|loaded| loaded.bytes.as_ref() == image.bytes.as_slice())
+                    .is_ok_and(|loaded| loaded.bytes.as_ref() == bytes)
                 {
                     used_names.insert(name.clone());
                     deduplicated.push(name);
@@ -487,7 +498,7 @@ impl WorkspaceWindow {
                 }
                 continue;
             }
-            match self.vault.storage.create_file(&path, &image.bytes) {
+            match self.vault.storage.create_file(&path, bytes) {
                 Ok(_) => {
                     used_names.insert(name);
                     return Ok(target);
@@ -675,6 +686,18 @@ impl WorkspaceWindow {
 /// The extension is a hint, not the answer: a renamed `.png` that is really a JPEG must be written
 /// with `image/jpeg` in a data URI, and the decoder chooses by bytes anyway. `None` is a file the
 /// editor cannot draw, which is refused before the prompt opens.
+/// The extension a format is written with on disk. Kept beside [`PastedImage::extension`] so a
+/// media copy and a direct copy cannot name the same format differently.
+fn extension_of(format: ImageFormat) -> &'static str {
+    match format {
+        ImageFormat::Png => "png",
+        ImageFormat::Jpeg => "jpg",
+        ImageFormat::Webp => "webp",
+        ImageFormat::Gif => "gif",
+        _ => "png",
+    }
+}
+
 fn detect_image_format(bytes: &[u8]) -> Option<ImageFormat> {
     if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
         return Some(ImageFormat::Png);

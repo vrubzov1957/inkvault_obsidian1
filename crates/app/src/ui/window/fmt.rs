@@ -32,6 +32,33 @@ pub(super) fn git_auto_commit_interval_label(minutes: u32) -> String {
     }
 }
 
+/// This vault's automatic-commit interval: its own override, or the app setting it follows.
+///
+/// The fallback is spelled out rather than hidden (iteration 112, item 9): "Automatic (Every 15 min)"
+/// tells the reader both that this vault has no opinion and what that currently means, and it is the
+/// only way to tell "inherited" from "set to the same number here".
+pub(super) fn vault_git_interval_label(value: Option<u32>, app_default: u32) -> String {
+    match value {
+        None => tr_args(
+            "App default ({interval})",
+            &[("interval", &git_auto_commit_interval_label(app_default))],
+        ),
+        Some(minutes) => git_auto_commit_interval_label(minutes),
+    }
+}
+
+/// The next state of this vault's override: follow the app, off, then the same ladder the app row
+/// uses, and back to following the app.
+pub(super) fn next_vault_git_interval(value: Option<u32>) -> Option<u32> {
+    match value {
+        None => Some(0),
+        Some(minutes) => match next_git_auto_commit_interval(minutes) {
+            0 => None,
+            next => Some(next),
+        },
+    }
+}
+
 /// The four enum labels the interface draws, one literal per arm.
 ///
 /// The core owns each enum *and* its `label()`, and the label it returns is the English text —

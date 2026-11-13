@@ -2075,6 +2075,38 @@ impl SettingsWindow {
             .map(|workspace| workspace.git.repo_state.clone())
     }
 
+    /// This vault's Git overrides, as the target workspace holds them (iteration 112, item 9).
+    fn read_target_vault_git(&self, cx: &App) -> Option<(Option<u32>, Option<bool>)> {
+        let target = self.target_workspace.downcast::<WorkspaceWindow>()?;
+        target.read(cx).ok().map(|workspace| {
+            (
+                workspace.vault_metadata.git.auto_commit_interval_minutes,
+                workspace.vault_metadata.git.auto_commit_media,
+            )
+        })
+    }
+
+    /// Write one of this vault's Git overrides through the workspace that owns them.
+    fn write_target_vault_git(
+        &mut self,
+        interval: Option<Option<u32>>,
+        media: Option<Option<bool>>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(target) = self.target_workspace.downcast::<WorkspaceWindow>() else {
+            return;
+        };
+        let _ = target.update(cx, move |workspace, _window, cx| {
+            if let Some(minutes) = interval {
+                workspace.set_vault_git_auto_commit_interval(minutes, cx);
+            }
+            if let Some(media) = media {
+                workspace.set_vault_git_auto_commit_media(media, cx);
+            }
+            cx.notify();
+        });
+    }
+
     /// Ask the target workspace to initialize this vault's repository (iteration 93, item 4).
     ///
     /// The **workspace** does the work, not this window: it owns the repository state, the notice and
@@ -3580,6 +3612,11 @@ impl SettingsWindow {
             SettingsSection::FilesAndLinks => {
                 let auto_commit =
                     git_auto_commit_interval_label(self.settings.git_auto_commit_interval_minutes);
+                // This vault's overrides are read from the workspace that owns them, every paint:
+                // they are not part of `self.settings`, and a cached copy would lag the file.
+                let vault_git = self.read_target_vault_git(cx);
+                let vault_interval = vault_git.map(|(interval, _)| interval).unwrap_or(None);
+                let vault_media = vault_git.map(|(_, media)| media).unwrap_or(None);
                 // The row that turns the timer on also states when the vault was last committed
                 // (iteration 91, item 3): a reader deciding whether a five-minute timer is doing
                 // anything needs the date of the last commit, and it belongs next to the control
@@ -3668,6 +3705,70 @@ impl SettingsWindow {
                                 this.settings.git_auto_commit_media =
                                     !this.settings.git_auto_commit_media;
                                 this.apply_to_workspace(cx);
+                                cx.notify();
+                            }),
+                        )),
+                    )
+                    // Two rows that override the app-wide timer for this vault only
+                    // (iteration 112, item 9). They come after the app rows because the app value
+                    // is the default they inherit from, and the value label names that default.
+                    .child(div().h(px(1.0)).bg(BORDER))
+                    .child(
+                        Self::setting_row(
+                            &self.settings,
+                            tr("This vault: automatic commits"),
+                            tr("Overrides the app-wide timer for this vault only. Opening the same vault on another computer keeps this choice, because it is stored in the vault."),
+                        )
+                        .child(Self::control_button(
+                            &self.settings,
+                            "settings-window-vault-git-auto-commit",
+                            vault_git_interval_label(
+                                vault_interval,
+                                self.settings.git_auto_commit_interval_minutes,
+                            ),
+                            cx.listener(move |this, _, _, cx| {
+                                this.write_target_vault_git(
+                                    Some(next_vault_git_interval(vault_interval)),
+                                    None,
+                                    cx,
+                                );
+                                this.last_commit = None;
+                                cx.notify();
+                            }),
+                        )),
+                    )
+                    .child(div().h(px(1.0)).bg(BORDER))
+                    .child(
+                        Self::setting_row(
+                            &self.settings,
+                            tr("This vault: media in automatic commits"),
+                            tr("Overrides the app-wide choice for this vault only. The vault stores it, so the same media policy applies wherever the vault is opened."),
+                        )
+                        .child(Self::control_button(
+                            &self.settings,
+                            "settings-window-vault-git-auto-commit-media",
+                            match vault_media {
+                                None => tr_args(
+                                    "App default ({value})",
+                                    &[(
+                                        "value",
+                                        if self.settings.git_auto_commit_media {
+                                            tr("On")
+                                        } else {
+                                            tr("Off")
+                                        },
+                                    )],
+                                ),
+                                Some(true) => tr("On").to_owned(),
+                                Some(false) => tr("Off").to_owned(),
+                            },
+                            cx.listener(move |this, _, _, cx| {
+                                let next = match vault_media {
+                                    None => Some(false),
+                                    Some(false) => Some(true),
+                                    Some(true) => None,
+                                };
+                                this.write_target_vault_git(None, Some(next), cx);
                                 cx.notify();
                             }),
                         )),

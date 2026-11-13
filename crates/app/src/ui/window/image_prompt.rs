@@ -92,7 +92,9 @@ impl WorkspaceWindow {
         cx.notify();
     }
 
-    fn start_image_localise(&mut self, document_id: DocumentId, cx: &mut Context<Self>) {
+    /// Fetch every remote image this note still names and rewrite the links to `media/`
+    /// (iteration 82, item H). Reused by the row's download control (iteration 112, item 11).
+    pub(super) fn start_image_localise(&mut self, document_id: DocumentId, cx: &mut Context<Self>) {
         if self.image_localise_pending.is_some() {
             self.show_notice(tr("An image download is already running"));
             cx.notify();

@@ -1058,7 +1058,7 @@ check "vault switch manager action has required Russian label" bash -c 'gq -q "t
 check "landing manager has recent-vault pane" grep_q 'landing-recent-vault-' crates/app/src/ui/window
 check "landing manager exposes create/open/sync/language shell" bash -c 'gq -q "landing-create-vault" crates/app/src/ui/window && gq -q "landing-open-vault" crates/app/src/ui/window && gq -q "landing-sync" crates/app/src/ui/window && gq -q "landing-language" crates/app/src/ui/window'
 check "landing replaces its own root after successful vault preparation" grep_q 'source_window\.update\(cx, move \|_, window, app\|' crates/app/src/ui/window
-check "manager routes switching through live workspace" grep_q 'workspace\.request_vault_switch\(path, window\.window_handle\(\), cx\)' crates/app/src/ui/window
+check "manager opens a vault in a new window while the selector keeps the current one" bash -c 'gq -q "workspace.request_vault_in_new_window(path, cx)" crates/app/src/ui/window && gq -q "fn request_vault_switch" crates/app/src/ui/window && gq -q "self.request_vault_switch(path, window.window_handle(), cx)" crates/app/src/ui/window'
 check "vault switching waits for durable saves" bash -c 'gq -q "struct PendingVaultSwitch" crates/app/src/ui/window && gq -q "Saving notes before switching vaults" crates/app/src/ui/window && gq -q "SaveIntent::CloseFlush" crates/app/src/ui/window'
 check "vault switching replaces current workspace root rather than opening a second vault window" grep_q 'window\.replace_root\(app, move \|window, cx\|' crates/app/src/ui/window
 check "vault switching rechecks durable state after target preparation" bash -c 'gq -q "let can_replace" crates/app/src/ui/window && gq -q "New edits arrived while opening the next vault" crates/app/src/ui/window'
@@ -1571,7 +1571,15 @@ check "IME marked-text edits coalesce into one undo transaction" bash -c 'gq -q 
 check "Stage-2 Unicode fixtures cover ZWJ emoji and Japanese composition" bash -c 'gq -q "utf16_roundtrip_handles_zwj_emoji_and_japanese" crates/core/tests/coordinates.rs && gq -q "japanese_ime_composition_replaces_marked_text_without_splitting_utf8" crates/core/tests/editor_properties.rs'
 check "editor command keys close transient IME marked state" bash -c 'gq -A28 "let Some(document_id) = self.vault.active_document else" crates/app/src/ui/window | grep -q "finish_ime_composition" || gq -q "A command key ends the current marked-text transaction" crates/app/src/ui/window'
 check "IME intermediate text is excluded from autosave and session snapshots" bash -c 'gq -A25 "fn maybe_autosave" crates/app/src/ui/window | grep -q "self.ime_document != Some" && gq -A30 "fn capture_live_view_state_if_changed" crates/app/src/ui/window | grep -q "self.ime_document == Some"'
-check "editor indentation guides stop at the real source row" bash -c 'gq -A1200 "fn render_editor_block" crates/app/src/ui/window | grep -q "source_line" && gq -A1200 "fn render_editor_block" crates/app/src/ui/window | grep -q "line_height_px_for_mode(style, reading_mode).*font_scale"'
+check "editor indentation guides stop at the real source row" bash -c 'gq -A1200 "fn render_editor_block" crates/app/src/ui/window | grep -q "source_line" && python3 -S - <<"PY112I"
+source = __import__("window_source").text()
+start = source.index("fn render_editor_block(")
+end = source.index("\n    fn ", start + 1)
+body = source[start:end]
+flat = " ".join(body.split())
+assert "line_height_px_for_mode(style, reading_mode)" in flat
+assert "* font_scale" in flat, "the guide step follows the editor scale"
+PY112I'
 check "session view state persists selection anchor with schema-1 compatibility" bash -c 'gq -q "selection_anchor_offset: Option<usize>" crates/core/src/session.rs && gq -q "legacy_view_state_without_selection_anchor_deserializes" crates/core/src/session.rs && gq -q "editor_selection_anchor_offset" crates/app/src/ui/window'
 check "shaped TextLayout cache is published only after GPUI prepaint" bash -c 'python3 -S - <<"PY2"
 from pathlib import Path
@@ -4238,7 +4246,7 @@ segments = body("match_row_segments")
 # wrap boundary must not open the row below it.
 assert "end - 1" in segments, "the closing row comes from the range last byte"
 assert "wrapped_row_index" in segments, "the row split follows the paint boundary convention"
-rects = body("range_row_rects")
+rects = body("row_rects")
 assert "match_row_segments" in rects, "the rects are resolved from the one row split"
 assert "wrap_boundaries()" in rects, "the rows come from the shaped layout, which is the only place they exist"
 # The range is in the layout OWN byte space, and there is no line start to rebase on: a row is one
@@ -4253,9 +4261,10 @@ assert "caret_position_for_index" in rects, "the row top is the row own y, not t
 # unwrapped x minus the row own unwrapped start (iteration 86 moved the paint layer to that
 # convention). A match that begins mid-row is a segment: pinning it to `bounds.left()` put the find
 # outline at the start of the row instead of over the text.
-assert "Point::new(bounds.left() + (x0 - row_x), top)" in rects, (
-    "each segment starts at its row-relative x, not at the row absolute unwrapped x"
+assert "Point::new(bounds.left() + (x0 - row_x) + align_offset, top)" in rects, (
+    "each segment starts at its row-relative x plus the cell alignment, not at the row absolute x"
 )
+assert "align_offset" in rects, "a centred or right-aligned cell shifts its decorations too"
 assert "row_x" in rects, "the row own start is the rebase"
 assert "bounds.left() + x0" not in rects, "the unwrapped x of the segment is not its painted x"
 assert "size((x1 - x0)" in rects, "the width is the two glyph x values difference"
@@ -4761,7 +4770,8 @@ assert ".child(index)" not in status
 # The event reports itself once, through the notice channel, instead of parking a permanent message
 # on the message line of the bar -- which is a readout, not an event log.
 events = body("apply_event")
-assert "format!(\"Indexed {indexed}/{total} notes\")" in events
+assert "\"Indexed {indexed}/{total} notes\"" in events
+assert "tr_args(" in events, "the completion is translated, not an English literal"
 assert "self.show_notice(if failed == 0 {" in events, "the completion is an event, not a readout"
 assert "self.app.status_message = Some(if failed == 0 {" not in events
 PY55L'
@@ -9736,27 +9746,30 @@ PY85F'
 # and the tick reads it at dispatch time, so a choice made while the timer waits applies to the tick
 # that fires next.
 check "Iteration 85 media in automatic commits is a settings row on both surfaces" bash -c 'python3 -S - <<"PY85G"
-core = open("crates/core/src/session.rs").read()
+core = open("crates/core/src/session.rs", encoding="utf-8").read()
 assert "pub git_auto_commit_media: bool," in core, "the preference must be a settings field"
 assert "git_auto_commit_media: false," in core, "and it must default to off (iteration 109)"
 assert "fn media_auto_commit_defaults_off_and_on_survives_a_round_trip" in core
-standalone = open("crates/app/src/ui/window/settings.rs").read()
+standalone = open("crates/app/src/ui/window/settings.rs", encoding="utf-8").read()
 assert "settings-window-git-auto-commit-media" in standalone, (
     "the settings window must offer the row"
 )
 assert "!this.settings.git_auto_commit_media" in standalone, (
     "the row must toggle the preference rather than set it"
 )
-overlay = open("crates/app/src/ui/window/mod.rs").read()
+overlay = open("crates/app/src/ui/window/mod.rs", encoding="utf-8").read()
 assert "settings-git-auto-commit-media" in overlay, "the in-window settings must offer it too"
 assert "!this.app.settings.git_auto_commit_media" in overlay, (
     "the in-window row must toggle the same preference"
 )
-tick = open("crates/app/src/ui/window/git.rs").read()
+tick = open("crates/app/src/ui/window/git.rs", encoding="utf-8").read()
 start = tick.index("fn maybe_auto_commit_git(&mut self) -> bool {")
 body = tick[start : tick.index("\n    }", start)]
-assert "scope: if self.app.settings.git_auto_commit_media {" in body, (
-    "the request must be built from the setting, not from a constant"
+assert "scope: if self.vault_auto_commit_media() {" in body, (
+    "the request must be built from the effective per-vault setting, not from a constant"
+)
+assert "fn vault_auto_commit_media(&self) -> bool" in tick, (
+    "the per-vault override has one reader (iteration 112, item 9)"
 )
 assert "GitRequest::CommitAll" in body
 assert "AutoCommitScope::NotesConfigAndMedia" in body and "AutoCommitScope::NotesAndConfig" in body
@@ -11409,8 +11422,8 @@ assert "neighbour.is_some_and(|character| !character.is_whitespace())" in hugs, 
     "a star with a space beside it is arithmetic, not emphasis"
 )
 closing = fn_body(builder, "find_closing_delimiter")
-assert "is_escaped(text, *candidate)" in closing, "an escaped star closes nothing"
-assert "delimiter_hugs_its_text(text, *candidate, true)" in closing
+assert "is_escaped(text, candidate)" in closing, "an escaped star closes nothing"
+assert "delimiter_hugs_its_text(text, candidate, true)" in closing
 project = fn_body(builder, "project_escape")
 assert "push_marker_or_hidden(out, text, cursor, cursor + 1, base, reveal_backslash);" in project, (
     "the backslash is hidden, not deleted, so the caret can bring it back"
@@ -14169,7 +14182,7 @@ assert "pub const PREVIEW_MAX_EDGE: u32 = 960;" in src, (
     "the ceiling is 960 px on the long side (ADR-0250), not 480 and not a second number"
 )
 fn = src[src.index("pub fn preview_for_embedding(") : src.index("fn image_format_of(")]
-fits = fn.index("width.max(height) <= PREVIEW_MAX_EDGE")
+fits = fn.index("width.max(height) <= max_edge")
 decode_at = fn.index("let decoded = decode(bytes, image_format)?;")
 assert fits < decode_at, (
     "a picture that already fits must answer before anything decodes or re-encodes it: a "
@@ -14189,8 +14202,11 @@ assert "Ok(()) if !webp.is_empty() => (webp, ImageFormat::Webp)" in fn, (
 )
 assert "image::codecs::png::PngEncoder::new(&mut png)" in fn, "PNG is the alpha fallback"
 assert "JPEG_QUALITY" in fn[jpeg:], "the JPEG is written at the pinned quality"
-assert "PREVIEW_MAX_EDGE,\n        PREVIEW_MAX_EDGE," in fn, (
+assert "decoded.resize(max_edge, max_edge," in fn, (
     "the resize is capped on both axes by the same number: the ceiling is the long side"
+)
+assert "pub const MEDIA_MAX_EDGE: u32 = 1536;" in src, (
+    "a media copy is capped at 1536 px (iteration 112, item 11)"
 )
 assert "crate::inline_image::MAX_IMAGE_DIMENSION" in src, (
     "the preview decodes under the inline-image worker own ceilings rather than a second set"

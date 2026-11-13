@@ -22,6 +22,35 @@ pub const VAULT_METADATA_SCHEMA: u32 = 3;
 /// Presentation state that belongs to one vault rather than to the application installation.
 /// Theme definitions themselves remain in the application registry; the vault stores only the
 /// selected preset plus typography and workspace composition needed before the first frame.
+/// Git behaviour that belongs to one vault (iteration 112, item 9).
+///
+/// The application settings stay the default, and each field here is an **override**: `None` means
+/// "whatever the app settings say", `Some` means "this vault, regardless of the app". That shape is
+/// what lets one vault commit every fifteen minutes while another stays off, and it also means a
+/// vault written before this field existed costs nothing and an older build ignores the key.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct VaultGitSettings {
+    /// Minutes between automatic commits, `0` for off. `None` follows the app setting.
+    pub auto_commit_interval_minutes: Option<u32>,
+    /// Whether media joins the automatic commit. `None` follows the app setting.
+    pub auto_commit_media: Option<bool>,
+}
+
+impl VaultGitSettings {
+    /// The interval this vault actually uses, with the application setting as the fallback.
+    #[must_use]
+    pub fn interval_minutes(&self, app_default: u32) -> u32 {
+        self.auto_commit_interval_minutes.unwrap_or(app_default)
+    }
+
+    /// Whether media joins automatic commits here, with the application setting as the fallback.
+    #[must_use]
+    pub fn commit_media(&self, app_default: bool) -> bool {
+        self.auto_commit_media.unwrap_or(app_default)
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct VaultPresentationSettings {
@@ -204,6 +233,9 @@ pub struct VaultMetadata {
     pub last_opened_with: String,
     #[serde(default)]
     pub presentation: Option<VaultPresentationSettings>,
+    /// Per-vault Git overrides. Additive and defaulted (iteration 112, item 9).
+    #[serde(default)]
+    pub git: VaultGitSettings,
     /// Stable path order used only while tree sorting is in Manual mode. Entries from every
     /// directory may coexist here; sibling comparison simply uses their relative ranks.
     #[serde(default)]
@@ -234,6 +266,7 @@ impl VaultMetadata {
             created_unix_ms,
             last_opened_with: app_version.to_owned(),
             presentation: None,
+            git: VaultGitSettings::default(),
             manual_tree_order: Vec::new(),
             manual_flat_file_order: Vec::new(),
             documents: Vec::new(),
@@ -404,6 +437,7 @@ pub fn ensure_metadata(root: &Path, app_version: &str) -> CoreResult<VaultMetada
         created_unix_ms,
         last_opened_with: app_version.to_owned(),
         presentation: None,
+        git: VaultGitSettings::default(),
         manual_tree_order: Vec::new(),
         manual_flat_file_order: Vec::new(),
         documents: Vec::new(),
@@ -460,6 +494,40 @@ mod tests {
         assert!(metadata.presentation.is_none());
         assert!(metadata.manual_tree_order.is_empty());
         assert!(metadata.manual_flat_file_order.is_empty());
+    }
+
+    /// Iteration 112, item 9: the Git overrides are additive and defaulted. A file written before
+    /// them reads as `None`/`None` (follow the app), and a stored override survives a save/load
+    /// round trip, because the point of the field is to travel with the vault.
+    #[test]
+    fn vault_git_overrides_are_optional_and_round_trip() {
+        let temp = tempfile::tempdir().unwrap();
+        fs::create_dir_all(temp.path().join(".inkvault")).unwrap();
+        fs::write(
+            temp.path().join(".inkvault/vault.json"),
+            r#"{"schema":3,"vault_id":"v","created_unix_ms":1,"last_opened_with":"old"}"#,
+        )
+        .unwrap();
+        let metadata = ensure_metadata(temp.path(), "new").unwrap();
+        assert_eq!(metadata.git, VaultGitSettings::default());
+        assert_eq!(metadata.git.interval_minutes(15), 15);
+        assert!(!metadata.git.commit_media(false));
+
+        let mut metadata = metadata;
+        metadata.git.auto_commit_interval_minutes = Some(30);
+        metadata.git.auto_commit_media = Some(true);
+        save_metadata(temp.path(), &metadata).unwrap();
+        let loaded = ensure_metadata(temp.path(), "new").unwrap();
+        assert_eq!(loaded.git.auto_commit_interval_minutes, Some(30));
+        assert_eq!(loaded.git.auto_commit_media, Some(true));
+        // The override wins over the app default, including the explicit "off" the reader chose
+        // for this vault.
+        assert_eq!(loaded.git.interval_minutes(5), 30);
+        let off = VaultGitSettings {
+            auto_commit_interval_minutes: Some(0),
+            ..VaultGitSettings::default()
+        };
+        assert_eq!(off.interval_minutes(15), 0);
     }
 
     #[test]

@@ -46,6 +46,13 @@ use std::io::Cursor;
 /// which is what keeps the note small and the projection cheap.
 pub const PREVIEW_MAX_EDGE: u32 = 960;
 
+/// The longest side a file written into `media/` may have (iteration 112, item 11).
+///
+/// Larger than the inline preview because a media file is the copy the reader keeps and re-uses:
+/// 1536 px is the brief's number and the usual "good enough to print small or view large" point,
+/// while a note's inline preview only has to look sharp in a column.
+pub const MEDIA_MAX_EDGE: u32 = 1536;
+
 /// The JPEG quality a photographic preview is written at.
 ///
 /// 82 is the usual "no visible artefacts at this size" point for a 960 px picture: the ringing that
@@ -85,9 +92,23 @@ impl ImagePreview {
 /// cannot make the encoder write the wrong container.
 #[must_use]
 pub fn preview_for_embedding(bytes: &[u8], format: ImageFormat) -> Option<ImagePreview> {
+    reencoded_at_most(bytes, format, PREVIEW_MAX_EDGE)
+}
+
+/// The copy a pasted picture is stored as under `media/` (iteration 112, item 11).
+///
+/// Same format rules as the inline preview — lossless WebP when the picture has alpha, JPEG
+/// otherwise — applied at [`MEDIA_MAX_EDGE`]. `None` means the source's own bytes should be used:
+/// already small, undecodable, or an encoder refused; a media copy must never fail the paste.
+#[must_use]
+pub fn media_copy(bytes: &[u8], format: ImageFormat) -> Option<ImagePreview> {
+    reencoded_at_most(bytes, format, MEDIA_MAX_EDGE)
+}
+
+fn reencoded_at_most(bytes: &[u8], format: ImageFormat, max_edge: u32) -> Option<ImagePreview> {
     let image_format = image_format_of(format)?;
     let (width, height) = probe_dimensions(bytes)?;
-    if width.max(height) <= PREVIEW_MAX_EDGE {
+    if width.max(height) <= max_edge {
         // Already preview-sized. Keeping the bytes is the only lossless answer, and it is also the
         // one that leaves an animated GIF animated.
         return Some(ImagePreview {
@@ -99,11 +120,7 @@ pub fn preview_for_embedding(bytes: &[u8], format: ImageFormat) -> Option<ImageP
         });
     }
     let decoded = decode(bytes, image_format)?;
-    let resized = decoded.resize(
-        PREVIEW_MAX_EDGE,
-        PREVIEW_MAX_EDGE,
-        image::imageops::FilterType::Triangle,
-    );
+    let resized = decoded.resize(max_edge, max_edge, image::imageops::FilterType::Triangle);
     let width = resized.width();
     let height = resized.height();
     if width == 0 || height == 0 {
@@ -321,6 +338,31 @@ mod tests {
     #[test]
     fn an_undecodable_payload_answers_nothing() {
         assert!(preview_for_embedding(b"not a picture", ImageFormat::Png).is_none());
+    }
+
+    /// The media copy uses the same rules at 1536 px, not the inline preview's 960 (iteration 112,
+    /// item 11).
+    #[test]
+    fn a_media_copy_is_capped_at_1536_pixels() {
+        let photo = photo_png_of(2000, 1200);
+        let copy = media_copy(&photo, ImageFormat::Png).expect("a media copy");
+        assert!(copy.reencoded);
+        assert_eq!(copy.format, ImageFormat::Jpeg);
+        assert_eq!((copy.width, copy.height), (1536, 922));
+
+        let transparent = png_of(2000, 1200, true);
+        let copy = media_copy(&transparent, ImageFormat::Png).expect("a media copy");
+        assert_eq!(copy.format, ImageFormat::Webp);
+        assert_eq!((copy.width, copy.height), (1536, 922));
+        assert!(decode_preview(&copy).color().has_alpha());
+
+        let small = png_of(200, 100, false);
+        let copy = media_copy(&small, ImageFormat::Png).expect("a media copy");
+        assert!(
+            !copy.reencoded,
+            "a picture below the media ceiling is left alone"
+        );
+        assert_eq!(copy.bytes, small);
     }
 
     /// The preview is never enlarged: a picture below the ceiling on one side and above it on the

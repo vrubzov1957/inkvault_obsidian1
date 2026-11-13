@@ -466,3 +466,12 @@ Changes to the architectural rules in the implementation handbook require an ADR
   0.3.9 snapshot, not the retired 0.2.2 release: the library is still `gpui`, the platform crate
   supplies the only constructor, tree-sitter pins stay, and `fxc` is still required on Windows.
   Supersedes the stay-on-0.2.2 decision of the GPUI upgrade supplement.
+- [ADR-0254](0254-iteration-112-nested-inline-styles-and-a-vault-dictionary.md) — nested emphasis is
+  projected recursively with a `***` split and a combined `StrongEmphasis` style, while code spans
+  stay literal; the optional vault spelling dictionary is `.inkvault/spelling.txt`, merged once per
+  dictionary change and never read while the option is off.
+- [ADR-0255](0255-iteration-112-cross-line-emphasis-vault-git-and-media-ingest.md) — emphasis pairs
+  that cross source lines are carried per paragraph (blank line/heading/fence/table end them; hard
+  breaks do not); Git interval and media scope become optional per-vault `vault.json` overrides;
+  media ingest re-encodes to 1536 px (lossless WebP for alpha, JPEG otherwise) and adds a per-image
+  download that reuses the localisation worker. AVIF is deliberately not added.

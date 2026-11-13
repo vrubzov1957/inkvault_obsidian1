@@ -97,6 +97,10 @@ pub fn build_display_map_with_source_mode(
         .get(reveal_line)
         .and_then(|line| line.code_block.map(|(group, _)| group));
     let mut blocks = Vec::with_capacity(lines.len().max(1));
+    // Emphasis pairs that span lines are resolved once for the whole document, then handed to the
+    // line projection that owns each half (iteration 112, item 6). Editing only: Reading mode folds
+    // paragraphs itself and keeps its own inline pass.
+    let carried = classify_carried_emphasis(&lines, &table_lines);
     let context = VisualBlockContext {
         reveal_line,
         reveal_cursor,
@@ -109,6 +113,7 @@ pub fn build_display_map_with_source_mode(
             line,
             table_lines.get(line_index).and_then(Option::as_ref),
             context,
+            carried.get(line_index).copied().flatten(),
         ));
     }
     let t4 = t0.elapsed();
@@ -276,6 +281,7 @@ pub fn build_reading_display_map(source: &str, revision: Revision) -> DisplayMap
                     active_code_group: None,
                     show_source: false,
                 },
+                None,
             ));
             line_index += 1;
             strip_leading_from_hard_break = false;
@@ -295,6 +301,7 @@ pub fn build_reading_display_map(source: &str, revision: Revision) -> DisplayMap
                     active_code_group: None,
                     show_source: false,
                 },
+                None,
             ));
             line_index += 1;
             strip_leading_from_hard_break = false;
@@ -315,6 +322,7 @@ pub fn build_reading_display_map(source: &str, revision: Revision) -> DisplayMap
                     active_code_group: None,
                     show_source: false,
                 },
+                None,
             ));
             line_index += 1;
             strip_leading_from_hard_break = false;
@@ -413,6 +421,7 @@ fn build_visual_block(
     line: &SourceLine<'_>,
     table_info: Option<&TableLineInfo>,
     context: VisualBlockContext,
+    carry: Option<CarriedEmphasis>,
 ) -> VisualBlock {
     let VisualBlockContext {
         reveal_line,
@@ -509,10 +518,15 @@ fn build_visual_block(
                     if show_source {
                         project_line_as_source(line.raw, line.start)
                     } else {
-                        project_line_revealed(line.raw, line.start, reveal_cursor)
+                        project_line_carried(
+                            line.raw,
+                            line.start,
+                            RevealMode::active(reveal_cursor),
+                            carry,
+                        )
                     }
                 }
-                None => project_line(line.raw, line.start),
+                None => project_line_carried(line.raw, line.start, RevealMode::inactive(), carry),
             }
         };
         (None, runs)
@@ -1487,6 +1501,158 @@ fn is_closing_fence(line: &str, opening: FenceMarker, candidate: FenceMarker) ->
     trimmed[candidate.width..].trim().is_empty()
 }
 
+/// Emphasis that opens on one source line and closes on a later one (iteration 112, item 6).
+///
+/// The editing projection is line-addressable, so a delimiter pair that spans lines has to be
+/// carried into each line's projection. This is what a paragraph means in CommonMark: consecutive
+/// non-blank lines are one inline context, and a hard break (two trailing spaces or a backslash) is
+/// content *inside* it, not a boundary — only a blank line, a heading, a table or a fence ends it.
+#[derive(Clone, Copy, Debug)]
+struct CarriedEmphasis {
+    style: TextStyleId,
+    /// The opening marker's byte offset in this line, when it opens here.
+    open_at: Option<usize>,
+    /// The closing marker's byte offset in this line, when it closes here.
+    close_at: Option<usize>,
+    /// The line starts inside the span because a previous line opened it.
+    continued: bool,
+}
+
+/// Find `**` pairs that cross a line boundary, one `CarriedEmphasis` per affected line.
+///
+/// Deliberately narrower than the inline scanner: only `**`, only pairs whose opening and closing
+/// run each hug their text, and never a run that is part of `***` (that case is handled inside a
+/// line by [`project_delimited`]). That is exactly the shape the report showed, and keeping the
+/// cross-line pass this small means it cannot disagree with the single-line rules about anything
+/// else. Unpaired delimiters stay literal, as they do in a paragraph that ends before closing them.
+fn classify_carried_emphasis(
+    lines: &[SourceLine<'_>],
+    table_lines: &[Option<TableLineInfo>],
+) -> Vec<Option<CarriedEmphasis>> {
+    let mut carried = vec![None; lines.len()];
+    let mut line_index = 0usize;
+    while line_index < lines.len() {
+        let line = &lines[line_index];
+        let starts_block = line.raw.trim().is_empty()
+            || line.code_block.is_some()
+            || line.frontmatter.is_some()
+            || table_lines.get(line_index).is_some_and(Option::is_some)
+            || line.raw.trim_start().starts_with('#');
+        if starts_block {
+            line_index += 1;
+            continue;
+        }
+        // One paragraph: every following line until a block boundary. Blank lines are block
+        // boundaries here because they end the paragraph the emphasis lives in.
+        let first = line_index;
+        while line_index < lines.len() {
+            let line = &lines[line_index];
+            if line.raw.trim().is_empty()
+                || line.code_block.is_some()
+                || line.frontmatter.is_some()
+                || table_lines.get(line_index).is_some_and(Option::is_some)
+                || line.raw.trim_start().starts_with('#')
+            {
+                break;
+            }
+            line_index += 1;
+        }
+        classify_paragraph_emphasis(&lines[first..line_index], first, &mut carried);
+    }
+    carried
+}
+
+fn classify_paragraph_emphasis(
+    paragraph: &[SourceLine<'_>],
+    first_line: usize,
+    carried: &mut [Option<CarriedEmphasis>],
+) {
+    // The paragraph as one string, with each line's start recorded so an absolute byte can be
+    // turned back into `(line, offset in line)`.
+    let mut text = String::new();
+    let mut line_starts = Vec::with_capacity(paragraph.len());
+    for (index, line) in paragraph.iter().enumerate() {
+        line_starts.push((text.len(), index));
+        text.push_str(line.raw);
+        if index + 1 < paragraph.len() {
+            text.push('\n');
+        }
+    }
+    let bytes = text.as_bytes();
+    let mut open: Option<usize> = None;
+    let mut at = 0usize;
+    while at + 2 <= text.len() {
+        if !text.is_char_boundary(at) {
+            at += 1;
+            continue;
+        }
+        if &bytes[at..at + 2] != b"**" || is_escaped(&text, at) {
+            at += 1;
+            continue;
+        }
+        // `***` is the single-line nesting's business, and a run of three is not two markers.
+        if bytes.get(at + 2) == Some(&b'*')
+            || at
+                .checked_sub(1)
+                .is_some_and(|before| bytes[before] == b'*')
+        {
+            at += 1;
+            continue;
+        }
+        let hugs_next = text
+            .get(at + 2..)
+            .and_then(|rest| rest.chars().next())
+            .is_some_and(|ch| !ch.is_whitespace());
+        let hugs_previous = text
+            .get(..at)
+            .and_then(|before| before.chars().next_back())
+            .is_some_and(|ch| !ch.is_whitespace());
+        match open {
+            None if hugs_next => open = Some(at),
+            Some(start) if hugs_previous && at > start + 2 => {
+                open = None;
+                let open_line = line_at(&line_starts, start);
+                let close_line = line_at(&line_starts, at);
+                let (Some(open_line), Some(close_line)) = (open_line, close_line) else {
+                    at += 2;
+                    continue;
+                };
+                if open_line == close_line {
+                    at += 2;
+                    continue;
+                }
+                carried[first_line + open_line] = Some(CarriedEmphasis {
+                    style: TextStyleId::Strong,
+                    open_at: Some(start - line_starts[open_line].0),
+                    close_at: None,
+                    continued: false,
+                });
+                for line in open_line + 1..close_line {
+                    carried[first_line + line] = Some(CarriedEmphasis {
+                        style: TextStyleId::Strong,
+                        open_at: None,
+                        close_at: None,
+                        continued: true,
+                    });
+                }
+                carried[first_line + close_line] = Some(CarriedEmphasis {
+                    style: TextStyleId::Strong,
+                    open_at: None,
+                    close_at: Some(at - line_starts[close_line].0),
+                    continued: true,
+                });
+            }
+            _ => {}
+        }
+        at += 2;
+    }
+}
+
+/// The paragraph line a paragraph-relative byte offset falls on.
+fn line_at(line_starts: &[(usize, usize)], offset: usize) -> Option<usize> {
+    line_starts.iter().rposition(|(start, _)| *start <= offset)
+}
+
 fn project_line(line: &str, base: usize) -> Vec<VisualRun> {
     project_line_with_reveal(line, base, RevealMode::inactive())
 }
@@ -1581,6 +1747,75 @@ fn line_text_style(line: &str) -> TextStyleId {
         LineStyle::CodeFence => TextStyleId::Code,
         _ => TextStyleId::Body,
     }
+}
+
+/// Project a line that begins, continues or closes emphasis opened on another line.
+///
+/// The marker pair itself is hidden exactly like a same-line pair (a caret touching it reveals it),
+/// and the carried style is passed as the line's **default** so nested constructs inside the span are
+/// still parsed rather than flattened. Only plain body lines are handled; a heading, quote, table or
+/// bullet line keeps its existing single-line projection, because those are separate inline
+/// contexts in Markdown and the report is about a list item's body text.
+fn project_line_carried(
+    line: &str,
+    base: usize,
+    reveal: RevealMode,
+    carry: Option<CarriedEmphasis>,
+) -> Vec<VisualRun> {
+    let Some(carry) = carry else {
+        return project_line_with_reveal(line, base, reveal);
+    };
+    if line_text_style(line) != TextStyleId::Body || unordered_list_marker(line).is_some() {
+        return project_line_with_reveal(line, base, reveal);
+    }
+    let mut runs = Vec::new();
+    if let Some(open) = carry.open_at {
+        if open > 0 {
+            runs.extend(project_inline(
+                &line[..open],
+                base,
+                TextStyleId::Body,
+                reveal,
+            ));
+        }
+        push_marker_or_hidden(
+            &mut runs,
+            line,
+            open,
+            open + 2,
+            base,
+            reveal.reveals(base + open, base + open + 2),
+        );
+        runs.extend(project_inline(
+            &line[open + 2..],
+            base + open + 2,
+            carry.style,
+            reveal,
+        ));
+    } else if let Some(close) = carry.close_at {
+        runs.extend(project_inline(&line[..close], base, carry.style, reveal));
+        push_marker_or_hidden(
+            &mut runs,
+            line,
+            close,
+            close + 2,
+            base,
+            reveal.reveals(base + close, base + close + 2),
+        );
+        if close + 2 < line.len() {
+            runs.extend(project_inline(
+                &line[close + 2..],
+                base + close + 2,
+                TextStyleId::Body,
+                reveal,
+            ));
+        }
+    } else if carry.continued {
+        runs.extend(project_inline(line, base, carry.style, reveal));
+    } else {
+        return project_line_with_reveal(line, base, reveal);
+    }
+    runs
 }
 
 fn project_line_with_reveal(line: &str, base: usize, reveal: RevealMode) -> Vec<VisualRun> {

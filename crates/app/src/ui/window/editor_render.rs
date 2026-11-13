@@ -1045,6 +1045,13 @@ pub(super) fn render_editor_block(
         label: image.label.clone(),
         content_key: image.content_key,
     });
+    // Whether this row's target is a URL rather than a vault path. Only a remote image can be
+    // downloaded into `media/`, so only its badge offers the download control (iteration 112,
+    // item 11). Checked on the source bytes, like every other target decision here.
+    let remote_image = image_subject
+        .as_ref()
+        .and_then(|image| source.get(image.target.clone()))
+        .is_some_and(|target| target.starts_with("http://") || target.starts_with("https://"));
     // The picture goes under a source strip only when the reader pinned it with `</>`; the strip is
     // built by the picture branch below, not by the text path, because the projection never turns
     // this line into text. A caret on the line is *not* a request for the source: clicking the
@@ -1370,6 +1377,10 @@ pub(super) fn render_editor_block(
                 // the box rather than the line box.
                 let control_weak = gpui::WeakEntity::clone(weak);
                 let source_label = SharedString::from(tr("Show source"));
+                // A remote row can be saved into `media/` from here as well as from the note's
+                // prompt (iteration 112, item 11). The same worker does the fetch and the rewrite.
+                let download_weak = gpui::WeakEntity::clone(weak);
+                let download_label = SharedString::from(tr("Download image to media"));
                 div()
                     .w_full()
                     .pl(px(image_indent))
@@ -1400,35 +1411,90 @@ pub(super) fn render_editor_block(
                             .child(tr("IMAGE · preview unavailable"))
                             .child(
                                 div()
-                                    .id(SharedString::from(format!(
-                                        "image-source-failed-{}-{index}",
-                                        document_id.0
-                                    )))
-                                    .size(rems(20.0 / 16.0))
-                                    .rounded_sm()
                                     .flex()
                                     .items_center()
-                                    .justify_center()
-                                    .cursor_pointer()
-                                    .hover(|style| style.bg(BG_HOVER))
-                                    // A press on the control is not a press on the line: without this the
-                                    // editor body would move the caret before the click ever lands.
-                                    .on_mouse_down(MouseButton::Left, |_, _, app| {
-                                        app.stop_propagation()
-                                    })
-                                    .tooltip(move |_, app| {
-                                        app.new(|_| ControlTooltip {
-                                            text: source_label.clone(),
-                                        })
-                                        .into()
-                                    })
-                                    .on_click(move |_, _, app| {
-                                        app.stop_propagation();
-                                        let _ = control_weak.update(app, |this, cx| {
-                                            this.toggle_image_source_pin(document_id, index, cx);
-                                        });
-                                    })
-                                    .child(icons::icon(icons::CODE, 12.0, IMAGE_CONTROL_GLYPH)),
+                                    .gap_1()
+                                    .child(
+                                        div()
+                                            .id(SharedString::from(format!(
+                                                "image-source-failed-{}-{index}",
+                                                document_id.0
+                                            )))
+                                            .size(rems(20.0 / 16.0))
+                                            .rounded_sm()
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .cursor_pointer()
+                                            .hover(|style| style.bg(BG_HOVER))
+                                            // A press on the control is not a press on the line:
+                                            // without this the editor body would move the caret
+                                            // before the click ever lands.
+                                            .on_mouse_down(MouseButton::Left, |_, _, app| {
+                                                app.stop_propagation()
+                                            })
+                                            .tooltip(move |_, app| {
+                                                app.new(|_| ControlTooltip {
+                                                    text: source_label.clone(),
+                                                })
+                                                .into()
+                                            })
+                                            .on_click(move |_, _, app| {
+                                                app.stop_propagation();
+                                                let _ = control_weak.update(app, |this, cx| {
+                                                    this.toggle_image_source_pin(
+                                                        document_id,
+                                                        index,
+                                                        cx,
+                                                    );
+                                                });
+                                            })
+                                            .child(icons::icon(
+                                                icons::CODE,
+                                                12.0,
+                                                IMAGE_CONTROL_GLYPH,
+                                            )),
+                                    )
+                                    .when(remote_image, |controls| {
+                                        controls.child(
+                                            div()
+                                                .id(SharedString::from(format!(
+                                                    "image-download-failed-{}-{index}",
+                                                    document_id.0
+                                                )))
+                                                .size(rems(20.0 / 16.0))
+                                                .rounded_sm()
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
+                                                .cursor_pointer()
+                                                .hover(|style| style.bg(BG_HOVER))
+                                                .on_mouse_down(MouseButton::Left, |_, _, app| {
+                                                    app.stop_propagation()
+                                                })
+                                                .tooltip(move |_, app| {
+                                                    app.new(|_| ControlTooltip {
+                                                        text: download_label.clone(),
+                                                    })
+                                                    .into()
+                                                })
+                                                .on_click(move |_, _, app| {
+                                                    app.stop_propagation();
+                                                    let _ =
+                                                        download_weak.update(app, |this, cx| {
+                                                            this.start_image_localise(
+                                                                document_id,
+                                                                cx,
+                                                            );
+                                                        });
+                                                })
+                                                .child(icons::icon(
+                                                    icons::TTS_DOWNLOAD,
+                                                    12.0,
+                                                    IMAGE_CONTROL_GLYPH,
+                                                )),
+                                        )
+                                    }),
                             ),
                     )
             }

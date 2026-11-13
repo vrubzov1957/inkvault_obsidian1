@@ -373,8 +373,50 @@ impl WorkspaceWindow {
         }
     }
 
+    /// The interval this vault uses: its own override, else the application setting
+    /// (iteration 112, item 9). Read at every tick so a change takes effect on the next one.
+    pub(super) fn vault_auto_commit_interval_minutes(&self) -> u32 {
+        self.vault_metadata
+            .git
+            .interval_minutes(self.app.settings.git_auto_commit_interval_minutes)
+    }
+
+    /// Whether media joins automatic commits in this vault (iteration 112, item 9).
+    pub(super) fn vault_auto_commit_media(&self) -> bool {
+        self.vault_metadata
+            .git
+            .commit_media(self.app.settings.git_auto_commit_media)
+    }
+
+    /// Store this vault's automatic-commit interval (`None` = follow the app setting).
+    pub(super) fn set_vault_git_auto_commit_interval(
+        &mut self,
+        minutes: Option<u32>,
+        cx: &mut Context<Self>,
+    ) {
+        // The same ceiling `AppSettings::normalize` uses: a hand-edited value cannot ask for a
+        // commit every three weeks or overflow the timer.
+        self.vault_metadata.git.auto_commit_interval_minutes =
+            minutes.map(|minutes| minutes.clamp(5, 24 * 60));
+        self.git.next_auto_commit_due = None;
+        self.persist_vault_metadata();
+        cx.notify();
+    }
+
+    /// Store this vault's media-in-auto-commit choice (`None` = follow the app setting).
+    pub(super) fn set_vault_git_auto_commit_media(
+        &mut self,
+        media: Option<bool>,
+        cx: &mut Context<Self>,
+    ) {
+        self.vault_metadata.git.auto_commit_media = media;
+        self.git.next_auto_commit_due = None;
+        self.persist_vault_metadata();
+        cx.notify();
+    }
+
     pub(super) fn maybe_auto_commit_git(&mut self) -> bool {
-        let minutes = self.app.settings.git_auto_commit_interval_minutes;
+        let minutes = self.vault_auto_commit_interval_minutes();
         if minutes == 0 || !matches!(self.git.repo_state, GitRepoState::Ready) {
             self.git.next_auto_commit_due = None;
             return false;
@@ -391,7 +433,7 @@ impl WorkspaceWindow {
             message: tr("InkVault automatic commit").into(),
             // Read here, at the moment the tick fires, so a setting changed while the timer was
             // waiting takes effect on this tick rather than the next one.
-            scope: if self.app.settings.git_auto_commit_media {
+            scope: if self.vault_auto_commit_media() {
                 AutoCommitScope::NotesConfigAndMedia
             } else {
                 AutoCommitScope::NotesAndConfig
@@ -605,10 +647,14 @@ impl WorkspaceWindow {
                     // Temporary-files workspace: that workspace is a staging area for external
                     // files, and its paths are managed rather than the reader's own notes.
                     if initiated_here && !self.is_temporary_workspace() {
-                        let ready = if self.app.settings.git_auto_commit_interval_minutes == 0 {
-                            self.app.settings.git_auto_commit_interval_minutes =
-                                AUTO_COMMIT_AFTER_INIT_MINUTES;
-                            self.persist_app_settings();
+                        // The interval becomes this **vault's** setting rather than the app's
+                        // (iteration 112, item 9): initialising a repository here says nothing about
+                        // the next vault, and it must not silently rewrite the global timer.
+                        let ready = if self.vault_auto_commit_interval_minutes() == 0 {
+                            self.vault_metadata.git.auto_commit_interval_minutes =
+                                Some(AUTO_COMMIT_AFTER_INIT_MINUTES);
+                            self.git.next_auto_commit_due = None;
+                            self.persist_vault_metadata();
                             // The sentence names the interval it just chose, from the same label the
                             // Settings row paints, so the toast and the row cannot disagree.
                             // Iteration 95, item 4: the interval travels as a slot. It used to be

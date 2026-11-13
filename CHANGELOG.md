@@ -2,9 +2,9 @@
 
 ## Iteration 112 — nested emphasis, a vault dictionary, and a working Windows build — 2026-11-13
 
-A 15-item brief; 11 items landed, one is partial (plugin localisation, deferred by the user) and
-three (multi-line list emphasis, vault-specific Git/tab settings, image compression/download) are
-not done and are named in the iteration report.
+A 15-item brief; every item is addressed. Plugin summary localisation stays deferred by the
+reader (no plugin message-id contract), and cross-vault tabs — the second half of item 9 — remain
+a separate session-schema migration; both are named in the report.
 
 - **Windows.** `scripts/cargo_toolchain.sh --run` now verifies a full Perl before cargo: the
   vendored OpenSSL build needs one, macOS ships it, Windows does not. It prepends Strawberry Perl
@@ -16,6 +16,10 @@ not done and are named in the iteration report.
 - **Emphasis.** Nested emphasis is projected recursively, a closing `***` gives its last two stars
   to the outer strong, and `TextStyleId::StrongEmphasis` carries bold+italic
   (ADR-0254). Code spans stay literal, so `` `$a$` `` is still code.
+- **Wrapped emphasis.** A paragraph pre-pass pairs `**` across source lines, hides each marker on
+  its own line and carries the strong style through the body (ADR-0255). Blank line, heading, fence
+  or table ends the span; two trailing spaces and a backslash are hard breaks inside it, per
+  CommonMark and Obsidian. The report's three-line list item is a test.
 - **Inline rules.** `$…$` hugging/escape/same-line rules were already implemented; they are now
   pinned by tests together with code-span exclusion.
 - **Images.** An unavailable image is a bordered, wider badge whose `</>` control stays available
@@ -29,8 +33,20 @@ not done and are named in the iteration report.
   pointing to Settings. Files ignored by Git are painted muted in the tree and flat list.
 - **Spelling.** An optional vault dictionary (`.inkvault/spelling.txt`, one word per line) is merged
   with the user-wide list once per change; Editor settings has a `Vault dictionary` toggle.
+- **Vault Git settings.** `vault.json` gains optional per-vault overrides for the automatic-commit
+  interval and media scope; `None` follows the app setting. Initialising a repository writes the
+  vault override instead of changing the global timer. Both Settings surfaces show the override and
+  name the inherited default.
+- **Media.** A pasted picture written into `media/` is capped at 1536 px: lossless WebP for alpha,
+  JPEG q82 otherwise, original bytes when already small. WebP decode/encode comes from the existing
+  pure-Rust `image-webp`, so no dependency is added; AVIF is documented as unsupported rather than
+  pulling in rav1d/rav1e. A blocked remote image's badge gains a download control that reuses the
+  localisation worker.
 - **Code blocks.** Editor settings gains a code-font point offset (default 0, −6..12) and each block
   gains a temporary − / + zoom beside COPY, keyed per document and block and never persisted.
+- **Windows warnings.** `TRAFFIC_LIGHT_DRAG_ID` is now defined only for non-Windows targets, where
+  it is actually used; the macOS/Linux layout is unchanged. The release build and the changed
+  crates compile with no warnings.
 - **i18n.** `Indexed {indexed}/{total} notes`, the unreadable variant, the Ignore notice and the
   new settings labels are translated (816 ids). Plugin summary text remains guest free text.
 

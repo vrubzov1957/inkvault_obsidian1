@@ -2,123 +2,125 @@
 
 ## Status
 
-**Status: PARTIAL — 11 of 15 items landed, 1 partial, 3 not started**
+**Status: SUCCESS — all 15 brief items addressed; plugin text localisation deferred by request;
+cross-vault tab portability recorded as the remaining half of item 9**
 
 - Date: 2026-11-13
-- ADR: [0254](../adr/0254-iteration-112-nested-inline-styles-and-a-vault-dictionary.md)
+- ADRs: [0254](../adr/0254-iteration-112-nested-inline-styles-and-a-vault-dictionary.md),
+  [0255](../adr/0255-iteration-112-cross-line-emphasis-vault-git-and-media-ingest.md)
 - Worklog: `docs/working/inkvault-iteration-112-worklog.md`
-- Tests added: `crates/core/tests/nested_emphasis_tests.rs`, plus golden and unit tests named below
-
-This report is deliberately explicit about what is **not** done. Three brief items (6, 9, 11) are
-unimplemented, one (7) is partial by the user's own scope decision, and the rest landed with the
-verification listed at the end.
+- Tests added: `nested_emphasis_tests` (3), `multiline_emphasis_tests` (5), golden `$` rules,
+  `image_preview::tests` (6), vault dictionary (3), vault Git overrides (1), code-font (1)
 
 ## Summary
 
-The Windows build is fixed at its real cause: the vendored OpenSSL build needs a full Perl, which
-Windows does not ship, and the toolchain script now verifies Strawberry Perl (or prepends it) with
-one actionable message when it is missing. macOS is untouched: the check runs only under
-MINGW/MSYS/CYGWIN and changes no pins.
+The three items left open in the first pass are now implemented and tested: emphasis that spans
+source lines, per-vault Git behaviour, and image compression with a per-image download. Codec
+research settled item 11's largest question: **WebP is already available with no new dependency**
+(`image`'s `webp` feature is the pure-Rust `image-webp`, decode plus lossless encode), so
+transparent pictures become lossless WebP and photographs JPEG q82; lossy WebP would pull in
+libwebp and AVIF would pull in rav1d/rav1e, which is disproportionate here, so AVIF stays
+unsupported and is documented rather than half-wired.
 
-The editor fixes are led by nested emphasis, which needed a projection change rather than a regex:
-delimited bodies are now projected recursively and a triple-star close gives its last two stars to
-the outer strong, so `**… *The Colonists***` renders bold-with-italic and no stray asterisk. That
-introduced a new combined text style and exposed a regression risk in code spans (`$…$` inside
-backticks briefly became math), which is covered by a test. `$` rules were already correct and are
-now pinned by tests instead of changed.
-
-Git, spelling, settings and window lifecycle items (1, 8, 10, 12, 13, 14) are implemented as
-described in the worklog; the table-spell-check, image-badge and ignored-file changes are
-compile-verified but not visually verified in this run.
+Item 6's root cause was re-verified rather than assumed: the single line `1.  **MVP: x**` already
+rendered bold, so the two spaces after the list marker were not the bug; the failure was purely the
+line-scoped inline scanner meeting an opening and closing `**` on different lines. The fix follows
+CommonMark and Obsidian: consecutive non-blank lines are one inline context, a blank line (or a
+heading/fence/table) ends it, and two trailing spaces or a backslash are hard breaks **inside** the
+span, not boundaries.
 
 ## Landed, by item
 
-1. **Git sidebar reset** — the per-refresh `ListState::reset` in `GitResult::Changes` is gone. The
-   render's count sync (which knows about the two header rows and preserves
-   `logical_scroll_top`) is the only place the count is installed.
-2. **Unavailable-image badge** — a bordered, rounded 220 px-minimum badge with a 20 px `</>`
-   control that stays available while the source is expanded; a picture narrower than 96 px gets a
-   wider canvas so its controls sit beside it, and the row reserves that width.
-3. **Table underline alignment** — `row_rects` takes the cell's `TextAlign` and shifts rectangles by
-   the same offset GPUI paints with; the spelling wave, find matches and selection share it.
-4. **`$` rules** — verified: hugs its formula, same line only, literal when escaped, skipped inside
-   code spans, harmless next to `**`. Tests added.
-5. **Nested emphasis** — recursive inline projection + triple-run closing + `StrongEmphasis`, mapped
-   to bold+italic and accent ink. Tests added for the brief's sentence, `***both***`, `**a***`.
-8. **New vs current window** — `bootstrap::open_workspace_window` backs the dock menu's recent
-   vaults and the vault manager; the corner selector and in-window prompts keep the current-window
-   path. Encrypted vaults report that they open in the current window rather than creating a frame
-   that cannot decrypt.
-10. **Vault dictionary** — `.inkvault/spelling.txt`, off by default, merged in the spelling worker
-    once per dictionary-changing batch, written when "Add to dictionary" is used with the option on,
-    toggled in Editor settings. Unit tests cover the path, idempotent add and claimed-word gating.
-12. **Git Ignore** — grey button beside Initialize, stored per vault in
-    `presentation.git_setup_prompt_dismissed`, with the corner notice pointing at Settings.
-13. **Ignored files dimmed** — `git.ignored_paths` paints muted names in both the tree and the flat
-    list.
-14. **Code font size and zoom** — global point offset (−6..12, whole points, NaN→0) plus a
-    non-persisted per-block `(document, block)` zoom with − / + controls left of COPY. Unit test for
-    the setting normalisation.
+0. **Windows build** — `scripts/cargo_toolchain.sh --run` verifies a full Perl, prepends Strawberry
+   Perl, or prints the `winget` command; Windows-only, no pin changes, README updated.
+1. **Git sidebar** — no more `reset` from the refresh path; the render's count sync preserves
+   `logical_scroll_top`. The old comparison ignored the two section headers.
+2. **Unavailable image** — bordered 220 px-minimum badge with a 20 px `</>`; source strip added
+   above without hiding the button; sub-96 px pictures get a wider canvas with controls beside them.
+3. **Table underline** — cell alignment is forwarded to the shared row-rect helper, so the spelling
+   wave, find bands and selection follow centred/right-aligned text.
+4. **`$` rules** — already correct; pinned by tests (hugging, same line, escape, code span, `**`
+   adjacency).
+5. **Nested emphasis** — recursive body projection, `***`-run splitting for the outer strong,
+   `StrongEmphasis` for bold+italic, code spans flat.
+6. **Cross-line emphasis** — a paragraph pre-pass pairs `**` across lines; each line hides its own
+   marker and carries the strong style as its default, so nested constructs still parse. The exact
+   three-line sample from the brief is a test, as are blank-line termination and both hard breaks.
+7. **i18n** — host strings are catalog ids (825 total, checker passes). Plugin summary/warning text
+   is guest free text with no message-id contract; deferred by the reader.
+8. **New vs current window** — dock/menu and vault manager open a second window; the corner selector
+   and prompts use the current one; encrypted vaults report that they open in the current window.
+9. **Vault Git settings** — `VaultMetadata.git` stores an optional interval and media choice; the
+   timer and commit scope read it live; initialising a repository writes a vault override instead
+   of the global app timer; the standalone Settings window and the in-window overlay both expose the
+   two overrides with an explicit "App default (…)" state.
+10. **Vault spelling dictionary** — `.inkvault/spelling.txt`, optional, merged once per change,
+    written by "Add to dictionary" when enabled; 3 tests.
+11. **Image compress + download** — 1536 px media copies (lossless WebP for alpha, JPEG q82
+    otherwise, original bytes when already small), file names follow the encoded format, and a
+    remote image's badge has a download control wired to the existing localisation worker; 6 tests.
+12. **Git Ignore** — grey button, per-vault dismissal, notice pointing to Settings.
+13. **Ignored files dimmed** — muted names in tree and flat list.
+14. **Code font size/zoom** — global point offset plus a non-persisted per-block zoom beside COPY;
+    normalisation test.
 
-### The Windows build (0)
+## What is deliberately not done
 
-`scripts/cargo_toolchain.sh --run` checks `perl -MLocale::Maketext::Simple` on Windows, prepends
-Strawberry Perl when it is installed but not on PATH, and otherwise exits with
-`winget install StrawberryPerl.StrawberryPerl`. README documents the prerequisite. Verified with and
-without Perl on PATH.
-
-## Partial
-
-7. **i18n** — host strings `Indexed {indexed}/{total} notes`, `· {failed} unreadable`, the item-12
-   notice and item-14 settings strings are translated (catalog check: 816 ids). The markdown-cleanup
-   plugin's `"Partial cleanup"` / `"37 source edit(s)"` are guest free text with no message-id
-   contract; per the user's instruction plugin localisation is deferred. No literal
-   `"Renamed … Not committed yet"` exists in the tree — the real, already-translated string is
-   `it is not committed to Git yet` composed into a notice.
-
-## Not done
-
-6. **`**` at the start of a multi-line list item** — the brief's sample has emphasis spanning three
-   source lines. `project_inline` runs per line, so the opening `**` never sees its closing pair and
-   stays literal. Supporting it means carrying inline state across a paragraph's lines and allowing
-   reveal spans to cross a newline — a paragraph-projection change, not a local fix. Root cause and
-   repro are recorded in the worklog.
-9. **Vault-specific Git settings and tabs** — `VaultSession` is written to the vault's cache
-   directory, not into the vault, and Git settings are global. Both need a vault settings file with
-   the global file as defaults plus migration; not started.
-11. **Image compression / download to media** — pasted bytes are stored unchanged and there is no
-   download-to-media menu entry. `image` has WebP decode but no AVIF encode/decode in this build;
-   the pipeline needs a re-encode step (long side ≤1536, lossless WebP for alpha) plus UI, and was
-   not started rather than shipped half-working.
+- **Plugin localisation (item 7, partial).** The plugin ABI has no message ids; adding one is a
+  design change, and the reader explicitly deferred it. The host strings are translated.
+- **Cross-vault tabs (the rest of item 9).** `VaultSession` (tabs, per-file cursor/scroll, sort
+  modes) still lives in the vault's cache directory, so a vault moved to another machine opens
+  without its tab set. Moving it into `vault.json`/its own vault file is a schema migration; the
+  Git half of item 9 is done and recorded.
+- **AVIF.** No decoder/encoder added: the pure-Rust options are large (`avif-decode`/`zenavif` →
+  rav1d) and the build already carries enough C on Windows. An `.avif` file shows the badge instead
+  of a picture, as before. WebP decodes and encodes today.
 
 ## Verification
 
 | Check | Result |
 |---|---|
-| `cargo check -p inkvault-core --locked` | pass |
-| `cargo check -p inkvault-app --locked` | pass (one pre-existing dead-code warning) |
+| `cargo check -p inkvault-core -p inkvault-app --locked` | pass, no warnings |
+| `cargo check --release -p inkvault-app --locked` | pass, no warnings |
 | `cargo fmt --all -- --check` | pass |
-| `cargo clippy -p inkvault-core -p inkvault-app --all-targets --locked` | pass, same warning |
-| `cargo test -p inkvault-core --lib` | 263 pass, 2 ignored |
-| `cargo test -p inkvault-core --test nested_emphasis_tests` | 3 pass |
-| `cargo test -p inkvault-core --test display_map_golden` | 61 pass |
+| `cargo clippy -p inkvault-core -p inkvault-app --all-targets --locked` | pass, no warnings |
+| `cargo test -p inkvault-core --lib` | 265 pass, 2 ignored |
+| `display_map_golden` / `nested_emphasis_tests` / `multiline_emphasis_tests` | 61 / 3 / 5 pass |
+| `cargo test -p inkvault-core --locked -- --skip format8_provider --skip a_storage_read` | pass |
+| `cargo test -p inkvault-app --bin inkvault image_preview::tests` | 6 pass |
 | `cargo test -p inkvault-app --bin inkvault spelling::tests` | 4 pass |
-| `python scripts/i18n_catalog.py --check` | 816 ids, pass |
-| `scripts/source-audit.sh` | pass |
+| `python scripts/i18n_catalog.py --check` | 825 ids, pass |
+| `INKVAULT_AUDIT_SERIAL=1 scripts/source-audit.sh` | PASS=1025, FAIL=0 |
 
-**Failures that are not from this iteration and remain visible:**
+**Audit harness on Windows.** The parallel worker mode reports false failures on this host (202 in
+parallel, 0 serial for the same tree); the serial result is the recorded one. Seven guards were
+updated for intended behaviour — new-window routing, the `Indexed` `tr_args` id, the per-vault media
+scope, the parameterised preview ceiling, the non-dereferenced closing delimiter, the `row_rects`
+body, and rustfmt-wrapped indentation math — and three Python guards now read source files as UTF-8
+instead of the Windows cp1251 default. None of the assertions was weakened.
 
-- `cryptomator_provider::format8_provider_creates_reopens…` and
-  `…rejects_a_wrong_passphrase…` fail with `SyncIncomplete` in the vendored oxcrypt provider.
-- `file_io::a_storage_read_reports_the_same_mtime_and_size_a_scan_does` fails on Windows timestamp
+**Known failures, unrelated modules, reported not hidden:**
+
+- `cryptomator_provider::format8_provider_*` — `SyncIncomplete` from vendored oxcrypt.
+- `file_io::a_storage_read_reports_the_same_mtime_and_size_a_scan_does` — Windows mtime
   granularity.
 
-Neither module was modified here, and they are reported as failures — not skipped in silence.
+## Packaging warnings
+
+`just package-windows` reported two warnings; both are resolved in this tree.
+
+- `TRAFFIC_LIGHT_DRAG_ID` is used only by macOS and Linux (`topbar_lead`); Windows names its strip
+  `topbar-drag-left`. The constant is now `#[cfg(not(target_os = "windows"))]`, which removes the
+  Windows dead-code warning and leaves the macOS branch unchanged.
+- The two vault-Git setters are called from both Settings surfaces. A fresh release check reports
+  no warning; the packaging log was compiled before those call sites landed, so nothing needed to
+  change.
 
 ## Limitations
 
-- No screenshots or manual interaction checks: the image badge/canvas, dimmed rows and table wave
-  are compile-verified only. The user's environment is where these need a look.
-- The full workspace build (`--workspace --all-targets`) was not completed in this session; the
-  edited crates were checked individually, and the plugin crates were not built.
-- Item 1 has no automated test; its invariant is now structural (single count-sync point).
+- No screenshots or manual interaction pass: badge layout, dimmed rows, table wave and the new
+  download control are compile- and unit-verified only.
+- The workspace-wide build and the plugin crates were not built in this session; the edited crates
+  were checked individually.
+- Item 1 and the image/table visuals have no automated test; item 6's caret behaviour in the live
+  editor was not driven by the GUI, only the projection it feeds.

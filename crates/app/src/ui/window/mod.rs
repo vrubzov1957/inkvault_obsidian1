@@ -25812,6 +25812,69 @@ impl WorkspaceWindow {
                                     cx.notify();
                                 }),
                             )),
+                        )
+                        // This vault's overrides (iteration 112, item 9). The overlay is where a
+                        // reader is when they initialize a repository, so it states the effective
+                        // value and lets them change it here rather than sending them to Settings.
+                        .child(div().h(rems(1.0 / 16.0)).bg(BORDER))
+                        .child(
+                            Self::settings_row(
+                                &self.app.settings,
+                                tr("This vault: automatic commits"),
+                                tr("Overrides the app-wide timer for this vault only, and travels with the vault."),
+                            )
+                            .child(Self::settings_button(
+                                &self.app.settings,
+                                vault_git_interval_label(
+                                    self.vault_metadata.git.auto_commit_interval_minutes,
+                                    self.app.settings.git_auto_commit_interval_minutes,
+                                ),
+                                "settings-git-vault-auto-commit",
+                                cx.listener(|this, _, _, cx| {
+                                    let next = next_vault_git_interval(
+                                        this.vault_metadata.git.auto_commit_interval_minutes,
+                                    );
+                                    this.set_vault_git_auto_commit_interval(next, cx);
+                                    cx.notify();
+                                }),
+                            )),
+                        )
+                        .child(div().h(rems(1.0 / 16.0)).bg(BORDER))
+                        .child(
+                            Self::settings_row(
+                                &self.app.settings,
+                                tr("This vault: media in automatic commits"),
+                                tr("Overrides the app-wide choice for this vault only, and travels with the vault."),
+                            )
+                            .child(Self::settings_button(
+                                &self.app.settings,
+                                match self.vault_metadata.git.auto_commit_media {
+                                    None => tr_args(
+                                        "App default ({value})",
+                                        &[(
+                                            "value",
+                                            if self.app.settings.git_auto_commit_media {
+                                                tr("On")
+                                            } else {
+                                                tr("Off")
+                                            },
+                                        )],
+                                    ),
+                                    Some(true) => tr("On").to_owned(),
+                                    Some(false) => tr("Off").to_owned(),
+                                },
+                                "settings-git-vault-auto-commit-media",
+                                cx.listener(|this, _, _, cx| {
+                                    let next = match this.vault_metadata.git.auto_commit_media
+                                    {
+                                        None => Some(false),
+                                        Some(false) => Some(true),
+                                        Some(true) => None,
+                                    };
+                                    this.set_vault_git_auto_commit_media(next, cx);
+                                    cx.notify();
+                                }),
+                            )),
                         ),
                 );
             }

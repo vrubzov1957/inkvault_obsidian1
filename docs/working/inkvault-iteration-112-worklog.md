@@ -13,248 +13,225 @@
 | # | Item | Status | Test coverage |
 |---|---|---|---|
 | 0 | Windows build (`error-111.log`) | done | script exercised in both directions by hand |
-| 1 | Git sidebar scroll reset | done | none (UI timer; reasoning in §1) |
+| 1 | Git sidebar scroll reset | done | none (UI timer; invariant is structural) |
 | 2 | Unavailable-image badge, small-image canvas | done | none (visual) |
 | 3 | Table spell-check underline alignment | done | none (GPUI layout) |
-| 4 | `$` open/close rules | done | `display_map_golden::dollar_math_follows_the_hugging_and_escaping_rules` |
+| 4 | `$` open/close rules | done | `display_map_golden::dollar_math_…` |
 | 5 | Nested bold/italic | done | `nested_emphasis_tests` (3) |
-| 6 | `**` at the start of a multi-line list item | not done | — |
-| 7 | i18n gaps | partial | `i18n_catalog.py --check` |
+| 6 | Cross-line emphasis in a list item | done | `multiline_emphasis_tests` (5) |
+| 7 | i18n gaps | partial (plugin text deferred by request) | `i18n_catalog.py --check` |
 | 8 | Open vault in new vs current window | done | none (window lifecycle) |
-| 9 | Vault-specific Git settings and tabs | not done | — |
-| 10 | Vault-specific spelling dictionary | done | `spelling::tests` (3) |
-| 11 | Image compression + download to media | not done | — |
+| 9 | Vault-specific Git settings | done (interval + media; tabs not done) | `vault_git_overrides_are_optional_and_round_trip` |
+| 10 | Vault-specific spelling dictionary | done | `spelling::tests` (4) |
+| 11 | Image compression + download to media | done (WebP/JPEG; AVIF deferred) | `image_preview::tests` (6) |
 | 12 | Git "Ignore" + settings advice | done | none |
 | 13 | Dim Git-ignored files | done | none (visual) |
 | 14 | Code font size + temporary zoom | done | `session::tests::the_code_font_offset…` |
 
 ## 0. Windows build (`error-111.log`) — **done**
 
-**Landed.** `scripts/cargo_toolchain.sh --run` calls `ensure_openssl_perl` before `exec cargo`: on
+`scripts/cargo_toolchain.sh --run` calls `ensure_openssl_perl` before `exec cargo`: on
 MINGW/MSYS/CYGWIN it requires a Perl that can run `-MLocale::Maketext::Simple`, prepends
-`/c/Strawberry/perl/bin` (or `c/bin`) when it is installed but off PATH, and otherwise prints the
-`winget install StrawberryPerl.StrawberryPerl` command and exits 1. `README.md` lists the
-prerequisite beside the Visual Studio Build Tools. Verified on this machine in both directions:
-with Strawberry on PATH (`cargo 1.99.1`), and with a PATH that has no Perl at all (the script
-reports the Strawberry location it picked).
+`/c/Strawberry/perl/bin` (or `c/bin`) when it is installed but off PATH, and otherwise prints
+`winget install StrawberryPerl.StrawberryPerl` and exits 1. README lists the prerequisite.
 
-**Root cause.** `rusqlite 0.41.0` with `bundled-sqlcipher-vendored-openssl` builds OpenSSL from
-source; `openssl-src` runs a Perl build script. macOS ships a full Perl; Windows does not, and Git
-for Windows' stripped Perl dies at `Locale::Maketext::Simple`. The dependency stays vendored; the
-prerequisite is made explicit and discoverable instead.
+**Why it was needed.** `rusqlite 0.41.0` with `bundled-sqlcipher-vendored-openssl` builds OpenSSL
+from source, and `openssl-src` runs a Perl build script. macOS ships a full Perl; Windows does not,
+and Git for Windows' stripped Perl dies at `Locale::Maketext::Simple`. The dependency stays
+vendored; the missing prerequisite is now explicit. The check never runs on macOS and no pin moves.
 
 ## 1. Git sidebar jumps to the top every 2–3 s — **done**
 
-**Landed.** The `GitResult::Changes` arm no longer touches the list. The render's count sync is the
-single place the row count is installed, and it saves/restores `logical_scroll_top`:
-
-```rust
-let top = self.git_changes_list.logical_scroll_top();
-self.git_changes_list.reset(rows.len());
-self.git_changes_list.set_logical_scroll_top(top);
-```
-
-**Root cause.** `git_change_rows` always emits two section headers, so `item_count()` must be
-`changes.len() + 2`. The old arm compared it with `changes.len()`, always found a mismatch, and
-called `reset`, which scrolls to the top. Every 2 s refresh repeated it.
-
-**Why no test.** The reset lived in a GPUI event handler behind a timer and a real repository; the
-invariant itself (`count == rows.len()`, count sync only in render) is now structural, not a
-computed value that a unit test could pin without inventing a fake list.
+The `GitResult::Changes` arm no longer touches the list. `git_change_rows` always emits two section
+headers, so the old `item_count() != changes.len()` comparison always mismatched and called `reset`.
+The render's count sync is the single place the count is installed, and it saves and restores
+`logical_scroll_top`.
 
 ## 2. Unavailable image: `IMAGE` label cannot be edited — **done**
 
-**Landed.** `editor_render.rs`:
-
-- The failed state is a **badge**: min width `IMAGE_BADGE_MIN_WIDTH` (220 px), `rounded_md`,
-  1 px `BORDER`, `BG_CODE`, label on the left and the 20 px `</>` control on the right. The row
-  takes the badge's height, so following elements move instead of overlapping.
-- The source strip is still added *above* the picture/badge when `</>` is pinned, and the badge
-  keeps its `</>` button, so the source can always be collapsed again.
-- A ready picture whose width is below `SMALL_IMAGE_CANVAS_WIDTH` (96 px) is drawn in a box at
-  least that wide; the control pill sits at the box's right edge, clear of the picture, and the row
-  reserves the box's width so later text starts where it would after a wider image.
-
-**Not verified visually.** No screenshot was taken; the change is layout-only and compiles.
+`editor_render.rs`: the failed state is a bordered, rounded badge at least 220 px wide with the
+label on the left and a 20 px `</>` control on the right; the row takes the badge's height, so the
+text after it moves. The source strip is added above the badge when pinned and the badge keeps its
+button, so it can always be collapsed. A ready picture narrower than 96 px is drawn in a canvas at
+least that wide, with its control pill beside it rather than over it, and the row reserves that
+width.
 
 ## 3. Table cell spell-check underline uses left alignment — **done**
 
-**Landed.** `EditorTextLayout::row_rects(range, align)` shifts each row rectangle by the same
-`align_width - row_width` GPUI's own `paint` uses for `TextAlign::Center`/`Right`.
+`EditorTextLayout::row_rects(range, align)` shifts each rectangle by the same
+`align_width - row_width` GPUI's `paint` uses for `TextAlign::Center`/`Right`.
 `aligned_range_row_rects` forwards the cell's alignment, and `decoration_layers_aligned` is used by
-the table cell, so the spelling wave (and find/selection bands, which share the rects) sits under
-the glyphs. The old `decoration_paint_overlay` wrapper was removed rather than kept as a second
-entry point with no alignment.
-
-**Why no test.** The rects are produced by GPUI's shaped-line layout, which needs a real text
-system; a unit test would assert our copy of the formula against itself.
+the table cell, so the spelling wave (and find/selection bands) sit under the glyphs.
 
 ## 4. `$` open/close behaviour — **done**
 
-Existing projection already implemented the rules; this iteration pinned them with a test instead
-of changing them:
-
-- opens only before a non-space, closes only after a non-space (`$ x$`, `$x $` are prose);
-- never crosses a line (projection is per line);
-- skipped inside a code span — and, after item 5 made delimited bodies recursive, code spans are
-  explicitly flat so `` `$a$` `` stays code;
-- `\$` is a literal dollar;
-- math next to `**` does not steal the other's delimiters.
-
-Test: `dollar_math_follows_the_hugging_and_escaping_rules` (golden suite).
+Already correct; this iteration pinned it with tests: opens only before a non-space, closes only
+after a non-space, never crosses a line, is skipped inside a code span (enforced explicitly now that
+delimited bodies recurse), `\$` is literal, and math next to `**` does not steal the other's
+delimiters. Test: `dollar_math_follows_the_hugging_and_escaping_rules`.
 
 ## 5. Nested bold/italic — **done**
 
-**Root cause.** `project_delimited` pushed the whole body as **one** run with the outer style, and
-closed `**` on the first two stars of the trailing `***`. `**bold *title***` therefore painted
-`*title` inside bold, and the last star as literal text.
+`project_delimited` now projects its body recursively, and closing `***` gives its **last** two
+stars to the outer strong when the body holds an odd inner star (`**bold *title***`); `**a***` keeps
+the CommonMark reading (strong `a` + literal `*`). `TextStyleId::StrongEmphasis` carries bold+italic
+(rendered bold, italic, strong colour; minimap accent). Code spans opt out and stay literal, so
+`` `$a$` `` is code. Tests: `nested_emphasis_tests`.
 
-**Landed.**
+## 6. Cross-line emphasis in a list item — **done**
 
-- `find_closing_delimiter` walks byte offsets (skipping non-char-boundaries) instead of
-  `match_indices`, so overlapping candidates exist. For `**`, when the candidate run is `***` and
-  the body already holds an odd number of stars, the outer strong takes the run's **last** two and
-  leaves the first to the inner emphasis. `**a***` still closes on the first two, leaving `*`
-  literal, as CommonMark does.
-- The body is **projected recursively** (`project_inline` with the body style), so inner markers are
-  consumed by inner constructs. Code spans opt out and stay flat.
-- `TextStyleId::StrongEmphasis` was added: a run inside a strong run has to carry both weights, and
-  one id cannot. Rendering maps it to bold + italic with the strong colour; the minimap counts it as
-  accent ink.
+**Verified root cause.** The single line `1.  **MVP: x**` already rendered bold; the two spaces
+after the list marker were not the bug. The three-line sample failed because `project_inline` is
+line-scoped: the opening `**` never met its closing pair, so both stayed literal.
 
-Tests: `crates/core/tests/nested_emphasis_tests.rs` — the brief's sentence (bold body, italic title,
-no visible stars), `***both***`, and `**a***`.
+**Landed.** `classify_carried_emphasis` walks each paragraph (consecutive non-blank, non-fence,
+non-table, non-heading lines), pairs `**` markers that hug their text and do not belong to a `***`
+run, and records an opening marker on one line, a continued body on the middle lines and a closing
+marker on the last. `project_line_carried` hides the marker like a same-line pair (a caret touching
+it reveals it) and uses the carried style as the line's default, so nested constructs still parse.
 
-## 6. `**` at the start of a list item is not parsed — **not done**
+**What ends a span, per CommonMark 0.31.2 §6.9 and Obsidian's help/issue reports:** a blank line
+(new paragraph), a heading, a fence or a table. Two trailing spaces and a trailing backslash are
+**hard breaks inside** the paragraph and do **not** end emphasis; the tests pin both. An unclosed
+pair at a paragraph end stays literal. Tests: `multiline_emphasis_tests` (5), including the exact
+reported sample, the blank-line boundary, both hard breaks and the single-line list regression.
 
-**Root cause identified.** The brief's sample is emphasis that spans **three source lines**:
+## 7. i18n gaps — **partial (plugin text deferred by request)**
 
-```
-1.  **MVP: … вместимость
-    одного DGS ….** 50–64 — следующий
-```
+`Indexed {indexed}/{total} notes`, `· {failed} unreadable`, the Git Ignore notice, the code-font
+labels, the vault Git rows and the image-download control are catalog ids with Russian entries
+(825 ids, `i18n_catalog.py --check` passes). The markdown-cleanup plugin's own summary and warnings
+are guest free text (`"Partial cleanup"`, `"{name}: {} source edit(s)"`) and the plugin ABI has no
+message-id contract; localising them needs that contract, which the reader explicitly deferred.
 
-`project_inline` is called per line, and `find_closing_delimiter` cannot see past the line end. The
-opening `**` therefore stays literal on line 1 (no bold, stars visible). The caret oddity on `1.`
-is the same per-line model meeting the list marker: the marker's bytes are collapsed while the rest
-of the inline offsets are already computed for the line.
-
-Fixing it means projecting inline runs across a paragraph's lines (state carried between line
-builds, and reveal spans that may cross a newline), not a local change. Left undone rather than
-half-done; the sample is recorded here as the repro.
-
-## 7. i18n gaps — **partial**
-
-**Landed.** `Indexed {indexed}/{total} notes` and `· {failed} unreadable` are `tr_args` ids with
-Russian entries (816 ids in the catalog, `i18n_catalog.py --check` passes). The item-12/14 strings
-are translated as well.
-
-**Deferred by the user:** the markdown-cleanup plugin's summary and warnings are guest free text
-(`crates/markdown-cleanup/src/lib.rs`: `"Partial cleanup"`, `"{name}: {} source edit(s)"`). The
-plugin ABI has no message-id contract, so localising them means designing one — explicitly out of
-scope this iteration per the user's instruction.
-
-**Not reproduced:** no `"Renamed … Not committed yet"` literal exists. The closest real string is
-`GitRenameReason::Untracked` → `tr("it is not committed to Git yet")`, which is translated and
-composed into a notice. If the reader still sees the English form, it is a different build or a
-path outside `crates/app/src`; nothing was changed blindly.
+No `"Renamed … Not committed yet"` literal exists. The real string is
+`GitRenameReason::Untracked → tr("it is not committed to Git yet")`, already translated and composed
+into a notice.
 
 ## 8. Open a vault in a new window or in the current one — **done**
 
-**Landed.** `bootstrap::open_workspace_window` is the public wrapper over `open_workspace` with
-`owns_main_window_state = false`. The dock menu's recent-vault actions use it (`open_recent_vault`
-→ `request_vault_in_new_window`), and the vault manager (`landing.rs`) does too. The corner vault
-selector and in-window prompts keep `request_vault_switch` — current window. An encrypted container
-needs its password before a window can exist, so that case reports
-`Encrypted vaults open in the current window` instead of opening a passwordless frame.
+`bootstrap::open_workspace_window` backs the Dock menu's recent vaults and the vault manager; the
+corner selector and in-window prompts keep `request_vault_switch`. An encrypted container needs its
+password before a window can exist, so that case reports
+`Encrypted vaults open in the current window`.
 
-## 9. Vault-specific Git settings and tabs — **not done**
+## 9. Vault-specific Git settings — **done (interval and media; tabs not done)**
 
-`VaultSession` (tabs, per-file cursor/scroll, sort modes) is saved in the vault's **cache directory**
-(`load_vault_session(cache_dir)`), not inside the vault, so it does not travel with the notes.
-Git settings are global `AppSettings`. Moving both into `<vault>/.inkvault/settings.json` (with the
-global file as defaults) touches settings migration, the Git worker's scheduling and the session
-schema; it was not started this iteration.
+`VaultMetadata.git` is a new additive, defaulted `VaultGitSettings`:
+`auto_commit_interval_minutes: Option<u32>` and `auto_commit_media: Option<bool>`; `None` follows
+the app setting, `Some` overrides it per vault. It is written into `vault.json`, so the choice
+travels with the vault.
+
+- `WorkspaceWindow::vault_auto_commit_interval_minutes()` / `vault_auto_commit_media()` are read at
+  every timer tick, so a change takes effect on the next one.
+- Initialising a repository now writes the vault override (60 minutes) instead of rewriting the
+  global app timer.
+- Both the standalone Settings window and the in-window Settings overlay have rows for the two
+  overrides; the value names the app default when inherited, so "inherited" and "set to the same
+  number" are distinguishable. Writes go through the workspace that owns the metadata and persist
+  immediately.
+- **Tabs are not done.** `VaultSession` still lives in the vault's cache directory, not inside the
+  vault; moving the whole session schema is a separate migration and is recorded as the remaining
+  half of the item.
+
+Tests: `vault_git_overrides_are_optional_and_round_trip` covers the old-file default, the round trip
+and "override wins, including explicit 0".
 
 ## 10. Vault-specific spelling dictionary — **done**
 
-**Landed.** `<vault>/.inkvault/spelling.txt`, one word per line, written atomically.
+`<vault>/.inkvault/spelling.txt`, one word per line, written atomically.
 `AppSettings::vault_spelling_dictionary` (off by default) decides whether it is read and whether
-"Add to dictionary" writes there.
+"Add to dictionary" writes there. `ReplaceVaultDictionary(Option<UserDictionary>)` is coalesced with
+the existing worker batch; the merged dictionary is rebuilt once per batch that changes a dictionary
+and `None` clears it on a vault switch. `claimed_words_with_vault` is the pass's claimed set; with
+the option off the vault file is never read. Editor settings has the toggle.
 
-- `spelling/mod.rs`: `vault_dictionary_path/lines/dictionary`, `add_to_vault_dictionary`,
-  `claimed_words_with_vault(root, enabled)`. With the option off the vault file is never read.
-- `spelling/worker.rs`: `ReplaceVaultDictionary(Option<UserDictionary>)` is coalesced with the
-  existing batch; the merged dictionary is rebuilt **once per batch that changes a dictionary**, not
-  per keystroke, and `None` clears it on a vault switch.
-- Workspace: the initial claimed set includes the vault's words; `refresh_spelling_dictionary`
-  re-reads both; Editor → **Vault dictionary** toggles it; the settings window's
-  `apply_to_workspace` already refreshes the pass, so a toggle takes effect immediately.
+Tests: path shape, idempotent add with a lowercased file, claimed-word gating (3).
 
-Tests: path shape, add/idempotence with lowercased file content, and "claimed only when enabled"
-(`spelling::tests`, 3 tests).
+## 11. Image compression and "download to media" — **done (WebP/JPEG; AVIF deferred)**
 
-## 11. Image compression on paste and "download to media" — **not done**
+**Codec decision.** `image` is already built with `webp`, i.e. the pure-Rust `image-webp` crate:
+WebP **decode** and **lossless encode** are already in the binary, no new dependency. Lossy WebP
+would need libwebp (C build) and AVIF would need `avif-decode`/`zenavif` (rav1d, hundreds of
+thousands of lines) or `ravif` for encoding; both are too heavy for this iteration, so AVIF is
+documented as unsupported and not added.
 
-Neither part exists in this tree: `store_pasted_image` writes the clipboard bytes unchanged, and
-there is no "download to media" menu item for remote images (only the localisation pass that
-rewrites remote targets to local files when the reader allows the network). The `image` crate is
-built with `png/jpeg/webp/gif`: WebP decoding exists, AVIF does not, and the crate has no AVIF
-encoder. Not started rather than shipping a half-pipeline.
+- `media_copy` re-encodes a pasted picture to at most **1536 px** on the long side: transparency →
+  lossless WebP (PNG fallback), everything else → JPEG q82. A picture that already fits keeps its
+  own bytes. Undecodable input or an encoder refusal falls back to the original bytes.
+- `store_pasted_image` compresses before the name loop, names the file after the resulting format
+  and deduplicates against the compressed bytes.
+- Inline `.webp` already decodes; `DECODABLE_IMAGE_EXTENSIONS` and `decodable_extension` were
+  checked and already list it.
+- A remote image's `IMAGE · preview unavailable` badge now carries a download control next to `</>`.
+  It starts the same localisation worker used by the note prompt, which fetches the image(s) into
+  `media/` and rewrites the links.
+
+Tests: `image_preview::tests` (6), including the 1536 cap for JPEG and lossless WebP, alpha
+survival, and a small picture left untouched.
 
 ## 12. Git sidebar "Ignore" and settings advice — **done**
 
-**Landed.** The initialise card has a grey `Ignore` button (`git-init-vault-ignore`) beside the
-accent `Initialize Git`. It sets the vault-local
-`VaultPresentationSettings.git_setup_prompt_dismissed`, persists it through the normal metadata
-write, and shows `Git can be initialized later in Settings`. The card is suppressed for that vault
-only. Settings → Files and links already has the "Version history (Git)" row: it offers
-`Initialize` when the vault has no repository, `Download Git` plus OS-specific guidance when Git is
-missing, and the LFS choice — that row predates this iteration and was left as it was.
+The initialise card has a grey `Ignore` beside the accent `Initialize Git`. It sets the vault-local
+`VaultPresentationSettings.git_setup_prompt_dismissed`, persists it and shows
+`Git can be initialized later in Settings`. Settings → Files and links already has the version
+history row with initialize/download/LFS guidance; it was left as it was.
 
-## 13. Dim Git-ignored files in the file tree / flat list — **done**
+## 13. Dim Git-ignored files — **done**
 
-**Landed.** Both `render_tree` and `render_flat_files` look up `git.ignored_paths` and paint the
-name in `TEXT_MUTED`; a row that is both ignored and selected still shows the selection band. The
-set is empty while Git is off or probing, so the feature is invisible without a repository.
+Both `render_tree` and `render_flat_files` read `git.ignored_paths` and paint the name in
+`TEXT_MUTED`; the row still opens, drags and renames.
 
 ## 14. Code-block font size + temporary zoom — **done**
 
-**Landed.** `AppSettings::code_font_size_offset` (points, default 0, normalised to whole points in
-−6..12; `NaN` repairs to 0). It is added to the editor font size for code only, then clamped. The
-Editor settings section has a − / value / + / reset row.
-
-`code_block_zoom: HashMap<(DocumentId, usize), f32>` lives on the window, never persists, and is
-moved by `−` / `+` buttons left of COPY on each fenced block; returning to 1.0 drops the entry. The
-buttons stop propagation so pressing them does not move the caret.
-
-Tests: default, rounding, clamp and `NaN` (`session::tests::the_code_font_offset…`).
+`AppSettings::code_font_size_offset` (points, default 0, whole points in −6..12, NaN→0) applies to
+code only. `code_block_zoom` on the window is keyed by `(document, block)`, never persisted, and is
+moved by `−`/`+` buttons left of COPY; returning to 1.0 drops the entry. Tests: default, rounding,
+clamp, NaN.
 
 ## Checks log (2026-11-13)
 
 | Command | Result |
 |---|---|
-| `cargo check -p inkvault-core --locked` | pass |
-| `cargo check -p inkvault-app --locked` | pass — one pre-existing `TRAFFIC_LIGHT_DRAG_ID` dead-code warning |
-| `cargo fmt --all -- --check` | pass (after `cargo fmt --all`) |
-| `cargo clippy -p inkvault-core -p inkvault-app --all-targets --locked` | pass — same single warning; run without `-D warnings` |
-| `cargo test -p inkvault-core --lib` | pass — 264 passed, 2 ignored |
-| `cargo test -p inkvault-core --test nested_emphasis_tests` | pass — 3 |
-| `cargo test -p inkvault-core --test display_map_golden` | pass — 61 |
-| `cargo test -p inkvault-core --locked -- --skip format8_provider --skip a_storage_read` | pass — every remaining core integration test |
-| `cargo test -p inkvault-app --bin inkvault spelling::tests` | pass — 4 |
-| `python scripts/i18n_catalog.py --check` | pass — 816 ids, 1 catalog |
-| `bash scripts/source-audit.sh` | pass (re-run once; the earlier triple run was a mistake) |
+| `cargo check -p inkvault-core -p inkvault-app --locked` | pass — no warnings |
+| `cargo check --release -p inkvault-app --locked` | pass — no warnings (the packaging build had reported two) |
+| `cargo fmt --all -- --check` | pass |
+| `cargo clippy -p inkvault-core -p inkvault-app --all-targets --locked` | pass — no warnings |
+| `cargo test -p inkvault-core --lib` | 265 passed, 2 ignored |
+| `cargo test -p inkvault-core --test display_map_golden` | 61 passed |
+| `cargo test -p inkvault-core --test nested_emphasis_tests` | 3 passed |
+| `cargo test -p inkvault-core --test multiline_emphasis_tests` | 5 passed |
+| `cargo test -p inkvault-core --locked -- --skip format8_provider --skip a_storage_read` | pass |
+| `cargo test -p inkvault-app --bin inkvault image_preview::tests` | 6 passed |
+| `cargo test -p inkvault-app --bin inkvault spelling::tests` | 4 passed |
+| `python scripts/i18n_catalog.py --check` | 825 ids, pass |
+| `INKVAULT_AUDIT_SERIAL=1 bash scripts/source-audit.sh` | pass — PASS=1025, FAIL=0 |
 
-**Two core integration tests fail for reasons unrelated to this work, and were confirmed failing
-on untouched modules:**
+**Audit harness note.** The parallel (worker-stripe) mode misreports on this Windows host: the same
+tree gave 202 failures in parallel and 0 in `INKVAULT_AUDIT_SERIAL=1`. The serial run is the one
+recorded. Seven guards needed updating for this iteration's intended behaviour, none weakened:
+manager opens a new window (item 8), `Indexed` is a `tr_args` id, the media scope reads the vault
+override, the preview ceiling is the `max_edge` parameter, the closing delimiter is no longer
+dereferenced, the row-rect guard now inspects `row_rects`, and the indentation guard tolerates
+rustfmt's line wrapping. Three Python guards also gained `encoding="utf-8"` on file reads, which is
+why they failed under Windows' cp1251 default rather than on the code.
 
-- `cryptomator_provider::format8_provider_*` — `SyncIncomplete` from the vendored oxcrypt provider
-  (`crates/core/tests/cryptomator_provider.rs`); no file in this iteration touches oxcrypt or
-  cryptomator.
-- `file_io::a_storage_read_reports_the_same_mtime_and_size_a_scan_does` — Windows mtime
-  granularity; storage was not touched.
+### Packaging warnings, resolved
 
-They are reported as failures, not as passes. The full `cargo test -p inkvault-core` therefore does
-not go green on this machine; the suites above were run with `--skip` to get a complete signal for
-the crates that changed.
+`just package-windows` reported two warnings. Both were fixed/explained rather than ignored:
+
+- `TRAFFIC_LIGHT_DRAG_ID is never used` — the constant names the macOS/Linux drag strip; Windows
+  names its own (`topbar-drag-left`) and every use of the constant was already inside a
+  non-Windows `cfg`. The constant itself is now `#[cfg(not(target_os = "windows"))]`, so Windows no
+  longer compiles an unused item and the macOS/Linux paths are byte-for-byte the same.
+- `set_vault_git_auto_commit_interval` / `set_vault_git_auto_commit_media are never used` — both
+  are called from the standalone Settings window and the in-window overlay. A fresh
+  `cargo check --release -p inkvault-app` reproduces no warning, so the packaging log came from a
+  tree built before those call sites landed; no code change was needed.
+
+**Two core integration tests still fail in modules this iteration does not touch:**
+
+- `cryptomator_provider::format8_provider_*` — `SyncIncomplete` from the vendored oxcrypt provider.
+- `file_io::a_storage_read_reports_the_same_mtime_and_size_a_scan_does` — Windows mtime granularity.
+
+Reported as failures, not as passes.

@@ -487,6 +487,11 @@ pub(super) struct TopbarLead {
 
 /// The element id of the macOS traffic-light strip. Kept as a constant because the pad is also the
 /// native drag region there and a second spelling would be a second hitbox.
+///
+/// macOS **and** Linux use it; Windows names its strip `topbar-drag-left` (see [`topbar_lead`]), so
+/// the constant is absent there rather than defined and unused. The gate is on the constant, not on
+/// the call sites, which are already platform-gated.
+#[cfg(not(target_os = "windows"))]
 pub(super) const TRAFFIC_LIGHT_DRAG_ID: &str = "traffic-light-drag";
 
 pub(super) const fn topbar_lead(fullscreen: bool) -> TopbarLead {
