@@ -74,8 +74,8 @@ at 120 MB instead of 306 MB and kept 46 440 live 48-byte blocks instead of 2 132
 - Repair the stale iteration-33 guard by reading `cell_align` instead of the removed inline match;
   the behavioural assertions stay, so the test still guards wrapping and per-alignment text
   placement rather than being weakened.
-- Do not commit. The reader asked for a verified working tree; the changes stay uncommitted for
-  review.
+- Commit after verification, at the reader's request. The iteration is commit `922d63e`, pushed to
+  `origin/main`; the working tree is clean after the documentation follow-up.
 - Do not touch the installed process (PID 79255) or the reader's vault. All experiments ran in the
   isolated lab under the opencode temp directory.
 

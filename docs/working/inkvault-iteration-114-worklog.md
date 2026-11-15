@@ -15,7 +15,7 @@
 | 4 | Preserve undo/redo behaviour | Undo restores the pre-edit caret and source; existing undo tests stay green | done | `undo_restores_caret_and_source_after_a_typed_edit`; live bridge undo reverted the text |
 | 5 | Verify the fix end to end | `fmt`, `clippy`, core/app tests, source audit pass; an 8 000-character lab run keeps footprint and live block count flat | done | 120 MB / 46 440 × 48 B after 8 000 chars (was 306 MB / 2 132 502); audit 1025/0 |
 | 6 | Write iteration docs | ADR-0256, CHANGELOG entry, iteration report, manifest iteration 114 | done | `docs/adr/0256-iteration-114-a-bounded-selection-history.md`, `CHANGELOG.md`, `docs/iteration_reports/inkvault-iteration-114-report.md` |
-| 7 | Do not touch live data | Installed PID 79255 and the reader's vault stay untouched; no commit unless asked | done | `ps -p 79255`; lab under the temp dir |
+| 7 | Do not touch live data | Installed process and the reader's vault stay untouched; commit only after the reader asked | done | No signal was sent to PID 79255; all experiments used the isolated lab; the commit was made only after the request |
 | 8 | Repair the stale iteration-33 table test | The guard reads the current `cell_align` shape, keeps its behavioural assertions, and the test passes | done | `iteration33_table_layout_tests::table_cells_wrap_and_align_on_the_text_instead_of_the_block` |
 | 9 | Attribute the 16.5 MB that `leaks` reports | Name the allocation site and show the total does not grow | done | Lab `leaks` stack: `SpellingWorker → dictionaries → OnceLock → load → compile → spellbook::Dictionary::new`; 15 185 232 B before and 15 185 344 B after typing |
 
@@ -134,3 +134,5 @@
 - 2026-11-15 16:2x — attributed the 16.5 MB `leaks` total: a lab process with allocation stacks
   shows 14.5 MB of `spellbook` dictionaries loaded once into a `OnceLock`, and the total is stable
   before and after typing. The diagnostic report now has §6.5.
+- 2026-11-15 16:34 — committed as `922d63e` and pushed to `origin/main`; this follow-up records the
+  commit and the leak attribution. The installed process was not signalled by this iteration.
