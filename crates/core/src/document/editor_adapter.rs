@@ -90,6 +90,39 @@ impl Clone for EditorAdapter {
     }
 }
 
+/// How many selection snapshots a live cursor may keep.
+///
+/// `floem_editor_core::Cursor::history_selections` is append-only in the pinned `=0.2.0` crate and
+/// is never read by any code in the dependency tree. Every `set_offset`/`set_insert` pushes the
+/// previous [`Selection`], so a plain editing session would grow it without a bound. A small tail
+/// keeps the field meaningful for any future caller without making the cursor's cost unbounded.
+const CURSOR_HISTORY_LIMIT: usize = 16;
+
+/// A cursor for an undo/redo/composition record: the same caret and selection mode, without the
+/// dependency's write-only selection history.
+///
+/// The history is copied by `Cursor::clone`. Storing a clone in each of the 256 undo records turns
+/// one keystroke into a copy of the whole history: a live 1 GB process held 12 million 32-byte
+/// `Vec<SelRegion>` blocks plus 304–720 KB `Vec<Selection>` buffers, all belonging to these
+/// snapshots. The edit history that undo has to restore is the rope and the selection mode, not
+/// this dead list.
+fn snapshot_cursor(cursor: &Cursor) -> Cursor {
+    let mut snapshot = cursor.clone();
+    snapshot.history_selections.clear();
+    snapshot
+}
+
+/// Keep a live cursor's append-only selection history bounded.
+fn trim_cursor_history(cursor: &mut Cursor) {
+    let excess = cursor
+        .history_selections
+        .len()
+        .saturating_sub(CURSOR_HISTORY_LIMIT);
+    if excess > 0 {
+        cursor.history_selections.drain(..excess);
+    }
+}
+
 impl EditorAdapter {
     #[must_use]
     pub fn new(text: &str) -> Self {
@@ -214,9 +247,18 @@ impl EditorAdapter {
         start..end.max(start)
     }
 
+    /// Move the dependency cursor and keep its write-only selection history bounded.
+    ///
+    /// `set_offset` pushes the previous `Selection` in `Insert` mode; routing every movement through
+    /// one place is what keeps a later call site from reintroducing an unbounded history.
+    fn move_cursor(&mut self, offset: usize, modify: bool, new_cursor: bool) {
+        self.cursor.set_offset(offset, modify, new_cursor);
+        trim_cursor_history(&mut self.cursor);
+    }
+
     pub fn set_cursor(&mut self, offset: SourceOffset, modify: bool) -> CoreResult<()> {
         self.validate_offset(offset.0)?;
-        self.cursor.set_offset(offset.0, modify, false);
+        self.move_cursor(offset.0, modify, false);
         Ok(())
     }
 
@@ -224,6 +266,7 @@ impl EditorAdapter {
         self.validate_offset(start.0)?;
         self.validate_offset(end.0)?;
         self.cursor.set_insert(Selection::region(start.0, end.0));
+        trim_cursor_history(&mut self.cursor);
         Ok(())
     }
 
@@ -344,7 +387,7 @@ impl EditorAdapter {
         } else {
             self.rope.prev_grapheme_offset(current).unwrap_or(0)
         };
-        self.cursor.set_offset(next, modify, false);
+        self.move_cursor(next, modify, false);
         Ok(())
     }
 
@@ -369,13 +412,13 @@ impl EditorAdapter {
                 // Editors conventionally make a terminal Down useful: when there is no visual
                 // row below, land at the end of the final logical row instead of becoming a
                 // no-op. The symmetric Up behavior below lands at the start of the first row.
-                self.cursor.set_offset(self.rope.len(), modify, false);
+                self.move_cursor(self.rope.len(), modify, false);
                 return Ok(column);
             }
             row + 1
         } else {
             if row == 0 {
-                self.cursor.set_offset(0, modify, false);
+                self.move_cursor(0, modify, false);
                 return Ok(column);
             }
             row - 1
@@ -397,8 +440,7 @@ impl EditorAdapter {
             }
             target = next;
         }
-        self.cursor
-            .set_offset(target.min(target_end), modify, false);
+        self.move_cursor(target.min(target_end), modify, false);
         Ok(column)
     }
 
@@ -1134,7 +1176,7 @@ impl EditorAdapter {
             });
         }
         if self.composition_undo.is_none() {
-            self.composition_undo = Some((self.rope.clone(), self.cursor.clone()));
+            self.composition_undo = Some((self.rope.clone(), snapshot_cursor(&self.cursor)));
             self.redo.clear();
         }
         self.replace_impl(range, text, false)
@@ -1183,7 +1225,8 @@ impl EditorAdapter {
         let base_len = self.rope.len();
         let delta = RopeDelta::simple_edit(range.clone(), Rope::from(text), base_len);
         if record_undo {
-            self.undo.push((self.rope.clone(), self.cursor.clone()));
+            self.undo
+                .push((self.rope.clone(), snapshot_cursor(&self.cursor)));
             if self.undo.len() > 256 {
                 self.undo.remove(0);
             }
@@ -1192,7 +1235,7 @@ impl EditorAdapter {
         self.rope = delta.apply(&self.rope);
         let new_cursor = range.start + text.len();
         self.cursor.apply_delta(&delta);
-        self.cursor.set_offset(new_cursor, false, false);
+        self.move_cursor(new_cursor, false, false);
         self.revision.0 = self.revision.0.wrapping_add(1);
         Ok(EditOutcome {
             revision: self.revision,
@@ -1207,7 +1250,8 @@ impl EditorAdapter {
         let Some(previous) = self.undo.pop() else {
             return false;
         };
-        self.redo.push((self.rope.clone(), self.cursor.clone()));
+        self.redo
+            .push((self.rope.clone(), snapshot_cursor(&self.cursor)));
         self.rope = previous.0;
         self.cursor = previous.1;
         self.revision.0 = self.revision.0.wrapping_add(1);
@@ -1219,7 +1263,8 @@ impl EditorAdapter {
         let Some(next) = self.redo.pop() else {
             return false;
         };
-        self.undo.push((self.rope.clone(), self.cursor.clone()));
+        self.undo
+            .push((self.rope.clone(), snapshot_cursor(&self.cursor)));
         self.rope = next.0;
         self.cursor = next.1;
         self.revision.0 = self.revision.0.wrapping_add(1);
@@ -1610,5 +1655,44 @@ mod batch_edit_tests {
         assert!(editor.insert_markdown_separator().unwrap().is_none());
         assert_eq!(editor.source(), "alpha\n- - -\nbeta\n");
         assert_eq!(editor.revision(), Revision(0));
+    }
+}
+
+#[cfg(test)]
+mod cursor_history_tests {
+    use super::*;
+
+    #[test]
+    fn selection_history_is_bounded_and_undo_snapshots_drop_it() {
+        let mut editor = EditorAdapter::new("alpha beta gamma\n");
+        for i in 0..400 {
+            let at = i % 5;
+            editor.set_cursor(SourceOffset(at), false).unwrap();
+            editor.replace(at..at, "x").unwrap();
+        }
+        assert!(
+            editor.cursor.history_selections.len() <= CURSOR_HISTORY_LIMIT,
+            "live selection history grew to {}",
+            editor.cursor.history_selections.len()
+        );
+        assert!(
+            editor
+                .undo
+                .iter()
+                .all(|(_, cursor)| cursor.history_selections.is_empty()),
+            "an undo snapshot copied the selection history"
+        );
+    }
+
+    #[test]
+    fn undo_restores_caret_and_source_after_a_typed_edit() {
+        let mut editor = EditorAdapter::new("abc\n");
+        editor.set_cursor(SourceOffset(1), false).unwrap();
+        editor.replace(1..1, "X").unwrap();
+        assert_eq!(editor.source(), "aXbc\n");
+        assert_eq!(editor.cursor_offset(), SourceOffset(2));
+        assert!(editor.undo());
+        assert_eq!(editor.source(), "abc\n");
+        assert_eq!(editor.cursor_offset(), SourceOffset(1));
     }
 }

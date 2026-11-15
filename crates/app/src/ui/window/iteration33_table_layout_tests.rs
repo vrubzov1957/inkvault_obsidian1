@@ -118,7 +118,11 @@ fn table_cells_wrap_and_align_on_the_text_instead_of_the_block() {
         .expect("table branch ends before the code branch")
         .0;
     assert!(!branch.contains("whitespace_nowrap"));
-    assert!(branch.contains("text_align(match cell.alignment"));
+    // Alignment is computed once from the parsed cell alignment and then applied to the text; the
+    // variable name is part of the contract the iteration-112 refactor introduced, so the guard
+    // reads it instead of pinning the old inline `match` expression.
+    assert!(branch.contains("let cell_align = match cell.alignment {"));
+    assert!(branch.contains("text_align(cell_align)"));
     assert!(branch.contains("flex_col()"));
     assert!(branch.contains("justify_center()"));
     assert!(branch.contains("distribute_table_column_widths") || branch.contains("box_widths"));

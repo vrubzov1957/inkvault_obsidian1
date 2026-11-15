@@ -1,5 +1,17 @@
 # Changelog
 
+## Iteration 114 — a bounded selection history — 2026-11-15
+
+- **Memory.** A long editing session no longer copies the cursor's write-only selection history into
+  every undo snapshot. `floem_editor_core::Cursor::history_selections` is append-only and never read
+  in the pinned `=0.2.0` crate, but `Cursor::clone` copied it into each of the 256 undo records. The
+  installed 1 GB footprint was 12.0 M live 32-byte selection vectors plus 304–720 KB
+  `Vec<Selection>` buffers; the lab reproduced the exact `256 KB × 256` undo signature after 8 000
+  characters. The live cursor now keeps a 16-entry tail, `move_cursor`/`select` trim it, and
+  `snapshot_cursor` clears it in undo, redo and IME snapshots. The same 8 000-character run on the
+  fixed build stayed at 120 MB and 46 440 live 48-byte blocks (was 306 MB and 2 132 502). ADR-0256.
+  Tests: `cursor_history_tests` (2).
+
 ## Iteration 112 — nested emphasis, a vault dictionary, and a working Windows build — 2026-11-13
 
 A 15-item brief; every item is addressed. Plugin summary localisation stays deferred by the

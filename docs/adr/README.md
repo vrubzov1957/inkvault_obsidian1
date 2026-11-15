@@ -475,3 +475,7 @@ Changes to the architectural rules in the implementation handbook require an ADR
   breaks do not); Git interval and media scope become optional per-vault `vault.json` overrides;
   media ingest re-encodes to 1536 px (lossless WebP for alpha, JPEG otherwise) and adds a per-image
   download that reuses the localisation worker. AVIF is deliberately not added.
+- [ADR-0256](0256-iteration-114-a-bounded-selection-history.md) — a live cursor keeps at most 16
+  selection-history entries, and undo/redo/IME snapshots drop the dependency's write-only
+  `history_selections` entirely; the 256-entry undo stack therefore stores one selection per record
+  instead of a copy of the whole history.
