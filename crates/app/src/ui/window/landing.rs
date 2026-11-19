@@ -5,7 +5,7 @@
 
 use super::encrypted_ui::{SecretLine, dialog_button, modal_backdrop, modal_panel};
 use super::*;
-use crate::i18n::tr;
+use crate::i18n::{tr, tr_args};
 use inkvault_core::vault::{VaultOwner, vault_owner_if_busy};
 
 #[derive(Clone, Debug)]
@@ -535,8 +535,10 @@ impl LandingWindow {
                 });
                 if let Err(error) = replaced {
                     let _ = this.update(cx, |landing, cx| {
-                        landing.error =
-                            Some(format!("Could not replace the vault window: {error}"));
+                        landing.error = Some(tr_args(
+                            "Could not replace the vault window: {error}",
+                            &[("error", &error.to_string())],
+                        ));
                         cx.notify();
                     });
                 }
@@ -724,8 +726,10 @@ impl LandingWindow {
                 });
                 if let Err(error) = replaced {
                     let _ = this.update(cx, |landing, cx| {
-                        landing.error =
-                            Some(format!("Could not replace the vault window: {error}"));
+                        landing.error = Some(tr_args(
+                            "Could not replace the vault window: {error}",
+                            &[("error", &error.to_string())],
+                        ));
                         cx.notify();
                     });
                 }
@@ -958,7 +962,10 @@ impl LandingWindow {
             });
         }
         if let Err(error) = save_settings(&self.settings) {
-            self.error = Some(format!("Could not update recent vaults: {error}"));
+            self.error = Some(tr_args(
+                "Could not update recent vaults: {error}",
+                &[("error", &error.to_string())],
+            ));
         }
         self.vault_manager_menu = None;
         cx.notify();
@@ -1741,7 +1748,10 @@ impl Render for LandingWindow {
                                 div()
                                     .text_size(ui_text_px(&self.settings, 13.0))
                                     .text_color(TEXT_MUTED)
-                                    .child(format!("Version {}", env!("CARGO_PKG_VERSION"))),
+                                    .child(tr_args(
+                                        "Version {version}",
+                                        &[("version", env!("CARGO_PKG_VERSION"))],
+                                    )),
                             ),
                     )
                     .child(

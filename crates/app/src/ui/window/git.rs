@@ -727,7 +727,7 @@ impl WorkspaceWindow {
                     }
                     Err(message) => {
                         self.git.error = Some(message.clone());
-                        self.show_notice(format!("Git status: {message}"));
+                        self.show_notice(tr_args("Git status: {error}", &[("error", &message)]));
                     }
                 }
             }
@@ -773,7 +773,10 @@ impl WorkspaceWindow {
                     }
                     Err(message) => {
                         self.git.error = Some(message.clone());
-                        self.show_notice(format!("Git commit failed: {message}"));
+                        self.show_notice(tr_args(
+                            "Git commit failed: {error}",
+                            &[("error", &message)],
+                        ));
                     }
                 }
             }
@@ -818,7 +821,10 @@ impl WorkspaceWindow {
                     }),
                     Err(message) => {
                         self.git.error = Some(message.clone());
-                        self.show_notice(format!("Git ignore failed: {message}"));
+                        self.show_notice(tr_args(
+                            "Git ignore failed: {error}",
+                            &[("error", &message)],
+                        ));
                     }
                 }
                 cx.notify();
@@ -910,7 +916,7 @@ impl WorkspaceWindow {
                         }
                     }
                     Err(message) => {
-                        self.show_notice(format!("Trash: {message}"));
+                        self.show_notice(tr_args("Trash: {error}", &[("error", &message)]));
                         self.git.trash_entries = Arc::from([]);
                         self.git_trash_list.reset(0);
                     }
@@ -942,7 +948,7 @@ impl WorkspaceWindow {
                         });
                     }
                     Err(message) => {
-                        self.show_notice(format!("Trash: {message}"));
+                        self.show_notice(tr_args("Trash: {error}", &[("error", &message)]));
                     }
                 }
             }
@@ -976,7 +982,7 @@ impl WorkspaceWindow {
                     }
                     Err(message) => {
                         self.git.error = Some(message.clone());
-                        self.show_notice(format!("Git history: {message}"));
+                        self.show_notice(tr_args("Git history: {error}", &[("error", &message)]));
                     }
                 }
             }
@@ -1029,7 +1035,7 @@ impl WorkspaceWindow {
                     Err(message) => {
                         self.git.restore_after_preview = None;
                         self.git.error = Some(message.clone());
-                        self.show_notice(format!("Git preview: {message}"));
+                        self.show_notice(tr_args("Git preview: {error}", &[("error", &message)]));
                     }
                 }
             }
@@ -1089,8 +1095,9 @@ impl WorkspaceWindow {
                             .expect("Git rename preflight matched pending state");
                         self.restore_git_rename_edit(pending);
                         self.git.error = Some(message.clone());
-                        self.show_notice(format!(
-                            "Git history check failed; rename was not started ({message})"
+                        self.show_notice(tr_args(
+                            "Git history check failed; rename was not started ({error})",
+                            &[("error", &message)],
                         ));
                     }
                 }
@@ -1174,8 +1181,9 @@ impl WorkspaceWindow {
                                 }
                                 Err(error) => {
                                     let _ = tx.send_blocking(AppEvent::OperationFailed {
-                                        message: format!(
-                                            "Git rename finished, but vault refresh failed: {error}"
+                                        message: tr_args(
+                                            "Git rename finished, but vault refresh failed: {error}",
+                                            &[("error", &error.to_string())],
                                         ),
                                     });
                                 }
@@ -1184,8 +1192,9 @@ impl WorkspaceWindow {
                     }
                     Err(message) => {
                         self.git.error = Some(message.clone());
-                        self.show_notice(format!(
-                            "Git rename failed; reconciling the vault state ({message})"
+                        self.show_notice(tr_args(
+                            "Git rename failed; reconciling the vault state ({error})",
+                            &[("error", &message)],
                         ));
 
                         // The Git command attempts to roll `git mv` back if its commit fails.
@@ -1199,13 +1208,20 @@ impl WorkspaceWindow {
                                 let _ =
                                     tx.send_blocking(AppEvent::VaultReconciled { tree, deltas });
                                 let _ = tx.send_blocking(AppEvent::OperationFailed {
-                                    message: format!("Git rename failed: {message}"),
+                                    message: tr_args(
+                                        "Git rename failed: {error}",
+                                        &[("error", &message)],
+                                    ),
                                 });
                             }
                             Err(error) => {
                                 let _ = tx.send_blocking(AppEvent::OperationFailed {
-                                    message: format!(
-                                        "Git rename failed: {message}. Vault refresh also failed: {error}"
+                                    message: tr_args(
+                                        "Git rename failed: {error}. Vault refresh also failed: {refresh_error}",
+                                        &[
+                                            ("error", &message),
+                                            ("refresh_error", &error.to_string()),
+                                        ],
                                     ),
                                 });
                             }
@@ -1538,7 +1554,10 @@ impl WorkspaceWindow {
             }
             Err(error) => {
                 self.git.preview = Some(preview);
-                self.show_notice(format!("Could not restore Git revision: {error}"));
+                self.show_notice(tr_args(
+                    "Could not restore Git revision: {error}",
+                    &[("error", &error.to_string())],
+                ));
             }
         }
         cx.notify();
@@ -2446,7 +2465,10 @@ impl WorkspaceWindow {
                 .as_ref()
                 .and_then(|preview| preview.committed_at.as_deref())
                 .map(git_history_date_label)
-                .map_or_else(|| "PREVIEW".to_owned(), |date| format!("PREVIEW · {date}"));
+                .map_or_else(
+                    || tr("PREVIEW").to_owned(),
+                    |date| tr_args("PREVIEW · {date}", &[("date", &date)]),
+                );
             controls = controls.child(
                 div()
                     .h(rems(24.0 / 16.0))

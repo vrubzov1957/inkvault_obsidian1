@@ -16,7 +16,7 @@
 //!   targets, so the question cannot be asked again: the answer becomes part of the text.
 
 use super::*;
-use crate::i18n::tr;
+use crate::i18n::{tr, tr_args};
 use crate::image_media::{
     LocaliseOutcome, LocaliseRequest, MEDIA_DIRECTORY, media_directory_for, scan_network_images,
 };
@@ -146,10 +146,12 @@ impl WorkspaceWindow {
             total: targets.len(),
             started_at: Instant::now(),
         });
-        self.show_notice(format!(
-            "Downloading {} image{} into {MEDIA_DIRECTORY}/",
-            targets.len(),
-            if targets.len() == 1 { "" } else { "s" }
+        self.show_notice(tr_args(
+            "Downloading {count} image(s) into {media}/",
+            &[
+                ("count", &targets.len().to_string()),
+                ("media", MEDIA_DIRECTORY),
+            ],
         ));
         cx.notify();
     }
@@ -196,7 +198,9 @@ impl WorkspaceWindow {
                 }
                 if localised.saved == 0 {
                     self.show_notice(match localised.first_error {
-                        Some(error) => format!("No image could be saved: {error}"),
+                        Some(error) => {
+                            tr_args("No image could be saved: {error}", &[("error", &error)])
+                        }
                         None => tr("No image could be saved").to_owned(),
                     });
                     return true;
@@ -297,15 +301,21 @@ impl WorkspaceWindow {
                             .min_w(rems(0.0 / 16.0))
                             .text_size(rems(11.5 / 16.0))
                             .text_color(TEXT_MUTED)
-                            .child(format!(
-                                "Saving {} image{} into {MEDIA_DIRECTORY}/ … {elapsed}s{}",
-                                pending.total,
-                                if pending.total == 1 { "" } else { "s" },
-                                if moved {
-                                    " · the note changed, so the links will not be rewritten"
-                                } else {
-                                    ""
-                                }
+                            .child(tr_args(
+                                "Saving {count} image(s) into {media}/ … {elapsed}s{suffix}",
+                                &[
+                                    ("count", &pending.total.to_string()),
+                                    ("media", MEDIA_DIRECTORY),
+                                    ("elapsed", &elapsed.to_string()),
+                                    (
+                                        "suffix",
+                                        if moved {
+                                            tr(" · the note changed, so the links will not be rewritten")
+                                        } else {
+                                            ""
+                                        },
+                                    ),
+                                ],
                             )),
                     )
                     .into_any_element(),
@@ -330,9 +340,9 @@ impl WorkspaceWindow {
                     .min_w(rems(0.0 / 16.0))
                     .text_size(rems(11.5 / 16.0))
                     .text_color(TEXT)
-                    .child(format!(
-                        "{count} network image{} ({hosts})",
-                        if count == 1 { "" } else { "s" }
+                    .child(tr_args(
+                        "{count} network image(s) ({hosts})",
+                        &[("count", &count.to_string()), ("hosts", &hosts)],
                     )),
             )
             // One chip that cycles, rather than three more buttons: the row is a sentence first,
@@ -379,7 +389,7 @@ impl WorkspaceWindow {
             ))
             .child(image_prompt_button(
                 "image-prompt-save",
-                &format!("Save into {MEDIA_DIRECTORY}/"),
+                &tr_args("Save into {media}/", &[("media", MEDIA_DIRECTORY)]),
                 false,
                 cx.listener(move |this, _, _, cx| {
                     this.start_image_localise(document_id, cx);

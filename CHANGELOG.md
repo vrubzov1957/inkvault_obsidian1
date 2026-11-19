@@ -1,5 +1,42 @@
 # Changelog
 
+## Iteration 115 — a find hit you can see, and JSON that travels — 2026-11-19
+
+- **Find in file walks the hits, and every press follows the caret's direction** (corrections after
+  two reader tests). The `Find` control is match-index navigation: the first press after a query
+  edit anchors on the caret, every later press advances one index and wraps at the end with a
+  message. Its old source-line rule could not distinguish several hits inside one soft-wrapped
+  paragraph, so it either skipped them all or kept naming the first one while the screen jerked.
+  The first press now uses the caret rather than the counter's index: with the caret at the end of
+  the note, `↑` finds the **last** hit and `↓` reports the edge; with the caret in the middle, each
+  arrow takes the nearest hit in its own direction. After one navigation, repeated presses walk the
+  index and stop at the edge. ADR-0257. Tests:
+  `the_first_stepper_press_uses_the_caret_direction`,
+  `the_find_control_walks_all_hits_on_one_wrapped_line_and_wraps_once`,
+  `the_first_find_press_starts_after_the_caret_and_wraps`.
+- **The find jump is animated again, and a hit in a later paragraph no longer lands at the top of
+  the document.** The reveal keeps its tween; centring uses the hit's own painted **row** and never
+  falls back to source units on the arrival frame. A block no frame has laid out stays at the top
+  on the arrival frame (the hit is visible) and arms one refinement frame, which centres the row
+  exactly; a block that still cannot be measured is left there rather than looping. Pressing Up or
+  Down moves the note smoothly to the next hit. ADR-0257. Tests:
+  `a_hit_in_a_block_no_frame_has_painted_refuses_to_guess_a_pull_up`,
+  `a_find_hit_deep_inside_a_wrapped_line_is_centred_on_its_row`.
+- **The original picture can be copied into `media/` without compression.** The paste card offers
+  it as a separate row beside the compressed copy. A picture larger than 4 MB or 4096 × 4096 px
+  stops at a warning that names the risk; confirming writes the source bytes unchanged. A payload
+  whose header cannot be read is refused before anything is written. The compressed path, the
+  format chooser and the `data:` preview are unchanged.
+- **The remaining English notices speak the interface language.** The trash move ("Moved …"), the
+  file-operation, Git, plugin, theme, Read Aloud, tab and settings toasts, the find counter and
+  strip, and the paste-card strings now go through `tr`/`tr_args`; `ru.json` covers every message id
+  the source draws (`i18n_catalog.py --check --coverage`).
+- **JSON is auto-committed by default and never goes through Git LFS.** `.json` joins `.md` and
+  `.inkvault/vault.json` in the default scope, and the managed `.gitattributes` block exempts
+  `*.json`. An imported `.obsidian/*.json` or a helper's settings file therefore travels with the
+  notes instead of waiting for a manual commit, while pictures still follow the media setting.
+  ADR-0258.
+
 ## Iteration 114 — a bounded selection history — 2026-11-15
 
 - **Memory.** A long editing session no longer copies the cursor's write-only selection history into

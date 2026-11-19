@@ -569,7 +569,7 @@ check "create note/folder reconcile regression test exists" grep_q 'create_note_
 check "selected-folder create regression test exists" grep_q 'create_note_uses_the_selected_folder_as_parent' crates/core/tests/vault_integration.rs
 check "Markdown note extension hidden in tab chrome" grep_q 'file_stem\(\)' crates/app/src/ui/tab_bar.rs
 check "old full-document editor scroll container removed" not_grep 'editor-scroll.*overflow_y_scroll' crates/app/src/ui/window
-check "boot-fix3 dead path warning is addressed" grep_q 'Failed to open \{\}: \{message\}' crates/app/src/ui/window
+check "boot-fix3 dead path warning is addressed" grep_q 'Failed to open \{path\}: \{error\}' crates/app/src/ui/window
 check "old unused VaultModel path_item helper removed" not_grep 'pub fn path_item' crates/app/src/models/vault_model.rs
 check "embedded GPUI asset source is installed" bash -c 'gq -q "Application::new()" crates/app/src/main.rs && gq -q "with_assets(assets::Assets)" crates/app/src/main.rs'
 check "SVG icon asset source exists" grep_q 'impl AssetSource for Assets' crates/app/src/assets.rs
@@ -1065,6 +1065,7 @@ check "vault switching rechecks durable state after target preparation" bash -c 
 check "folder rail button restores file-tree mode" bash -c 'gq -A55 "fn rail_open_vault_button" crates/app/src/ui/window | grep -q "show_file_tree"'
 check "the top-left chrome is the vault selector alone and the folder button is gone" bash -c 'gq -q "fn top_vault_selector" crates/app/src/ui/window && ! gq -q "top_open_vault_button" crates/app/src/ui/window && ! gq -q "top-open-vault\"" crates/app/src/ui/window && gq -A30 "fn top_vault_selector" crates/app/src/ui/window | grep -q "vault-switcher-trigger" && gq -A30 "fn top_vault_selector" crates/app/src/ui/window | grep -q "toggle_vault_switcher" && python3 -S - <<"PY57B"
 from pathlib import Path
+import re
 source = __import__("window_source").text()
 def body(name):
     start = source.index("fn " + name + "(")
@@ -4110,7 +4111,7 @@ assert "Regex:" not in render, "a parser message must never be laid into the bar
 assert "regex_error" in render, "the toggle carries the error state"
 assert "Hsla::from(ERROR)" in render, "an uncompilable pattern turns the regex toggle red"
 apply = body("apply_find_result")
-assert "format!(\"Regex: {}\"" in apply, "the message goes to the transient notice"
+assert "tr_args(\"Regex: {error}\"" in apply, "the message goes to the transient notice"
 assert "self.find.reported_error" in apply, "and fires once per distinct message"
 PY54B'
 check "Iteration 54 a regex replacement expands its captures and literal mode does not" bash -c 'gq -Fq "pub fn build_find_regex(query: &str, options: FindOptions) -> Result<Regex, String>" crates/app/src/find_in_file.rs && gq -Fq "pub fn expand_replacement(" crates/app/src/find_in_file.rs && gq -Fq "pub fn replacement_edits(" crates/app/src/find_in_file.rs && gq -Fq "fn regex_replacement_substitutes_capture_groups()" crates/app/src/find_in_file.rs && gq -Fq "fn regex_replacement_handles_nested_and_named_groups()" crates/app/src/find_in_file.rs && gq -Fq "fn literal_replacement_keeps_the_dollar_signs_the_writer_typed()" crates/app/src/find_in_file.rs && gq -Fq "fn a_range_the_regex_does_not_reproduce_falls_back_to_the_literal_template()" crates/app/src/find_in_file.rs && gq -Fq "fn whole_word_filtering_does_not_shift_the_expansion()" crates/app/src/find_in_file.rs && python3 -S - <<"PY54C"
@@ -4130,7 +4131,7 @@ assert "build_find_regex(query, options)" in matcher, "the matcher and the repla
 edits = body("replacement_edits")
 assert "if !options.regex {" in edits, "literal mode must never touch the template"
 PY54C'
-check "Iteration 54 the steppers clamp, Find only re-finds, and Replace stays put" bash -c 'gq -Fq "const FIND_END_OF_MATCHES_NOTICE" crates/app/src/ui/window && gq -Fq "const FIND_START_OF_MATCHES_NOTICE" crates/app/src/ui/window && gq -Fq "const FIND_NO_MORE_BELOW" crates/app/src/ui/window && gq -Fq "const FIND_NO_MORE_ABOVE" crates/app/src/ui/window && python3 -S - <<"PY54D"
+check "Iteration 54 the steppers clamp, Find only re-finds, and Replace stays put" bash -c 'python3 -S - <<"PY54D"
 from pathlib import Path
 source = __import__("window_source").text()
 def body(name):
@@ -4142,24 +4143,37 @@ step = body("navigate_find_match")
 # An edge is information about this search, so it is raised on the bar own strip and not as an
 # error: the second argument is `false`.
 assert "self.show_find_event(" in step, "the stepper must say it stopped"
-assert "FIND_END_OF_MATCHES_NOTICE" in step and "FIND_START_OF_MATCHES_NOTICE" in step
+assert "No more matches below" in step and "No more matches above" in step
 assert "false," in step, "running out of matches is not an error"
 assert "% len" not in step, "an unnamed stepper must never wrap"
 reveal = body("reveal_find_match")
-# Iteration 93 item 10 superseded "Find only re-finds": the control now means "the next match below
-# where I am looking", which is the gesture a reader pressing a search button expects, and it wraps
-# with a message rather than going silent. What must survive is that this control is not a stepper:
-# the choice belongs to the pure, tested `find_next_below`, not to a step count, and the arrows keep
-# their clamp (above).
-assert "find_next_below(" in reveal, "the choice belongs to the pure helper, not to a step count"
-assert "self.find.active_index = target.index;" in reveal, "and only its answer moves the index"
-assert "target.wrapped" in reveal and "FIND_WRAPPED_NOTICE" in reveal, "a wrap is said out loud"
+# Iteration 115 (correction pass) replaced the source-line rule with match-index navigation: the
+# first press after a query edit anchors on the caret in the pressed direction, later presses
+# advance one hit and wrap. The choice still belongs to the pure, tested `find_control_step`, not
+# to a caller-side screen computation, and the arrows keep their clamp (above).
+assert "find_control_step(" in reveal, "the choice belongs to the pure helper, not to a step count"
+assert "self.find.active_index = index;" in reveal, "and only its answer moves the index"
+assert "if wrapped {" in reveal and "Reached the end — continued from the top" in reveal, "a wrap is said out loud"
+assert "match_start_lines" not in reveal, "the source-line rule retired with its defect"
+# The first press is direction-aware: the caret, not the counter index, is what a stepper starts
+# from. This is the reported "caret at the bottom, press Up, got the topmost hit" defect.
+stepper = body("find_stepper_step")
+assert "find_match_index_from_caret(ranges, caret, forward)" in stepper, (
+    "the first press takes the nearest hit in the pressed direction"
+)
+assert "!revealed || navigation_caret != caret" in stepper, (
+    "the caret anchors until a navigation has been made and the caret has not moved"
+)
+applied = body("apply_find_result")
+assert "self.find.navigation_caret = Some(SourceOffset(cursor));" in applied, (
+    "the query result records the caret it anchored on, so a later move is visible"
+)
 assert "self.show_find_event(" in reveal, "on the find readout, not as a window-wide toast"
 assert "% len" not in reveal, "the wrap is the helper answer, never a modulo in the control"
 assert "show_notice(" not in reveal
 replace_step = body("replace_active_find_match_and_navigate")
 assert "self.show_find_event(" in replace_step, "replace-and-step says it stopped too"
-assert "FIND_NO_MORE_BELOW" in replace_step and "FIND_NO_MORE_ABOVE" in replace_step
+assert "no more matches below" in replace_step and "no more matches above" in replace_step
 assert "false," in replace_step, "and it is not an error either"
 assert "% len" not in replace_step, "replace-and-step must never wrap"
 replace_one = body("replace_active_find_match")
@@ -5103,8 +5117,9 @@ assert "cx.stop_propagation();" in keys[swallow_at:swallow_at + 700], "and every
 # blocked by the overlay, and this is the keyboard half of the same rule.
 assert "&& self.plugin_command_picker.is_none()" in body("editor_accepts_platform_input"), "the editor yields the keyboard to the dialog"
 PY55S'
-check "Iteration 55 a find hit is centred on its own row and only scrolls when it is off screen" bash -c 'gq -q "pub pending_centred_scroll_offset: Option<usize>," crates/app/src/models/editor_view_state.rs && gq -q "struct EditorScrollRequest" crates/app/src/ui/window && gq -q "fn editor_source_line_is_on_screen" crates/app/src/ui/window && gq -q "fn request_animated_editor_scroll_centred" crates/app/src/ui/window && gq -q "fn scroll_editor_to_source_line_centred" crates/app/src/ui/window && gq -q "fn centre_editor_list_on_top" crates/app/src/ui/window && gq -q "fn centred_scroll_row_offset" crates/app/src/ui/window && gq -q "fn editor_row_offset_in_block" crates/app/src/ui/window && gq -q "fn editor_block_for_offset" crates/app/src/ui/window && python3 -S - <<"PY55T"
+check "Iteration 55 a find hit is centred on its own row and only scrolls when it is off screen" bash -c 'gq -q "pub pending_centred_scroll_offset: Option<usize>," crates/app/src/models/editor_view_state.rs && gq -q "struct EditorScrollRequest" crates/app/src/ui/window && gq -q "fn request_animated_editor_scroll_centred" crates/app/src/ui/window && gq -q "fn scroll_editor_to_source_line_centred" crates/app/src/ui/window && gq -q "fn centre_editor_list_on_top" crates/app/src/ui/window && gq -q "fn editor_row_offset_in_block" crates/app/src/ui/window && gq -q "fn editor_block_for_offset" crates/app/src/ui/window && python3 -S - <<"PY55T"
 from pathlib import Path
+import re
 source = __import__("window_source").text()
 def body(name):
     start = source.index("fn " + name + "(")
@@ -5112,33 +5127,45 @@ def body(name):
     ends = [source.find(sep, start + 1) for sep in seps]
     return source[start:min(end for end in ends if end != -1)]
 scroll = body("scroll_to_active_find_match")
-on_screen_at = scroll.index("if self.editor_source_line_is_on_screen(line) {")
+on_screen_at = scroll.index("self.editor_row_at_offset_is_visible(range.start) == Some(true)")
 pending_at = scroll.index("pending_centred_scroll_offset = Some(offset)")
 assert on_screen_at < pending_at, "a hit the viewport can already show is not scrolled to"
+assert "editor_source_line_is_on_screen" not in scroll, "the retired block test cannot see the row of a hit"
 assert "pending_scroll_source_line" not in scroll, "the centred field is what carries a find hit"
 assert "self.editor.pending_scroll_line = None;" in scroll, "the block-index scroll is cleared so a frame carries one"
-hit = body("editor_source_line_is_on_screen")
-assert "bounds_for_item(item_ix)" in hit and "viewport_bounds()" in hit, "a hit test against the viewport on screen now"
+row = body("editor_row_bounds_at_offset")
+assert "spoken_row_extent" in row and "row_rect_is_visible" not in row, "the painted row of the hit is measured"
+assert "editor_pointer_rows" in row, "from the row geometry the frame captured"
+visibility = body("editor_row_at_offset_is_visible")
+assert "row_rect_is_visible" in visibility and "viewport_bounds()" in visibility, "the row is tested against the viewport"
+assert "editor_row_bounds_at_offset(offset)?" in visibility, "an unmeasurable row propagates no answer, never true"
 centred = body("scroll_editor_to_source_line_centred")
 assert "self.scroll_editor_to_source_line(source_line, cx);" in centred
-assert "self.centre_editor_list_on_top(source_line, row_offset);" in centred
+assert "if arrived {" in centred and "self.centre_editor_list_on_top(block_index, row_offset);" in centred
+assert "self.centre_editor_list_above(source_line);" in centred, "the travel frames keep the unit-space pull-up"
 assert "self.sync_editor_top_anchor();" in centred
+# The per-frame gate retired with the source-line fallback: the arrival test now lives in one place,
+# and the row path below cannot fall back across unpainted content.
+assert "centred_scroll_row_offset" not in source, "one arrival test, not two that can disagree"
 nudge = body("centre_editor_list_on_top")
-assert "viewport_bounds().size.height" in nudge, "half the viewport, measured, not an estimate of rows"
-assert "let pull_up = half_viewport - f32::from(row_offset);" in nudge, "short by the row offset inside the block"
+assert "centred_offset_from_rows(" in nudge, "the hit row is placed from the painted rows"
+assert "editor_offset_for_units(" not in nudge, (
+    "the row path never falls back to source units, which count a wrapped block as one line"
+)
 assert "self.editor_list.scroll_to(offset);" in nudge, (
     "the list owns the clamp at the start of the note"
 )
-assert "editor_offset_for_units(map, target_units, item_count," in nudge, (
+above = body("centre_editor_list_above")
+assert "editor_offset_for_units(map, target_units, item_count," in above, (
     "the pull-up is expressed through the shared source-unit mapping"
 )
-# A line is not a row. The hit travels as a byte so the row it is on can be measured, and the pull-up
-# is shortened by that row offset; a hit on the third row of a wrapped line used to land low on the
-# screen because only the line first row was ever placed in the middle.
-assert "let row_offset = self.centred_scroll_row_offset(source_line, centre_offset);" in centred
-row = body("centred_scroll_row_offset")
-assert "map.block_index_for_source_line(source_line) != Some(block_index)" in row, "only the frame that has arrived centres the hit row"
-assert "self.editor_row_offset_in_block(block_index, offset)" in row
+assert "let target_units = source_line as f32 - half_viewport / metric;" in above, (
+    "short by half a viewport, converted through the line metric"
+)
+# The defect behind "the hit stays below the screen" (iteration 115, correction pass): a row more
+# than half a viewport into its block makes the pull-up negative, and an early return there meant
+# no scroll at all. The row geometry answers that half too, so the return must not come back.
+assert "pull_up <= 0.0" not in source, "a hit below the middle of a wrapped block must still scroll"
 measure = body("editor_row_offset_in_block")
 assert "spoken_row_extent" in measure, "the row is the same row the Read Aloud band names"
 assert "row_top - block_top" in measure, "both ends from one captured snapshot, so the difference is scroll-invariant"
@@ -5149,7 +5176,34 @@ assert "position(|block| offset <= block.source.end.0)" in resolve, "a byte on a
 prepare = body("prepare_editor_surface")
 assert "self.editor.pending_centred_scroll_offset.take()" in prepare
 assert "self.request_animated_editor_scroll_centred(source_line, Some(offset));" in prepare, "the centred kind animates too"
+tight_prepare = re.sub(r"\s+", "", prepare)
+assert tight_prepare.count("self.request_animated_editor_scroll_centred(source_line,Some(offset));") == 2, (
+    "both a current and a rebuilt list animate; neither jumps to the block top by hand"
+)
+assert "self.scroll_editor_to_source_line_centred(source_line,Some(offset),cx);" in tight_prepare, (
+    "the refinement frame lands directly once the rows exist, without a second animation"
+)
+assert "self.editor.centred_scroll_refined" in prepare, (
+    "only the frame that was explicitly armed as the refinement takes that direct path"
+)
 assert "self.editor_block_for_offset(offset)" in prepare, "and it resolves the byte the same way on the frame that does not tween"
+# The animation is not allowed to remove the refinement: a tween that arrives in a block it could
+# not measure arms exactly one more centred frame, and the second pass must not loop.
+refine = body("refine_centred_scroll")
+tight_refine = re.sub(r"\s+", "", refine)
+assert "self.editor.centred_scroll_refined" in refine and "return;" in refine, (
+    "the one refinement frame is bounded"
+)
+assert "self.editor.pending_centred_scroll_offset=Some(offset);" in tight_refine, (
+    "the unmeasurable arrival asks for the frame that can measure it"
+)
+assert "self.editor_row_offset_in_block(block_index,offset)" in tight_refine, (
+    "and it asks only when the row is still unknown"
+)
+tween = body("start_pending_editor_scroll_tween")
+assert "workspace.refine_centred_scroll(request.centre_offset);" in tween, (
+    "the last frame is where the refinement is decided"
+)
 tween = body("start_pending_editor_scroll_tween")
 assert "if request.centred {" in tween and "request.centre_offset," in tween
 request = body("request_editor_scroll_tween")
@@ -6308,7 +6362,10 @@ tight_reveal = re.sub(r"\s+", "", reveal)
 assert "self.editor.pending_centred_scroll_offset=Some(offset);" in tight_reveal, (
     "the change site is revealed through the same centred scroll the find bar own hit uses"
 )
-assert "ifself.editor_source_line_is_on_screen(line){return;}" in tight_reveal, reveal
+assert (
+    "ifself.editor_row_at_offset_is_visible(SourceOffset(offset))==Some(true){return;}"
+    in tight_reveal
+), reveal
 PY60D'
 check "Iteration 60 read-only mode tints the top bar" bash -c 'python3 -S - <<"PY60E"
 import re
@@ -7889,9 +7946,7 @@ assert "let find_ranges_live = workspace.find_match_set_is_live_for(document_id,
 )
 PY66A'
 
-check "Iteration 66 the find counter names only a live set and says it is searching otherwise" bash -c '
-  gq -Fq "const FIND_COUNT_PENDING_LABEL: &str = \"Searching…\";" crates/app/src/ui/window &&
-  python3 -S - <<"PY66B"
+check "Iteration 66 the find counter names only a live set and says it is searching otherwise" bash -c 'python3 -S - <<"PY66B"
 from pathlib import Path
 s = __import__("window_source").text()
 render = s[s.index("fn render_find_panel("):]
@@ -7899,7 +7954,7 @@ render = render[: render.index("\n    fn ", 1)]
 assert "let matches_live = self.find_match_set_is_live();" in render
 assert "let total = if matches_live {" in render, "the count is read only from a live set"
 assert "self.find.ranges.len()" in render, "and the live set is the stored one"
-assert "FIND_COUNT_PENDING_LABEL.to_owned()" in render, "a set that is not live is announced as pending"
+assert "tr(\"Searching…\").to_owned()" in render, "a set that is not live is announced as pending"
 PY66B'
 
 check "Iteration 66 the find stepper and both replace paths walk only the live set" bash -c '
@@ -8065,11 +8120,11 @@ for call in (
 ):
     assert call in s, call
 for call in (
-    "show_notice(format!(\"Git status: {message}\"))",
-    "show_notice(format!(\"Git commit failed: {message}\"))",
+    "show_notice(tr_args(\"Git status: {error}\"",
+    "\"Git commit failed: {error}\"",
     "tr_args(\"Git changes: {message}\"",
-    "show_notice(format!(\"Git history: {message}\"))",
-    "show_notice(format!(\"Git preview: {message}\"))",
+    "show_notice(tr_args(\"Git history: {error}\"",
+    "show_notice(tr_args(\"Git preview: {error}\"",
 ):
     assert call in s, call
 # Negative: no statement that writes the status bar may mention Git. A Git operation parked there

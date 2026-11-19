@@ -1873,6 +1873,122 @@ fn a_block_is_as_tall_as_its_wrapped_lines_paint() {
     assert!((stable_fraction_within_block(offset, 87.0, span) - 0.5).abs() < 1e-6);
 }
 
+/// A hit deep inside a single soft-wrapped source line is centred on its own row.
+///
+/// The unit-space pull-up cannot express "1100 px into a block that is one source line tall"; it
+/// used to leave such a hit below the viewport entirely. The row geometry can, because it names a
+/// pixel offset into the block the list already addresses.
+#[test]
+fn a_find_hit_deep_inside_a_wrapped_line_is_centred_on_its_row() {
+    let rows = [
+        pointer_row(row_bounds(0.0, 200.0), 0),
+        pointer_row(row_bounds(200.0, 2400.0), 1),
+    ];
+    let offset = centred_offset_from_rows(&rows, 2, 1, px(1500.0), 800.0)
+        .expect("the painted rows describe the wrapped line");
+    assert_eq!(offset.item_ix, 1);
+    // Row top is 200 + 1500 = 1700; the viewport top has to be 400 px above it.
+    assert!((f32::from(offset.offset_in_item) - 1100.0).abs() < 0.5);
+
+    // A hit in the first half of the line pulls the viewport above the block, and then the offset
+    // belongs to the previous block rather than to a negative distance.
+    let rows = [
+        pointer_row(row_bounds(100.0, 400.0), 0),
+        pointer_row(row_bounds(500.0, 300.0), 1),
+    ];
+    let offset = centred_offset_from_rows(&rows, 2, 1, px(10.0), 800.0)
+        .expect("the previous block is painted");
+    assert_eq!(offset.item_ix, 0);
+    assert!((f32::from(offset.offset_in_item) - 10.0).abs() < 0.5);
+}
+
+/// A hit in a block no frame has painted yet is not centred by guessing through source units.
+///
+/// The regression (iteration 115, correction pass): a hit in a later paragraph made the centred
+/// reveal fall back to "half a viewport back, in source lines". A wrapped block counts as one line
+/// there, so the subtraction crossed into the previous block — or past the document start — and the
+/// viewport jumped above the hit, often to offset 0. The row geometry has no answer for a block that
+/// has never been laid out, and the reveal keeps that block's own top, which is guaranteed to be on
+/// screen, asking again once the block has painted.
+#[test]
+fn a_hit_in_a_block_no_frame_has_painted_refuses_to_guess_a_pull_up() {
+    // Frames painted the first paragraph only. The anchor is the second one: nothing in this
+    // snapshot can say how far half a viewport is from its top.
+    let rows = [pointer_row(row_bounds(0.0, 1489.0), 0)];
+    assert!(
+        centred_offset_from_rows(&rows, 3, 2, px(0.0), 257.0).is_none(),
+        "a block the frame never laid out has no row to centre"
+    );
+    // What the retired fallback did instead: it treated a wrapped block as one line, so pulling
+    // half a viewport back from the second paragraph's line 2 resolved above the document start.
+    let metric = 29.0_f32;
+    let target_units = 2.0 - (257.0 / 2.0) / metric;
+    assert!(
+        target_units < 0.0,
+        "the naive pull-up resolves above the document start, which is why it jumped to offset 0"
+    );
+}
+
+/// Centring degrades explicitly when the painted rows cannot answer.
+///
+/// "No answer" is not "nothing to do": the caller keeps the unit-space rule, which is bounded and
+/// visible even when it is not exactly centred. These are the inputs that reach that fallback.
+#[test]
+fn row_centring_declines_inputs_it_cannot_measure() {
+    // No rows painted yet, a zero item count or a degenerate viewport: no answer.
+    assert!(centred_offset_from_rows(&[], 1, 0, px(10.0), 800.0).is_none());
+    assert!(
+        centred_offset_from_rows(
+            &[pointer_row(row_bounds(0.0, 40.0), 0)],
+            0,
+            0,
+            px(10.0),
+            800.0
+        )
+        .is_none()
+    );
+    assert!(
+        centred_offset_from_rows(
+            &[pointer_row(row_bounds(0.0, 40.0), 0)],
+            1,
+            0,
+            px(10.0),
+            0.0
+        )
+        .is_none()
+    );
+    // The anchor's block was not painted: the row geometry cannot place a hit it has never seen.
+    assert!(
+        centred_offset_from_rows(
+            &[pointer_row(row_bounds(0.0, 40.0), 0)],
+            4,
+            3,
+            px(0.0),
+            800.0
+        )
+        .is_none()
+    );
+    // A hit at the start of the document asks for a top that the list cannot scroll above; the
+    // first painted row is the clamp and the hit stays visible rather than being refused.
+    let rows = [pointer_row(row_bounds(0.0, 40.0), 0)];
+    let offset = centred_offset_from_rows(&rows, 1, 0, px(0.0), 800.0)
+        .expect("the first painted row is the clamp");
+    assert_eq!(offset.item_ix, 0);
+    assert_eq!(f32::from(offset.offset_in_item), 0.0);
+}
+
+/// The hit's row is exactly half a viewport into its block: no pull-up, no drift.
+#[test]
+fn a_hit_on_the_middle_row_of_a_tall_block_lands_without_a_pull_up() {
+    let rows = [pointer_row(row_bounds(100.0, 1600.0), 0)];
+    let offset =
+        centred_offset_from_rows(&rows, 1, 0, px(400.0), 800.0).expect("the tall block is painted");
+    assert_eq!(offset.item_ix, 0);
+    // Row top 500, desired top 100: the viewport top is the block's own top, so the pull-up is
+    // exactly zero and the row sits on the middle line.
+    assert_eq!(f32::from(offset.offset_in_item), 0.0);
+}
+
 fn pointer_row(bounds: Bounds<Pixels>, block_index: usize) -> EditorPointerRowLayout {
     EditorPointerRowLayout {
         bounds,

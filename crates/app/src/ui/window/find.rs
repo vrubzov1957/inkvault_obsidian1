@@ -5,7 +5,7 @@
 //! `mod.rs` is still callable from here; only what the parent calls back carries `pub(super)`.
 
 use super::*;
-use crate::i18n::tr;
+use crate::i18n::{tr, tr_args};
 
 impl WorkspaceWindow {
     /// Put a message on the find readout for [`FIND_EVENT_TTL`].
@@ -64,6 +64,7 @@ impl WorkspaceWindow {
         self.find.field = FindField::Query;
         self.find.last_request = None;
         self.find.error = None;
+        self.find.navigation_caret = None;
         cx.notify();
     }
 
@@ -80,6 +81,7 @@ impl WorkspaceWindow {
         self.find.error = None;
         self.find.anchor_on_result = true;
         self.find.revealed = false;
+        self.find.navigation_caret = None;
     }
 
     pub(super) fn handle_find_key(&mut self, event: &KeyDownEvent, cx: &mut Context<Self>) {
@@ -203,9 +205,9 @@ impl WorkspaceWindow {
                     format!(
                         "{summary} · {}",
                         if forward {
-                            FIND_NO_MORE_BELOW
+                            tr("no more matches below")
                         } else {
-                            FIND_NO_MORE_ABOVE
+                            tr("no more matches above")
                         }
                     ),
                     false,
@@ -325,7 +327,10 @@ impl WorkspaceWindow {
         let edits = match self.find_replacement_edits(ranges) {
             Ok(edits) => edits,
             Err(error) => {
-                self.show_find_event(format!("Replace failed: {error}"), true);
+                self.show_find_event(
+                    tr_args("Replace failed: {error}", &[("error", &error)]),
+                    true,
+                );
                 cx.notify();
                 return None;
             }
@@ -371,7 +376,10 @@ impl WorkspaceWindow {
                 None
             }
             Some(Err(error)) => {
-                self.show_find_event(format!("Replace failed: {error}"), true);
+                self.show_find_event(
+                    tr_args("Replace failed: {error}", &[("error", &error)]),
+                    true,
+                );
                 cx.notify();
                 None
             }
@@ -545,6 +553,7 @@ impl WorkspaceWindow {
         // active match and leaves the viewport alone for the same reason.
         self.find.anchor_on_result = true;
         self.find.revealed = false;
+        self.find.navigation_caret = None;
         cx.notify();
     }
 
@@ -614,7 +623,10 @@ impl WorkspaceWindow {
         let reported_error = self.find.error.clone();
         self.find.reported_error = reported_error.clone();
         if error_changed && let Some(error) = reported_error {
-            self.show_find_event(format!("Regex: {}", single_line_snippet(&error)), true);
+            self.show_find_event(
+                tr_args("Regex: {error}", &[("error", &single_line_snippet(&error))]),
+                true,
+            );
         }
         // Both intents are consumed exactly once. A result that arrived because the *document*
         // changed under an open bar carries neither, so it refreshes the match set in place: it must
@@ -637,6 +649,12 @@ impl WorkspaceWindow {
                 .iter()
                 .position(|range| range.start.0 >= cursor)
                 .unwrap_or(0);
+            // The caret this result was anchored on becomes the baseline for "has the reader moved
+            // the caret since?" (iteration 115, second correction). Without it, the first
+            // navigation after a query edit could not see a caret placed afterwards — pressing
+            // `↑` with the caret at the end of the note stepped from the anchored index and landed
+            // on the topmost hit instead of the last one.
+            self.find.navigation_caret = Some(SourceOffset(cursor));
         }
         // The old index may point past a match set that just shrank; clamp instead of trusting.
         self.find.active_index = self.find.active_index.min(self.find.ranges.len() - 1);
@@ -683,6 +701,7 @@ impl WorkspaceWindow {
         self.find.active_index = 0;
         self.find.revealed = false;
         self.find.pending_reveal = None;
+        self.find.navigation_caret = None;
         if changed {
             // A tween the bar started is a suggestion about where the viewport should be, and the
             // suggestion is the *hit* it was travelling to. Once the bar no longer names a match
@@ -695,6 +714,15 @@ impl WorkspaceWindow {
         changed
     }
 
+    /// The caret offset a find navigation anchors on, when the active document has one.
+    fn find_navigation_caret(&self) -> Option<SourceOffset> {
+        let document_id = self.vault.active_document?;
+        self.vault
+            .documents
+            .get(&document_id)
+            .map(|document| document.editor.cursor_offset())
+    }
+
     /// Step the active match one position and show it.
     ///
     /// The stepper **does not wrap**. A stepper that wrapped would replace the match the writer is
@@ -702,93 +730,107 @@ impl WorkspaceWindow {
     /// round; the writer would read it as the search having failed. So it stops at the edge and says
     /// so, naming the control that *does* wrap.
     ///
+    /// The anchor is the caret whenever the caret has moved since the previous navigation
+    /// (iteration 115, item 1b). That is Sublime Text 4's ordering: put the caret between two hits,
+    /// press `↓`, and the next hit below it is selected rather than the one after whatever the bar
+    /// happened to name. While the caret has not moved, the stepper keeps its plain "one match from
+    /// the active one" meaning, so pressing `↓` repeatedly still walks the set one hit at a time —
+    /// the active match itself does not move the caret.
+    ///
     /// The first press after a query edit shows the match the counter already names rather than
     /// stepping past it: a query edit picks an active match without moving the viewport, so the
     /// counter can name a match the writer has never seen, and a stepper that skipped it would make
-    /// the counter and the stepper disagree.
+    /// the counter and the stepper disagree. A query edit clears `navigation_caret`, so the first
+    /// press is the ordinary "reveal the active hit" press; only a caret moved *after* a navigation
+    /// re-anchors.
     fn navigate_find_match(&mut self, forward: bool, cx: &mut Context<Self>) {
         // The live set, not the stored one: a stepper that walked a superseded match set would move
         // the note to positions the note no longer has, which is exactly "paging to empty places".
-        let len = self.live_find_matches().len();
-        if len == 0 {
+        let caret = self.find_navigation_caret();
+        let step = {
+            let matches = self.live_find_matches();
+            find_stepper_step(
+                matches,
+                self.find.active_index,
+                self.find.revealed,
+                forward,
+                caret,
+                self.find.navigation_caret,
+            )
+        };
+        let Some(step) = step else {
             return;
-        }
+        };
         // Every path that changes which match is active has to repaint: the active-match highlight
         // and the counter both read `active_index`, and the scroll is only *requested* here (the
         // render pass consumes it).
         cx.notify();
-        if !self.find.revealed {
-            self.find.revealed = true;
-            self.scroll_to_active_find_match();
-            return;
+        match step {
+            FindStepper::Move { index } => {
+                self.find.active_index = index;
+                self.find.navigation_caret = caret.or(self.find.navigation_caret);
+                self.find.revealed = true;
+                self.scroll_to_active_find_match();
+            }
+            FindStepper::Reveal => {
+                self.find.navigation_caret = caret.or(self.find.navigation_caret);
+                self.find.revealed = true;
+                self.scroll_to_active_find_match();
+            }
+            FindStepper::Edge => {
+                self.show_find_event(
+                    if forward {
+                        tr("No more matches below")
+                    } else {
+                        tr("No more matches above")
+                    },
+                    false,
+                );
+            }
         }
-        let at_edge = if forward {
-            self.find.active_index + 1 >= len
-        } else {
-            self.find.active_index == 0
-        };
-        if at_edge {
-            self.show_find_event(
-                if forward {
-                    FIND_END_OF_MATCHES_NOTICE
-                } else {
-                    FIND_START_OF_MATCHES_NOTICE
-                },
-                false,
-            );
-            return;
-        }
-        self.find.active_index = if forward {
-            self.find.active_index + 1
-        } else {
-            self.find.active_index - 1
-        };
-        self.find.revealed = true;
-        self.scroll_to_active_find_match();
     }
 
-    /// The `Find` control: go to the next match **below where the reader is looking**
-    /// (iteration 93, item 10).
+    /// The `Find` control: anchor on the caret, then walk the set one match at a time and wrap.
     ///
-    /// It used to be "show me the match the counter names" — which, after scrolling, was often a
-    /// match above the screen, so the control appeared to do nothing or jumped backwards. The screen
-    /// is the reader's position, so it is the anchor: see [`find_next_below`] for the three cases.
+    /// It is **match-index navigation**, deliberately (iteration 115, correction pass). The
+    /// previous rule started from source lines, which cannot distinguish several hits inside one
+    /// soft-wrapped paragraph: once that paragraph was the top line, "the first hit on a line below
+    /// the top" skipped every hit in it, and when it held the only hits the control kept selecting
+    /// the first one. The reader saw Find jump far away, and Next jerk the screen and stay on the
+    /// same hit.
     ///
-    /// The steppers keep their own meaning (one match each, no wrapping). This control is the coarse
-    /// gesture and it *does* wrap, with a message on the bar's event line, because a reader who has
-    /// read to the end of the note and presses it again is asking for the first match rather than for
-    /// silence.
+    /// The caret is the anchor on the first press after a query/option edit, and again whenever the
+    /// reader has moved it since the last navigation: forward takes the first hit at/after it, and
+    /// past the last hit the control wraps to the first. After that every press advances one index
+    /// and wraps at the end, saying so on the find strip. Both branches change the index or report
+    /// the wrap, so no press can leave the control where it was.
+    ///
+    /// The steppers keep their own meaning (one match each, no wrapping).
     fn reveal_find_match(&mut self, cx: &mut Context<Self>) {
-        let top_line = self.editor.top_visible_line;
-        let active_index = self.find.active_index;
-        // Every read of the match set and the document happens inside this block: the answer is one
-        // index, so no borrow of either outlives it.
-        let target = {
+        let caret = self.find_navigation_caret();
+        let step = {
             let matches = self.live_find_matches();
-            if matches.is_empty() {
-                return;
-            }
-            let Some(document_id) = self.vault.active_document else {
-                return;
-            };
-            let Some(document) = self.vault.documents.get(&document_id) else {
-                return;
-            };
-            let source = document.editor.source();
-            let lines = match_start_lines(&source, matches.iter().map(|range| range.start.0));
-            let active_on_screen = lines
-                .get(active_index)
-                .is_some_and(|line| self.editor_source_line_is_on_screen(*line));
-            find_next_below(&lines, top_line, active_index, active_on_screen)
+            find_control_step(
+                matches,
+                self.find.active_index,
+                self.find.revealed,
+                caret,
+                self.find.navigation_caret,
+            )
         };
-        let Some(target) = target else {
+        let Some(step) = step else {
             return;
         };
-        self.find.active_index = target.index;
-        if target.wrapped {
-            self.show_find_event(FIND_WRAPPED_NOTICE, false);
-        }
+        let (index, wrapped) = match step {
+            FindControlStep::RevealAt { index, wrapped }
+            | FindControlStep::Advance { index, wrapped } => (index, wrapped),
+        };
+        self.find.active_index = index;
+        self.find.navigation_caret = caret.or(self.find.navigation_caret);
         self.find.revealed = true;
+        if wrapped {
+            self.show_find_event(tr("Reached the end — continued from the top"), false);
+        }
         self.scroll_to_active_find_match();
         cx.notify();
     }
@@ -821,16 +863,18 @@ impl WorkspaceWindow {
         };
         let source = document.editor.source();
         let offset = range.start.0.min(source.len());
-        let line = source[..offset]
-            .bytes()
-            .filter(|byte| *byte == b'\n')
-            .count();
-        if self.editor_source_line_is_on_screen(line) {
+        // Ask about the hit's **row**, not its block (iteration 115, correction pass). A wrapped
+        // block taller than the viewport is never "on screen" as a whole, so the old block test
+        // re-centred the same paragraph on every press. A row that cannot be measured has to be
+        // scrolled to: "unknown" is never "visible".
+        if self.editor_row_at_offset_is_visible(range.start) == Some(true) {
             return;
         }
         // The hit travels as a byte rather than as the line it starts on: the row it has to be
         // centred on is a row of the shaped line, and the line alone cannot name it.
         self.editor.pending_centred_scroll_offset = Some(offset);
+        // A fresh reveal starts with its one refinement frame unspent.
+        self.editor.centred_scroll_refined = false;
         self.editor.pending_scroll_line = None;
         self.editor.pending_scroll_offset_px = None;
     }
@@ -1481,7 +1525,7 @@ impl WorkspaceWindow {
         } else if self.find.query.is_empty() {
             find_count_label(0, 0)
         } else {
-            FIND_COUNT_PENDING_LABEL.to_owned()
+            tr("Searching…").to_owned()
         };
         let alpha = if total == 0 {
             FIND_COUNT_EMPTY_ALPHA

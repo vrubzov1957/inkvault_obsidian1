@@ -161,6 +161,17 @@ pub fn sniff_format(bytes: &[u8]) -> Option<ImageFormat> {
     }
 }
 
+/// The picture's pixel dimensions, read from its header.
+///
+/// Public because the original-copy path has to verify a picture before writing it unchanged into
+/// `media/`, and the warning thresholds are stated in pixels. `None` means the header cannot be
+/// read, which is the one case where "insert the original" must refuse: the file would be stored
+/// without the editor ever proving it is a picture.
+#[must_use]
+pub fn image_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
+    probe_dimensions(bytes)
+}
+
 /// The extension a container is written with on disk.
 #[must_use]
 pub fn extension_for(format: ImageFormat) -> &'static str {
@@ -508,6 +519,15 @@ mod tests {
     #[test]
     fn an_undecodable_payload_answers_nothing() {
         assert!(preview_for_embedding(b"not a picture", ImageFormat::Png).is_none());
+    }
+
+    /// The header's dimensions are available without a preview, which is what the original-copy
+    /// warning asks before it writes anything (iteration 115, item 2).
+    #[test]
+    fn image_dimensions_read_the_header_and_refuse_a_non_picture() {
+        let source = png_of(640, 480, false);
+        assert_eq!(image_dimensions(&source), Some((640, 480)));
+        assert_eq!(image_dimensions(b"not a picture"), None);
     }
 
     /// The media copy uses the same rules at 1536 px, not the inline preview's 960 (iteration 112,

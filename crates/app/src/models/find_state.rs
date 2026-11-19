@@ -164,6 +164,16 @@ pub struct FindState {
     /// Where the next result should put the active match, when the request was made before the
     /// result existed. Consumed once, by `apply_find_result`.
     pub pending_reveal: Option<FindRevealAnchor>,
+    /// The caret the active match is currently anchored on.
+    ///
+    /// Recorded when a query result anchors its active match on the document caret, and updated by
+    /// every find navigation. The steppers and the `Find` control step from the active match while
+    /// this still names the live caret. Once the reader moves the caret, the recorded offset and
+    /// the document's caret disagree and the next navigation re-anchors on the caret instead —
+    /// Sublime Text 4's rule, where Find/Next/Previous picks the nearest hit below or above wherever
+    /// the caret now is. Declared `None` by a query or option edit until its result arrives, because
+    /// a match set that has not been anchored yet has no baseline to compare against.
+    pub navigation_caret: Option<SourceOffset>,
     /// The message the status bar is currently showing instead of the counter.
     ///
     /// Cleared by the frame pump once it expires; see [`FindEvent`].
@@ -198,6 +208,7 @@ impl Default for FindState {
             reported_error: None,
             revealed: false,
             pending_reveal: None,
+            navigation_caret: None,
             event: None,
         }
     }

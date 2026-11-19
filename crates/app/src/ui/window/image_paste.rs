@@ -25,7 +25,8 @@
 use super::*;
 use crate::image_media::{MEDIA_DIRECTORY, relative_vault_link};
 use crate::image_preview::{
-    ImageIngestFormat, MEDIA_MAX_EDGE, PREVIEW_MAX_EDGE, convert_for_media, preview_for_embedding,
+    ImageIngestFormat, MEDIA_MAX_EDGE, PREVIEW_MAX_EDGE, convert_for_media, image_dimensions,
+    preview_for_embedding,
 };
 use gpui::ImageFormat;
 use inkvault_core::vault::{
@@ -41,14 +42,34 @@ use std::{
 /// What the reader chose to do with the pasted image(s).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum ImagePasteChoice {
-    /// Write a copy under `<vault>/media/` and link to it.
+    /// Write a compressed copy under `<vault>/media/` and link to it.
     Media,
+    /// Write the source bytes unchanged under `<vault>/media/` and link to it.
+    Original,
     /// Embed the bytes as a `data:` URI.
     Base64,
     /// Link to the source file on this machine.
     FileUrl,
     /// Insert the generated file name as text.
     NameOnly,
+}
+
+/// The size above which an uncompressed copy gets a warning alert: 4 MiB.
+pub(super) const ORIGINAL_WARNING_BYTES: usize = 4 * 1024 * 1024;
+
+/// The longest side above which an uncompressed copy gets a warning alert: 4096 px.
+pub(super) const ORIGINAL_WARNING_EDGE: u32 = 4096;
+
+/// Whether an original copy should be confirmed before it is inserted.
+///
+/// The reader asked for the source bytes, so this never refuses: it only decides whether the paste
+/// stops at a warning first. Both thresholds come from the brief — more than 4 MB, or a resolution
+/// above 4096×4096 — and "more than" is strict on both sides.
+#[must_use]
+pub(super) fn original_needs_warning(bytes: usize, width: u32, height: u32) -> bool {
+    bytes > ORIGINAL_WARNING_BYTES
+        || width > ORIGINAL_WARNING_EDGE
+        || height > ORIGINAL_WARNING_EDGE
 }
 
 /// One image the clipboard carried, normalised to a format the editor can draw.
@@ -211,6 +232,9 @@ pub(super) struct ImagePastePrompt {
     pub document_id: DocumentId,
     pub revision: Revision,
     pub images: Vec<PastedImage>,
+    /// Set when the original was chosen for a picture over a warning threshold, so the card shows
+    /// the confirmation instead of the choices until the reader answers. Cleared by Back.
+    pub original_warning: bool,
 }
 
 impl WorkspaceWindow {
@@ -236,7 +260,46 @@ impl WorkspaceWindow {
             document_id,
             revision,
             images,
+            original_warning: false,
         });
+        cx.notify();
+    }
+
+    /// The original row: validate the pictures, warn above the thresholds, then insert unchanged.
+    ///
+    /// Every image must have readable dimensions. A payload whose header cannot be read is refused
+    /// here rather than written into `media/`, because the task's "insert if the picture is verified
+    /// to be normal" is a statement about the file, not about its size.
+    fn begin_original_image_paste(&mut self, cx: &mut Context<Self>) {
+        let Some(prompt) = self.image_paste_prompt.as_ref() else {
+            return;
+        };
+        let mut needs_warning = prompt.original_warning;
+        for image in &prompt.images {
+            let Some((width, height)) = image_dimensions(&image.bytes) else {
+                self.show_notice(tr(
+                    "The original image could not be read, so nothing was inserted",
+                ));
+                cx.notify();
+                return;
+            };
+            needs_warning |= original_needs_warning(image.bytes.len(), width, height);
+        }
+        if needs_warning && !prompt.original_warning {
+            if let Some(prompt) = self.image_paste_prompt.as_mut() {
+                prompt.original_warning = true;
+            }
+            cx.notify();
+            return;
+        }
+        self.apply_image_paste(ImagePasteChoice::Original, cx);
+        cx.notify();
+    }
+
+    fn dismiss_original_warning(&mut self, cx: &mut Context<Self>) {
+        if let Some(prompt) = self.image_paste_prompt.as_mut() {
+            prompt.original_warning = false;
+        }
         cx.notify();
     }
 
@@ -328,7 +391,7 @@ impl WorkspaceWindow {
         let mut deduplicated = Vec::new();
         for (index, image) in prompt.images.iter().enumerate() {
             match choice {
-                ImagePasteChoice::Media => {
+                ImagePasteChoice::Media | ImagePasteChoice::Original => {
                     if let Err(message) = self.ensure_media_folder() {
                         self.show_notice(message);
                         cx.notify();
@@ -342,6 +405,7 @@ impl WorkspaceWindow {
                         &stem,
                         &mut used_names,
                         &mut deduplicated,
+                        choice == ImagePasteChoice::Original,
                     ) {
                         Ok(target) => target,
                         Err(message) => {
@@ -399,6 +463,11 @@ impl WorkspaceWindow {
                 "Embedded a {width} px preview ({size})",
                 &[("width", &width.to_string()), ("size", &size)],
             ));
+        } else if choice == ImagePasteChoice::Original {
+            self.show_notice(tr_args(
+                "Inserted {count} original image(s) into media/ without compression",
+                &[("count", &prompt.images.len().to_string())],
+            ));
         }
         true
     }
@@ -449,12 +518,21 @@ impl WorkspaceWindow {
         stem: &str,
         used_names: &mut HashSet<String>,
         deduplicated: &mut Vec<String>,
+        original: bool,
     ) -> Result<String, String> {
         // Compress once, before the name loop: the media copy is capped at 1536 px on its long
         // side, transparent pictures become lossless WebP and the rest JPEG q82 (iteration 112,
         // item 11). A picture that already fits keeps its own bytes. The result is also what the
         // name's extension follows, so the file on disk and its MIME agree.
-        let stored = convert_for_media(&image.bytes, image.format, self.image_ingest_format);
+        //
+        // The original choice skips that conversion entirely: the bytes the reader copied are the
+        // bytes that land in `media/`, and the extension stays the source container's
+        // (iteration 115, item 2).
+        let stored = if original {
+            None
+        } else {
+            convert_for_media(&image.bytes, image.format, self.image_ingest_format)
+        };
         let bytes: &[u8] = stored
             .as_ref()
             .map_or(image.bytes.as_slice(), |copy| copy.bytes.as_slice());
@@ -572,14 +650,22 @@ impl WorkspaceWindow {
         &mut self,
         cx: &mut Context<Self>,
     ) -> Option<gpui::AnyElement> {
-        let prompt = self.image_paste_prompt.as_ref()?;
-        let count = prompt.images.len();
-        let bytes: usize = prompt.images.iter().map(|image| image.bytes.len()).sum();
-        let has_file = !prompt.images.is_empty()
-            && prompt
-                .images
-                .iter()
-                .all(|image| image.source_path.is_some());
+        let (count, bytes, has_file, warning) = {
+            let prompt = self.image_paste_prompt.as_ref()?;
+            (
+                prompt.images.len(),
+                prompt.images.iter().map(|image| image.bytes.len()).sum(),
+                !prompt.images.is_empty()
+                    && prompt
+                        .images
+                        .iter()
+                        .all(|image| image.source_path.is_some()),
+                prompt.original_warning,
+            )
+        };
+        if warning {
+            return Some(self.render_original_warning_card(count, bytes, cx));
+        }
         let size = file_size_label_local(bytes);
         let summary = if count == 1 {
             tr_args("One image ({size})", &[("size", &size)])
@@ -663,6 +749,20 @@ impl WorkspaceWindow {
                             })),
                         )
                         .child(
+                            // A separate choice, not a setting: the compressed copy and the
+                            // original are two different files, and the reader decides per paste
+                            // which one this note should point at (iteration 115, item 2).
+                            row(
+                                "image-paste-original",
+                                tr("Copy the original into media/ without compression"),
+                                true,
+                            )
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.begin_original_image_paste(cx);
+                                cx.notify();
+                            })),
+                        )
+                        .child(
                             // Always offered. The note receives a **preview**, so the source's own
                             // size is not the number the ceiling applies to: a 12 MB photograph
                             // embeds as a 40 KB preview. The authority still refuses the one case
@@ -732,6 +832,117 @@ impl WorkspaceWindow {
                 )
                 .into_any_element(),
         )
+    }
+}
+
+impl WorkspaceWindow {
+    /// The confirmation shown before an oversized original is written unchanged into `media/`.
+    ///
+    /// This is the alert the brief asks for, not a refusal: the picture is still insertable once
+    /// the reader has seen why a 20 MB phone photo is a different thing from a preview. Back
+    /// returns to the choices with the paste still intact, so nothing has to be copied again.
+    fn render_original_warning_card(
+        &mut self,
+        count: usize,
+        bytes: usize,
+        cx: &mut Context<Self>,
+    ) -> gpui::AnyElement {
+        let size = file_size_label_local(bytes);
+        let summary = if count == 1 {
+            tr_args("The original image is {size}.", &[("size", &size)])
+        } else {
+            tr_args(
+                "The original images are {size} in total.",
+                &[("size", &size)],
+            )
+        };
+        div()
+            .id("image-original-warning")
+            .absolute()
+            .top(rems(0.0))
+            .right(rems(0.0))
+            .bottom(rems(0.0))
+            .left(rems(0.0))
+            .bg(gpui::rgba(0x00000088))
+            .occlude()
+            .p_6()
+            .flex()
+            .items_center()
+            .justify_center()
+            .on_mouse_down(MouseButton::Left, |_, _, app| app.stop_propagation())
+            .child(
+                div()
+                    .w(rems(460.0 / 16.0))
+                    .max_w(rems(460.0 / 16.0))
+                    .p_5()
+                    .rounded_xl()
+                    .bg(BG_TAB)
+                    .border_1()
+                    .border_color(BORDER)
+                    .shadow_lg()
+                    .flex()
+                    .flex_col()
+                    .gap_3()
+                    .child(
+                        div()
+                            .text_size(ui_text_px(&self.app.settings, 15.0))
+                            .text_color(TEXT)
+                            .child(tr("Insert the original image?")),
+                    )
+                    .child(
+                        div()
+                            .text_size(ui_text_px(&self.app.settings, 11.0))
+                            .text_color(TEXT_MUTED)
+                            .child(summary),
+                    )
+                    .child(
+                        div()
+                            .text_size(ui_text_px(&self.app.settings, 11.0))
+                            .text_color(TEXT)
+                            .child(tr(
+                                "Images above 4 MB or 4096 × 4096 px are inserted without compression and may display slowly or use a lot of memory.",
+                            )),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .justify_end()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .id("image-original-warning-back")
+                                    .px_3()
+                                    .py_2()
+                                    .rounded_md()
+                                    .cursor_pointer()
+                                    .hover(|style| style.bg(BG_HOVER))
+                                    .text_size(ui_text_px(&self.app.settings, 12.0))
+                                    .text_color(TEXT_MUTED)
+                                    .child(tr("Back"))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.dismiss_original_warning(cx);
+                                    })),
+                            )
+                            .child(
+                                div()
+                                    .id("image-original-warning-insert")
+                                    .px_3()
+                                    .py_2()
+                                    .rounded_md()
+                                    .cursor_pointer()
+                                    .bg(ACCENT)
+                                    .hover(|style| style.opacity(0.9))
+                                    .text_size(ui_text_px(&self.app.settings, 12.0))
+                                    .text_color(BG_ROOT)
+                                    .child(tr("Insert anyway"))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.apply_image_paste(ImagePasteChoice::Original, cx);
+                                        cx.notify();
+                                    })),
+                            ),
+                    ),
+            )
+            .into_any_element()
     }
 }
 
@@ -874,6 +1085,19 @@ mod tests {
         assert_eq!(image.display_name(7, 0), "My Photo: final?.PNG");
         image.source_name = None;
         assert!(image.display_name(7, 0).ends_with(".png"));
+    }
+
+    /// The warning is a strict "more than": exactly 4 MB or exactly 4096 px is still ordinary.
+    #[test]
+    fn the_original_warning_starts_above_four_megabytes_or_4096_pixels() {
+        assert!(!original_needs_warning(
+            ORIGINAL_WARNING_BYTES,
+            ORIGINAL_WARNING_EDGE,
+            ORIGINAL_WARNING_EDGE
+        ));
+        assert!(original_needs_warning(ORIGINAL_WARNING_BYTES + 1, 10, 10));
+        assert!(original_needs_warning(10, ORIGINAL_WARNING_EDGE + 1, 10));
+        assert!(original_needs_warning(10, 10, ORIGINAL_WARNING_EDGE + 1));
     }
 
     #[test]

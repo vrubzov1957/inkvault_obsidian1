@@ -553,6 +553,61 @@ pub(super) fn stable_offset_within_block(
     px(stable_block_height(line_height, span) * fraction)
 }
 
+/// The list offset that puts the row at `row_offset` inside `anchor_block` in the middle of the
+/// viewport, measured from the painted rows.
+///
+/// The unit-space pull-up in [`stable_offset_within_block`] is exact for an *unwrapped* line and
+/// approximate for a wrapped one, because it can only address a block's source lines: a single
+/// source line wrapped into sixty visual rows is one unit, so half a viewport of that line has no
+/// representation there. A hit deeper than half a viewport inside such a line therefore used to be
+/// left below the screen — the reported "the find hit never comes into view".
+///
+/// This answer uses the rows' own geometry instead. The distance between two row tops is a property
+/// of the content (the frame's scroll cancels out), so a snapshot taken one frame earlier is still
+/// the right authority. `desired_top` is where the viewport's top must land for the hit row to sit
+/// in the middle; the row whose top is the last one at or above it names the item, and the remaining
+/// distance is the pixel offset into that item. The offset can be past the end of a short item, which
+/// is how the list itself represents a distance across several blocks.
+///
+/// `None` when the rows cannot answer: no anchor row for `anchor_block`, or no rows at all. The
+/// caller then keeps the unit-space rule, which is at least bounded and never jumps.
+#[must_use]
+pub(super) fn centred_offset_from_rows(
+    rows: &[EditorPointerRowLayout],
+    item_count: usize,
+    anchor_block: usize,
+    row_offset: Pixels,
+    viewport_height: f32,
+) -> Option<ListOffset> {
+    if item_count == 0 || !viewport_height.is_finite() || viewport_height <= 0.0 {
+        return None;
+    }
+    let anchor = rows
+        .iter()
+        .find(|row| row.block_index == anchor_block && row.block_index < item_count)?;
+    let desired_top =
+        f32::from(anchor.bounds.origin.y) + f32::from(row_offset) - viewport_height / 2.0;
+    let mut chosen: Option<&EditorPointerRowLayout> = None;
+    for row in rows {
+        if row.block_index >= item_count {
+            continue;
+        }
+        if f32::from(row.bounds.origin.y) <= desired_top + 0.5 {
+            chosen = Some(row);
+        } else {
+            break;
+        }
+    }
+    // A hit near the start of the document asks for a top that does not exist above it. The
+    // painted window's first row is as far as the list can go, which keeps the hit visible instead
+    // of refusing the scroll.
+    let chosen = chosen.or_else(|| rows.iter().find(|row| row.block_index < item_count))?;
+    Some(ListOffset {
+        item_ix: chosen.block_index,
+        offset_in_item: px((desired_top - f32::from(chosen.bounds.origin.y)).max(0.0)),
+    })
+}
+
 /// The sub-block scroll offset of a viewport's top edge, as whole logical pixels for the session.
 ///
 /// A negative or non-finite offset is not a place in a document; it is a list that has not been laid

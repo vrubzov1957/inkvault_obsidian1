@@ -104,6 +104,14 @@ pub struct EditorViewState {
     /// visual rows and the hit is on exactly one of them, so only the byte says which row the
     /// viewport has to end up centred on. The line the block is looked up by is derived from it.
     pub pending_centred_scroll_offset: Option<usize>,
+    /// Whether a centred reveal has already spent its one extra frame.
+    ///
+    /// A hit in a block no frame has laid out has no row to measure on the arrival frame. The
+    /// tween's last frame puts that block at the viewport top (which already shows the hit) and
+    /// arms one more centred request; the frame after the layout centres the row exactly. This flag
+    /// bounds the refinement: if the block still has no rows after that frame — a collapsed
+    /// construct, or a window that never painted — the request stops instead of re-arming forever.
+    pub centred_scroll_refined: bool,
     /// Source-line caret reveal deferred until the post-edit DisplayMap/ListState is rebuilt.
     /// Enter can create a new tail row that the pre-edit virtual list does not know yet.
     pub pending_caret_reveal_source_line: Option<usize>,

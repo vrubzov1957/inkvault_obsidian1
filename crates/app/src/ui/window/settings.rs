@@ -356,9 +356,15 @@ impl SettingsWindow {
     /// invalidate the cache. [`Self::apply_to_workspace`] is what reaches it.
     fn remove_dictionary_word(&mut self, word: &str, cx: &mut Context<Self>) {
         self.spelling_status = match crate::spelling::remove_from_user_dictionary(word) {
-            Ok(true) => Some(format!("“{word}” removed.")),
-            Ok(false) => Some(format!("“{word}” was not in the dictionary.")),
-            Err(error) => Some(format!("Could not save the dictionary: {error}")),
+            Ok(true) => Some(tr_args("“{word}” removed.", &[("word", word)])),
+            Ok(false) => Some(tr_args(
+                "“{word}” was not in the dictionary.",
+                &[("word", word)],
+            )),
+            Err(error) => Some(tr_args(
+                "Could not save the dictionary: {error}",
+                &[("error", &error.to_string())],
+            )),
         };
         self.apply_to_workspace(cx);
         cx.notify();
@@ -711,7 +717,10 @@ impl SettingsWindow {
             })
             .detach();
         } else if let Err(error) = save_settings(&self.settings) {
-            self.theme_status = Some(format!("Theme settings could not be saved: {error}"));
+            self.theme_status = Some(tr_args(
+                "Theme settings could not be saved: {error}",
+                &[("error", &error.to_string())],
+            ));
         }
         cx.notify();
     }
@@ -731,7 +740,7 @@ impl SettingsWindow {
             return;
         }
         self.theme_operation_in_flight = true;
-        self.theme_status = Some("Reloading local theme files…".into());
+        self.theme_status = Some(tr("Reloading local theme files…").into());
         cx.notify();
         cx.spawn(async move |this, cx| {
             let task = cx
@@ -745,7 +754,10 @@ impl SettingsWindow {
                 settings.theme_status = Some(if diagnostic_count == 0 {
                     tr("Themes reloaded.").into()
                 } else {
-                    format!("Themes reloaded with {diagnostic_count} diagnostic(s).")
+                    tr_args(
+                        "Themes reloaded with {count} diagnostic(s).",
+                        &[("count", &diagnostic_count.to_string())],
+                    )
                 });
                 cx.notify();
             });
@@ -759,7 +771,7 @@ impl SettingsWindow {
         }
         let receiver = cx.prompt_for_paths(theme_prompt_options());
         self.theme_operation_in_flight = true;
-        self.theme_status = Some("Choose an InkVault theme-family JSON file…".into());
+        self.theme_status = Some(tr("Choose an InkVault theme-family JSON file…").into());
         cx.notify();
         cx.spawn(async move |this, cx| {
             let Ok(Ok(Some(paths))) = receiver.await else {
@@ -789,16 +801,25 @@ impl SettingsWindow {
                         let diagnostic_count = bundle.diagnostics.len();
                         theme::replace_registry(cx, bundle);
                         settings.theme_status = Some(if diagnostic_count == 0 {
-                            format!("Installed {}.", destination.display())
+                            tr_args(
+                                "Installed {path}.",
+                                &[("path", &destination.display().to_string())],
+                            )
                         } else {
-                            format!(
-                                "Installed {} with {diagnostic_count} load diagnostic(s).",
-                                destination.display()
+                            tr_args(
+                                "Installed {path} with {count} load diagnostic(s).",
+                                &[
+                                    ("path", &destination.display().to_string()),
+                                    ("count", &diagnostic_count.to_string()),
+                                ],
                             )
                         });
                     }
                     Err(error) => {
-                        settings.theme_status = Some(format!("Theme install failed: {error}"));
+                        settings.theme_status = Some(tr_args(
+                            "Theme install failed: {error}",
+                            &[("error", &error)],
+                        ));
                     }
                 }
                 cx.notify();
@@ -844,7 +865,10 @@ impl SettingsWindow {
             .iter()
             .find(|plugin| plugin.manifest.id == plugin_id)
         else {
-            self.plugin_status = Some(format!("Plugin `{plugin_id}` is no longer installed."));
+            self.plugin_status = Some(tr_args(
+                "Plugin `{plugin}` is no longer installed.",
+                &[("plugin", &plugin_id)],
+            ));
             cx.notify();
             return;
         };
@@ -869,7 +893,10 @@ impl SettingsWindow {
             cx.notify();
             return;
         };
-        self.plugin_status = Some(format!("Read Aloud source: {}.", provider.name));
+        self.plugin_status = Some(tr_args(
+            "Read Aloud source: {provider}.",
+            &[("provider", &provider.name)],
+        ));
         cx.spawn(async move |_, cx| {
             let _ = target.update(cx, move |workspace, _, cx| {
                 workspace.configure_read_aloud_plugin(&plugin_id, cx);
@@ -919,18 +946,27 @@ impl SettingsWindow {
             return;
         }
         let Some(secret) = cx.read_from_clipboard().and_then(|item| item.text()) else {
-            self.plugin_status = Some(format!("Clipboard does not contain text for {label}."));
+            self.plugin_status = Some(tr_args(
+                "Clipboard does not contain text for {label}.",
+                &[("label", &label)],
+            ));
             cx.notify();
             return;
         };
         let secret = secret.trim_end_matches(['\r', '\n']).to_owned();
         if secret.is_empty() {
-            self.plugin_status = Some(format!("Clipboard value for {label} is empty."));
+            self.plugin_status = Some(tr_args(
+                "Clipboard value for {label} is empty.",
+                &[("label", &label)],
+            ));
             cx.notify();
             return;
         }
         self.plugin_operation_in_flight = true;
-        self.plugin_status = Some(format!("Storing {label} in the OS credential store…"));
+        self.plugin_status = Some(tr_args(
+            "Storing {label} in the OS credential store…",
+            &[("label", &label)],
+        ));
         cx.notify();
         cx.spawn(async move |this, cx| {
             let task = cx.background_executor().spawn(async move {
@@ -941,8 +977,14 @@ impl SettingsWindow {
             let _ = this.update(cx, move |settings, cx| {
                 settings.plugin_operation_in_flight = false;
                 settings.plugin_status = Some(match result {
-                    Ok(()) => format!("Stored {label} in the OS credential store."),
-                    Err(error) => format!("Could not store {label}: {error}"),
+                    Ok(()) => tr_args(
+                        "Stored {label} in the OS credential store.",
+                        &[("label", &label)],
+                    ),
+                    Err(error) => tr_args(
+                        "Could not store {label}: {error}",
+                        &[("label", &label), ("error", &error)],
+                    ),
                 });
                 cx.notify();
             });
@@ -961,7 +1003,7 @@ impl SettingsWindow {
             return;
         }
         self.plugin_operation_in_flight = true;
-        self.plugin_status = Some(format!("Clearing {label}…"));
+        self.plugin_status = Some(tr_args("Clearing {label}…", &[("label", &label)]));
         cx.notify();
         cx.spawn(async move |this, cx| {
             let task = cx.background_executor().spawn(async move {
@@ -971,8 +1013,11 @@ impl SettingsWindow {
             let _ = this.update(cx, move |settings, cx| {
                 settings.plugin_operation_in_flight = false;
                 settings.plugin_status = Some(match result {
-                    Ok(()) => format!("Cleared {label}."),
-                    Err(error) => format!("Could not clear {label}: {error}"),
+                    Ok(()) => tr_args("Cleared {label}.", &[("label", &label)]),
+                    Err(error) => tr_args(
+                        "Could not clear {label}: {error}",
+                        &[("label", &label), ("error", &error)],
+                    ),
                 });
                 cx.notify();
             });
@@ -989,7 +1034,7 @@ impl SettingsWindow {
         let target_workspace = self.target_workspace;
         self.plugin_operation_in_flight = true;
         self.plugin_status =
-            Some("Choose a compiled plugin component or package directory…".into());
+            Some(tr("Choose a compiled plugin component or package directory…").into());
         cx.notify();
         cx.spawn(async move |this, cx| {
             let Ok(Ok(Some(paths))) = receiver.await else {
@@ -1020,11 +1065,17 @@ impl SettingsWindow {
                 settings.plugin_operation_in_flight = false;
                 settings.plugin_catalog = catalog;
                 settings.plugin_status = Some(match result {
-                    Ok(plugin) => format!(
-                        "Installed {} {}. Enable it to expose its contributions.",
-                        plugin.manifest.name, plugin.manifest.version
+                    Ok(plugin) => tr_args(
+                        "Installed {name} {version}. Enable it to expose its contributions.",
+                        &[
+                            ("name", &plugin.manifest.name),
+                            ("version", &plugin.manifest.version),
+                        ],
                     ),
-                    Err(error) => format!("Plugin install failed: {error}"),
+                    Err(error) => tr_args(
+                        "Plugin install failed: {error}",
+                        &[("error", &error.to_string())],
+                    ),
                 });
                 cx.notify();
             });
@@ -1093,9 +1144,12 @@ impl SettingsWindow {
                 settings.plugin_operation_in_flight = false;
                 settings.plugin_catalog = catalog;
                 settings.plugin_status = Some(match result {
-                    Ok(()) if enabled => format!("Enabled {plugin_id}"),
-                    Ok(()) => format!("Disabled {plugin_id}"),
-                    Err(error) => format!("Could not change {plugin_id}: {error}"),
+                    Ok(()) if enabled => tr_args("Enabled {plugin}", &[("plugin", &plugin_id)]),
+                    Ok(()) => tr_args("Disabled {plugin}", &[("plugin", &plugin_id)]),
+                    Err(error) => tr_args(
+                        "Could not change {plugin}: {error}",
+                        &[("plugin", &plugin_id), ("error", &error.to_string())],
+                    ),
                 });
                 cx.notify();
             });
@@ -1125,8 +1179,11 @@ impl SettingsWindow {
                 settings.plugin_operation_in_flight = false;
                 settings.plugin_catalog = catalog;
                 settings.plugin_status = Some(match result {
-                    Ok(()) => format!("Uninstalled {plugin_id}"),
-                    Err(error) => format!("Could not uninstall {plugin_id}: {error}"),
+                    Ok(()) => tr_args("Uninstalled {plugin}", &[("plugin", &plugin_id)]),
+                    Err(error) => tr_args(
+                        "Could not uninstall {plugin}: {error}",
+                        &[("plugin", &plugin_id), ("error", &error.to_string())],
+                    ),
                 });
                 cx.notify();
             });
@@ -2593,10 +2650,12 @@ impl SettingsWindow {
         };
         let active = active_name == meta.name;
         let source_label = match &meta.source {
-            theme::ThemeSource::User(path) => path
-                .file_name()
-                .and_then(|name| name.to_str())
-                .map_or_else(|| "Local".to_owned(), |name| format!("Local · {name}")),
+            theme::ThemeSource::User(path) => {
+                path.file_name().and_then(|name| name.to_str()).map_or_else(
+                    || tr("Local").to_owned(),
+                    |name| tr_args("Local · {name}", &[("name", name)]),
+                )
+            }
             theme::ThemeSource::BuiltIn | theme::ThemeSource::Fallback => tr("Built-in").to_owned(),
         };
         let detail = match meta.author.as_deref() {
@@ -2861,9 +2920,9 @@ impl SettingsWindow {
                     .py_2()
                     .text_size(ui_text_px(&self.settings, 9.5))
                     .text_color(WARNING)
-                    .child(format!(
-                        "{} theme diagnostic(s). First: {first}",
-                        diagnostics.len()
+                    .child(tr_args(
+                        "{count} theme diagnostic(s). First: {first}",
+                        &[("count", &diagnostics.len().to_string()), ("first", &first)],
                     )),
             );
         }
@@ -3935,7 +3994,10 @@ impl SettingsWindow {
                             .py_2()
                             .text_size(ui_text_px(&self.settings, 10.0))
                             .text_color(WARNING)
-                            .child(format!("Plugin package ignored: {warning}")),
+                            .child(tr_args(
+                                "Plugin package ignored: {warning}",
+                                &[("warning", warning)],
+                            )),
                     );
                 }
                 if self.plugin_catalog.plugins.is_empty() {
@@ -3968,7 +4030,7 @@ impl SettingsWindow {
                         let surface_summary = if !command_titles.is_empty() {
                             command_titles
                         } else if !provider_titles.is_empty() {
-                            format!("TTS: {provider_titles}")
+                            tr_args("TTS: {providers}", &[("providers", &provider_titles)])
                         } else {
                             plugin.manifest.api.clone()
                         };
@@ -4023,9 +4085,9 @@ impl SettingsWindow {
                                                             TEXT_MUTED
                                                         })
                                                         .child(if enabled {
-                                                            "ENABLED"
+                                                            tr("ENABLED")
                                                         } else {
-                                                            "DISABLED"
+                                                            tr("DISABLED")
                                                         }),
                                                 ),
                                         )
@@ -4186,14 +4248,19 @@ impl SettingsWindow {
                                                     .flex_1()
                                                     .text_size(ui_text_px(&self.settings, 10.5))
                                                     .text_color(TEXT)
-                                                    .child(format!(
-                                                        "{}{}",
-                                                        secret.label,
-                                                        if secret.optional {
-                                                            " (optional)"
-                                                        } else {
-                                                            ""
-                                                        }
+                                                    .child(tr_args(
+                                                        "{label}{optional}",
+                                                        &[
+                                                            ("label", &secret.label),
+                                                            (
+                                                                "optional",
+                                                                if secret.optional {
+                                                                    tr(" (optional)")
+                                                                } else {
+                                                                    ""
+                                                                },
+                                                            ),
+                                                        ],
                                                     )),
                                             )
                                             .child(

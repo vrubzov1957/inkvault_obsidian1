@@ -233,13 +233,13 @@ fn faded_swatch(color: TreeLabelColor, active: bool) -> Rgba {
 /// The name a notice gives one label colour, so the confirmation says which swatch landed.
 pub(super) fn tab_label_color_name(color: TreeLabelColor) -> &'static str {
     match color {
-        TreeLabelColor::Red => "red",
-        TreeLabelColor::Orange => "orange",
-        TreeLabelColor::Yellow => "yellow",
-        TreeLabelColor::Green => "green",
-        TreeLabelColor::Blue => "blue",
-        TreeLabelColor::Purple => "purple",
-        TreeLabelColor::Gray => "gray",
+        TreeLabelColor::Red => tr("red"),
+        TreeLabelColor::Orange => tr("orange"),
+        TreeLabelColor::Yellow => tr("yellow"),
+        TreeLabelColor::Green => tr("green"),
+        TreeLabelColor::Blue => tr("blue"),
+        TreeLabelColor::Purple => tr("purple"),
+        TreeLabelColor::Gray => tr("gray"),
     }
 }
 

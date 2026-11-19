@@ -13,7 +13,7 @@
 
 use super::*;
 use crate::git::{GitRequest, TRASH_MAX_BYTES, TrashEntry, format_bytes};
-use crate::i18n::tr;
+use crate::i18n::{tr, tr_args};
 
 const TRASH_ROW_HEIGHT: f32 = 40.0;
 
@@ -222,12 +222,13 @@ impl WorkspaceWindow {
             .border_color(BORDER)
             .text_size(meta_size)
             .text_color(TEXT_MUTED)
-            .child(format!(
-                "{} item{} · {} of {}",
-                entries.len(),
-                if entries.len() == 1 { "" } else { "s" },
-                format_bytes(total),
-                format_bytes(TRASH_MAX_BYTES)
+            .child(tr_args(
+                "{count} item(s) · {used} of {limit}",
+                &[
+                    ("count", &entries.len().to_string()),
+                    ("used", &format_bytes(total)),
+                    ("limit", &format_bytes(TRASH_MAX_BYTES)),
+                ],
             ))
             .child(
                 div()

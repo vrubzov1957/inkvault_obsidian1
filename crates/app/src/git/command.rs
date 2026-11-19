@@ -942,7 +942,8 @@ pub fn revert_change(root: &Path, path: &str) -> Result<(), String> {
 /// boolean means what.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AutoCommitScope {
-    /// Notes (`.md`) and the vault's own configuration (`.inkvault/vault.json`).
+    /// Notes (`.md`), JSON configuration (including `.inkvault/vault.json`) and the repository's
+    /// control files.
     NotesAndConfig,
     /// The same, plus media and every other non-note file the vault holds.
     NotesConfigAndMedia,
@@ -1006,11 +1007,17 @@ const MEDIA_LFS_BLOCK_END: &str = "# InkVault: media through Git LFS — end";
 /// The patterns the managed block writes, in order. The catch-all is first and the exemptions after
 /// it, because **the last matching pattern wins** in `.gitattributes` — that ordering *is* the rule.
 ///
-/// The rule the reader asked for (iteration 104, item 4): a note and the vault's own configuration
-/// are the only things stored as ordinary Git objects; everything else is media and belongs in the
-/// LFS store. It replaced a fixed extension list, which meant a `.zip`, a `.psd` or an extension
-/// nobody had thought of silently travelled as a blob while a `.png` did not — two answers to the
-/// same question, decided by a list that could only ever be incomplete.
+/// The rule the reader asked for (iteration 104, item 4): a note, the vault's own configuration
+/// and JSON configuration files are stored as ordinary Git objects; everything else is media and
+/// belongs in the LFS store. It replaced a fixed extension list, which meant a `.zip`, a `.psd` or
+/// an extension nobody had thought of silently travelled as a blob while a `.png` did not — two
+/// answers to the same question, decided by a list that could only ever be incomplete.
+///
+/// JSON joined the ordinary-object side in iteration 115, item 4: the vault's own file, an imported
+/// `.obsidian/*.json` and any other JSON configuration the app reads are text, not media. Routing
+/// them through LFS made the default auto-commit leave them behind whenever Git LFS was absent —
+/// the "only one JSON is committed" report — and a cloned vault could not read its configuration
+/// before installing the helper.
 ///
 /// `.gitattributes` itself is exempt for a reason that is not stylistic: Git reads it from the
 /// working tree *and* from every clone, so a pointer file there would be a repository whose own
@@ -1018,6 +1025,7 @@ const MEDIA_LFS_BLOCK_END: &str = "# InkVault: media through Git LFS — end";
 const MEDIA_LFS_PATTERNS: &[&str] = &[
     "* filter=lfs diff=lfs merge=lfs -text",
     "*.md !filter !diff !merge text",
+    "*.json !filter !diff !merge text",
     ".inkvault/vault.json !filter !diff !merge text",
     ".gitattributes !filter !diff !merge text",
     ".gitignore !filter !diff !merge text",
@@ -1090,18 +1098,33 @@ fn is_note_path(path: &str) -> bool {
         .is_some_and(|(_, extension)| extension.eq_ignore_ascii_case("md"))
 }
 
+/// Whether a status row is a JSON configuration file.
+///
+/// JSON is text configuration, not media (iteration 115, item 4). The Source Control panel already
+/// classifies it with the notes (`is_note_or_json` in `ui/window/git.rs`), and the vault's own file
+/// is JSON too; treating the rest as media made a default timer skip every imported setting while
+/// `vault.json` alone travelled. A picture is still media; a `.json` is not.
+fn is_json_path(path: &str) -> bool {
+    path.rsplit_once('.')
+        .is_some_and(|(_, extension)| extension.eq_ignore_ascii_case("json"))
+}
+
 /// Whether a status row is media, and therefore has to travel through Git LFS.
 ///
-/// The rule is a complement, not a list (iteration 104, item 4): everything that is not a note and
-/// not the vault's own configuration is media. `.gitattributes` and `.gitignore` are the repository's
-/// own control files and are exempt for the same reason the mapping exempts them — routing them to
-/// LFS breaks a clone before it can read the rule that says so.
+/// The rule is a complement, not a list (iteration 104, item 4): everything that is not a note, not
+/// JSON configuration and not the vault's own configuration is media. `.gitattributes` and
+/// `.gitignore` are the repository's own control files and are exempt for the same reason the
+/// mapping exempts them — routing them to LFS breaks a clone before it can read the rule that says
+/// so.
 ///
 /// This is the same rule the managed `.gitattributes` block writes, so "is this worth configuring LFS
 /// for" and "is this routed to the filter" cannot disagree. `path` is vault-relative and uses `/`,
 /// as `git status --porcelain=v2` reports it.
 fn is_media_path(path: &str) -> bool {
-    !is_note_path(path) && path != VAULT_CONFIG_PATH && !is_repository_control_path(path)
+    !is_note_path(path)
+        && !is_json_path(path)
+        && path != VAULT_CONFIG_PATH
+        && !is_repository_control_path(path)
 }
 
 /// Whether the timed auto-commit must leave this path alone.
@@ -1111,17 +1134,19 @@ fn is_media_path(path: &str) -> bool {
 /// 1. **OS junk is never committed.** [`status_all`] already drops these rows, so no list this
 ///    function is handed can contain one; the check stays because this is also the scope rule, and a
 ///    caller that built its own list must get the same answer rather than a second opinion.
-/// 2. **Notes, the vault config, the repository's control files and the trash are always
-///    committed.** The control files are `.gitignore` and `.gitattributes`: they are written by the
-///    app and they are what makes a clone behave like the vault it came from, so leaving them in the
-///    panel forever — the default scope's answer for anything that is not a note — was a bug the
-///    reader reported. The trash is the other important one: a rescued deletion pairs a note's last
-///    version with its removal (iteration 83), and a filter that skipped `.inkvault/` wholesale would
-///    quietly undo it.
+/// 2. **Notes, JSON configuration, the vault config, the repository's control files and the trash
+///    are always committed.** The control files are `.gitignore` and `.gitattributes`: they are
+///    written by the app and they are what makes a clone behave like the vault it came from, so
+///    leaving them in the panel forever — the default scope's answer for anything that is not a
+///    note — was a bug the reader reported. JSON is configuration by the same argument: an imported
+///    `.obsidian/*.json`, a theme or a helper's settings file is what makes the vault behave the way
+///    its reader configured it, and a cloned vault that leaves it behind is a different vault. The
+///    trash is the other important one: a rescued deletion pairs a note's last version with its
+///    removal (iteration 83), and a filter that skipped `.inkvault/` wholesale would quietly undo it.
 /// 3. **Everything else follows the scope.** With [`AutoCommitScope::NotesAndConfig`] the timer
-///    leaves media — and the imported `.obsidian/*.json`, a helper script, anything else that is not
-///    a note — in the panel for the reader to commit deliberately. This is the rule that stops a
-///    15-minute timer from folding a 40 MB picture into history on its own.
+///    leaves media — a script, a picture, anything else that is not a note or JSON — in the panel for
+///    the reader to commit deliberately. This is the rule that stops a 15-minute timer from folding a
+///    40 MB picture into history on its own.
 fn auto_commit_keeps(path: &str, scope: AutoCommitScope) -> bool {
     if is_os_junk_path(path) {
         return false;
@@ -1132,7 +1157,7 @@ fn auto_commit_keeps(path: &str, scope: AutoCommitScope) -> bool {
     {
         return true;
     }
-    if is_note_path(path) {
+    if is_note_path(path) || is_json_path(path) {
         return true;
     }
     scope == AutoCommitScope::NotesConfigAndMedia
@@ -1229,6 +1254,21 @@ pub fn commit_all(
     // keep (iteration 83). It therefore needs the LFS mapping exactly like a picture in `media/`.
     let wants_media = changes.iter().any(|change| is_media_path(&change.path));
     let mut extra_paths: Vec<&str> = Vec::new();
+    // JSON travels as an ordinary object, so the mapping must exempt it before `git add` reads it.
+    // This is the migration for a repository that still carries the pre-iteration-115 block; a
+    // repository with no block gets one, and the `.gitattributes` write is committed with the JSON
+    // that needed it.
+    //
+    // The vault's own config is excluded: every earlier managed block already exempted
+    // `.inkvault/vault.json`, so a vault.json change alone needs no rewrite and stays the single
+    // path in its commit (the regression test at `auto_commit_records_the_vault_config_and_nothing_
+    // on_an_idle_tick` pins that). Only a *newly* exempt JSON file pulls the mapping in.
+    let json_needs_mapping = changes
+        .iter()
+        .any(|change| is_json_path(&change.path) && change.path != VAULT_CONFIG_PATH);
+    if json_needs_mapping && ensure_managed_attributes(root)? {
+        extra_paths.push(GIT_ATTRIBUTES_PATH);
+    }
     let mut media_via_lfs = false;
     let mut media_skipped = false;
     if wants_media && !git_lfs_available() {
@@ -1295,6 +1335,23 @@ pub fn commit_all(
         media_via_lfs,
         media_skipped,
     })
+}
+
+/// Rewrite the managed `.gitattributes` block without asking Git LFS to install itself.
+///
+/// JSON is committed under the default scope even when Git LFS is absent, so the mapping has to be
+/// current before `git add` reads it: an older block's catch-all would route the JSON through a
+/// filter process that does not exist, and the add would fail. This writes only the rule; it never
+/// runs `git lfs install`, because a picture is what needs the helper and a note's configuration is
+/// text.
+fn ensure_managed_attributes(root: &Path) -> Result<bool, String> {
+    let existing = std::fs::read_to_string(root.join(GIT_ATTRIBUTES_PATH)).unwrap_or_default();
+    let managed = managed_attributes(&existing);
+    if managed == existing {
+        return Ok(false);
+    }
+    std::fs::write(root.join(GIT_ATTRIBUTES_PATH), managed).map_err(|error| error.to_string())?;
+    Ok(true)
 }
 
 /// Whether the repository already routes media through Git LFS with the current rule.
@@ -1503,6 +1560,11 @@ pub fn commit_file(root: &Path, path: &str, message: &str) -> Result<FileStatus,
     }
     if status.ignored && !status.untracked {
         return Err("The active note is ignored by Git".into());
+    }
+    // A JSON file is committed as an ordinary object even without Git LFS, so an older catch-all
+    // block must be brought up to date before `git add` consults it (iteration 115, item 4).
+    if is_json_path(path) {
+        ensure_managed_attributes(root)?;
     }
 
     let mut intent_to_add = false;
@@ -3092,6 +3154,104 @@ mod tests {
         let _ = fs::remove_dir_all(root);
     }
 
+    /// JSON configuration is committed by the default scope, and it never needs Git LFS.
+    ///
+    /// The report was "only one JSON is auto-committed": `vault.json` was named explicitly and
+    /// every other JSON fell into the media branch, so a vault imported from Obsidian kept its
+    /// `.obsidian/*.json` outside history unless the reader committed it by hand — and with LFS
+    /// absent the timer could not commit it at all (iteration 115, item 4).
+    #[test]
+    fn auto_commit_records_json_configuration_without_the_media_scope() {
+        if !git_available() {
+            return;
+        }
+        let root = temp_repo();
+        init_repo(&root);
+        fs::create_dir_all(root.join(".obsidian")).expect("create obsidian dir");
+        fs::create_dir_all(root.join("media")).expect("create media dir");
+        fs::write(root.join("note.md"), "content\n").expect("write note");
+        fs::write(root.join("data.json"), "{\"version\":1}\n").expect("write json");
+        fs::write(
+            root.join(".obsidian/appearance.json"),
+            "{\"theme\":\"dark\"}\n",
+        )
+        .expect("write obsidian json");
+        fs::write(root.join("media/pic.png"), b"first bytes").expect("write picture");
+        assert_git_ok(&root, &["add", "-A", "-f", "--", "."]);
+        assert_git_ok(&root, &["commit", "-m", "baseline"]);
+        let baseline = commit_count(&root);
+
+        fs::write(root.join("data.json"), "{\"version\":2}\n").expect("rewrite json");
+        fs::write(
+            root.join(".obsidian/appearance.json"),
+            "{\"theme\":\"light\"}\n",
+        )
+        .expect("rewrite obsidian json");
+        fs::write(root.join("media/pic.png"), b"second bytes").expect("rewrite picture");
+
+        assert!(
+            auto_commit(&root, AutoCommitScope::NotesAndConfig).committed,
+            "JSON changes are configuration, so the default scope records them"
+        );
+        assert_eq!(commit_count(&root), baseline + 1);
+        let committed = String::from_utf8_lossy(
+            &assert_git_ok(&root, &["show", "--format=", "--name-only", "HEAD"]).stdout,
+        )
+        .to_string();
+        assert!(committed.contains("data.json"), "{committed}");
+        assert!(
+            committed.contains(".obsidian/appearance.json"),
+            "{committed}"
+        );
+        assert!(
+            !committed.contains("media/pic.png"),
+            "a picture still waits for the reader's media scope: {committed}"
+        );
+
+        let _ = fs::remove_dir_all(root);
+    }
+
+    /// A vault carrying the pre-iteration-115 mapping gets the JSON exemption before `git add`,
+    /// without Git LFS being installed.
+    #[test]
+    fn a_json_commit_migrates_an_older_gitattributes_block_first() {
+        if !git_available() {
+            return;
+        }
+        let root = temp_repo();
+        init_repo(&root);
+        fs::write(root.join("data.json"), "{\"version\":1}\n").expect("write json");
+        assert_git_ok(&root, &["add", "-A", "--", "."]);
+        assert_git_ok(&root, &["commit", "-m", "baseline"]);
+        fs::write(
+            root.join(GIT_ATTRIBUTES_PATH),
+            "# InkVault: media through Git LFS\n\
+             * filter=lfs diff=lfs merge=lfs -text\n\
+             *.md !filter !diff !merge text\n\
+             .inkvault/vault.json !filter !diff !merge text\n\
+             .gitattributes !filter !diff !merge text\n\
+             .gitignore !filter !diff !merge text\n",
+        )
+        .expect("write old mapping");
+        fs::write(root.join("data.json"), "{\"version\":2}\n").expect("rewrite json");
+
+        assert!(
+            auto_commit(&root, AutoCommitScope::NotesAndConfig).committed,
+            "the JSON change is committed under the default scope"
+        );
+        let stored =
+            String::from_utf8_lossy(&assert_git_ok(&root, &["show", "HEAD:data.json"]).stdout)
+                .to_string();
+        assert_eq!(stored, "{\"version\":2}\n", "JSON is an ordinary object");
+        let attributes = fs::read_to_string(root.join(GIT_ATTRIBUTES_PATH)).expect("mapping");
+        assert!(
+            attributes.contains("*.json !filter"),
+            "the JSON exemption reached the file Git reads: {attributes:?}"
+        );
+
+        let _ = fs::remove_dir_all(root);
+    }
+
     /// How many managed blocks a file carries.
     ///
     /// Compared line by line, not as a substring: the close marker **contains** the open marker's
@@ -3135,6 +3295,7 @@ mod tests {
         );
         for exemption in [
             "*.md !filter",
+            "*.json !filter",
             ".inkvault/vault.json !filter",
             ".gitattributes !filter",
         ] {
@@ -3360,8 +3521,15 @@ mod tests {
 
     /// The media rule as a predicate, which is what staging and the auto-commit both ask.
     #[test]
-    fn media_is_everything_that_is_not_a_note_or_the_vault_config() {
-        for path in ["note.md", "dir/NOTE.MD", ".inkvault/vault.json"] {
+    fn media_is_everything_that_is_not_a_note_or_json_configuration() {
+        for path in [
+            "note.md",
+            "dir/NOTE.MD",
+            ".inkvault/vault.json",
+            "data.json",
+            ".obsidian/appearance.json",
+            "dir/settings.JSON",
+        ] {
             assert!(!is_media_path(path), "{path} is not media");
         }
         for path in [

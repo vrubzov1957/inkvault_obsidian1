@@ -639,29 +639,6 @@ const FIND_REGEX_METACHARACTERS: &[char] = &[
     '^', '$', '.', '*', '+', '?', '(', ')', '[', ']', '{', '}', '|',
 ];
 
-/// Shown when a stepper runs into the end of the match set.
-///
-/// It names no other control: the steppers are the only controls that step, so there is nothing to
-/// point the writer at. A message that offered "press Find to wrap" would be describing a control
-/// that no longer wraps.
-const FIND_END_OF_MATCHES_NOTICE: &str = "No more matches below";
-const FIND_START_OF_MATCHES_NOTICE: &str = "No more matches above";
-/// Shown when the `Find` control ran off the end of the match set and continued from the top
-/// (iteration 93, item 10). It names what happened rather than reporting a failure: the control
-/// wrapped, which is what a reader pressing "next" at the end of the note is asking for.
-const FIND_WRAPPED_NOTICE: &str = "Reached the end — continued from the top";
-/// The counter's reading while the match set does not belong to the note's current revision.
-///
-/// Not "No matches": that is a claim about the note, and at this moment nobody knows it. The worker
-/// is re-asking the question the edit invalidated, so the bar says that instead. It is the ellipsis
-/// rather than a spinner because the bar has no room for a turning glyph and the answer arrives in
-/// one worker turn.
-const FIND_COUNT_PENDING_LABEL: &str = "Searching…";
-/// The same edge, appended to a replacement that did happen. Lower case, because it is the second
-/// half of a sentence rather than a sentence of its own.
-const FIND_NO_MORE_BELOW: &str = "no more matches below";
-const FIND_NO_MORE_ABOVE: &str = "no more matches above";
-
 /// The stroke around a find-bar match in the editor.
 ///
 /// 1 px, not 2: the outline sits *on* the text, so every pixel of stroke is a pixel of glyph it
@@ -3820,10 +3797,13 @@ impl WorkspaceWindow {
             );
             let terminal_notice = match &event.kind {
                 crate::plugins::read_aloud::RecordingEventKind::Finished { path, .. } => {
-                    Some(format!("TTS render saved to {}", path.display()))
+                    Some(tr_args(
+                        "TTS render saved to {path}",
+                        &[("path", &path.display().to_string())],
+                    ))
                 }
                 crate::plugins::read_aloud::RecordingEventKind::Failed { error, .. } => {
-                    Some(format!("TTS render failed: {error}"))
+                    Some(tr_args("TTS render failed: {error}", &[("error", error)]))
                 }
                 _ => None,
             };
@@ -4133,7 +4113,10 @@ impl WorkspaceWindow {
                 Ok(prepared) => prepared,
                 Err(error) => {
                     let _ = tx.send_blocking(AppEvent::OperationFailed {
-                        message: format!("Could not open the external file: {error}"),
+                        message: tr_args(
+                            "Could not open the external file: {error}",
+                            &[("error", &error.to_string())],
+                        ),
                     });
                     return;
                 }
@@ -4148,7 +4131,10 @@ impl WorkspaceWindow {
                 }
                 Err(error) => {
                     let _ = tx.send_blocking(AppEvent::OperationFailed {
-                        message: format!("Opened the external file, but refresh failed: {error}"),
+                        message: tr_args(
+                            "Opened the external file, but refresh failed: {error}",
+                            &[("error", &error.to_string())],
+                        ),
                     });
                 }
             }
@@ -4375,7 +4361,10 @@ impl WorkspaceWindow {
                 message,
             } => {
                 self.vault.loading_files.remove(&file_id);
-                self.show_notice(format!("Failed to open {}: {message}", relative_path.0))
+                self.show_notice(tr_args(
+                    "Failed to open {path}: {error}",
+                    &[("path", relative_path.0.as_str()), ("error", &message)],
+                ))
             }
             AppEvent::OperationFailed { message } => {
                 self.expected_self_rename = None;
@@ -4767,9 +4756,10 @@ impl WorkspaceWindow {
                 // it answers "no evidence", which is the documented rebuild behaviour.
                 self.reopen_spelling_vocabulary();
             }
-            AppEvent::WatcherFailed { message } => {
-                self.show_notice(format!("File watching unavailable: {message}"))
-            }
+            AppEvent::WatcherFailed { message } => self.show_notice(tr_args(
+                "File watching unavailable: {error}",
+                &[("error", &message)],
+            )),
             AppEvent::WatcherUsingPolling => self.show_notice(tr("Using polling for file changes")),
             AppEvent::OperationSucceeded { message } => {
                 self.expected_self_rename = None;
@@ -4810,9 +4800,9 @@ impl WorkspaceWindow {
                             tr("Original file was saved, but external workspace metadata could not be persisted"),
                         );
                     } else {
-                        self.show_notice(format!(
-                            "Saved original file: {}",
-                            original_path.display()
+                        self.show_notice(tr_args(
+                            "Saved original file: {path}",
+                            &[("path", &original_path.display().to_string())],
                         ));
                     }
                     if self.pending_external_remove_after_export.as_ref() == Some(&relative_path) {
@@ -4821,7 +4811,10 @@ impl WorkspaceWindow {
                     }
                 }
                 Err(message) => {
-                    self.show_notice(format!("Original file was not overwritten: {message}"));
+                    self.show_notice(tr_args(
+                        "Original file was not overwritten: {error}",
+                        &[("error", &message)],
+                    ));
                     if self.pending_external_remove_after_export.as_ref() == Some(&relative_path) {
                         self.pending_external_remove_after_export = None;
                         if let Some(prompt) = self.external_close_prompt.as_mut()
@@ -5403,7 +5396,10 @@ impl WorkspaceWindow {
                         "incremental search index flush failed"
                     );
                     let _ = events.try_send(AppEvent::OperationFailed {
-                        message: format!("Search index update failed: {error}"),
+                        message: tr_args(
+                            "Search index update failed: {error}",
+                            &[("error", &error.to_string())],
+                        ),
                     });
                 }
             }
@@ -7923,7 +7919,10 @@ impl WorkspaceWindow {
             return true;
         }
         if let Err(error) = validate_rename_stem(&edit.value) {
-            self.show_notice(format!("Rename rejected: {error}"));
+            self.show_notice(tr_args(
+                "Rename rejected: {error}",
+                &[("error", &error.to_string())],
+            ));
             return false;
         }
 
@@ -8293,7 +8292,7 @@ impl WorkspaceWindow {
                     }
                     Err(message) => {
                         let _ = tx.send_blocking(AppEvent::OperationFailed {
-                            message: format!("Rename failed: {message}"),
+                            message: tr_args("Rename failed: {error}", &[("error", &message)]),
                         });
                     }
                 }
@@ -8336,12 +8335,12 @@ impl WorkspaceWindow {
                                 .map(|path| path.to_string())
                                 .unwrap_or_else(|| "/".to_owned());
                         let _ = tx.send_blocking(AppEvent::OperationSucceeded {
-                            message: format!("Moved to {parent}"),
+                            message: tr_args("Moved to {parent}", &[("parent", &parent)]),
                         });
                     }
                     Err(message) => {
                         let _ = tx.send_blocking(AppEvent::OperationFailed {
-                            message: format!("Move failed: {message}"),
+                            message: tr_args("Move failed: {error}", &[("error", &message)]),
                         });
                     }
                 }
@@ -8366,9 +8365,12 @@ impl WorkspaceWindow {
                 match outcome {
                     Ok(()) => {
                         let message = if use_git_history {
-                            format!("Moved {} to the InkVault trash", from.file_name())
+                            tr_args(
+                                "Moved {name} to the InkVault trash",
+                                &[("name", from.file_name())],
+                            )
                         } else {
-                            format!("Moved {} to Trash", from.file_name())
+                            tr_args("Moved {name} to Trash", &[("name", from.file_name())])
                         };
                         let _ = tx.send_blocking(AppEvent::ItemsTrashed {
                             file_ids: affected_files,
@@ -8389,8 +8391,9 @@ impl WorkspaceWindow {
                             }
                             Err(error) => {
                                 let _ = tx.send_blocking(AppEvent::OperationFailed {
-                                    message: format!(
-                                        "Item was moved to Trash, but vault refresh failed: {error}"
+                                    message: tr_args(
+                                        "Item was moved to Trash, but vault refresh failed: {error}",
+                                        &[("error", &error.to_string())],
                                     ),
                                 });
                             }
@@ -8398,7 +8401,10 @@ impl WorkspaceWindow {
                     }
                     Err(error) => {
                         let _ = tx.send_blocking(AppEvent::OperationFailed {
-                            message: format!("Trash failed: {error}"),
+                            message: tr_args(
+                                "Trash failed: {error}",
+                                &[("error", &error.to_string())],
+                            ),
                         });
                     }
                 }
@@ -10571,9 +10577,12 @@ impl WorkspaceWindow {
         // run of directories to a message that is read in a glance.
         let file_name = file_name_from_relative_path(&pending.relative_path).to_owned();
         self.show_notice(if match_line.is_some() {
-            format!("Match in {file_name}")
+            tr_args("Match in {file_name}", &[("file_name", &file_name)])
         } else {
-            format!("{file_name} changed on disk — opened at the start")
+            tr_args(
+                "{file_name} changed on disk — opened at the start",
+                &[("file_name", &file_name)],
+            )
         });
         self.search.pending_jump = None;
     }
@@ -11043,40 +11052,14 @@ impl WorkspaceWindow {
         };
         let source = document.editor.source();
         let offset = offset.0.min(source.len());
-        let line = source[..offset]
-            .bytes()
-            .filter(|byte| *byte == b'\n')
-            .count();
-        if self.editor_source_line_is_on_screen(line) {
+        if self.editor_row_at_offset_is_visible(SourceOffset(offset)) == Some(true) {
             return;
         }
         self.editor.pending_centred_scroll_offset = Some(offset);
+        self.editor.centred_scroll_refined = false;
         self.editor.pending_scroll_line = None;
         self.editor.pending_scroll_source_line = None;
         self.editor.pending_scroll_offset_px = None;
-    }
-
-    /// Whether the block holding `source_line` is inside the editor viewport, whole.
-    ///
-    /// The list only knows the bounds of rows it has measured, and an unmeasured row is by definition
-    /// not one of the rows on screen, so a missing bound answers "no" and is treated as such.
-    ///
-    /// This is the one question measured row geometry is the right authority for: a hit test against
-    /// the viewport that is on screen right now, which is allowed to differ from frame to frame.
-    /// Deriving the *scrollbar* from measured rows is the mistake that was already fixed; this reads
-    /// the same numbers to answer the opposite kind of question.
-    fn editor_source_line_is_on_screen(&self, source_line: usize) -> bool {
-        let Some(map) = self.editor.current_projection() else {
-            return false;
-        };
-        let Some(item_ix) = map.block_index_for_source_line(source_line) else {
-            return false;
-        };
-        let Some(bounds) = self.editor_list.bounds_for_item(item_ix) else {
-            return false;
-        };
-        let viewport = self.editor_list.viewport_bounds();
-        bounds.top() >= viewport.top() && bounds.bottom() <= viewport.bottom()
     }
 
     /// Activate the link under `offset`, returning whether there was a link there at all.
@@ -11297,7 +11280,10 @@ impl WorkspaceWindow {
         self.editor.pending_scroll_line = None;
         self.editor.pending_scroll_offset_px = None;
         self.persist_app_settings();
-        self.show_notice(format!("Editor font {} pt", font_size.round() as u32));
+        self.show_notice(tr_args(
+            "Editor font {size} pt",
+            &[("size", &(font_size.round() as u32).to_string())],
+        ));
         cx.notify();
     }
 
@@ -11792,75 +11778,123 @@ impl WorkspaceWindow {
         cx: &mut Context<Self>,
     ) {
         self.scroll_editor_to_source_line(source_line, cx);
-        let row_offset = self.centred_scroll_row_offset(source_line, centre_offset);
-        self.centre_editor_list_on_top(source_line, row_offset);
+        // Two distinct jobs, decided by whether this frame has arrived at the block that holds the
+        // hit (iteration 115, correction pass).
+        //
+        // * The block is here → place the hit's own **row** in the middle, from the painted rows.
+        // * Still travelling → keep the intermediate frames on the plain half-viewport pull-up.
+        //
+        // The row path deliberately has no source-unit fallback. That approximation counts a
+        // wrapped block as a single line, so subtracting half a viewport from a later block's line
+        // number walks *past* it into the previous block — which is how a hit in a second paragraph
+        // ended up above the screen, and why the viewport jumped to the document start.
+        let hit_block = centre_offset.and_then(|offset| self.editor_block_for_offset(offset));
+        let arrived = match (centre_offset, hit_block) {
+            (Some(_), Some((block_index, _))) => {
+                self.editor.current_projection().is_some_and(|map| {
+                    map.block_index_for_source_line(source_line) == Some(block_index)
+                })
+            }
+            _ => false,
+        };
+        if arrived {
+            let (block_index, _) = hit_block.expect("arrived implies a resolved block");
+            let row_offset = centre_offset
+                .and_then(|offset| self.editor_row_offset_in_block(block_index, offset))
+                .unwrap_or(px(0.0));
+            self.centre_editor_list_on_top(block_index, row_offset);
+        } else {
+            self.centre_editor_list_above(source_line);
+        }
         self.sync_editor_top_anchor();
         cx.notify();
     }
 
-    /// How much the centred pull-up has to be shortened so the hit's own **row** lands in the middle.
+    /// Give a centred reveal whose block was not measurable one more frame.
     ///
-    /// Zero for every frame the tween is still travelling -- `source_line` is not the hit's line yet,
-    /// so the hit's row is not the row that frame is placing -- and zero whenever the geometry is not
-    /// measurable. That makes the tween's early frames the plain half-viewport rule and its last
-    /// frames the row-accurate one, without either state needing to be recorded.
-    fn centred_scroll_row_offset(
-        &self,
-        source_line: usize,
-        centre_offset: Option<usize>,
-    ) -> Pixels {
+    /// The tween's last frame has put the hit's block at the viewport top, so the hit is visible;
+    /// what is missing is the row offset that would land it in the middle. A block that has been
+    /// laid out exposes its rows on the next frame, so one re-armed request is enough.
+    /// `centred_scroll_refined` keeps this to one attempt per reveal: content that never lays out
+    /// stays at the block top (visible) instead of driving a request loop.
+    fn refine_centred_scroll(&mut self, centre_offset: Option<usize>) {
+        if self.editor.centred_scroll_refined {
+            return;
+        }
         let Some(offset) = centre_offset else {
-            return px(0.0);
+            return;
         };
         let Some((block_index, _)) = self.editor_block_for_offset(offset) else {
-            return px(0.0);
+            return;
         };
-        let Some(map) = self.editor.current_projection() else {
-            return px(0.0);
-        };
-        if map.block_index_for_source_line(source_line) != Some(block_index) {
-            return px(0.0);
+        if self
+            .editor_row_offset_in_block(block_index, offset)
+            .is_some()
+        {
+            return;
         }
-        self.editor_row_offset_in_block(block_index, offset)
-            .unwrap_or(px(0.0))
+        self.editor.centred_scroll_refined = true;
+        self.editor.pending_centred_scroll_offset = Some(offset);
     }
 
-    /// Pull the viewport up by half its own height, so the row at its top edge lands in the middle.
+    /// Put the row `row_offset` pixels into `block_index` in the middle of the viewport.
     ///
-    /// `row_offset` is how far the row being centred sits below the top of its block. Subtracting it
-    /// is what centres a *row* instead of a block: the block's top is what the list can address, and
-    /// for a wrapped line the row the hit is on is somewhere inside it.
+    /// `row_offset` is how far the row sits below the top of its block, so subtracting it from the
+    /// block's own top is what centres a *row* rather than a block: the list can only address a
+    /// block, and for a wrapped line the row the hit is on is somewhere inside it.
     ///
-    /// The pull-up is addressed **by index**, through the editor's stable source-line units, and
-    /// never with `ListState::scroll_by`. `scroll_by` resolves its distance through the list's
-    /// measured-height summary, and this list measures only what it paints, so every block between
-    /// the document start and a far hit counts as zero height: the summary is a lower bound, and a
-    /// pull-up resolved against it lands *short* — above the hit, off screen. That is the report
-    /// this answers. [`editor_offset_for_units`] converts the same distance into an
-    /// `(item, pixels into item)` pair instead, which the list honours as written, and it is the
-    /// same two steps the scrollbar's own `progress -> offset` direction takes.
-    ///
-    /// The distance is converted from pixels to source lines with the block's own line metric, and
-    /// the landing clamps at the document start — which is what keeps a hit near the top of a note
-    /// on screen instead of scrolling to a line that does not exist above it.
-    fn centre_editor_list_on_top(&self, source_line: usize, row_offset: Pixels) {
-        let half_viewport = f32::from(self.editor_list.viewport_bounds().size.height) / 2.0;
-        let pull_up = half_viewport - f32::from(row_offset);
-        if pull_up <= 0.0 {
+    /// The answer comes from the painted rows and from nothing else. Those distances are a property
+    /// of the content (the frame's scroll cancels out), so a snapshot one frame old is still the
+    /// right authority. A block no frame has laid out has no rows, and then no pull-up is applied:
+    /// [`Self::scroll_editor_to_source_line`] has already put the block's own top at the viewport's
+    /// top, which guarantees the hit is on screen. The caller re-arms the request, so the frame
+    /// after the layout centres the row exactly instead of guessing across unpainted content.
+    fn centre_editor_list_on_top(&self, block_index: usize, row_offset: Pixels) {
+        let item_count = self.editor_list.item_count();
+        if item_count == 0 {
             return;
         }
+        let block_index = block_index.min(item_count - 1);
+        let rows = self.editor_pointer_rows.borrow();
+        let Some(offset) = centred_offset_from_rows(
+            &rows,
+            item_count,
+            block_index,
+            row_offset,
+            f32::from(self.editor_list.viewport_bounds().size.height),
+        ) else {
+            return;
+        };
+        drop(rows);
+        self.editor_list.scroll_to(offset);
+    }
+
+    /// The intermediate frames of a centred travel: half a viewport back from `source_line`.
+    ///
+    /// This is the approximation the tween uses until it reaches the hit's own block, and it is
+    /// only ever used *above* that block. The pull-up is addressed **by index**, through the
+    /// editor's stable source-line units, and never with `ListState::scroll_by`. `scroll_by`
+    /// resolves its distance through the list's measured-height summary, and this list measures
+    /// only what it paints, so every block between the document start and a far hit counts as zero
+    /// height: the summary is a lower bound, and a pull-up resolved against it lands *short* —
+    /// above the hit, off screen. [`editor_offset_for_units`] converts the same distance into an
+    /// `(item, pixels into item)` pair instead, which the list honours as written, and it is the
+    /// same two steps the scrollbar's own `progress -> offset` direction takes.
+    fn centre_editor_list_above(&self, source_line: usize) {
         let item_count = self.editor_list.item_count();
+        if item_count == 0 {
+            return;
+        }
         let Some(map) = self.editor.current_projection() else {
             return;
         };
-        // The hit's own line metric is the one that turns this pull-up into lines: `row_offset` was
-        // measured inside the hit's block, so the same metric has to convert it back.
         let anchor_block = map
             .block_index_for_source_line(source_line)
             .unwrap_or(0)
-            .min(item_count.saturating_sub(1));
+            .min(item_count - 1);
         let metric = self.editor_block_line_metric(anchor_block).max(1.0);
-        let target_units = source_line as f32 - pull_up / metric;
+        let half_viewport = f32::from(self.editor_list.viewport_bounds().size.height) / 2.0;
+        let target_units = source_line as f32 - half_viewport / metric;
         let offset = editor_offset_for_units(map, target_units, item_count, |block| {
             self.editor_block_line_metric(block)
         });
@@ -11909,6 +11943,72 @@ impl WorkspaceWindow {
         let layout_byte = local_byte.saturating_sub(row.visible_offset);
         let (row_top, _width) = row.layout.as_ref()?.spoken_row_extent(layout_byte)?;
         Some((row_top - block_top).max(px(0.0)))
+    }
+
+    /// The painted rectangle of the visual row that holds `offset`, in window coordinates.
+    ///
+    /// A find hit is a byte range, and its visibility is a question about **the row it starts on**,
+    /// not about its block (iteration 115, correction pass). The previous check asked whether the
+    /// whole block was inside the viewport: a wrapped paragraph taller than the viewport therefore
+    /// read as "off screen" even while the hit was in the middle of the screen, and every press
+    /// re-centred the same paragraph. This answers the row itself.
+    ///
+    /// `None` when no frame has painted the block yet, or when the byte has no visible counterpart
+    /// (a collapsed construct, a picture): "not measurable" is not "visible", and the caller must
+    /// scroll rather than assume the hit is already on screen.
+    fn editor_row_bounds_at_offset(&self, offset: SourceOffset) -> Option<Bounds<Pixels>> {
+        let map = self.editor.current_projection()?;
+        // The captured rows belong to the list only while the two describe the same content; the
+        // same test `editor_row_offset_in_block` uses.
+        if self.editor_list.item_count() != map.blocks.len() {
+            return None;
+        }
+        // Window coordinates are only meaningful for the scroll position they were captured at.
+        // Unlike the centring arithmetic (whose distances cancel), a visibility answer does not
+        // survive a scroll, so a stale snapshot is "unknown" and the caller scrolls.
+        if !self.editor_pointer_rows_are_current() {
+            return None;
+        }
+        let (block_index, _) = self.editor_block_for_offset(offset.0)?;
+        let block = map.blocks.get(block_index)?;
+        let local_byte = editor_block::source_to_visible_byte(block, offset)?;
+        let rows = self.editor_pointer_rows.borrow();
+        // A block may be painted as several rows (a table row per cell set, a hanging marker plus
+        // its body). Pick the row whose byte span contains the hit; the first one is the fallback
+        // for layouts that do not carry a length.
+        let row = rows
+            .iter()
+            .filter(|row| row.block_index == block_index)
+            .find(|row| {
+                row.layout.as_ref().is_some_and(|layout| {
+                    local_byte >= row.visible_offset
+                        && local_byte <= row.visible_offset.saturating_add(layout.len())
+                })
+            })
+            .or_else(|| rows.iter().find(|row| row.block_index == block_index))?;
+        let layout = row.layout.as_ref()?;
+        let layout_byte = local_byte.saturating_sub(row.visible_offset);
+        let (top, width) = layout.spoken_row_extent(layout_byte)?;
+        Some(Bounds::new(
+            Point {
+                x: row.bounds.left(),
+                y: top,
+            },
+            size(width.max(px(1.0)), layout.line_height()),
+        ))
+    }
+
+    /// Whether the visual row holding `offset` is fully inside the editor viewport.
+    ///
+    /// `None` means the row cannot be measured yet, which a caller must treat as "bring it into
+    /// view": a hit that is never measured is exactly the hit the reader reports as "found outside
+    /// the visible area".
+    fn editor_row_at_offset_is_visible(&self, offset: SourceOffset) -> Option<bool> {
+        let bounds = self.editor_row_bounds_at_offset(offset)?;
+        Some(row_rect_is_visible(
+            bounds,
+            self.editor_list.viewport_bounds(),
+        ))
     }
 
     /// The block that presents the source byte `offset`, and the source line the list addresses it
@@ -12120,6 +12220,9 @@ impl WorkspaceWindow {
                             request.centre_offset,
                             cx,
                         );
+                        if step == frames {
+                            workspace.refine_centred_scroll(request.centre_offset);
+                        }
                     } else {
                         workspace.scroll_editor_to_source_line(line, cx);
                     }
@@ -13422,7 +13525,10 @@ impl WorkspaceWindow {
                 });
                 if let Err(error) = replaced {
                     let _ = this.update(cx, |workspace, cx| {
-                        workspace.show_notice(format!("Could not switch vault window: {error}"));
+                        workspace.show_notice(tr_args(
+                            "Could not switch vault window: {error}",
+                            &[("error", &error.to_string())],
+                        ));
                         workspace.show_notice(tr("Could not switch vault window"));
                         cx.notify();
                     });
@@ -13440,7 +13546,10 @@ impl WorkspaceWindow {
                             prompt.error = Some(message);
                         }
                     } else {
-                        workspace.show_notice(format!("Could not open vault: {message}"));
+                        workspace.show_notice(tr_args(
+                            "Could not open vault: {error}",
+                            &[("error", &message)],
+                        ));
                     }
                     cx.notify();
                 });
@@ -13941,7 +14050,10 @@ impl WorkspaceWindow {
         };
         if let Err(error) = result {
             tracing::warn!(%error, "failed to persist vault metadata");
-            self.show_notice(format!("Vault metadata persistence failed: {error}"));
+            self.show_notice(tr_args(
+                "Vault metadata persistence failed: {error}",
+                &[("error", &error.to_string())],
+            ));
         }
     }
 
@@ -13980,7 +14092,10 @@ impl WorkspaceWindow {
         self.app.settings.normalize();
         if let Err(error) = save_settings(&self.app.settings) {
             tracing::warn!(%error, "failed to persist app settings");
-            self.show_notice(format!("Settings persistence failed: {error}"));
+            self.show_notice(tr_args(
+                "Settings persistence failed: {error}",
+                &[("error", &error.to_string())],
+            ));
         }
         self.persist_vault_presentation();
     }
@@ -16261,12 +16376,24 @@ impl WorkspaceWindow {
         }
         let closed = before.saturating_sub(self.vault.tabs.len());
         let deferred = requested.saturating_sub(closed);
-        let mut message = format!("Closed {closed} of {requested} tabs");
+        let mut message = tr_args(
+            "Closed {closed} of {requested} tabs",
+            &[
+                ("closed", &closed.to_string()),
+                ("requested", &requested.to_string()),
+            ],
+        );
         if deferred > 0 {
-            message.push_str(&format!("; {deferred} waiting for save"));
+            message.push_str(&tr_args(
+                "; {count} waiting for save",
+                &[("count", &deferred.to_string())],
+            ));
         }
         if skipped_locked > 0 {
-            message.push_str(&format!("; {skipped_locked} locked"));
+            message.push_str(&tr_args(
+                "; {count} locked",
+                &[("count", &skipped_locked.to_string())],
+            ));
         }
         self.show_notice(message);
         cx.notify();
@@ -16305,7 +16432,10 @@ impl WorkspaceWindow {
             return;
         }
         self.show_notice(match color {
-            Some(color) => format!("Tab labelled {}", tab_label_color_name(color)),
+            Some(color) => tr_args(
+                "Tab labelled {color}",
+                &[("color", tab_label_color_name(color))],
+            ),
             None => tr("Tab label cleared").to_owned(),
         });
         self.mark_session_dirty();
@@ -16670,13 +16800,18 @@ impl WorkspaceWindow {
                     if encrypted {
                         let result = (|| {
                             let relative = root.relative_utf8(&path).map_err(|_| {
-                                "Save Copy destination must remain inside the protected vault".to_owned()
+                                tr("Save Copy destination must remain inside the protected vault")
+                                    .to_owned()
                             })?;
                             storage.create_file(&relative, &raw).map_err(|error| {
-                                format!("Could not create encrypted copy: {error}")
+                                tr_args(
+                                    "Could not create encrypted copy: {error}",
+                                    &[("error", &error.to_string())],
+                                )
                             })?;
                             let tree = storage.scan(Some(&baseline)).map_err(|_| {
-                                "Encrypted copy was saved, but the vault tree could not be refreshed".to_owned()
+                                tr("Encrypted copy was saved, but the vault tree could not be refreshed")
+                                    .to_owned()
                             })?;
                             Ok::<_, String>((relative, tree))
                         })();
@@ -16685,7 +16820,10 @@ impl WorkspaceWindow {
                                 let deltas = inkvault_core::vault::diff_vault_snapshots(&baseline, &tree);
                                 let _ = tx.send_blocking(AppEvent::VaultReconciled { tree, deltas });
                                 let _ = tx.send_blocking(AppEvent::OperationSucceeded {
-                                    message: format!("Saved encrypted copy as {}", relative.file_name()),
+                                    message: tr_args(
+                                        "Saved encrypted copy as {name}",
+                                        &[("name", relative.file_name())],
+                                    ),
                                 });
                             }
                             Err(message) => { let _ = tx.send_blocking(AppEvent::OperationFailed { message }); }
@@ -16693,7 +16831,10 @@ impl WorkspaceWindow {
                     } else {
                         let event = match write_copy_atomic(&path, &raw) {
                             Ok(()) => AppEvent::OperationSucceeded {
-                                message: format!("Saved copy to {}", path.display()),
+                                message: tr_args(
+                                    "Saved copy to {path}",
+                                    &[("path", &path.display().to_string())],
+                                ),
                             },
                             Err(message) => AppEvent::OperationFailed { message },
                         };
@@ -16819,7 +16960,10 @@ impl WorkspaceWindow {
                 }
                 Ok((_snapshot, Err(message))) => {
                     tracing::warn!(%message, "failed to persist vault session");
-                    self.show_notice(format!("Session state could not be saved: {message}"));
+                    self.show_notice(tr_args(
+                        "Session state could not be saved: {error}",
+                        &[("error", &message)],
+                    ));
                     if self.session_dirty_since.is_none() {
                         self.session_dirty_since = Some(Instant::now());
                     }
@@ -16906,7 +17050,10 @@ impl WorkspaceWindow {
                 }
                 Ok((_snapshot, Err(message))) => {
                     tracing::warn!(%message, "failed to persist vault decorations");
-                    self.show_notice(format!("File/folder labels could not be saved: {message}"));
+                    self.show_notice(tr_args(
+                        "File/folder labels could not be saved: {error}",
+                        &[("error", &message)],
+                    ));
                     if self.decorations_dirty_since.is_none() {
                         self.decorations_dirty_since = Some(Instant::now());
                     }
@@ -17511,7 +17658,10 @@ impl WorkspaceWindow {
             }
             Err(error) => {
                 let _ = tx.send_blocking(AppEvent::OperationFailed {
-                    message: format!("Temporary files refreshed incompletely: {error}"),
+                    message: tr_args(
+                        "Temporary files refreshed incompletely: {error}",
+                        &[("error", &error.to_string())],
+                    ),
                 });
             }
         });
@@ -17590,7 +17740,10 @@ impl WorkspaceWindow {
                 {
                     prompt.waiting = false;
                 }
-                self.show_notice(format!("Temporary mirror could not be removed: {error}"));
+                self.show_notice(tr_args(
+                    "Temporary mirror could not be removed: {error}",
+                    &[("error", &error.to_string())],
+                ));
                 false
             }
         }
@@ -20205,7 +20358,7 @@ impl WorkspaceWindow {
             // heading only has to be *visible*, and it usually already is.
             //
             // The visibility test reads the geometry of the frame that is on screen, the same way
-            // `editor_source_line_is_on_screen` does: `bounds_for_item` answers `None` for a row the
+            // the old block test did: `bounds_for_item` answers `None` for a row the
             // list has not measured, which is by definition a row outside the painted window.
             let changed = self.outline_last_active_row != active;
             let off_screen = active.is_some_and(|active| {
@@ -23090,8 +23243,36 @@ impl WorkspaceWindow {
             if item_count == 0 {
                 self.editor.top_visible_line = 0;
                 self.editor.scrolled_from_top = false;
+                // The list has not materialised yet (the first frame of a newly opened note). Keep
+                // the request: consuming it here would drop the find hit, and the next frame that
+                // has blocks would no longer know where to go (iteration 115, correction pass).
+                self.editor.pending_centred_scroll_offset = Some(offset);
+                cx.notify();
             } else if list_was_current {
-                self.request_animated_editor_scroll_centred(source_line, Some(offset));
+                // Animate, whether or not the hit's row is measurable yet. The tween travels to
+                // the hit's line; its last frame centres the row when the block has laid out by
+                // then, and otherwise leaves the block at the top and arms one refinement frame
+                // (`refine_centred_scroll`). Scrolling to the block top here instead would trade
+                // the animation for a jump and still need the same refinement.
+                //
+                // The refinement itself is applied directly, not as a second tween: the arrival
+                // is already on screen and the correction is at most the row's offset inside its
+                // block, so animating it would only delay the exact landing. It runs on the first
+                // frame whose captured rows can measure the hit.
+                let anchor_block = target
+                    .map(|(block_index, _)| block_index)
+                    .unwrap_or(0)
+                    .min(item_count - 1);
+                if self.editor.centred_scroll_refined
+                    && self
+                        .editor_row_offset_in_block(anchor_block, offset)
+                        .is_some()
+                {
+                    self.editor.centred_scroll_refined = false;
+                    self.scroll_editor_to_source_line_centred(source_line, Some(offset), cx);
+                } else {
+                    self.request_animated_editor_scroll_centred(source_line, Some(offset));
+                }
             } else {
                 let item_ix = target
                     .map(|(block_index, _)| block_index)
@@ -23101,14 +23282,14 @@ impl WorkspaceWindow {
                     item_ix,
                     offset_in_item: px(0.0),
                 });
-                // The list is not current, so this frame *is* the arrival and no tween follows to
-                // refine it. The row is measured here for the same reason the tween measures it on
-                // its last frame; an unmeasured block answers zero, and `centre_editor_list_on_top`
-                // then pins the block to the top edge rather than resolving a pull-up against a
-                // height summary that does not describe the blocks between here and the hit.
-                let row_offset = self.centred_scroll_row_offset(source_line, Some(offset));
-                self.centre_editor_list_on_top(source_line, row_offset);
                 self.sync_editor_top_anchor();
+                // The list was just rebuilt, so the rows this frame could read describe the
+                // previous document. The block's own top is the landing for now; the queued tween
+                // measures the hit's row on its frames, once this frame has painted the block, and
+                // centres it then (iteration 115, item 1a). Without the tween a find after an edit
+                // — the one case where the list is always rebuilt — left a deep hit below the
+                // screen.
+                self.request_animated_editor_scroll_centred(source_line, Some(offset));
             }
         } else if let Some(source_line) = self.editor.pending_scroll_source_line.take() {
             // The sub-block offset the viewport was left at (iteration 98, item 1). It is read once,
@@ -23508,7 +23689,7 @@ impl WorkspaceWindow {
                 .editor
                 .document_stats_label(document_id, revision, &source);
             let selection_stats = selected_character_count(&source, selection)
-                .map(|count| format!("Selected: {count}"));
+                .map(|count| tr_args("Selected: {count}", &[("count", &count.to_string())]));
             (document_stats, selection_stats)
         } else {
             (String::new(), None)

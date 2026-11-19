@@ -5,7 +5,7 @@
 //! back by `mod.rs`, and the methods resolve by type, so no call site moves.
 
 use super::*;
-use crate::i18n::tr;
+use crate::i18n::{tr, tr_args};
 use gpui::{Anchor, RenderImage, anchored, point};
 
 /// The element id of one profile row in the document menu. Static per profile, so the id is a
@@ -1569,7 +1569,10 @@ impl WorkspaceWindow {
                             .flex_none()
                             .text_size(ui_text_px(&self.app.settings, 16.0))
                             .text_color(TEXT)
-                            .child(format!("Save changes to {display_name}?")),
+                            .child(tr_args(
+                                "Save changes to {name}?",
+                                &[("name", &display_name)],
+                            )),
                     )
                     .child(
                         div()

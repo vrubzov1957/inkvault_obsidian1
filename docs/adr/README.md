@@ -479,3 +479,11 @@ Changes to the architectural rules in the implementation handbook require an ADR
   selection-history entries, and undo/redo/IME snapshots drop the dependency's write-only
   `history_selections` entirely; the 256-entry undo stack therefore stores one selection per record
   instead of a copy of the whole history.
+- [ADR-0257](0257-iteration-115-find-anchors-on-the-caret-and-centres-its-row.md) — find navigation
+  re-anchors on the caret after it moves (Sublime Text 4's ordering) and centres the hit's own
+  painted row rather than a source-line estimate, which is what brings a hit deep inside a
+  soft-wrapped line into view.
+- [ADR-0258](0258-iteration-115-json-is-configuration-not-media.md) — `*.json` is configuration in
+  the same class as `.inkvault/vault.json`: the default auto-commit records it and the managed
+  `.gitattributes` block keeps it out of Git LFS, while pictures and other attachments still follow
+  the reader's media choice.

@@ -4,7 +4,7 @@
 //! `mod.rs` is still callable from here; only what the parent calls back carries `pub(super)`.
 
 use super::*;
-use crate::i18n::tr;
+use crate::i18n::{tr, tr_args};
 
 impl WorkspaceWindow {
     fn plugin_transform_preflight(&mut self, plugin_id: &str) -> bool {
@@ -188,7 +188,10 @@ impl WorkspaceWindow {
         };
         if self.plugin_worker.try_run(PluginRunRequest { invocation }) {
             self.plugin_in_flight = Some(request_id);
-            self.show_notice(format!("Running {command_title}…"));
+            self.show_notice(tr_args(
+                "Running {command}…",
+                &[("command", &command_title)],
+            ));
         } else {
             self.show_notice(tr("Plugin worker queue is busy; try again"));
         }
@@ -216,7 +219,10 @@ impl WorkspaceWindow {
             Ok(output) => output,
             Err(error) => {
                 self.record_plugin_fault(&invocation.plugin_id);
-                self.show_notice(format!("Plugin transform failed: {error}"));
+                self.show_notice(tr_args(
+                    "Plugin transform failed: {error}",
+                    &[("error", &error.to_string())],
+                ));
                 cx.notify();
                 return;
             }
@@ -225,7 +231,10 @@ impl WorkspaceWindow {
             Ok(plan) => plan,
             Err(error) => {
                 self.record_plugin_fault(&invocation.plugin_id);
-                self.show_notice(format!("Plugin output rejected: {error}"));
+                self.show_notice(tr_args(
+                    "Plugin output rejected: {error}",
+                    &[("error", &error.to_string())],
+                ));
                 cx.notify();
                 return;
             }
@@ -364,7 +373,10 @@ impl WorkspaceWindow {
             }
             Some(Ok(None)) => self.show_notice(tr("Plugin transform produced no source change")),
             Some(Err(error)) => {
-                self.show_notice(format!("Plugin preview could not be applied: {error}"));
+                self.show_notice(tr_args(
+                    "Plugin preview could not be applied: {error}",
+                    &[("error", &error.to_string())],
+                ));
             }
             None => self.show_notice(tr("Plugin target document is no longer loaded")),
         }
@@ -534,7 +546,10 @@ impl WorkspaceWindow {
                                         div()
                                             .text_size(ui_text_px(&self.app.settings, 14.0))
                                             .text_color(TEXT_CHROME)
-                                            .child(format!("Run {}", picker.plugin_name)),
+                                            .child(tr_args(
+                                                "Run {plugin}",
+                                                &[("plugin", &picker.plugin_name)],
+                                            )),
                                     )
                                     .when_some(picker.target_file_name.clone(), |header, name| {
                                         header.child(

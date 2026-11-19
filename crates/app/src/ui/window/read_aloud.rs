@@ -4,7 +4,7 @@
 //! `mod.rs` is still callable from here; only what the parent calls back carries `pub(super)`.
 
 use super::*;
-use crate::i18n::tr;
+use crate::i18n::{tr, tr_args};
 
 impl WorkspaceWindow {
     fn plugin_tts_backend(&self, plugin_id: &str, provider_id: &str) -> Option<PluginTtsBackend> {
@@ -45,9 +45,12 @@ impl WorkspaceWindow {
         self.plugin_tts_backend(&settings.plugin_id, &settings.provider)
             .map(|backend| SpeechBackend::Plugin(Box::new(backend)))
             .ok_or_else(|| {
-                format!(
-                    "TTS provider `{}:{}` is not enabled or installed",
-                    settings.plugin_id, settings.provider
+                tr_args(
+                    "TTS provider `{plugin}:{provider}` is not enabled or installed",
+                    &[
+                        ("plugin", &settings.plugin_id),
+                        ("provider", &settings.provider),
+                    ],
                 )
             })
     }
@@ -476,13 +479,11 @@ impl WorkspaceWindow {
         match self.read_aloud.status {
             PlaybackStatus::Idle => tr("Ready").into(),
             PlaybackStatus::Preparing => match &self.read_aloud_backend {
-                SpeechBackend::Plugin(backend) => {
-                    format!(
-                        "TTS request in progress · waiting for {} synthesis…",
-                        backend.display_name()
-                    )
-                }
-                SpeechBackend::System => "Starting system voice…".into(),
+                SpeechBackend::Plugin(backend) => tr_args(
+                    "TTS request in progress · waiting for {provider} synthesis…",
+                    &[("provider", backend.display_name())],
+                ),
+                SpeechBackend::System => tr("Starting system voice…").into(),
             },
             PlaybackStatus::Playing => tr("Playing").into(),
             PlaybackStatus::Paused => tr("Paused").into(),
@@ -493,27 +494,27 @@ impl WorkspaceWindow {
 
     fn read_aloud_buffer_debug_line(&self, offset: usize) -> String {
         let slot = match offset {
-            0 => "NOW",
-            1 => "NEXT",
-            _ => "+2",
+            0 => tr("NOW"),
+            1 => tr("NEXT"),
+            _ => tr("+2"),
         };
         let Some(plan) = self.read_aloud.plan.as_ref() else {
-            return format!("{slot} · empty");
+            return tr_args("{slot} · empty", &[("slot", slot)]);
         };
         let segment_index = self.read_aloud.index.saturating_add(offset);
         let Some(segment) = plan.segments.get(segment_index) else {
-            return format!("{slot} · end");
+            return tr_args("{slot} · end", &[("slot", slot)]);
         };
         let debug = self.read_aloud.buffer_item(segment_index);
         let state = match debug.state {
-            BufferItemState::Empty => "empty",
-            BufferItemState::Waiting => "waiting",
-            BufferItemState::Rendering => "rendering",
-            BufferItemState::Retrying => "retrying",
-            BufferItemState::Ready => "ready",
-            BufferItemState::Cached => "cached",
-            BufferItemState::Playing => "playing",
-            BufferItemState::Failed => "failed",
+            BufferItemState::Empty => tr("empty"),
+            BufferItemState::Waiting => tr("waiting"),
+            BufferItemState::Rendering => tr("rendering"),
+            BufferItemState::Retrying => tr("retrying"),
+            BufferItemState::Ready => tr("ready"),
+            BufferItemState::Cached => tr("cached"),
+            BufferItemState::Playing => tr("playing"),
+            BufferItemState::Failed => tr("failed"),
         };
         let characters = debug.metrics.map_or_else(
             || segment.text.chars().count(),
@@ -521,41 +522,79 @@ impl WorkspaceWindow {
         );
         let retry_suffix = debug.retry.map_or_else(String::new, |retry| {
             let scope = if retry.foreground_only {
-                " · foreground only"
+                tr(" · foreground only")
             } else {
                 ""
             };
-            format!(
-                " · attempt {} in {}ms{}",
-                retry.next_attempt,
-                retry.delay.as_millis(),
-                scope
+            tr_args(
+                " · attempt {attempt} in {delay}ms{scope}",
+                &[
+                    ("attempt", &retry.next_attempt.to_string()),
+                    ("delay", &retry.delay.as_millis().to_string()),
+                    ("scope", scope),
+                ],
             )
         });
+        let characters = characters.to_string();
         let Some(metrics) = debug.metrics else {
-            return format!("{slot} · {state} · {characters} chars{retry_suffix}");
+            return tr_args(
+                "{slot} · {state} · {characters} chars{retry}",
+                &[
+                    ("slot", slot),
+                    ("state", state),
+                    ("characters", &characters),
+                    ("retry", &retry_suffix),
+                ],
+            );
         };
         if metrics.render_seconds <= f64::EPSILON {
-            return format!("{slot} · {state} · {characters} chars · system voice");
+            return tr_args(
+                "{slot} · {state} · {characters} chars · system voice",
+                &[
+                    ("slot", slot),
+                    ("state", state),
+                    ("characters", &characters),
+                ],
+            );
         }
-        let mut line = format!(
-            "{slot} · {state} · {characters} chars · {:.2}s render",
-            metrics.render_seconds
+        let mut line = tr_args(
+            "{slot} · {state} · {characters} chars · {render}s render",
+            &[
+                ("slot", slot),
+                ("state", state),
+                ("characters", &characters),
+                ("render", &format!("{:.2}", metrics.render_seconds)),
+            ],
         );
         if let Some(chars_per_second) = metrics.chars_per_second() {
-            line.push_str(&format!(" · {chars_per_second:.0} char/s"));
+            line.push_str(&tr_args(
+                " · {rate} char/s",
+                &[("rate", &format!("{chars_per_second:.0}"))],
+            ));
         }
         if let Some(audio_seconds) = metrics.audio_seconds {
-            line.push_str(&format!(" · {audio_seconds:.2}s audio"));
+            line.push_str(&tr_args(
+                " · {seconds}s audio",
+                &[("seconds", &format!("{audio_seconds:.2}"))],
+            ));
         }
         if let Some(trailing_silence) = metrics.trailing_silence_seconds {
-            line.push_str(&format!(" · {trailing_silence:.3}s tail-silence"));
+            line.push_str(&tr_args(
+                " · {seconds}s tail-silence",
+                &[("seconds", &format!("{trailing_silence:.3}"))],
+            ));
         }
         if let Some(factor) = metrics.audio_realtime_factor() {
-            line.push_str(&format!(" · {factor:.2}× audio/render"));
+            line.push_str(&tr_args(
+                " · {factor}× audio/render",
+                &[("factor", &format!("{factor:.2}"))],
+            ));
         }
         if metrics.attempts > 1 {
-            line.push_str(&format!(" · {} attempts", metrics.attempts));
+            line.push_str(&tr_args(
+                " · {count} attempts",
+                &[("count", &metrics.attempts.to_string())],
+            ));
         }
         line.push_str(&retry_suffix);
         line
@@ -619,23 +658,38 @@ impl WorkspaceWindow {
                 tr("Idle · provider output is rendered independently from playback").into()
             }
             RecordingStatus::Rendering => {
-                let mut line = format!(
-                    "Rendering {} / {} chunks",
-                    self.read_aloud_recording.rendered, self.read_aloud_recording.total
+                let mut line = tr_args(
+                    "Rendering {rendered} / {total} chunks",
+                    &[
+                        ("rendered", &self.read_aloud_recording.rendered.to_string()),
+                        ("total", &self.read_aloud_recording.total.to_string()),
+                    ],
                 );
                 if let Some(metrics) = self.read_aloud_recording.last_metrics {
-                    line.push_str(&format!(
-                        " · {} chars in {:.2}s",
-                        metrics.characters, metrics.render_seconds
+                    line.push_str(&tr_args(
+                        " · {characters} chars in {seconds}s",
+                        &[
+                            ("characters", &metrics.characters.to_string()),
+                            ("seconds", &format!("{:.2}", metrics.render_seconds)),
+                        ],
                     ));
                     if let Some(trailing_silence) = metrics.trailing_silence_seconds {
-                        line.push_str(&format!(" · {trailing_silence:.3}s tail-silence"));
+                        line.push_str(&tr_args(
+                            " · {seconds}s tail-silence",
+                            &[("seconds", &format!("{trailing_silence:.3}"))],
+                        ));
                     }
                     if let Some(factor) = metrics.audio_realtime_factor() {
-                        line.push_str(&format!(" · {factor:.2}× audio/render"));
+                        line.push_str(&tr_args(
+                            " · {factor}× audio/render",
+                            &[("factor", &format!("{factor:.2}"))],
+                        ));
                     }
                     if metrics.attempts > 1 {
-                        line.push_str(&format!(" · {} attempts", metrics.attempts));
+                        line.push_str(&tr_args(
+                            " · {count} attempts",
+                            &[("count", &metrics.attempts.to_string())],
+                        ));
                     }
                 }
                 line
@@ -645,22 +699,29 @@ impl WorkspaceWindow {
                 .output_path
                 .as_ref()
                 .map(|path| {
-                    format!(
-                        "Finished · {} / {} chunks · {}",
-                        self.read_aloud_recording.rendered,
-                        self.read_aloud_recording.total,
-                        path.display()
+                    tr_args(
+                        "Finished · {rendered} / {total} chunks · {path}",
+                        &[
+                            ("rendered", &self.read_aloud_recording.rendered.to_string()),
+                            ("total", &self.read_aloud_recording.total.to_string()),
+                            ("path", &path.display().to_string()),
+                        ],
                     )
                 })
-                .unwrap_or_else(|| "Finished".into()),
-            RecordingStatus::Error => format!(
-                "Failed after {} / {} chunks · {}",
-                self.read_aloud_recording.rendered,
-                self.read_aloud_recording.total,
-                self.read_aloud_recording
-                    .error
-                    .as_deref()
-                    .unwrap_or("unknown recording error")
+                .unwrap_or_else(|| tr("Finished").into()),
+            RecordingStatus::Error => tr_args(
+                "Failed after {rendered} / {total} chunks · {error}",
+                &[
+                    ("rendered", &self.read_aloud_recording.rendered.to_string()),
+                    ("total", &self.read_aloud_recording.total.to_string()),
+                    (
+                        "error",
+                        self.read_aloud_recording
+                            .error
+                            .as_deref()
+                            .unwrap_or_else(|| tr("unknown recording error")),
+                    ),
+                ],
             ),
         }
     }
@@ -1141,7 +1202,10 @@ impl WorkspaceWindow {
             match self.start_read_aloud_render_job(job) {
                 Ok(()) => break,
                 Err(error) => {
-                    self.show_notice(format!("TTS render queue item failed to start: {error}"));
+                    self.show_notice(tr_args(
+                        "TTS render queue item failed to start: {error}",
+                        &[("error", &error)],
+                    ));
                 }
             }
         }
@@ -1186,9 +1250,12 @@ impl WorkspaceWindow {
             )));
         }
         if self.read_aloud_render_queue.len() > 7 {
-            lines.push(SharedString::from(format!(
-                "+{} more",
-                self.read_aloud_render_queue.len() - 7
+            lines.push(SharedString::from(tr_args(
+                "+{count} more",
+                &[(
+                    "count",
+                    &(self.read_aloud_render_queue.len() - 7).to_string(),
+                )],
             )));
         }
         if lines.is_empty() {
@@ -1251,7 +1318,10 @@ impl WorkspaceWindow {
         match self.enqueue_read_aloud_recording(plan, backend, file_name) {
             Ok(()) => {
                 let count = self.read_aloud_render_count();
-                self.show_notice(format!("TTS render queued ({count})"));
+                self.show_notice(tr_args(
+                    "TTS render queued ({count})",
+                    &[("count", &count.to_string())],
+                ));
             }
             Err(error) => self.show_notice(error),
         }
@@ -1284,7 +1354,10 @@ impl WorkspaceWindow {
         if cleared == 0 {
             self.show_notice(tr("TTS render queue is empty"));
         } else {
-            self.show_notice(format!("Cleared {cleared} queued TTS render(s)"));
+            self.show_notice(tr_args(
+                "Cleared {count} queued TTS render(s)",
+                &[("count", &cleared.to_string())],
+            ));
         }
         cx.notify();
     }
@@ -1936,7 +2009,7 @@ impl WorkspaceWindow {
                 div()
                     .text_size(ui_text_px(&self.app.settings, 10.0))
                     .text_color(TEXT_MUTED)
-                    .child("PROXY"),
+                    .child(tr("PROXY")),
             )
             .child(
                 div()
@@ -2205,17 +2278,21 @@ impl WorkspaceWindow {
                 };
                 let color = self.read_aloud_timeline_bucket_color(start, end);
                 let tooltip = if end == start + 1 {
-                    format!(
-                        "Chunk {} of {} · click to seek · green/blue = buffered",
-                        start + 1,
-                        count
+                    tr_args(
+                        "Chunk {index} of {total} · click to seek · green/blue = buffered",
+                        &[
+                            ("index", &(start + 1).to_string()),
+                            ("total", &count.to_string()),
+                        ],
                     )
                 } else {
-                    format!(
-                        "Chunks {}–{} of {} · click to seek · green/blue = buffered",
-                        start + 1,
-                        end,
-                        count
+                    tr_args(
+                        "Chunks {first}–{last} of {total} · click to seek · green/blue = buffered",
+                        &[
+                            ("first", &(start + 1).to_string()),
+                            ("last", &end.to_string()),
+                            ("total", &count.to_string()),
+                        ],
                     )
                 };
                 timeline = timeline.child(
@@ -2437,8 +2514,9 @@ impl WorkspaceWindow {
                                     let provider_name = provider_name.clone();
                                     move |_, app| {
                                         app.new(|_| ControlTooltip {
-                                            text: SharedString::from(format!(
-                                                "{provider_name} — click to cycle the TTS provider"
+                                            text: SharedString::from(tr_args(
+                                                "{provider} — click to cycle the TTS provider",
+                                                &[("provider", &provider_name)],
                                             )),
                                         })
                                         .into()
@@ -2608,9 +2686,13 @@ impl WorkspaceWindow {
                             .text_size(ui_text_px(&self.app.settings, 11.0))
                             .line_height(rems(1.15))
                             .text_color(TEXT_MUTED)
-                            .child(format!(
-                                "{} wants to send {disclosure} to {origin}. The host enforces this manifest origin and keeps configured credentials in the OS credential store.",
-                                pending.backend.display_name()
+                            .child(tr_args(
+                                "{provider} wants to send {disclosure} to {origin}. The host enforces this manifest origin and keeps configured credentials in the OS credential store.",
+                                &[
+                                    ("provider", pending.backend.display_name()),
+                                    ("disclosure", disclosure),
+                                    ("origin", &origin),
+                                ],
                             )),
                     )
                     .child(
@@ -2713,9 +2795,9 @@ impl WorkspaceWindow {
                             .text_size(ui_text_px(&self.app.settings, 11.0))
                             .line_height(rems(1.15))
                             .text_color(TEXT_MUTED)
-                            .child(format!(
-                                "Playback is paused before advancing to another chunk. Update & Continue rebuilds the speech plan from the latest revision and restores the current chunk position. Keep Old Text continues the immutable plan that was already being spoken. Changed revision: {}.",
-                                pending.observed_revision.0
+                            .child(tr_args(
+                                "Playback is paused before advancing to another chunk. Update & Continue rebuilds the speech plan from the latest revision and restores the current chunk position. Keep Old Text continues the immutable plan that was already being spoken. Changed revision: {revision}.",
+                                &[("revision", &pending.observed_revision.0.to_string())],
                             )),
                     )
                     .child(

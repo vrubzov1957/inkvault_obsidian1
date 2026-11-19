@@ -211,6 +211,86 @@ impl WorkspaceWindow {
                     "height": f32::from(viewport.size.height),
                 },
                 "scrollbar": scrollbar,
+                // The list's own idea of where it is, and what it thinks the single block measures.
+                // A find request that names a row can only land if the list accepts the offset.
+                "items": self.editor_list.item_count(),
+                "blocks": self.editor.current_projection().map(|map| {
+                    map.blocks
+                        .iter()
+                        .map(|block| {
+                            serde_json::json!({
+                                "line": block.line_index,
+                                "start": block.source.start.0,
+                                "end": block.source.end.0,
+                            })
+                        })
+                        .collect::<Vec<_>>()
+                }),
+                "scroll_top": {
+                    "item": self.editor_list.logical_scroll_top().item_ix,
+                    "offset": f32::from(self.editor_list.logical_scroll_top().offset_in_item),
+                },
+                "first_item": self.editor_list.bounds_for_item(0).map(|bounds| {
+                    serde_json::json!({
+                        "top": f32::from(bounds.top()),
+                        "bottom": f32::from(bounds.bottom()),
+                        "height": f32::from(bounds.size.height),
+                    })
+                }),
+            },
+            // Spotlight is the keyboard-only way into a note from a fresh vault (there is no
+            // pointer on this host), so a probe that cannot open a note needs to see whether the
+            // overlay is focused and what its field holds.
+            "spotlight": {
+                "mode": format!("{:?}", self.search.mode),
+                "focused": self.search.input_focused,
+                "query": self.search.query,
+                "selected": self.search.selected,
+                "paths": self.search.spotlight_paths.len(),
+                "recent": self.search.spotlight_recent_files.len(),
+            },
+            // The find bar's navigation state (iteration 115, correction pass). The UX probe drives
+            // `cmd-f`, types a query and presses the steppers; without these four numbers it could
+            // only see the viewport move, not which hit the bar names or whether the hit was
+            // already revealed.
+            "find": {
+                "open": self.find.open,
+                "active_index": self.find.active_index,
+                "matches": self.find.ranges.len(),
+                "revealed": self.find.revealed,
+                "navigation_caret": self.find.navigation_caret.map(|offset| offset.0),
+                "top_line": self.editor.top_visible_line,
+                "pending_centred_scroll": self.editor.pending_centred_scroll_offset,
+                "tween_queued": self.editor_scroll_tween_request.is_some(),
+                "tween_generation": self.editor_scroll_tween_generation,
+                // Where the active hit's own row is, so a probe can tell "the bar moved" from "the
+                // reader can see it". `row` is absent when no frame has measured it yet.
+                "row": self
+                    .find
+                    .ranges
+                    .get(self.find.active_index)
+                    .and_then(|range| self.editor_row_bounds_at_offset(range.start))
+                    .map(|bounds| {
+                        serde_json::json!({
+                            "top": f32::from(bounds.top()),
+                            "bottom": f32::from(bounds.bottom()),
+                        })
+                    }),
+                "viewport_top": f32::from(self.editor_list.viewport_bounds().top()),
+                "row_offset": self
+                    .find
+                    .ranges
+                    .get(self.find.active_index)
+                    .and_then(|range| {
+                        let (block, _) = self.editor_block_for_offset(range.start.0)?;
+                        self.editor_row_offset_in_block(block, range.start.0)
+                    })
+                    .map(f32::from),
+                "start": self
+                    .find
+                    .ranges
+                    .get(self.find.active_index)
+                    .map(|range| range.start.0),
             },
             "minimap": {
                 "rows": self.minimap_snapshot.as_ref().map(|snapshot| snapshot.visual_row_count),

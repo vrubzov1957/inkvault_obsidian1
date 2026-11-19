@@ -99,7 +99,7 @@ pub(super) fn start_watcher_service(
                 Ok(watcher) => watcher,
                 Err(_) => {
                     let _ = tx.send_blocking(AppEvent::WatcherFailed {
-                        message: "Vault watcher unavailable; using storage polling".into(),
+                        message: tr("Vault watcher unavailable; using storage polling").into(),
                     });
                     while !tx.is_closed() {
                         thread::sleep(Duration::from_secs(2));
@@ -307,7 +307,10 @@ pub(super) fn start_initial_index(
                     );
                 }
                 let _ = tx.try_send(AppEvent::OperationFailed {
-                    message: format!("Search index flush failed: {error}"),
+                    message: tr_args(
+                        "Search index flush failed: {error}",
+                        &[("error", &error.to_string())],
+                    ),
                 });
             }
         }

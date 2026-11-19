@@ -145,7 +145,10 @@ impl WorkspaceWindow {
             }
             Some(Ok(None)) => true,
             Some(Err(error)) => {
-                self.show_notice(format!("Case change rejected: {error}"));
+                self.show_notice(tr_args(
+                    "Case change rejected: {error}",
+                    &[("error", &error.to_string())],
+                ));
                 false
             }
             None => false,
