@@ -57,7 +57,7 @@ has a citable rule behind it:
 
 | Rule | Behaviour |
 | --- | --- |
-| MD009 `no-trailing-spaces` | No line keeps trailing whitespace. A run the parser actually reads as a hard break is rewritten to the backslash form instead of deleted, so the break survives without the spaces. |
+| MD009 `no-trailing-spaces` | No line keeps trailing whitespace, except the two spaces the parser actually reads as a hard break. That run is kept as two spaces — the ordinary CommonMark spelling — instead of being rewritten to the backslash form (iteration 116). |
 | MD012 `no-multiple-blanks` | Consecutive blank lines collapse to one, except inside a code fence. |
 | MD030 `list-marker-space` | Two to four spaces after a list marker tighten to one. Five or more are *not* padding -- CommonMark reads them as an indented code block -- and are left alone. |
 | MD047 `single-trailing-newline` | The document ends with exactly one newline. |

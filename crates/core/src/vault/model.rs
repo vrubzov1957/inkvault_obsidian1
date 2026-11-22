@@ -11,6 +11,9 @@ pub enum ImageKind {
     Jpeg,
     Webp,
     Gif,
+    /// A vector picture. It is listed and opened like a raster; the decoder rasterises it on the
+    /// image worker at its own size (iteration 116, item 6).
+    Svg,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]

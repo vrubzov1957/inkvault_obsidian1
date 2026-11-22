@@ -67,6 +67,16 @@ pub fn bind(cx: &mut App) {
         KeyBinding::new("ctrl-shift-x", ToggleStrikethrough, None),
         KeyBinding::new("cmd-shift-c", ToggleInlineCode, None),
         KeyBinding::new("ctrl-shift-c", ToggleInlineCode, None),
+        // The code-block key with Shift (iteration 116, item 7): the reader reaches for the same
+        // physical key as `Cmd+§` and adds Shift for the inline span, which is how the two block
+        // and inline operations read as one family. The layouts that name the key `§`, `` ` `` or
+        // nothing at all all get their spelling, exactly as the block chord does.
+        KeyBinding::new("cmd-shift-§", ToggleInlineCode, None),
+        KeyBinding::new("ctrl-shift-§", ToggleInlineCode, None),
+        KeyBinding::new("cmd-shift-`", ToggleInlineCode, None),
+        KeyBinding::new("ctrl-shift-`", ToggleInlineCode, None),
+        KeyBinding::new("cmd-shift-", ToggleInlineCode, None),
+        KeyBinding::new("ctrl-shift-", ToggleInlineCode, None),
         KeyBinding::new("cmd-§", ToggleCodeBlock, None),
         KeyBinding::new("ctrl-§", ToggleCodeBlock, None),
         // Same physical key on common ANSI layouts where the key left of `1` emits a backtick.
@@ -147,7 +157,7 @@ pub fn bind(cx: &mut App) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use gpui::{KeyContext, Keymap, Keystroke};
+    use gpui::{Action, KeyContext, Keymap, Keystroke};
 
     /// The correction popup's chords are live **only** while the popup is on screen.
     ///
@@ -238,6 +248,48 @@ mod tests {
         assert_eq!(iso.key, "§", "a two-byte key keeps its own name");
         let ansi = Keystroke::parse("cmd-`").expect("`cmd-` parses");
         assert_eq!(ansi.key, "`");
+    }
+
+    /// The inline-code chord is the code-block chord plus Shift, in every spelling the key has.
+    ///
+    /// The reader asked for exactly this relation: `Cmd+Shift+` + the key that types `§`/`` ` ``/`ё`
+    /// wraps the selection in backticks, while the same key without Shift fences a block. The map is
+    /// built from the production spellings here because the property is that each of them resolves to
+    /// `ToggleInlineCode` and none of them shadows the block chord.
+    #[test]
+    fn the_inline_code_chord_is_the_block_chord_with_shift() {
+        let keymap = Keymap::new(vec![
+            KeyBinding::new("cmd-shift-§", ToggleInlineCode, None),
+            KeyBinding::new("cmd-shift-`", ToggleInlineCode, None),
+            KeyBinding::new("cmd-shift-", ToggleInlineCode, None),
+            KeyBinding::new("cmd-§", ToggleCodeBlock, None),
+            KeyBinding::new("cmd-`", ToggleCodeBlock, None),
+            KeyBinding::new("cmd-", ToggleCodeBlock, None),
+        ]);
+        let context = [KeyContext::default()];
+        for spelling in ["cmd-shift-§", "cmd-shift-`", "cmd-shift-"] {
+            let stroke = [Keystroke::parse(spelling).expect("parses")];
+            let (bindings, _) = keymap.bindings_for_input(&stroke, &context);
+            assert_eq!(
+                bindings.len(),
+                1,
+                "{spelling} must resolve to exactly one action"
+            );
+            assert_eq!(
+                bindings[0].action().name(),
+                ToggleInlineCode.name(),
+                "{spelling} is inline code"
+            );
+        }
+        for spelling in ["cmd-§", "cmd-`", "cmd-"] {
+            let stroke = [Keystroke::parse(spelling).expect("parses")];
+            let (bindings, _) = keymap.bindings_for_input(&stroke, &context);
+            assert_eq!(
+                bindings[0].action().name(),
+                ToggleCodeBlock.name(),
+                "{spelling} still fences a block"
+            );
+        }
     }
 
     /// The profile chords are their own keys, and they carry all three modifiers.

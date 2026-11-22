@@ -210,6 +210,7 @@ impl StorageEntryKind {
             "jpg" | "jpeg" => Self::Image(ImageKind::Jpeg),
             "webp" => Self::Image(ImageKind::Webp),
             "gif" => Self::Image(ImageKind::Gif),
+            "svg" => Self::Image(ImageKind::Svg),
             _ => Self::OpaqueRegularFile,
         }
     }

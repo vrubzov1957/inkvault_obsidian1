@@ -118,6 +118,15 @@ pub struct EditorViewState {
     pub pending_caret_reveal_document: Option<DocumentId>,
     pub pending_caret_reveal_revision: Option<Revision>,
     pub pending_caret_reveal_cursor: Option<SourceOffset>,
+    /// Whether the deferred reveal was armed by keyboard navigation rather than an edit
+    /// (iteration 116, correction).
+    ///
+    /// The two have different landing rules: an edit keeps a two-row margin under the caret it is
+    /// about to extend, while an arrow press lands on the edge so the next press crosses it. The
+    /// deferred pass has to ask the question the request came from, or the follow-up frame undoes
+    /// what the key press just did and the reader sees one press jump a block and the next one
+    /// nudge a line.
+    pub pending_caret_reveal_navigation: bool,
     /// When the deferred caret reveal stops asking for frames.
     ///
     /// A **deadline**, not a frame count (iteration 90, item 4). The block created by the edit is

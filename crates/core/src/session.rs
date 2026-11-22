@@ -35,6 +35,11 @@ pub const DEFAULT_CODE_FONT_FAMILY: &str = "PT Mono";
 pub const DEFAULT_UI_FONT_SIZE: f32 = 13.0;
 pub const DEFAULT_TREE_FONT_SIZE: f32 = 13.5;
 pub const DEFAULT_EDITOR_FONT_SIZE: f32 = 16.0;
+/// How much smaller fenced code is than the editor text by default (iteration 116). The reader's
+/// report was that a block set at exactly the prose size reads louder than the paragraph around it;
+/// two points below is the "slightly smaller" default they asked for, and the setting still has the
+/// full −6..12 range.
+pub const DEFAULT_CODE_FONT_SIZE_OFFSET: f32 = -2.0;
 
 /// Stable Read Aloud instruction presets. The persisted value remains the provider-facing
 /// instruction string so the existing `inkvault:tts-provider@0.1.0` ABI does not need to change.
@@ -419,10 +424,18 @@ pub struct AppSettings {
     /// Points added to (or subtracted from) the editor font size for fenced code blocks.
     ///
     /// Relative rather than absolute, so changing the editor size keeps the reader's relationship
-    /// between prose and code. `0` means a code block is exactly the editor's size. Additive with
-    /// the container's serde default, so a settings file written before it reads as `0` (iteration
-    /// 112, item 14).
+    /// between prose and code. [`DEFAULT_CODE_FONT_SIZE_OFFSET`] is a little smaller than the editor
+    /// by default; `0` means a code block is exactly the editor's size. Additive with the container's
+    /// serde default, so a settings file written before it reads as the default (iteration 112,
+    /// item 14; the default moved to −2 in iteration 116).
     pub code_font_size_offset: f32,
+    /// Whether a fenced code block soft-wraps a long line at the column edge.
+    ///
+    /// On by default, which is the shape the editor has always had. Off means a long line keeps its
+    /// own width and the block gains horizontal scrolling: the reader can pan sideways with the same
+    /// trackpad gesture a wide table takes, so a minified JSON line or a long shell command can be
+    /// read to its end without turning one row into twenty (iteration 116, item 2).
+    pub code_block_wrap: bool,
     /// Use the active vault's own spelling dictionary (`<vault>/.inkvault/spelling.txt`) in
     /// addition to the user-wide one, and write newly added words there.
     ///
@@ -596,7 +609,8 @@ impl Default for AppSettings {
             tree_font_family: DEFAULT_TREE_FONT_FAMILY.into(),
             editor_font_family: DEFAULT_EDITOR_FONT_FAMILY.into(),
             code_font_family: DEFAULT_CODE_FONT_FAMILY.into(),
-            code_font_size_offset: 0.0,
+            code_font_size_offset: DEFAULT_CODE_FONT_SIZE_OFFSET,
+            code_block_wrap: true,
             vault_spelling_dictionary: false,
             ui_font_size: DEFAULT_UI_FONT_SIZE,
             tree_font_size: DEFAULT_TREE_FONT_SIZE,
@@ -709,7 +723,7 @@ impl AppSettings {
         self.code_font_size_offset = if self.code_font_size_offset.is_finite() {
             self.code_font_size_offset.round().clamp(-6.0, 12.0)
         } else {
-            0.0
+            DEFAULT_CODE_FONT_SIZE_OFFSET
         };
         self.ui_font_size = self.ui_font_size.clamp(10.0, 22.0);
         self.tree_font_size = self.tree_font_size.clamp(10.0, 22.0);
@@ -1305,10 +1319,14 @@ mod tests {
     }
 
     #[test]
-    fn the_code_font_offset_defaults_to_zero_and_normalises_to_whole_points() {
+    fn the_code_font_offset_defaults_to_two_points_smaller_and_normalises_to_whole_points() {
         let legacy = br#"{"schema":1}"#;
         let settings: AppSettings = serde_json::from_slice(legacy).expect("legacy settings parse");
-        assert_eq!(settings.code_font_size_offset, 0.0);
+        assert_eq!(
+            settings.code_font_size_offset,
+            DEFAULT_CODE_FONT_SIZE_OFFSET
+        );
+        assert!(settings.code_block_wrap);
         assert!(!settings.vault_spelling_dictionary);
 
         let mut rounded = AppSettings {
@@ -1330,7 +1348,33 @@ mod tests {
             ..AppSettings::default()
         };
         repaired.normalize();
-        assert_eq!(repaired.code_font_size_offset, 0.0);
+        assert_eq!(
+            repaired.code_font_size_offset,
+            DEFAULT_CODE_FONT_SIZE_OFFSET
+        );
+    }
+
+    #[test]
+    fn an_explicit_code_font_offset_is_not_replaced_by_the_new_default() {
+        let stored = br#"{"schema":1,"code_font_size_offset":0.0}"#;
+        let settings: AppSettings = serde_json::from_slice(stored).expect("settings parse");
+        assert_eq!(settings.code_font_size_offset, 0.0);
+    }
+
+    /// Code blocks wrap unless the reader turns wrapping off, and a stored `false` survives a round
+    /// trip (iteration 116, item 2).
+    #[test]
+    fn code_blocks_wrap_by_default_and_the_choice_round_trips() {
+        let settings: AppSettings =
+            serde_json::from_slice(br#"{"schema":1}"#).expect("legacy settings parse");
+        assert!(settings.code_block_wrap);
+        let stored = serde_json::to_vec(&AppSettings {
+            code_block_wrap: false,
+            ..AppSettings::default()
+        })
+        .expect("serialize settings");
+        let read: AppSettings = serde_json::from_slice(&stored).expect("settings parse");
+        assert!(!read.code_block_wrap);
     }
 
     #[test]

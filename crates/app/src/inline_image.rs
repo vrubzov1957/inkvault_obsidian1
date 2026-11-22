@@ -29,10 +29,11 @@ pub const INLINE_IMAGE_CACHE_MAX_BYTES: usize = 128 * 1024 * 1024;
 const MAX_LOCAL_IMAGE_BYTES: u64 = MAX_ENCODED_DATA_URI_BYTES as u64;
 const REMOTE_FETCH_TIMEOUT_SECS: &str = "20";
 const REMOTE_CONNECT_TIMEOUT_SECS: &str = "5";
-/// Extensions the decoder actually has compiled in (`image` features `png`, `jpeg`, `webp`, `gif`).
-/// A local target outside this list is not read at all: `![[Some Note]]` transcludes a note, not a
-/// picture, and a missing decoder would only turn it into "preview unavailable".
-const DECODABLE_IMAGE_EXTENSIONS: [&str; 6] = ["png", "jpg", "jpeg", "jfif", "webp", "gif"];
+/// Extensions the decoder actually has compiled in (`image` features `png`, `jpeg`, `webp`, `gif`,
+/// plus the SVG rasteriser). A local target outside this list is not read at all: `![[Some Note]]`
+/// transcludes a note, not a picture, and a missing decoder would only turn it into "preview
+/// unavailable".
+const DECODABLE_IMAGE_EXTENSIONS: [&str; 7] = ["png", "jpg", "jpeg", "jfif", "webp", "gif", "svg"];
 
 /// Content identity is computed once by the DisplayMap while it already scans the target.
 pub type InlineImageKey = EmbeddedImageContentKey;
@@ -842,9 +843,111 @@ impl InlineImageCache {
     }
 }
 
+/// Whether a payload is an SVG document rather than a raster container.
+///
+/// SVGs are XML text, so a raster decoder has nothing to guess from: sniff the opening instead. The
+/// check tolerates a BOM, leading whitespace and an XML declaration, which every editor and vector
+/// tool emits in some order. Only the first four KiB are inspected; a comment longer than that before
+/// the root element is pathological, and refusing it costs nothing a reader would notice.
+fn looks_like_svg(bytes: &[u8]) -> bool {
+    let head = &bytes[..bytes.len().min(4096)];
+    let Ok(text) = std::str::from_utf8(head) else {
+        return false;
+    };
+    let text = text.trim_start_matches('\u{feff}').trim_start();
+    text.starts_with("<svg") || (text.starts_with("<?xml") && text.contains("<svg"))
+}
+
+/// Turn a four-byte-per-pixel frame into the straight-alpha **BGRA** buffer gpui samples.
+///
+/// The single channel-order boundary in this module. A raster arrives as straight-alpha RGBA, while
+/// tiny-skia's SVG pixmap is premultiplied RGBA; `unpremultiply` selects the second conversion before
+/// the same red/blue swap. The frame always holds a whole number of pixels, so any remainder is
+/// discarded rather than asserted — a partial pixel cannot be a colour.
+fn pixels_to_bgra(pixels: &mut [u8], unpremultiply: bool) {
+    let (whole_pixels, _) = pixels.as_chunks_mut::<4>();
+    for pixel in whole_pixels {
+        if unpremultiply {
+            let alpha = pixel[3];
+            if alpha > 0 && alpha < 255 {
+                let channel = |value: u8| {
+                    ((u16::from(value) * 255 + u16::from(alpha) / 2) / u16::from(alpha)).min(255)
+                        as u8
+                };
+                pixel[0] = channel(pixel[0]);
+                pixel[1] = channel(pixel[1]);
+                pixel[2] = channel(pixel[2]);
+            }
+        }
+        pixel.swap(0, 2);
+    }
+}
+
+/// The SVG parser options, with the system font database loaded once per process.
+///
+/// `usvg::Options::default()` carries an **empty** font database: text rendered from that default
+/// disappears silently, which on a diagram is the whole label. Loading the system faces is an
+/// expensive directory sweep, so it happens once and the resulting `Arc` is shared by every decode;
+/// `fontdb` is already in the graph through `resvg`.
+fn svg_options() -> resvg::usvg::Options<'static> {
+    static SYSTEM_FONTS: OnceLock<Arc<resvg::usvg::fontdb::Database>> = OnceLock::new();
+    let fonts = SYSTEM_FONTS.get_or_init(|| {
+        let mut database = resvg::usvg::fontdb::Database::new();
+        database.load_system_fonts();
+        Arc::new(database)
+    });
+    resvg::usvg::Options {
+        fontdb: fonts.clone(),
+        ..Default::default()
+    }
+}
+
+/// Rasterise one SVG document into the BGRA frame the rest of the image path speaks.
+///
+/// The natural size is the document's own width/height — never upscaled, exactly like a raster — and
+/// a document larger than [`MAX_IMAGE_DIMENSION`] is scaled down before its pixmap is allocated, so a
+/// hostile `<svg width="100000">` cannot ask for an unbounded buffer. Type inside the picture uses
+/// the system font stack resvg was built with (the same build gpui uses for its icons).
+fn decode_svg_bytes(bytes: &[u8]) -> Result<DecodedInlineImage, String> {
+    let tree = resvg::usvg::Tree::from_data(bytes, &svg_options())
+        .map_err(|error| format!("could not parse SVG: {error}"))?;
+    let size = tree.size();
+    let natural_width = size.width().max(1.0);
+    let natural_height = size.height().max(1.0);
+    let scale = (MAX_IMAGE_DIMENSION as f32 / natural_width)
+        .min(MAX_IMAGE_DIMENSION as f32 / natural_height)
+        .min(1.0);
+    let width = (natural_width * scale).round().max(1.0) as u32;
+    let height = (natural_height * scale).round().max(1.0) as u32;
+    validate_dimensions(width, height)?;
+    let mut pixmap = resvg::tiny_skia::Pixmap::new(width, height)
+        .ok_or_else(|| "could not allocate an SVG raster".to_string())?;
+    resvg::render(
+        &tree,
+        resvg::tiny_skia::Transform::from_scale(scale, scale),
+        &mut pixmap.as_mut(),
+    );
+    let mut pixels = pixmap.take();
+    // tiny-skia stores premultiplied RGBA; gpui samples a straight-alpha **BGRA** buffer. Undo the
+    // premultiplication first (otherwise every antialiased edge reads dark) and then swap red and
+    // blue, the same order the raster path performs.
+    pixels_to_bgra(&mut pixels, true);
+    if pixels.len() > MAX_DECODED_IMAGE_BYTES {
+        return Err("decoded image exceeds the preview memory limit".into());
+    }
+    Ok(DecodedInlineImage {
+        width,
+        height,
+        pixels,
+    })
+}
+
 fn decode_image_bytes(bytes: &[u8]) -> Result<DecodedInlineImage, String> {
     if bytes.is_empty() {
         return Err("empty image payload".into());
+    }
+    if looks_like_svg(bytes) {
+        return decode_svg_bytes(bytes);
     }
 
     // Probe dimensions before a full decode so a small compressed image cannot expand to an
@@ -882,13 +985,7 @@ fn decode_image_bytes(bytes: &[u8]) -> Result<DecodedInlineImage, String> {
     // would be a second answer to the same question, and the minimap's own atlas is built from its
     // own bytes.
     let mut pixels = decoded.to_rgba8().into_raw();
-    // The decode always answers a whole number of four-byte pixels, so the remainder is empty by
-    // construction; it is discarded rather than asserted because a partial pixel cannot be a colour
-    // and the decoder is the one place that guarantee comes from.
-    let (whole_pixels, _) = pixels.as_chunks_mut::<4>();
-    for pixel in whole_pixels {
-        pixel.swap(0, 2);
-    }
+    pixels_to_bgra(&mut pixels, false);
     if pixels.len() > MAX_DECODED_IMAGE_BYTES {
         return Err("decoded image exceeds the preview memory limit".into());
     }
@@ -1188,8 +1285,11 @@ mod tests {
             resolve_image_target("Some Note", Some(Path::new("/v"))),
             None
         );
-        // An extension no compiled-in decoder handles.
-        assert_eq!(resolve_image_target("a.svg", Some(Path::new("/v"))), None);
+        // An extension no compiled-in decoder handles. SVG is handled since iteration 116.
+        assert!(matches!(
+            resolve_image_target("a.svg", Some(Path::new("/v"))),
+            Some(InlineImageSource::File(path)) if path == Path::new("/v/a.svg")
+        ));
         assert_eq!(resolve_image_target("a.bmp", Some(Path::new("/v"))), None);
         // A heading or block reference is not a file.
         assert_eq!(
@@ -1371,5 +1471,43 @@ mod tests {
         let decoded = load_and_decode(&source).expect("read via storage and decode");
         assert_eq!((decoded.width, decoded.height), (1, 1));
         let _ = std::fs::remove_dir_all(&temp);
+    }
+
+    /// An SVG document is recognised from its own opening, not from a raster header.
+    ///
+    /// The three spellings a real file uses (bare root, XML declaration, BOM) all count; a PNG's
+    /// magic bytes and an ordinary text file do not. This is the predicate that routes the payload to
+    /// the rasteriser before `image` gets a chance to reject it.
+    #[test]
+    fn svg_is_recognised_from_its_opening() {
+        assert!(looks_like_svg(
+            b"<svg xmlns=\"http://www.w3.org/2000/svg\"></svg>"
+        ));
+        assert!(looks_like_svg(
+            b"<?xml version=\"1.0\"?><svg xmlns=\"http://www.w3.org/2000/svg\"/>"
+        ));
+        assert!(looks_like_svg(
+            "\u{feff}  <svg xmlns=\"http://www.w3.org/2000/svg\"/>".as_bytes()
+        ));
+        assert!(!looks_like_svg(ONE_PIXEL_PNG));
+        assert!(!looks_like_svg(b"# not a picture"));
+    }
+
+    /// An SVG renders through the same decoder as a raster and arrives as BGRA.
+    ///
+    /// The fixture is a 10×10 red square. Its centre pixel is opaque red in RGBA and therefore
+    /// `[0, 0, 255, 255]` in the BGRA frame gpui samples; getting channel order or dimensions wrong
+    /// is exactly the class of defect the raster path already pins.
+    #[test]
+    fn an_svg_is_rasterised_to_a_bgra_frame() {
+        let svg = br##"<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"><rect width="10" height="10" fill="#ff0000"/></svg>"##;
+        let decoded = decode_image_bytes(svg).expect("rasterise svg");
+        assert_eq!((decoded.width, decoded.height), (10, 10));
+        let centre = (5 * 10 + 5) * 4;
+        assert_eq!(
+            &decoded.pixels[centre..centre + 4],
+            &[0, 0, 255, 255],
+            "red in BGRA"
+        );
     }
 }

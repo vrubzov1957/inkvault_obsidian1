@@ -1303,7 +1303,7 @@ impl SettingsWindow {
     }
 
     fn reset_code_font_offset(&mut self, cx: &mut Context<Self>) {
-        self.settings.code_font_size_offset = 0.0;
+        self.settings.code_font_size_offset = DEFAULT_CODE_FONT_SIZE_OFFSET;
         self.apply_to_workspace(cx);
         cx.notify();
     }
@@ -3495,6 +3495,27 @@ impl SettingsWindow {
                             tr("Offset from the editor size, in points. Code blocks can also be zoomed temporarily with − and + on the block itself."),
                         )
                         .child(self.code_font_offset_control(cx)),
+                    )
+                    .child(div().h(px(1.0)).bg(BORDER))
+                    .child(
+                        Self::setting_row(
+                            &self.settings,
+                            tr("Wrap long lines in code blocks"),
+                            tr("On, a long code line wraps at the column edge. Off, it keeps its own width and the block scrolls sideways, the same gesture a wide table takes."),
+                        )
+                        .child(Self::control_button(
+                            &self.settings,
+                            "settings-window-code-wrap",
+                            if self.settings.code_block_wrap { tr("On") } else { tr("Off") },
+                            {
+                                let wrap = self.settings.code_block_wrap;
+                                cx.listener(move |this, _, _, cx| {
+                                    this.settings.code_block_wrap = !wrap;
+                                    this.apply_to_workspace(cx);
+                                    cx.notify();
+                                })
+                            },
+                        )),
                     )
                     .child(div().h(px(1.0)).bg(BORDER))
                     .child(

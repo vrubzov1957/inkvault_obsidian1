@@ -487,3 +487,27 @@ Changes to the architectural rules in the implementation handbook require an ADR
   the same class as `.inkvault/vault.json`: the default auto-commit records it and the managed
   `.gitattributes` block keeps it out of Git LFS, while pictures and other attachments still follow
   the reader's media choice.
+- [ADR-0259](0259-iteration-116-code-block-chrome-and-wrap-setting.md) — a fenced block's `−`/`+`
+  zoom is keyed by its opening fence and resizes every row; the controls appear only while the caret
+  is in the block; the code-font offset defaults to −2 pt; wrapping is a persisted setting and, when
+  off, the block pans sideways with the wide table's own clamp and wheel rule.
+- [ADR-0260](0260-iteration-116-a-hard-break-keeps-its-two-spaces.md) — the Markdown cleanup writes
+  CommonMark's two-space hard break instead of the backslash form, including the generated Links
+  appendix; reading mode's existing two-space handling is verified rather than changed.
+- [ADR-0261](0261-iteration-116-an-svg-is-an-image.md) — `.svg` is `ImageKind::Svg` in every vault
+  backend, and the shared decoder rasterises it with the `resvg` version gpui already pins, on the
+  image worker, into the same BGRA frame as a raster.
+- [ADR-0262](0262-iteration-116-the-reveal-window-counts-visible-rows.md) — the caret reveal's
+  painted window is the **visible** run, not the painted overdraw band, so the first `↓` past the
+  fold lands by index instead of being answered "already visible".
+- [ADR-0263](0263-iteration-116-keyboard-navigation-reveals-the-caret.md) — keyboard navigation keeps
+  the projection readable, retries the reveal after layout, starts its travel from the key handler and
+  remembers the running landing; each crossing travels the exact measured distance that reveals the
+  caret's row, animated, so every arrow press moves by its own row's overflow only.
+- [ADR-0264](0264-iteration-116-the-reveal-is-a-retargeted-travel.md) — the caret reveal is one
+  retargetable pixel travel: a new press adds its distance, a re-measured frame replaces the
+  remainder, and an unpainted row is estimated from the nearest painted one, so a crossing animates in
+  both directions at any key-repeat cadence.
+- [ADR-0265](0265-iteration-116-fn-arrows-are-page-and-line-keys.md) — macOS delivers `Fn`+arrows
+  as the named Page Up/Page Down/Home/End keys; the page keys reuse the viewport page turn and leave
+  the caret alone, and Home/End move the caret to the source line edges.

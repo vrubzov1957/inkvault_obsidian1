@@ -251,6 +251,47 @@ pub(super) fn code_block_rounding(map: &DisplayMap, index: usize) -> (bool, bool
     (round_top, round_bottom)
 }
 
+/// The opening-fence row of the fenced block `index` belongs to.
+///
+/// A fenced block is a contiguous run of rows, and every identity the block owns — its painted
+/// surface, its copy range and the reader's temporary zoom — has to be resolved from that run rather
+/// than from the row the pointer happened to press. The opening fence is the row that carries the
+/// block's chrome, so it is the natural anchor: it is stable while the caret moves through the body,
+/// which is what lets one `−`/`+` press resize every row (iteration 116, item 1).
+///
+/// `None` for a row outside a fence, which is every ordinary paragraph, heading and table.
+pub(super) fn code_block_group_anchor(map: &DisplayMap, index: usize) -> Option<usize> {
+    map.blocks.get(index)?.code_block?;
+    let mut anchor = index;
+
+    while anchor > 0 && map.blocks.get(anchor - 1)?.code_block.is_some() {
+        anchor -= 1;
+    }
+    Some(anchor)
+}
+
+/// Whether the caret's reveal line sits inside the fenced block that owns `index`.
+///
+/// The projection reveals a block's ``` markers exactly while the caret is on one of its rows
+/// (`active_code_group` in the display-map builder), so this asks the same question from the render
+/// side. The `−`/`+` controls are chrome for the block the reader is working in, not for every code
+/// block on the screen; COPY stays visible because it is useful while merely reading (iteration 116,
+/// item 1b).
+#[must_use]
+pub(super) fn code_block_is_active(map: &DisplayMap, index: usize) -> bool {
+    let Some(anchor) = code_block_group_anchor(map, index) else {
+        return false;
+    };
+    if map.reveal_line == usize::MAX || map.reveal_line < anchor {
+        return false;
+    }
+    map.blocks
+        .iter()
+        .skip(anchor)
+        .take_while(|block| block.code_block.is_some())
+        .any(|block| block.line_index == map.reveal_line)
+}
+
 pub(super) fn code_block_copy_range(
     map: &DisplayMap,
     source: &str,
@@ -407,5 +448,74 @@ mod tests {
             },
             None,
         ));
+    }
+
+    /// Every row of one fence resolves the same zoom anchor: the opening fence.
+    ///
+    /// The reader's defect was that `−`/`+` changed only the row it sits on, because the anchor was
+    /// the pressed row's index. A body row must name the opening row instead, and the fence of a
+    /// second block must name its own opening row — not the first block's.
+    #[test]
+    fn a_code_row_resolves_its_block_from_the_opening_fence() {
+        let map = build_display_map(
+            "before\n\n```rust\nalpha\nbeta\n```\n\nafter\n\n```sh\none\n```\n",
+            inkvault_core::Revision(1),
+            usize::MAX,
+        );
+        let opening: Vec<usize> = map
+            .blocks
+            .iter()
+            .enumerate()
+            .filter(|(_, block)| block.code_block == Some(CodeBlockPart::OpeningFence))
+            .map(|(index, _)| index)
+            .collect();
+        assert_eq!(opening.len(), 2);
+        for index in opening[0]..=opening[0] + 3 {
+            assert_eq!(
+                code_block_group_anchor(&map, index),
+                Some(opening[0]),
+                "row {index} belongs to the first block"
+            );
+        }
+        for index in opening[1]..opening[1] + 2 {
+            assert_eq!(
+                code_block_group_anchor(&map, index),
+                Some(opening[1]),
+                "row {index} belongs to the second block"
+            );
+        }
+        assert_eq!(code_block_group_anchor(&map, 0), None, "prose has no fence");
+    }
+
+    /// The `−`/`+` controls belong to the block the caret is in, and to no other block.
+    ///
+    /// The projection reveals fences exactly while the caret is on one of the block's rows; the
+    /// buttons ask the same question. A caret in the first block must not light the controls of the
+    /// second, and a caret in prose lights none.
+    #[test]
+    fn code_controls_follow_the_caret_into_one_block_only() {
+        let source = "before\n\n```rust\nalpha\nbeta\n```\n\nafter\n\n```sh\none\n```\n";
+        let opening = |line| {
+            let map = build_display_map(source, inkvault_core::Revision(1), line);
+            map.blocks
+                .iter()
+                .enumerate()
+                .filter(|(_, block)| block.code_block == Some(CodeBlockPart::OpeningFence))
+                .map(|(index, _)| index)
+                .collect::<Vec<_>>()
+        };
+        let first = opening(3);
+        let map = build_display_map(source, inkvault_core::Revision(1), 3);
+        assert!(code_block_is_active(&map, first[0]));
+        assert!(code_block_is_active(&map, first[0] + 1));
+        assert!(!code_block_is_active(&map, first[1]));
+
+        let map = build_display_map(source, inkvault_core::Revision(1), 0);
+        assert!(
+            !map.blocks
+                .iter()
+                .enumerate()
+                .any(|(index, _)| { code_block_is_active(&map, index) })
+        );
     }
 }

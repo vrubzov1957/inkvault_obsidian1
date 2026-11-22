@@ -1465,6 +1465,42 @@ fn the_coarse_reveal_leaves_room_and_is_idempotent() {
     );
 }
 
+/// Iteration 116, correction: keyboard navigation travels the **exact** distance that brings the
+/// caret's row wholly inside the viewport.
+///
+/// The reader's report was that the first press past the fold nudged the view abruptly by a line and
+/// later presses moved a whole block. Both are the same defect seen through two rules: the shaped
+/// pass answered a cut row with a few pixels of raw `scroll_by`, while the index landing answered the
+/// next row with a block-sized travel. A measured row needs neither a margin nor a rule split — it
+/// needs the minimal correction, animated. This pins that rule, including the two inputs it must
+/// refuse rather than answer with a number.
+#[test]
+fn a_measured_navigation_row_travels_the_minimal_distance_that_reveals_it() {
+    // Wholly inside: nothing is owed, and a second call would invent a drift.
+    assert_eq!(minimal_reveal_scroll_delta(100.0, 140.0, 0.0, 800.0), 0.0);
+    assert_eq!(minimal_reveal_scroll_delta(0.0, 800.0, 0.0, 800.0), 0.0);
+    // Cut by the bottom edge: the row's bottom lands on the viewport's bottom, no margin.
+    assert_eq!(minimal_reveal_scroll_delta(790.0, 850.0, 0.0, 800.0), 50.0);
+    // Cut by the top edge: the mirror correction, and it is negative.
+    assert_eq!(minimal_reveal_scroll_delta(-40.0, 20.0, 0.0, 800.0), -40.0);
+    // Entirely below is the same rule as cut by the bottom: the minimal travel, not the row's top.
+    assert_eq!(minimal_reveal_scroll_delta(850.0, 900.0, 0.0, 800.0), 100.0);
+    // Entirely above: negative, and it names the row's top edge because that is what is hidden.
+    assert_eq!(
+        minimal_reveal_scroll_delta(-100.0, -50.0, 0.0, 800.0),
+        -100.0
+    );
+    // A viewport that has not been laid out, and a degenerate row, are not measurements.
+    assert_eq!(minimal_reveal_scroll_delta(10.0, 30.0, 0.0, 0.0), 0.0);
+    assert_eq!(minimal_reveal_scroll_delta(30.0, 10.0, 0.0, 800.0), 0.0);
+    assert_eq!(minimal_reveal_scroll_delta(f32::NAN, 30.0, 0.0, 800.0), 0.0);
+    // The two rules really are different: the coarse one declines the cut row this one answers.
+    assert_eq!(
+        coarse_reveal_scroll_delta(790.0, 850.0, 0.0, 800.0, 0.0),
+        None
+    );
+}
+
 /// Iteration 91, second correction: a row the capture has not painted is revealed by the **painted
 /// window**, and the answer is settled exactly when the caret's index is inside it.
 ///
@@ -1495,6 +1531,13 @@ fn an_unpainted_row_lands_by_the_painted_window_and_is_settled_inside_it() {
     assert_eq!(
         landing(unpainted_row_landing(120, &window, 2)),
         Some((115, 0.0))
+    );
+    // The row immediately past the visible run is the reported case (iteration 116, item 4): the
+    // list painted it in its overdraw band, but the window now names only the rows the reader can
+    // see, so it must land like any other off-screen row rather than be answered "already visible".
+    assert_eq!(
+        landing(unpainted_row_landing(108, &window, 2)),
+        Some((103, 0.0))
     );
     // A row above the painted run arrives `margin` blocks below the top edge.
     assert_eq!(
@@ -2654,4 +2697,59 @@ fn a_created_notes_follow_up_waits_for_it_to_be_on_screen() {
         !created_note_is_on_screen(NavigationOutcome::Opened, Some(FileId(3)), created),
         "the model is the authority on what the tab shows"
     );
+}
+
+/// Iteration 116, correction 3: a held arrow key is one continuous reveal travel.
+///
+/// The report was that the crossing animation vanished after the first press, and sometimes at
+/// random while pressing down. The travel used to be a one-shot tween started per request, so a
+/// press that landed inside the previous tween either restarted the eased curve from zero or was
+/// dropped by the "same distance" guard. The travel is now retargeted instead: a new press adds its
+/// distance, a fresh measurement of the same line replaces it.
+#[test]
+fn a_reveal_travel_is_retargeted_by_the_caret_line_and_never_restarted() {
+    // No travel: the request is the whole distance.
+    assert_eq!(retarget_reveal_travel(None, 4, 25.0), (4, 25.0));
+    // A new press while 25 px are still owed: the caret moved one row further, so both are owed.
+    assert_eq!(retarget_reveal_travel(Some((4, 25.0)), 5, 29.0), (5, 54.0));
+    // The deferred pass re-asking for the same line: this is a fresh measurement, not another
+    // press, so it replaces what is left instead of adding to it.
+    assert_eq!(retarget_reveal_travel(Some((4, 25.0)), 4, 12.0), (4, 12.0));
+    // Upward distances are negative and add just the same.
+    assert_eq!(
+        retarget_reveal_travel(Some((9, -8.0)), 10, -29.0),
+        (10, -37.0)
+    );
+    // An approximate estimate corrected by a measurement of the same line: the correction wins,
+    // including when it points the other way (the estimate overshot).
+    assert_eq!(retarget_reveal_travel(Some((7, -29.0)), 7, 3.0), (7, 3.0));
+}
+
+/// Iteration 116, correction 3: the reveal travel eases out geometrically and converges, so one
+/// driver loop is the whole animation.
+#[test]
+fn a_reveal_travel_applies_a_fraction_of_its_remainder_each_frame() {
+    // Repeating the step is monotone towards zero and never crosses it.
+    let mut remaining = 29.0_f32;
+    let mut frames = 0;
+    while remaining.abs() > 0.5 {
+        let step = reveal_travel_step(remaining);
+        assert!(
+            step.abs() < remaining.abs() + f32::EPSILON,
+            "a step never overshoots what is owed"
+        );
+        remaining -= step;
+        frames += 1;
+        assert!(
+            frames < 40,
+            "the travel converges instead of running forever"
+        );
+    }
+    // The same 126 ms feel the page turn has: nine 14 ms frames carry ~97% of the distance.
+    let eased = (0..9).fold(29.0_f32, |left, _| left - reveal_travel_step(left));
+    assert!(eased < 29.0 * 0.1, "nine frames carry the whole travel");
+    // A negative travel converges the same way, and degenerate input asks for no motion.
+    assert!(reveal_travel_step(-29.0) < 0.0);
+    assert_eq!(reveal_travel_step(f32::NAN), 0.0);
+    assert_eq!(reveal_travel_step(0.0), 0.0);
 }

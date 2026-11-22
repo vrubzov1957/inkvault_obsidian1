@@ -3043,8 +3043,8 @@ body = source[start:end]
 # argument, and a Python single-quoted string here would terminate that argument: the guard was a
 # shell-quoting defect (`assert r\ in body`) that could never pass, so it reported nothing at all.
 quote = chr(34)
-backslash = chr(92)
-assert (quote + backslash * 2 + quote) in body, "a real hard break is rewritten to the backslash form, never deleted"
+space = chr(32)
+assert (quote + space * 2 + quote) in body, "a real hard break keeps its two spaces in the current spelling"
 assert "dropped.binary_search" in source, "the dropped-line set is searched, not scanned per line"
 PY48D'
 check "Iteration 48 markdown cleanup rules carry regression tests" bash -c 'gq -Fq "fn trailing_whitespace_goes_but_an_explicit_hard_break_survives(" crates/markdown-cleanup/src/lib.rs && gq -Fq "fn runs_of_blank_lines_collapse_to_one(" crates/markdown-cleanup/src/lib.rs && gq -Fq "fn a_line_holding_only_a_marker_is_dropped_unless_it_owns_nested_content(" crates/markdown-cleanup/src/lib.rs && gq -Fq "fn list_marker_padding_is_tightened_to_one_space(" crates/markdown-cleanup/src/lib.rs && gq -Fq "fn tightening_marker_padding_never_reparents_a_neighbouring_line(" crates/markdown-cleanup/src/lib.rs && gq -Fq "fn a_document_ends_with_exactly_one_newline(" crates/markdown-cleanup/src/lib.rs && gq -Fq "fn stripping_indentation_never_flattens_a_nested_list(" crates/markdown-cleanup/src/lib.rs && gq -Fq "fn a_setext_heading_underline_is_not_an_empty_list_item(" crates/markdown-cleanup/src/lib.rs && gq -Fq "fn the_links_appendix_owns_the_trailing_newline(" crates/markdown-cleanup/src/lib.rs && gq -Fq "fn an_already_clean_document_is_left_byte_identical(" crates/markdown-cleanup/src/lib.rs'
@@ -11310,9 +11310,12 @@ assert ".fully_visible" in windowed
 assert "target_ix - keep" in windowed
 assert "target_ix - margin" in windowed
 window = __import__("window_source").text()
-painted = fn_body(window, "editor_painted_window")
+painted = fn_body(window, "editor_window")
 assert "viewport_bottom + 0.5" in painted, (
     "overdraw past the fold does not count as visible"
+)
+assert "fn editor_fully_visible_window" in window, (
+    "navigation counts only rows wholly inside the viewport"
 )
 reveal = fn_body(window, "reveal_active_caret")
 coarse = reveal.split("if let Some(delta) = coarse_reveal_scroll_delta(")[1].split(
@@ -11330,7 +11333,14 @@ assert "CaretReveal::Moved" in unpainted
 assert reveal.count("self.editor_list.scroll_by(") == 1, (
     "exactly one path keeps a raw scroll_by: the shaped, measured one, and its comment says so"
 )
-assert reveal.count("self.request_animated_editor_reveal(target);") == 2
+assert reveal.count("request_animated_editor_reveal_delta(delta, line)") == 3, (
+    "both navigation distances (measured and estimated) and the shaped correction enter the "
+    "retargetable travel"
+)
+assert "minimal_reveal_scroll_delta(" in reveal, (
+    "a measured navigation row travels the exact distance, not a source-line-rounded one"
+)
+assert reveal.count("self.request_animated_editor_reveal(target);") == 3
 queue = fn_body(window, "request_animated_editor_reveal")
 assert "if already_queued {" in queue, (
     "the per-frame re-ask must not restart the tween every frame"
@@ -11339,6 +11349,7 @@ assert "self.request_animated_editor_scroll_to_offset(target, None);" in queue
 tests = read("crates/app/src/ui/window/tests.rs")
 assert "a_reveal_lands_on_the_row_index_rather_than_on_a_measured_distance" in tests
 assert "an_unpainted_row_lands_by_the_painted_window_and_is_settled_inside_it" in tests
+assert "a_measured_navigation_row_travels_the_minimal_distance_that_reveals_it" in tests
 PY91D'
 
 check "Iteration 91 a reverted correction suppresses its own word" bash -c 'python3 -S - <<"PY91E"
@@ -14731,6 +14742,119 @@ adr = read("docs/adr/0251-iteration-110-a-path-has-one-owner.md")
 assert "## Alternatives considered" in adr, "the record states no alternatives"
 assert "## Consequences" in adr, "the record states no consequences"
 PY110B'
+
+# Iteration 116 correction: navigation must survive the frame it happened on.
+#
+# The reader's report was that arrow keys walked the caret off the bottom of the screen and the
+# editor never followed, while wrapping/typing correction had always worked. The cause was not the
+# reveal arithmetic: `sync_reveal_to_active_cursor` dropped the projection on every line change, and
+# `reveal_active_caret` asked `current_projection()` in the same breath, so the caret's block could
+# not be named at all. The reveal's own cache key already notices a new reveal line, so the eager
+# drop was pure loss. The second half is the retry: a frame whose painted rows are one behind can
+# only answer `Unresolved`, and keyboard navigation (unlike an edit) has no pipeline that asks again.
+check "Iteration 116 arrow navigation keeps the projection and retries the caret reveal" bash -c 'python3 -S - <<"PY116A"
+from pathlib import Path
+
+source = Path("crates/app/src/ui/window/mod.rs").read_text(encoding="utf-8")
+
+
+def body(name):
+    start = source.index("fn " + name + "(")
+    rest = source[start + 1 :]
+    end = min(
+        [found for marker in ("\n    fn ", "\n    pub fn ", "\n    pub(super) fn ")
+         if (found := rest.find(marker)) != -1] or [len(rest)]
+    )
+    chunk = source[start : start + 1 + end]
+    return chunk[: chunk.rindex("}") + 1]
+
+
+sync = body("sync_reveal_to_active_cursor")
+assert "self.editor.reveal_line = line;" in sync, "the reveal line still follows the caret"
+assert "invalidate_projection" not in sync, (
+    "the projection must stay readable for the reveal the same key press asks for; the "
+    "projection_for_language cache key already rebuilds on a new reveal line"
+)
+keys = body("on_key_down")
+assert keys.count("queue_navigation_caret_reveal_after_layout()") >= 2, (
+    "both vertical-arrow paths (shaped and logical fallback) keep the bounded follow-up alive"
+)
+assert keys.count("CaretReveal::Settled") >= 2, (
+    "the follow-up is armed only when the immediate attempt did not settle"
+)
+assert "pending_caret_reveal_navigation" in source, (
+    "the deferred pass asks the navigation question, not the edit one"
+)
+assert "start_pending_editor_scroll_tween(cx)" in keys, (
+    "the queued reveal travel starts from the key handler, or the next 32 ms key repeat can "
+    "replace the request before the pump starts it and the viewport never follows the caret"
+)
+reveal = body("reveal_active_caret")
+assert reveal.count("request_animated_editor_reveal_delta(delta, line)") == 3, (
+    "both navigation distances (measured and estimated) and the shaped correction enter the "
+    "retargetable travel"
+)
+assert "editor_reveal_travel" in source, (
+    "the reveal is a travel that outlives one request, so a held key is one motion"
+)
+assert "retarget_reveal_travel(" in source and "reveal_travel_step(" in source, (
+    "the travel retarget and its per-frame step live in the pure, tested scroll helpers"
+)
+assert "minimal_reveal_scroll_delta(" in reveal, (
+    "a measured navigation row travels the exact distance, not a source-line-rounded one"
+)
+assert "let margin_rows = if require_current_projection" in reveal, (
+    "navigation crosses the fold one block at a time; the edit-only margin is not reused"
+)
+PY116A'
+
+# Iteration 116 (added task): the Mac Fn+arrows are the platform named keys, and each one reaches the
+# operation the reader asked for. Page Up/Down must page the viewport with the caret untouched;
+# Home/End must move the caret to its source line edges. The platform names are the contract, so a
+# binding of `fn-up` (which macOS never delivers) would be caught here as missing.
+check "Iteration 116 Fn arrows page the viewport and move to the line edge" bash -c 'python3 -S - <<"PY116B"
+from pathlib import Path
+
+source = Path("crates/app/src/ui/window/mod.rs").read_text(encoding="utf-8")
+adapter = Path("crates/core/src/document/editor_adapter.rs").read_text(encoding="utf-8")
+
+
+def body(name, text=source):
+    start = text.index("fn " + name + "(")
+    rest = text[start + 1 :]
+    end = min(
+        [found for marker in ("\n    fn ", "\n    pub fn ", "\n    pub(super) fn ")
+         if (found := rest.find(marker)) != -1] or [len(rest)]
+    )
+    chunk = text[start : start + 1 + end]
+    return chunk[: chunk.rindex("}") + 1]
+
+
+keys = body("on_key_down")
+assert "\"pageup\" | \"pagedown\"" in keys, (
+    "Fn+up and Fn+down arrive as the named page keys, not as arrows with a modifier"
+)
+assert "self.page_editor_viewport(if key == \"pageup\" { -1.0 } else { 1.0 }, cx);" in keys, (
+    "the page keys drive the same viewport step the on-screen page controls use"
+)
+assert "\"home\" | \"end\" =>" in keys, (
+    "Fn+left and Fn+right arrive as Home/End and are editor navigation"
+)
+assert "move_line_edge(key == \"home\", event.keystroke.modifiers.shift)" in keys, (
+    "Home/End move the caret to the source line edge, and Shift extends"
+)
+assert keys.count("\"pageup\"") >= 2 and keys.count("\"home\"") >= 2, (
+    "the named keys are also finished out of IME and stopped from reaching the text input"
+)
+move = body("move_line_edge", adapter)
+assert "self.line_span(offset)" in move, (
+    "the line edge is the xi-rope line span, not a whole-note scan"
+)
+assert "if to_start { span.start } else { span.end }" in move
+assert "home_and_end_move_the_caret_to_its_source_line_edges" in adapter, (
+    "the line edge rule has its own regression test"
+)
+PY116B'
 
 # The iteration has its documents, and the case book has its cases (iteration 110, item 3). The reader
 # asked for at least twenty Git edge cases so that a conflict has an answer before it happens; a book

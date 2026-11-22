@@ -957,6 +957,16 @@ pub(super) fn render_editor_block(
     // The block's temporary − / + zoom. 1.0 for every block the reader has not touched, and for
     // everything that is not a code block.
     code_zoom: f32,
+    // Whether this block is the fenced block the caret is in. The − / + controls are drawn only
+    // then; COPY stays visible, because it is useful while merely reading (iteration 116, item 1b).
+    code_controls_active: bool,
+    // Whether a long code line wraps. Off: the row keeps its natural width and the block pans
+    // sideways with the same gesture as a wide table (iteration 116, item 2).
+    code_block_wrap: bool,
+    // The opening fence row of this block, when this row is inside one. The wheel key.
+    code_group: Option<usize>,
+    // The block's shared horizontal offset, in pixels, before this row clamps it to its own overflow.
+    code_scroll_x: f32,
     // The document is being read as **source**: every Markdown marker is visible everywhere, so the
     // projection never replaced an image with its source and there is nothing for the image row to
     // add. Read by the image branch alone (iteration 97, item 7).
@@ -2167,6 +2177,25 @@ pub(super) fn render_editor_block(
         });
         let code_available_width =
             (fast_path_width - (36.0 + code_local_gutter) * ui_zoom).max(1.0);
+        let code_text_size = px(editor_block::font_px_for_mode(style, reading_mode) * font_scale);
+        // Off the wrap path, the natural width of the row is what decides how far the block may pan.
+        // Shaped once, here, from the same runs and size the row is drawn with; the table measures
+        // its columns the same way and for the same reason — a guessed width would make the scroll
+        // stop short of the last glyph (iteration 116, item 2).
+        let code_text_width = if code_block_wrap || prepared.text.is_empty() {
+            0.0
+        } else {
+            let runs = editor_shaped_text_runs(prepared, code_font_family);
+            let shaped = window.text_system().shape_line(
+                prepared.text.clone().into(),
+                code_text_size,
+                &runs,
+                None,
+            );
+            f32::from(shaped.width)
+        };
+        let code_overflow = (code_text_width - code_available_width).max(0.0);
+        let code_offset = clamp_table_scroll(code_scroll_x, code_overflow);
         let cached_line = shaped_line
             .as_ref()
             .filter(|line| f32::from(line.width) <= code_available_width)
@@ -2190,29 +2219,80 @@ pub(super) fn render_editor_block(
                 0.0
             }))
             .font_family(code_font_family.to_owned())
-            .text_size(px(
-                editor_block::font_px_for_mode(style, reading_mode) * font_scale
-            ))
+            .text_size(code_text_size)
             .line_height(line_height)
             .text_color(CODE)
             .whitespace_normal()
             .cursor(text_cursor);
+        if !code_block_wrap {
+            // A code line with wrapping off keeps its own width: the text element measures itself
+            // unwrapped and the row clips what does not fit. The shared offset slides every row of
+            // the block by the same amount, which is what keeps a multi-row block aligned.
+            row = row.whitespace_nowrap().overflow_hidden();
+        }
+        let mut content = div().relative().left(px(-code_offset));
         if let Some(line) = cached_line {
             let (text, layout) = editor_shaped_line_canvas(line, line_height);
             let (behind, front) = decoration_layers(&layout, 0, &prepared.paint);
-            row = row.when_some(behind, |row, layer| row.child(layer));
-            row = row.child(text);
-            row = row.when_some(front, |row, layer| row.child(layer));
+            content = content.when_some(behind, |content, layer| content.child(layer));
+            content = content.child(text);
+            content = content.when_some(front, |content, layer| content.child(layer));
             text_layout = Some(PendingEditorBlockLayout::text(layout, 0));
         } else {
             let text =
                 StyledText::new(prepared.text.clone()).with_highlights(prepared.highlights.clone());
             let layout = EditorTextLayout::Rich(text.layout().clone());
             let (behind, front) = decoration_layers(&layout, 0, &prepared.paint);
-            row = row.when_some(behind, |row, layer| row.child(layer));
-            row = row.child(text);
-            row = row.when_some(front, |row, layer| row.child(layer));
+            content = content.when_some(behind, |content, layer| content.child(layer));
+            content = content.child(text);
+            content = content.when_some(front, |content, layer| content.child(layer));
             text_layout = Some(PendingEditorBlockLayout::text(layout, 0));
+        }
+        row = row.child(content);
+        if !code_block_wrap
+            && code_overflow > 0.0
+            && let Some(group) = code_group
+        {
+            let scroll_weak = (*weak).clone();
+            let scroll_key = (document_id, group);
+            row = row.child(
+                canvas(
+                    |_, _, _| (),
+                    move |bounds, _, window, _| {
+                        let weak = scroll_weak.clone();
+                        window.on_mouse_event(
+                            move |event: &ScrollWheelEvent, phase, window, cx: &mut App| {
+                                // Capture only: the editor's virtual list wins the bubble pass, as
+                                // it does over a wide table, so a row can only outrank it here.
+                                if phase != DispatchPhase::Capture
+                                    || !bounds.contains(&event.position)
+                                {
+                                    return;
+                                }
+                                let delta = event.delta.pixel_delta(window.line_height());
+                                let claimed = weak
+                                    .update(cx, |workspace, cx| {
+                                        workspace.scroll_code_block_from_wheel(
+                                            scroll_key,
+                                            delta,
+                                            code_overflow,
+                                            cx,
+                                        )
+                                    })
+                                    .unwrap_or(false);
+                                if claimed {
+                                    cx.stop_propagation();
+                                }
+                            },
+                        );
+                    },
+                )
+                .absolute()
+                .top(rems(0.0 / 16.0))
+                .left(rems(0.0 / 16.0))
+                .right(rems(0.0 / 16.0))
+                .bottom(rems(0.0 / 16.0)),
+            );
         }
         if let Some(number_line) = code_number_line {
             row = row.child(
@@ -2319,23 +2399,27 @@ pub(super) fn render_editor_block(
                                 .child(language),
                         )
                     })
-                    // The temporary zoom, left of Copy and only for this block (iteration 112,
-                    // item 14). Two small glyph buttons rather than a slider: the row is 22 px
-                    // tall, and a press has to be able to hit either end exactly.
-                    .child(code_zoom_button(
-                        index,
-                        "−",
-                        -0.1,
-                        document_id,
-                        (*weak).clone(),
-                    ))
-                    .child(code_zoom_button(
-                        index,
-                        "+",
-                        0.1,
-                        document_id,
-                        (*weak).clone(),
-                    ))
+                    // The temporary zoom, left of Copy and only for the block the caret is in
+                    // (iteration 112, item 14; iteration 116, item 1). Two small glyph buttons
+                    // rather than a slider: the row is 22 px tall, and a press has to be able to hit
+                    // either end exactly.
+                    .when(code_controls_active, |controls| {
+                        controls
+                            .child(code_zoom_button(
+                                index,
+                                "−",
+                                -0.1,
+                                document_id,
+                                (*weak).clone(),
+                            ))
+                            .child(code_zoom_button(
+                                index,
+                                "+",
+                                0.1,
+                                document_id,
+                                (*weak).clone(),
+                            ))
+                    })
                     .child(
                         // The control is drawn at its own size and **hit** at a larger one. The
                         // word COPY is only as wide as its glyphs, which is a target a reader has

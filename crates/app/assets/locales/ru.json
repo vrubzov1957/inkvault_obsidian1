@@ -1002,5 +1002,7 @@
   "Reached the end — continued from the top": "Достигнут конец — продолжено с начала",
   "Searching…": "Поиск…",
   "no more matches above": "выше совпадений больше нет",
-  "no more matches below": "ниже совпадений больше нет"
+  "no more matches below": "ниже совпадений больше нет",
+  "Wrap long lines in code blocks": "Переносить длинные строки в блоках кода",
+  "On, a long code line wraps at the column edge. Off, it keeps its own width and the block scrolls sideways, the same gesture a wide table takes.": "Вкл — длинная строка кода переносится по краю колонки. Выкл — строка сохраняет свою ширину, а блок прокручивается вбок тем же жестом, что и широкая таблица."
 }

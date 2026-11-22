@@ -19,10 +19,10 @@ edition = "2024"
 rust-version = "1.99"
 license = "LicenseRef-Proprietary"
 
-# The iteration this tree is (iteration 115, ADR-0221).
+# The iteration this tree is (iteration 116, ADR-0221).
 #
 # This table and `[workspace.package] version` above are the **only** two numbers in the repository:
-# `crates/app/build.rs` joins them into `0.1.0-115` and injects that into the binary, and
+# `crates/app/build.rs` joins them into `0.1.0-116` and injects that into the binary, and
 # `scripts/project_version.py` answers the same string to every packaging script and recipe. No Rust
 # file, and no script, spells either number a second time.
 #
@@ -30,7 +30,7 @@ license = "LicenseRef-Proprietary"
 # "this is a release": the suffix is dropped, the binary reports `0.1.0`, and no consumer can ever
 # see a trailing `-`.
 [workspace.metadata.inkvault]
-iteration = 115
+iteration = 116
 
 [workspace.dependencies]
 # `gpui-pre` is the rolling republish of Zed's `gpui` main branch; its library is named `gpui`,
@@ -99,6 +99,11 @@ pulldown-cmark = { version = "=0.13.6", default-features = false }
 # 3.x minor may change the AST/renderer contract, and a formula must be reproducible from one
 # lockfile. See ADR-0215.
 latex-rust = { version = "=3.0.1", default-features = false, features = ["std", "png"] }
+# SVG rasterisation (iteration 116, item 6). The version is not a new choice: `gpui-pre` already
+# depends on exactly this line for its own SVG icons, so adding it directly cannot introduce a
+# second resvg in the graph. The feature set names the same four gpui enables, so a diagram with text
+# or an embedded raster does not lose it.
+resvg = { version = "=0.46.0", default-features = false, features = ["text", "system-fonts", "memmap-fonts", "raster-images"] }
 
 # `deny` rather than `forbid` so that exactly one module can opt in with `#[allow(unsafe_code)]`:
 # the macOS pasteboard read in `crates/app/src/rich_clipboard.rs`, which is the only way to get the

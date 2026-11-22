@@ -179,6 +179,82 @@ impl WorkspaceWindow {
             .collect::<Vec<_>>();
         suppressed.sort();
         let frame = self.debug_frame.get();
+        // Why a caret reveal did or did not move the viewport, as the four facts the decision is
+        // built from (iteration 116, correction pass). Without them a probe can only see that the
+        // scroll did not happen, not which gate declined.
+        let reveal_line = self
+            .vault
+            .active_document
+            .and_then(|document_id| self.vault.documents.get(&document_id))
+            .map(|document| {
+                document
+                    .editor
+                    .source_line_for_offset(document.editor.cursor_offset().0)
+            });
+        let reveal_target = reveal_line
+            .zip(self.editor.current_projection())
+            .and_then(|(line, map)| map.block_index_for_source_line(line));
+        let reveal_layout_y = self
+            .vault
+            .active_document
+            .and_then(|document_id| self.vault.documents.get(&document_id))
+            .zip(reveal_line)
+            .and_then(|(document, line)| {
+                let cursor = document.editor.cursor_offset();
+                let layouts = self.editor_block_layouts.borrow();
+                let current = layouts.iter().find(|layout| layout.line_index == line)?;
+                let visible = editor_block::source_to_visible_byte(current.block(), cursor)?;
+                let local = editor_body_layout_local_byte(
+                    visible,
+                    current.visible_offset,
+                    current.layout.len(),
+                );
+                let position = current.layout.caret_position_for_index(local)?;
+                Some(f32::from(position.y))
+            });
+        let reveal_row = reveal_target.and_then(|index| {
+            self.editor_pointer_rows
+                .borrow()
+                .iter()
+                .find(|row| row.block_index == index)
+                .map(|row| {
+                    serde_json::json!({
+                        "top": f32::from(row.bounds.top()),
+                        "bottom": f32::from(row.bounds.bottom()),
+                    })
+                })
+        });
+        let reveal_window = self.editor_painted_window().map(|window| {
+            serde_json::json!({
+                "first": window.first_ix,
+                "last": window.last_ix,
+                "fully_visible": window.fully_visible,
+            })
+        });
+        let reveal_pointer_rows = self.editor_pointer_rows.borrow().len();
+        // The painted run, in block order, with the window coordinates the reveal measures. Without
+        // it a probe can see that the target row is `None` but not whether the row was painted at
+        // all or what the rows around it measured.
+        let reveal_rows: Vec<_> = {
+            let mut rows: Vec<_> = self
+                .editor_pointer_rows
+                .borrow()
+                .iter()
+                .map(|row| {
+                    (
+                        row.block_index,
+                        f32::from(row.bounds.top()),
+                        f32::from(row.bounds.bottom()),
+                    )
+                })
+                .collect();
+            rows.sort_by_key(|row| row.0);
+            rows.into_iter()
+                .map(|(index, top, bottom)| {
+                    serde_json::json!({ "block": index, "top": top, "bottom": bottom })
+                })
+                .collect()
+        };
         // The sidebar's missing-Git notice is the only startup surface for this state, so its
         // visibility is the thing a probe needs to read.
         let git_missing_notice = matches!(self.git.repo_state, GitRepoState::Missing)
@@ -206,9 +282,15 @@ impl WorkspaceWindow {
                 "viewport_width": frame.viewport_width,
                 "wrap_columns": frame.wrap_columns,
                 "painted_viewport_width": frame.painted_viewport_width,
+                "code_block_wrap": self.app.settings.code_block_wrap,
                 "list_viewport": {
                     "width": f32::from(viewport.size.width),
                     "height": f32::from(viewport.size.height),
+                    // The window-coordinate band a row must sit inside to be seen. `caret_row`
+                    // above is in the same coordinates, so a probe can compare the two directly
+                    // (iteration 116, item 4).
+                    "top": f32::from(viewport.origin.y),
+                    "bottom": f32::from(viewport.bottom()),
                 },
                 "scrollbar": scrollbar,
                 // The list's own idea of where it is, and what it thinks the single block measures.
@@ -230,11 +312,77 @@ impl WorkspaceWindow {
                     "item": self.editor_list.logical_scroll_top().item_ix,
                     "offset": f32::from(self.editor_list.logical_scroll_top().offset_in_item),
                 },
+                // Where the caret's own painted row is right now, in window coordinates. The
+                // arrow-key reveal is about exactly this rectangle: "the caret moved" and "the
+                // reader can see it" are different facts, and the probe needs both (iteration 116,
+                // item 4).
+                "caret_row": self
+                    .vault
+                    .active_document
+                    .and_then(|document_id| {
+                        self.vault
+                            .documents
+                            .get(&document_id)
+                            .map(|document| document.editor.cursor_offset())
+                    })
+                    .and_then(|caret| self.editor_row_bounds_at_offset(caret))
+                    .map(|bounds| {
+                        serde_json::json!({
+                            "top": f32::from(bounds.top()),
+                            "bottom": f32::from(bounds.bottom()),
+                        })
+                    }),
+                // The temporary code zoom and horizontal pan, by block. The reader's regression was
+                // that the zoom changed one row; these maps let a probe see the key a press wrote
+                // and the offset a wheel gesture produced.
+                "code_zoom": self
+                    .code_block_zoom
+                    .iter()
+                    .map(|((document, block), zoom)| {
+                        (format!("{}-{block}", document.0), *zoom)
+                    })
+                    .collect::<std::collections::BTreeMap<_, _>>(),
+                "code_scroll_x": self
+                    .code_block_scroll_x
+                    .iter()
+                    .map(|((document, block), offset)| {
+                        (format!("{}-{block}", document.0), *offset)
+                    })
+                    .collect::<std::collections::BTreeMap<_, _>>(),
                 "first_item": self.editor_list.bounds_for_item(0).map(|bounds| {
                     serde_json::json!({
                         "top": f32::from(bounds.top()),
                         "bottom": f32::from(bounds.bottom()),
                         "height": f32::from(bounds.size.height),
+                    })
+                }),
+            },
+            "reveal": {
+                "line": reveal_line,
+                "projection": self.editor.current_projection().is_some(),
+                "target": reveal_target,
+                "layout_y": reveal_layout_y,
+                "pointer_current": self.editor_pointer_rows_are_current(),
+                "pointer_rows": reveal_pointer_rows,
+                "rows": reveal_rows,
+                "target_row": reveal_row,
+                "window": reveal_window,
+                // The queued reveal travel, if any. A request that never leaves this slot means the
+                // pump did not start it; a request that is absent means the reveal never asked.
+                "tween": self.editor_scroll_tween_request.as_ref().map(|request| {
+                    serde_json::json!({
+                        "line": request.source_line,
+                        "landing": request.landing.map(|landing| landing.item_ix),
+                    })
+                }),
+                // The reveal travel that is already moving: its line and how much it still owes.
+                // A probe cannot see the driver otherwise — the travel is state, not a queued
+                // request — and "the viewport is animating" is exactly what it needs to prove.
+                "travel": self.editor_reveal_travel.as_ref().map(|travel| {
+                    serde_json::json!({
+                        "line": travel.line,
+                        "remaining": travel.remaining,
+                        "driving": travel.driving,
                     })
                 }),
             },

@@ -228,10 +228,35 @@ fn classify_file(path: &Path) -> Option<VaultNodeKind> {
         "jpg" | "jpeg" => Some(VaultNodeKind::Image(ImageKind::Jpeg)),
         "webp" => Some(VaultNodeKind::Image(ImageKind::Webp)),
         "gif" => Some(VaultNodeKind::Image(ImageKind::Gif)),
+        "svg" => Some(VaultNodeKind::Image(ImageKind::Svg)),
         _ => None,
     }
 }
 
 fn sort_name(name: &str) -> String {
     name.to_lowercase()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Every picture container the decoder handles is also a node the tree can show (iteration 116,
+    /// item 6). `.svg` is the new one; the raster spellings keep their existing answers.
+    #[test]
+    fn picture_extensions_classify_as_image_nodes() {
+        assert_eq!(
+            classify_file(Path::new("diagram.svg")),
+            Some(VaultNodeKind::Image(ImageKind::Svg))
+        );
+        assert_eq!(
+            classify_file(Path::new("photo.PNG")),
+            Some(VaultNodeKind::Image(ImageKind::Png))
+        );
+        assert_eq!(
+            classify_file(Path::new("note.md")),
+            Some(VaultNodeKind::Markdown)
+        );
+        assert_eq!(classify_file(Path::new("archive.zip")), None);
+    }
 }

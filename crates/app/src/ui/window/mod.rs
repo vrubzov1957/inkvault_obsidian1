@@ -61,9 +61,9 @@ use crate::{
         },
         editor_block,
         file_tree::{
-            VisibleTreeRow, flat_files_with_manual_order, matching_rows_with_manual_order,
-            move_manual_path_before, ordered_flat_file_paths, ordered_paths,
-            visible_rows_with_manual_order,
+            VisibleTreeRow, flat_files_with_manual_order, image_format_label,
+            matching_rows_with_manual_order, move_manual_path_before, ordered_flat_file_paths,
+            ordered_paths, visible_rows_with_manual_order,
         },
         filter_field::{FILTER_INPUT_HEIGHT, FILTER_ROW_HEIGHT, FilterField, FilterTarget},
         icons,
@@ -128,13 +128,13 @@ use inkvault_core::{
         worker::write_copy_atomic,
     },
     session::{
-        AppSettings, DEFAULT_CODE_FONT_FAMILY, DEFAULT_EDITOR_FONT_FAMILY,
-        DEFAULT_EDITOR_FONT_SIZE, DEFAULT_TREE_FONT_FAMILY, DEFAULT_TREE_FONT_SIZE,
-        DEFAULT_UI_FONT_FAMILY, DEFAULT_UI_FONT_SIZE, MINIMAP_WIDTH_MAX, MINIMAP_WIDTH_MIN,
-        MINIMAP_WIDTH_STEP, MinimapMode, RightPaneMode, SIDEBAR_DEFAULT_WIDTH, SIDEBAR_MAX_WIDTH,
-        SIDEBAR_MIN_WIDTH, SettingsSectionPreference, ThemeModePreference, ThemeSelection,
-        TreeSortMode, UI_ZOOM_MAX, UI_ZOOM_MIN, VaultSession, next_read_aloud_style,
-        read_aloud_style_label, save_settings, save_vault_session,
+        AppSettings, DEFAULT_CODE_FONT_FAMILY, DEFAULT_CODE_FONT_SIZE_OFFSET,
+        DEFAULT_EDITOR_FONT_FAMILY, DEFAULT_EDITOR_FONT_SIZE, DEFAULT_TREE_FONT_FAMILY,
+        DEFAULT_TREE_FONT_SIZE, DEFAULT_UI_FONT_FAMILY, DEFAULT_UI_FONT_SIZE, MINIMAP_WIDTH_MAX,
+        MINIMAP_WIDTH_MIN, MINIMAP_WIDTH_STEP, MinimapMode, RightPaneMode, SIDEBAR_DEFAULT_WIDTH,
+        SIDEBAR_MAX_WIDTH, SIDEBAR_MIN_WIDTH, SettingsSectionPreference, ThemeModePreference,
+        ThemeSelection, TreeSortMode, UI_ZOOM_MAX, UI_ZOOM_MIN, VaultSession,
+        next_read_aloud_style, read_aloud_style_label, save_settings, save_vault_session,
     },
     shell::{
         EffectiveShell, PersistedShellProfile, PrefValue, ShellInput, ShellKey, ShellProfile,
@@ -2368,6 +2368,33 @@ struct EditorScrollRequest {
     path: Option<EditorPagePath>,
 }
 
+/// A caret reveal that is being animated, in the list's own continuous scroll axis
+/// (iteration 116, correction 3).
+///
+/// A reveal is not a discrete jump: while the reader holds an arrow key, every press is a new short
+/// travel, and the frames of the previous one may still be arriving. This is the state that makes
+/// those presses one continuous motion. `remaining` is in pixels, positive down the document; the
+/// driver loop applies [`editor_scroll::reveal_travel_step`] of it per frame, so the motion is the
+/// app's own ease-out and a press that lands mid-flight extends the same travel instead of
+/// restarting it.
+#[derive(Clone, Copy, Debug)]
+struct EditorRevealTravel {
+    /// The source line the travel is revealing.
+    ///
+    /// A request for the **same** line is the deferred reveal pass re-asking, and it *replaces* the
+    /// remaining distance with what the freshly measured rows say. A request for another line is a
+    /// new arrow press and *adds* its distance, because that caret is one row further and the
+    /// viewport owes both corrections.
+    line: usize,
+    /// Signed pixels still owed.
+    remaining: f32,
+    /// The tween generation the travel belongs to. A hard cancel bumps the workspace's generation
+    /// and drops the travel, which is what stops the driver loop of a superseded one.
+    generation: u64,
+    /// Whether a driver loop is already ticking for it.
+    driving: bool,
+}
+
 /// Where a page turn is in its life.
 ///
 /// The two live states are separate because they answer different questions. While the turn is
@@ -2853,6 +2880,14 @@ pub struct WorkspaceWindow {
     /// Temporary per-block code zoom, keyed by `(document, block index)`. Not persisted: it is a
     /// reading aid for the block the reader is looking at now (iteration 112, item 14).
     code_block_zoom: HashMap<(DocumentId, usize), f32>,
+    /// Horizontal scroll offset of each fenced code block, in pixels, keyed by document and by the
+    /// block's opening fence row (iteration 116, item 2).
+    ///
+    /// The mirror of [`Self::table_scroll_x`] and for the same reason: when wrapping is off, every
+    /// row of one block has to slide by the same amount or the code shears at the row boundary. One
+    /// number on the window rather than a `ScrollHandle` per row, because a handle is per-element and
+    /// two rows tracking it would each keep their own offset.
+    code_block_scroll_x: HashMap<(DocumentId, usize), f32>,
     /// Horizontal scroll offset of each rendered table, in pixels, keyed by document and by the
     /// projection's table group (iteration 86, item 3).
     ///
@@ -2976,6 +3011,31 @@ pub struct WorkspaceWindow {
     /// the editor's render (that is where a pending scroll is turned into a line), and a render
     /// phase must not start a task that will immediately invalidate the view it is building.
     editor_scroll_tween_request: Option<EditorScrollRequest>,
+    /// The landing of the tween that is **already running**, if any (iteration 116, correction).
+    ///
+    /// The queued request is moved into the spawned task when the tween starts, so the request slot
+    /// alone cannot tell a second reveal that the same travel is on its way. Without this, the
+    /// deferred reveal pass in the very next render re-requested the same landing, cancelled the
+    /// running tween and put a fresh request in the queue — which the next arrow repeat could replace
+    /// before the pump ever started it. A held arrow key then walked the caret off screen while the
+    /// viewport stood still.
+    editor_scroll_tween_landing: Option<ListOffset>,
+    /// The pixel travel of the caret reveal that is **in flight** (iteration 116, correction 3).
+    ///
+    /// This replaces the one-shot `pixel_delta` request for keyboard navigation. A reveal is not a
+    /// discrete jump that starts and finishes: while the reader holds an arrow key every press is a
+    /// new short travel, and a queue that cancels the previous one on each press both drops repeat
+    /// presses (the anti-restart guard) and restarts the eased curve from zero (the motion stalls
+    /// and then jumps). A travel is retargeted instead — a press on a new line adds its distance, a
+    /// later frame that can measure the same line replaces the remaining distance — and one driver
+    /// loop applies a fixed fraction of what is left every frame.
+    editor_reveal_travel: Option<EditorRevealTravel>,
+    /// Whether the travel above still needs a driver loop started.
+    ///
+    /// A request is made during the reveal, which may run inside a render phase that must not spawn
+    /// a task; the pump and the key handler both call [`Self::start_pending_editor_scroll_tween`],
+    /// and that is where the driver is actually started.
+    editor_reveal_driver_needed: bool,
     pending_tab_close: HashMap<DocumentId, Vec<TabId>>,
     pending_file_operation: Option<PendingFileOperation>,
     pending_vault_switch: Option<PendingVaultSwitch>,
@@ -3523,6 +3583,7 @@ impl WorkspaceWindow {
             code_copied: None,
             code_copy_token: 0,
             code_block_zoom: HashMap::new(),
+            code_block_scroll_x: HashMap::new(),
             table_scroll_x: HashMap::new(),
             find_input_bounds: Rc::new(RefCell::new([None, None])),
             find_mouse_selection_anchor: None,
@@ -3572,6 +3633,9 @@ impl WorkspaceWindow {
             scroll_to_top_generation: 0,
             editor_scroll_tween_generation: 0,
             editor_scroll_tween_request: None,
+            editor_scroll_tween_landing: None,
+            editor_reveal_travel: None,
+            editor_reveal_driver_needed: false,
             pending_tab_close: HashMap::new(),
             pending_file_operation: None,
             pending_vault_switch: None,
@@ -6722,7 +6786,18 @@ impl WorkspaceWindow {
 
         if matches!(
             key,
-            "backspace" | "delete" | "enter" | "tab" | "left" | "right" | "up" | "down"
+            "backspace"
+                | "delete"
+                | "enter"
+                | "tab"
+                | "left"
+                | "right"
+                | "up"
+                | "down"
+                | "home"
+                | "end"
+                | "pageup"
+                | "pagedown"
         ) && self.ime_document == Some(document_id)
         {
             // A command key ends the current marked-text transaction before applying an editor
@@ -6737,6 +6812,17 @@ impl WorkspaceWindow {
         if self.handle_table_key(event, cx) {
             cx.stop_propagation();
             cx.notify();
+            return;
+        }
+
+        // `Fn+↑` / `Fn+↓` are the Mac's Page Up / Page Down. The platform reports them as the named
+        // keys rather than as arrows with a function modifier, so this is also where a real Page
+        // Up key lands. They move the **viewport** exactly like the on-screen page controls — one
+        // screenful less the overlap — and deliberately not the caret: the gesture means "move what
+        // I am looking at", not "move where I am typing" (iteration 116).
+        if matches!(key, "pageup" | "pagedown") {
+            cx.stop_propagation();
+            self.page_editor_viewport(if key == "pageup" { -1.0 } else { 1.0 }, cx);
             return;
         }
 
@@ -6802,7 +6888,22 @@ impl WorkspaceWindow {
                     self.vertical_caret_x = Some(preferred_x);
                     self.vertical_caret_column = None;
                     self.sync_reveal_to_active_cursor();
-                    self.ensure_active_caret_visible();
+                    // One immediate attempt, plus a bounded follow-up when the frame that handled
+                    // the key could not answer (iteration 116, correction). An arrow key is the one
+                    // navigation that walks past the fold one row at a time; when the painted rows
+                    // are a frame behind, a single attempt leaves the caret outside and nothing
+                    // ever asks again. The queued pass is the same one `Enter` uses, and it runs
+                    // after the render has laid out the row it is about to reveal.
+                    if self.ensure_active_caret_visible() != CaretReveal::Settled {
+                        self.queue_navigation_caret_reveal_after_layout();
+                    }
+                    // The key handler is not a render phase, so the reveal's travel can start right
+                    // here instead of waiting for the pump (iteration 116, correction). Waiting is a
+                    // race the reader loses while holding an arrow key: the repeat interval and
+                    // `EVENT_PUMP` are both about 32 ms, so the next press can replace the queued
+                    // request before `tick` ever starts it, and the viewport stays where it was while
+                    // the caret keeps walking down the note.
+                    let _ = self.start_pending_editor_scroll_tween(cx);
                     cx.notify();
                     return;
                 }
@@ -6848,6 +6949,20 @@ impl WorkspaceWindow {
                     if document
                         .editor
                         .move_grapheme(true, event.keystroke.modifiers.shift)
+                        .is_ok()
+                    {
+                        moved = document.editor.cursor_offset() != before;
+                    }
+                    None
+                }
+                "home" | "end" => {
+                    // `Fn+←` / `Fn+→` arrive as Home/End. The caret moves to the edge of its
+                    // **source** line; the line terminator is not a column, so End puts the caret
+                    // after the last character, where typing appends.
+                    let before = document.editor.cursor_offset();
+                    if document
+                        .editor
+                        .move_line_edge(key == "home", event.keystroke.modifiers.shift)
                         .is_ok()
                     {
                         moved = document.editor.cursor_offset() != before;
@@ -6918,17 +7033,37 @@ impl WorkspaceWindow {
                     self.queue_active_caret_reveal_after_layout();
                 }
             } else if moved {
-                self.ensure_active_caret_visible();
+                // Same contract as the shaped arrow path above: answer now if the frame can, and
+                // keep the request alive for the layout frame when it cannot. Without the follow-up
+                // a fallback logical-line move could leave the caret below the viewport forever,
+                // because navigation has no edit pipeline to re-arm the reveal.
+                if self.ensure_active_caret_visible() != CaretReveal::Settled {
+                    self.queue_navigation_caret_reveal_after_layout();
+                }
+                // Start the queued travel now, for the same reason as the shaped arrow path above:
+                // a pending request that waits for `tick` can be replaced by the next key repeat.
+                let _ = self.start_pending_editor_scroll_tween(cx);
             }
             cx.notify();
         }
         if matches!(
             key,
-            "backspace" | "delete" | "enter" | "tab" | "left" | "right" | "up" | "down"
+            "backspace"
+                | "delete"
+                | "enter"
+                | "tab"
+                | "left"
+                | "right"
+                | "up"
+                | "down"
+                | "home"
+                | "end"
         ) {
             // These editor commands are handled above. Prevent GPUI from subsequently forwarding
             // their key_char to the platform input handler (ordinary printable keys intentionally
-            // keep propagating and are handled by EntityInputHandler below).
+            // keep propagating and are handled by EntityInputHandler below). Home/End are on the
+            // list because their key_char is a function-key code point, which must not reach the
+            // text input as a character.
             cx.stop_propagation();
         }
     }
@@ -7026,11 +7161,26 @@ impl WorkspaceWindow {
             .source_line_for_offset(document.editor.cursor_offset().0);
         if self.editor.reveal_line != line {
             self.editor.reveal_line = line;
-            self.editor.invalidate_projection();
+            // The projection is **not** dropped here (iteration 116, correction). The cache key in
+            // `projection_for_language` already includes the reveal line, so the next render rebuilds
+            // the map by itself. Dropping it eagerly meant the frame that handled an arrow key had no
+            // `current_projection()` at all: the reveal could not resolve the caret's block, did
+            // nothing, and keyboard navigation then never scrolled — the caret walked off the bottom
+            // of the screen one press at a time. The map the reader is looking at is also the right
+            // geometry to reveal against: its rows are the ones on screen.
         }
     }
 
     fn queue_active_caret_reveal_after_layout(&mut self) {
+        self.queue_caret_reveal_after_layout(false);
+    }
+
+    /// Arm the same bounded follow-up for an arrow key, with navigation's landing rule.
+    fn queue_navigation_caret_reveal_after_layout(&mut self) {
+        self.queue_caret_reveal_after_layout(true);
+    }
+
+    fn queue_caret_reveal_after_layout(&mut self, navigation: bool) {
         let Some(document_id) = self.vault.active_document else {
             return;
         };
@@ -7044,6 +7194,7 @@ impl WorkspaceWindow {
         self.editor.pending_caret_reveal_document = Some(document_id);
         self.editor.pending_caret_reveal_revision = Some(document.editor.revision());
         self.editor.pending_caret_reveal_cursor = Some(document.editor.cursor_offset());
+        self.editor.pending_caret_reveal_navigation = navigation;
         // The coarse reveal below runs in the same frame that created the row, so the block is still
         // unmeasured. The request stays alive until the caret is settled or the deadline passes --
         // not for a count of frames, because the frame that answers is the one that has laid the new
@@ -7057,6 +7208,7 @@ impl WorkspaceWindow {
         self.editor.pending_caret_reveal_document = None;
         self.editor.pending_caret_reveal_revision = None;
         self.editor.pending_caret_reveal_cursor = None;
+        self.editor.pending_caret_reveal_navigation = false;
         self.editor.pending_caret_reveal_until = None;
     }
 
@@ -7250,27 +7402,121 @@ impl WorkspaceWindow {
     /// currency gate has already been checked by the time this is called, so `None` here means the
     /// last frame painted nothing.
     fn editor_painted_window(&self) -> Option<editor_scroll::EditorPaintedWindow> {
+        self.editor_window(false)
+    }
+
+    /// The same window counted over rows that are **wholly** inside the viewport.
+    ///
+    /// Keyboard navigation lands one block at a time, and a row the viewport cuts is the row the
+    /// next press has to bring in (iteration 116, correction). Counting the cut row as visible made
+    /// one press nudge a few pixels through the shaped pass and the next jump a block through the
+    /// landing, which is the "sometimes a line, sometimes a bit more" the reader saw. Edits keep the
+    /// overlapping window: a row the viewport cuts is still the row the caret is being typed into.
+    fn editor_fully_visible_window(&self) -> Option<editor_scroll::EditorPaintedWindow> {
+        self.editor_window(true)
+    }
+
+    fn editor_window(
+        &self,
+        fully_visible_only: bool,
+    ) -> Option<editor_scroll::EditorPaintedWindow> {
         let rows = self.editor_pointer_rows.borrow();
-        let first_ix = rows.iter().map(|row| row.block_index).min()?;
-        let last_ix = rows.iter().map(|row| row.block_index).max()?;
         let viewport = self.editor_list.viewport_bounds();
         let viewport_top = f32::from(viewport.top());
         let viewport_bottom = f32::from(viewport.bottom());
-        // Overdraw paints rows past the fold, so "painted" is not "visible": only a block whose
-        // whole box is inside the viewport counts towards the run a landing may keep above the
-        // caret. The half-pixel slack is 8-bit rounding on the edges, not a second margin.
-        let fully_visible = rows
-            .iter()
-            .filter(|row| {
-                f32::from(row.bounds.top()) >= viewport_top - 0.5
-                    && f32::from(row.bounds.bottom()) <= viewport_bottom + 0.5
-            })
-            .count();
+        let inside = |row: &EditorPointerRowLayout| {
+            f32::from(row.bounds.top()) >= viewport_top - 0.5
+                && f32::from(row.bounds.bottom()) <= viewport_bottom + 0.5
+        };
+        let overlaps = |row: &EditorPointerRowLayout| {
+            f32::from(row.bounds.bottom()) > viewport_top
+                && f32::from(row.bounds.top()) < viewport_bottom
+        };
+        // **Visible**, not merely painted (iteration 116, item 4). The list paints an overdraw band
+        // past the fold, so the painted run says "a row exists" while a row in that band is exactly
+        // the one the reader cannot see. The reveal asks this window whether it may leave the
+        // viewport alone; a row below the fold must therefore be outside it, or the first press of
+        // `↓` after the caret leaves the screen is answered "already visible" and the row the
+        // reader wanted is skipped until the caret is a couple of lines further down.
+        let range = |predicate: &dyn Fn(&EditorPointerRowLayout) -> bool| {
+            rows.iter()
+                .filter(|row| predicate(row))
+                .map(|row| row.block_index)
+                .fold(None, |range: Option<(usize, usize)>, index| {
+                    Some(match range {
+                        Some((first, last)) => (first.min(index), last.max(index)),
+                        None => (index, index),
+                    })
+                })
+        };
+        // A frame that painted nothing inside the viewport (a resize in progress, a list that has
+        // not measured yet) keeps the painted run as the honest answer rather than claiming the
+        // caret is on screen.
+        let primary = if fully_visible_only {
+            range(&inside)
+        } else {
+            range(&overlaps)
+        };
+        let (first_ix, last_ix) = primary
+            .or_else(|| range(&overlaps))
+            .or_else(|| range(&|_: &EditorPointerRowLayout| true))?;
+        let fully_visible = rows.iter().filter(|row| inside(row)).count();
         Some(editor_scroll::EditorPaintedWindow {
             first_ix,
             last_ix,
             fully_visible,
         })
+    }
+
+    /// The signed pixel travel that reveals a caret row with **no painted geometry**.
+    ///
+    /// Keyboard navigation can move into a block the list has not rendered yet. The list measures its
+    /// leading overdraw but paints only from its top item forward, so a row entirely above the
+    /// viewport has no captured bounds at all — and that is the upward crossing, which used to fall
+    /// back to an index landing and therefore snapped a whole block with no animation on every press
+    /// after the first.
+    ///
+    /// The nearest painted row in the direction of travel is the only measurement on offer, and one
+    /// of it is the estimate. It decides the **first** step only: once the row is painted the exact
+    /// rule replaces whatever the travel still owed, so an estimate that is off by a few pixels is
+    /// corrected rather than accumulated.
+    ///
+    /// `None` when nothing was painted inside the viewport, or when the caret's block is inside the
+    /// painted run after all — a row that exists there is measured directly, never estimated.
+    fn editor_unpainted_reveal_travel(
+        &self,
+        item_ix: usize,
+        viewport_top: f32,
+        viewport_bottom: f32,
+    ) -> Option<f32> {
+        let rows: Vec<(usize, f32, f32)> = self
+            .editor_pointer_rows
+            .borrow()
+            .iter()
+            .filter(|row| {
+                f32::from(row.bounds.bottom()) > viewport_top + 0.5
+                    && f32::from(row.bounds.top()) < viewport_bottom - 0.5
+            })
+            .map(|row| {
+                (
+                    row.block_index,
+                    f32::from(row.bounds.top()),
+                    f32::from(row.bounds.bottom()),
+                )
+            })
+            .collect();
+        let first = rows.iter().min_by(|a, b| a.1.total_cmp(&b.1))?;
+        let last = rows.iter().max_by(|a, b| a.2.total_cmp(&b.2))?;
+        if item_ix >= first.0 && item_ix <= last.0 {
+            return None;
+        }
+        let (top, bottom) = if item_ix < first.0 {
+            (first.1, first.2)
+        } else {
+            (last.1, last.2)
+        };
+        let height = (bottom - top).max(1.0);
+        Some(if item_ix < first.0 { -height } else { height })
     }
 
     fn reveal_active_caret(&mut self, require_current_projection: bool) -> CaretReveal {
@@ -7292,7 +7538,24 @@ impl WorkspaceWindow {
         let viewport_top = f32::from(viewport.top());
         let viewport_bottom = f32::from(viewport.bottom());
         let viewport_ready = viewport_bottom - viewport_top > 0.5;
-        let scroll_delta = if viewport_ready {
+        let target_item = self
+            .editor
+            .current_projection()
+            .and_then(|map| map.block_index_for_source_line(line));
+        let navigation = !require_current_projection;
+        let target_row = target_item.and_then(|item_ix| {
+            self.editor_pointer_rows
+                .borrow()
+                .iter()
+                .find(|row| row.block_index == item_ix)
+                .map(|row| (f32::from(row.bounds.top()), f32::from(row.bounds.bottom())))
+        });
+        let viewport_height = (viewport_bottom - viewport_top).max(0.0);
+        // A block taller than the viewport cannot be revealed by a landing: the landing names its
+        // top edge, and the caret may sit several rows inside it. The shaped pass owns that case.
+        let target_row_is_tall =
+            target_row.is_some_and(|(top, bottom)| bottom - top >= viewport_height - 1.0);
+        let mut scroll_delta = if viewport_ready {
             let layouts = self.editor_block_layouts.borrow();
             editor_block_layout_for_line(&layouts, line).and_then(|current| {
                 if require_current_projection && !self.editor.is_current_projection(&current.map) {
@@ -7320,24 +7583,66 @@ impl WorkspaceWindow {
             None
         };
 
+        // Keyboard navigation has **one** rule, not two: a row that is not wholly inside the
+        // viewport is brought in by the index landing, animated the same way every time. The shaped
+        // pass's sub-row margin used to answer a cut row with a few pixels while the next press
+        // answered the row past it with a block-sized landing, which is the "a little, then a bit
+        // more" the reader saw on a note whose lines alternate with blank ones. Edits keep the
+        // shaped correction: they are typing into the cut row, not crossing it. A tall block is
+        // exempt from the landing and keeps the shaped pass.
+        if viewport_ready && navigation && !target_row_is_tall {
+            scroll_delta = None;
+        }
+
+        // A shaped layout can describe a row the list painted in its overdraw band. Its y is
+        // honest, but a small delta applied through `scroll_by` resolves against the list's
+        // measured summary, and the row is past the fold: on the frame the caret first leaves the
+        // viewport that answer is either zero (stale bounds) or short. The reader's report was the
+        // exact symptom: the note moved only after a second or third `↓`, so the first row below
+        // the fold was never brought in. Force the index-based coarse path whenever the caret's own
+        // captured row is entirely outside the viewport (iteration 116, item 4).
+        let caret_row_is_offscreen = viewport_ready
+            && !navigation
+            && target_row.is_some_and(|(row_top, row_bottom)| {
+                row_bottom <= viewport_top + 0.5 || row_top >= viewport_bottom - 0.5
+            });
+        if caret_row_is_offscreen {
+            scroll_delta = None;
+        }
+
         // What this frame owes the request (iteration 90, item 4). `Unresolved` is the honest
         // default: it is what "no pass could speak" means, and it keeps the deferred request alive
         // instead of ending it as though it had succeeded. The old code answered with a boolean
         // that really meant "the shaped pass ran", so a frame where the shaped pass was stale and
         // the coarse pass was gated looked exactly like a finished reveal.
+        //
+        // Keyboard navigation lands the caret at the viewport edge and lets the next press cross it
+        // (iteration 116, correction). A two-row margin here was right for an edit — it keeps the
+        // character the reader is about to type on screen — but for an arrow key it turned a
+        // one-line crossing into a three-block jump, which is why the same note scrolled "a little,
+        // abruptly" on one press and "a bit more, animated" on the next. The shaped sub-row
+        // correction is animated through the same tween, so both answers read as one scroll.
+        let margin_rows = if require_current_projection {
+            CARET_REVEAL_MARGIN_ROWS as usize
+        } else {
+            0
+        };
         let mut answer = CaretReveal::Unresolved;
         match scroll_delta {
             Some(delta) => {
                 answer = CaretReveal::from_delta(delta);
                 if answer == CaretReveal::Moved {
-                    // The one path that keeps a raw `scroll_by`, and deliberately: it only runs when
-                    // the caret's own block has a **current** shaped layout, which means the block is
-                    // painted and therefore measured, so a distance that stays inside it (or reaches
-                    // its painted neighbour) resolves through the summary correctly. It is also a
-                    // sub-row correction — animating a few pixels would be a flicker, not a scroll.
-                    // Everything larger goes through `reveal_landing_offset`, whose landing is an
-                    // index (iteration 91, item 4).
-                    self.editor_list.scroll_by(px(delta));
+                    // The distance is a sub-row correction built from a **current** shaped layout,
+                    // which means the block is painted and therefore measured. An edit applies it
+                    // raw: it is a few pixels under the caret the reader just edited, and animating
+                    // every typed character would be a flicker. Keyboard navigation animates the
+                    // same distance, because it is the first half of the crossing whose second half
+                    // is an index landing, and the two must read the same.
+                    if require_current_projection {
+                        self.editor_list.scroll_by(px(delta));
+                    } else {
+                        self.request_animated_editor_reveal_delta(delta, line);
+                    }
                 }
             }
             None => {
@@ -7362,10 +7667,7 @@ impl WorkspaceWindow {
                 //    while the caret is comfortably inside it; scrolling to the row's top is the
                 //    reported half-second jump. Only the shaped pass knows where the caret sits
                 //    inside such a row, so this pass declines and lets it answer.
-                let target = self
-                    .editor
-                    .current_projection()
-                    .and_then(|map| map.block_index_for_source_line(line));
+                let target = target_item;
                 // The freshness gate belongs to the **captured** geometry below: a delta built
                 // from rows measured at another scroll offset is applied on top of a scroll that
                 // already happened. When it fails, the answer stays `Unresolved` — the request is
@@ -7373,77 +7675,123 @@ impl WorkspaceWindow {
                 // frame away rather than a keystroke away.
                 if let Some(item_ix) = target
                     && item_ix < self.editor_list.item_count()
-                    && self.editor_pointer_rows_are_current()
                 {
-                    let row_bounds = self
-                        .editor_pointer_rows
-                        .borrow()
-                        .iter()
-                        .find(|row| row.block_index == item_ix)
-                        .map(|row| row.bounds);
-                    if let Some(bounds) = row_bounds {
-                        let row_top = f32::from(bounds.top());
-                        let row_bottom = f32::from(bounds.bottom());
-                        // The same margin the unpainted path uses: a row that lands exactly on the
-                        // bottom edge is a caret whose next keystroke scrolls again, and the reader
-                        // reads that as "the reveal is late".
-                        let coarse_row_height = (row_bottom - row_top).max(1.0);
-                        if let Some(delta) = coarse_reveal_scroll_delta(
-                            row_top,
-                            row_bottom,
+                    if navigation && !target_row_is_tall {
+                        // Keyboard navigation travels the **exact** minimum that brings the row
+                        // wholly inside, and it travels it as a retargetable pixel animation
+                        // (iteration 116, correction 3). The three states below are one rule seen
+                        // at three levels of knowledge:
+                        //
+                        //  * the row was painted and the capture belongs to this screen: the
+                        //    distance is a measurement, so it replaces whatever the travel still
+                        //    owed;
+                        //  * the row was not painted: one painted row of the direction of travel is
+                        //    the only measurement there is, and it decides the first step while the
+                        //    next frame's measurement replaces the remainder;
+                        //  * nothing is measured at all: land by index against the fully visible
+                        //    window, the pre-116 answer, which needs no pixels.
+                        let travelling = self
+                            .editor_reveal_travel
+                            .as_ref()
+                            .is_some_and(|travel| travel.line == line);
+                        if let Some((row_top, row_bottom)) = target_row
+                            && self.editor_pointer_rows_are_current()
+                        {
+                            let delta = minimal_reveal_scroll_delta(
+                                row_top,
+                                row_bottom,
+                                viewport_top,
+                                viewport_bottom,
+                            );
+                            self.request_animated_editor_reveal_delta(delta, line);
+                            answer = CaretReveal::from_delta(delta);
+                        } else if let Some(delta) = self.editor_unpainted_reveal_travel(
+                            item_ix,
                             viewport_top,
                             viewport_bottom,
-                            CARET_REVEAL_MARGIN_ROWS * coarse_row_height,
                         ) {
-                            answer = CaretReveal::from_delta(delta);
-                            if answer == CaretReveal::Moved
-                                && let Some(window) = self.editor_painted_window()
-                                && let Some(target) = reveal_landing_offset(
-                                    item_ix,
-                                    delta,
-                                    window.fully_visible,
-                                    CARET_REVEAL_MARGIN_ROWS as usize,
-                                )
-                            {
-                                self.request_animated_editor_reveal(target);
+                            // Only the first ask starts a step. Re-asking with the same estimate on
+                            // every frame of the travel would keep resetting what it owes and turn
+                            // the ease-out into a constant crawl; the measurement after it arrives
+                            // is what corrects the estimate.
+                            if !travelling {
+                                self.request_animated_editor_reveal_delta(delta, line);
                             }
-                        }
-                        // `None` here is a row the viewport cuts (or one taller than it), whose
-                        // edges say nothing about the caret. It is *not* a settled caret: the
-                        // shaped pass is the one that knows where inside the row the caret sits,
-                        // and leaving the request alive is what lets that pass finish the job on
-                        // the frame its layout arrives.
-                    } else {
-                        // The target row may not have participated in the previous prepaint yet
-                        // (most commonly a newly-created line just below the viewport). Never ask
-                        // ListState to reveal the whole item here: after a projection revision that
-                        // coarse operation can reclaim the viewport and expose the inline title.
-                        //
-                        // The landing is decided by the **painted window**, not by an estimate of
-                        // how many rows fit (iteration 91, second correction). The earlier form
-                        // compared the caret's index against a row count divided out of one
-                        // estimated row height, and on a note that soft-wraps the viewport holds
-                        // fewer blocks than that quotient — so a caret sitting just below the fold
-                        // was answered "already visible", the reveal declared itself settled, the
-                        // request was cancelled, and the caret stayed outside no matter how long
-                        // the reader kept typing. The window is a measurement: its blocks fit in
-                        // the viewport because the last frame showed them whole.
-                        //
-                        // `None` — the caret's index inside the painted run — is a row the reader
-                        // can see even though this frame invalidated it; the answer is then
-                        // genuinely settled, and the request ends.
-                        if let Some(window) = self.editor_painted_window() {
-                            answer = match unpainted_row_landing(
-                                item_ix,
-                                &window,
-                                CARET_REVEAL_MARGIN_ROWS as usize,
-                            ) {
+                            answer = CaretReveal::Moved;
+                        } else if travelling {
+                            // The capture is one frame behind the last step. The travel is still
+                            // moving towards this line, so this frame owes it a frame — answering
+                            // `Unresolved` here would leave the request alive but stop the motion.
+                            answer = CaretReveal::Moved;
+                        } else if let Some(window) = self.editor_fully_visible_window() {
+                            answer = match unpainted_row_landing(item_ix, &window, 0) {
                                 Some(target) => {
                                     self.request_animated_editor_reveal(target);
                                     CaretReveal::Moved
                                 }
                                 None => CaretReveal::Settled,
                             };
+                        }
+                    } else if self.editor_pointer_rows_are_current() {
+                        if let Some((row_top, row_bottom)) = target_row {
+                            // An edit keeps a little room under the row a reader is typing into.
+                            let coarse_row_height = (row_bottom - row_top).max(1.0);
+                            if let Some(delta) = coarse_reveal_scroll_delta(
+                                row_top,
+                                row_bottom,
+                                viewport_top,
+                                viewport_bottom,
+                                margin_rows as f32 * coarse_row_height,
+                            ) {
+                                answer = CaretReveal::from_delta(delta);
+                                if answer == CaretReveal::Moved
+                                    && let Some(window) = self.editor_painted_window()
+                                    && let Some(target) = reveal_landing_offset(
+                                        item_ix,
+                                        delta,
+                                        window.fully_visible,
+                                        margin_rows,
+                                    )
+                                {
+                                    self.request_animated_editor_reveal(target);
+                                }
+                            }
+                            // `None` here is a row the viewport cuts (or one taller than it),
+                            // whose edges say nothing about the caret. It is *not* a settled caret:
+                            // the shaped pass is the one that knows where inside the row the caret
+                            // sits, and leaving the request alive is what lets that pass finish the
+                            // job on the frame its layout arrives.
+                        } else {
+                            // The target row may not have participated in the previous prepaint
+                            // yet (most commonly a newly-created line just below the viewport).
+                            // Never ask ListState to reveal the whole item here: after a projection
+                            // revision that coarse operation can reclaim the viewport and expose
+                            // the inline title.
+                            //
+                            // The landing is decided by the **painted window**, not by an estimate
+                            // of how many rows fit (iteration 91, second correction). The earlier
+                            // form compared the caret's index against a row count divided out of
+                            // one estimated row height, and on a note that soft-wraps the viewport
+                            // holds fewer blocks than that quotient — so a caret sitting just below
+                            // the fold was answered "already visible", the reveal declared itself
+                            // settled, the request was cancelled, and the caret stayed outside no
+                            // matter how long the reader kept typing. The window is a measurement:
+                            // its blocks fit in the viewport because the last frame showed them
+                            // whole.
+                            //
+                            // `None` — the caret's index inside the painted run — is a row the
+                            // reader can see even though this frame invalidated it; the answer is
+                            // then genuinely settled, and the request ends.
+                            if let Some(window) = self.editor_painted_window() {
+                                answer = match unpainted_row_landing(item_ix, &window, margin_rows)
+                                {
+                                    Some(target) => {
+                                        self.request_animated_editor_reveal(target);
+                                        CaretReveal::Moved
+                                    }
+                                    None => CaretReveal::Settled,
+                                };
+                            }
                         }
                     }
                 }
@@ -12048,6 +12396,9 @@ impl WorkspaceWindow {
     /// fight the drag. Every manual-scroll gesture calls this, and so does a newer jump.
     fn cancel_editor_scroll_tween(&mut self) {
         self.editor_scroll_tween_request = None;
+        self.editor_scroll_tween_landing = None;
+        self.editor_reveal_travel = None;
+        self.editor_reveal_driver_needed = false;
         self.editor_scroll_tween_generation = self.editor_scroll_tween_generation.wrapping_add(1);
         // A cancelled page turn never lands, so it must stop owning the position: the history would
         // otherwise keep claiming to describe where the reader is while the list is somewhere else.
@@ -12112,6 +12463,9 @@ impl WorkspaceWindow {
             .and_then(|request| request.landing)
             .is_some_and(|landing| {
                 landing.item_ix == target.item_ix && landing.offset_in_item == target.offset_in_item
+            })
+            || self.editor_scroll_tween_landing.is_some_and(|landing| {
+                landing.item_ix == target.item_ix && landing.offset_in_item == target.offset_in_item
             });
         if already_queued {
             return;
@@ -12148,22 +12502,79 @@ impl WorkspaceWindow {
         });
     }
 
-    /// Start the tween queued by [`Self::request_animated_editor_scroll`], if there is one.
+    /// Extend (or start, or finish) the caret reveal's pixel travel by `delta` for `line`.
     ///
-    /// Returns whether a tween was started, so the caller can report a change and get a repaint.
+    /// The retarget rule lives in [`editor_scroll::retarget_reveal_travel`] and is tested there: the
+    /// same line's request replaces the remaining distance with what this frame measured, another
+    /// line's request adds its own distance to the travel already in flight. Zero is an arrival and
+    /// ends the travel, which is how the frame after the last step settles without a special case.
+    ///
+    /// Nothing is queued: the driver loop is started from [`Self::start_pending_editor_scroll_tween`]
+    /// and keeps reading the travel's remaining distance, so a press that arrives between two of its
+    /// frames extends the movement instead of cancelling and restarting the curve.
+    fn request_animated_editor_reveal_delta(&mut self, delta: f32, line: usize) {
+        if self.editor_list.item_count() == 0 {
+            return;
+        }
+        if !delta.is_finite() {
+            return;
+        }
+        let current = self
+            .editor_reveal_travel
+            .as_ref()
+            .map(|travel| (travel.line, travel.remaining));
+        if delta.abs() <= 0.5 {
+            // A measured zero is the same line arriving; a zero for a different line says nothing
+            // about the travel in flight and must not cancel it.
+            if current.is_some_and(|(travel_line, _)| travel_line == line)
+                && let Some(travel) = self.editor_reveal_travel.as_mut()
+            {
+                travel.remaining = 0.0;
+            }
+            return;
+        }
+        let (line, remaining) = editor_scroll::retarget_reveal_travel(current, line, delta);
+        match self.editor_reveal_travel.as_mut() {
+            Some(travel) if travel.line == line => travel.remaining = remaining,
+            Some(travel) => {
+                travel.line = line;
+                travel.remaining = remaining;
+            }
+            None => {
+                // A landing or page turn owns the viewport until now; a reveal is a different
+                // move and takes it over. Waiting for the landing would fight it for the frames it
+                // has left.
+                self.cancel_editor_scroll_tween();
+                self.editor_reveal_travel = Some(EditorRevealTravel {
+                    line,
+                    remaining,
+                    generation: self.editor_scroll_tween_generation,
+                    driving: false,
+                });
+            }
+        }
+        self.editor_reveal_driver_needed = true;
+    }
+
+    /// Start the caret reveal's travel driver, or the tween queued by
+    /// [`Self::request_animated_editor_scroll`].
+    ///
+    /// Returns whether something was started, so the caller can report a change and get a repaint.
     fn start_pending_editor_scroll_tween(&mut self, cx: &mut Context<Self>) -> bool {
+        let started = self.start_editor_reveal_travel(cx);
         let Some(request) = self.editor_scroll_tween_request.take() else {
-            return false;
+            return started;
         };
         let Some(document_id) = self.vault.active_document else {
-            return false;
+            return started;
         };
         if self.editor_list.item_count() == 0 {
-            return false;
+            return started;
         }
         let start_source_line = self.current_editor_top_source_line(document_id);
         let frames = EDITOR_SCROLL_TWEEN_FRAMES;
         let generation = self.editor_scroll_tween_generation;
+        self.editor_scroll_tween_landing = request.landing;
         cx.spawn(async move |this, cx| {
             for step in 1..=frames {
                 cx.background_executor()
@@ -12172,6 +12583,9 @@ impl WorkspaceWindow {
                 let _ = this.update(cx, move |workspace, cx| {
                     if workspace.editor_scroll_tween_generation != generation {
                         return;
+                    }
+                    if step == frames {
+                        workspace.editor_scroll_tween_landing = None;
                     }
                     // A page turn that has a measured path travels it directly: the frames are points
                     // on one straight pixel line, so the last frame is not a correction of the
@@ -12233,6 +12647,61 @@ impl WorkspaceWindow {
         true
     }
 
+    /// Start one driver loop for the reveal travel, if it needs one.
+    ///
+    /// The loop is the animation: every `EDITOR_SCROLL_TWEEN_FRAME` it applies
+    /// [`editor_scroll::reveal_travel_step`] of what is still owed, so the curve is the app's
+    /// ease-out and geometric — the first frames are the big part of the distance, the last are a
+    /// pixel. A new press only changes `remaining`, which is why a held arrow key produces one
+    /// continuous motion rather than a queue of interrupted ones.
+    ///
+    /// Returns whether a loop was started.
+    fn start_editor_reveal_travel(&mut self, cx: &mut Context<Self>) -> bool {
+        if !self.editor_reveal_driver_needed {
+            return false;
+        }
+        self.editor_reveal_driver_needed = false;
+        let Some(travel) = self.editor_reveal_travel.as_mut() else {
+            return false;
+        };
+        if travel.driving || self.editor_list.item_count() == 0 {
+            return false;
+        }
+        travel.driving = true;
+        let generation = travel.generation;
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(EDITOR_SCROLL_TWEEN_FRAME)
+                    .await;
+                let keep_going = this.update(cx, move |workspace, cx| {
+                    let Some(travel) = workspace.editor_reveal_travel.as_mut() else {
+                        return false;
+                    };
+                    if travel.generation != generation {
+                        return false;
+                    }
+                    let remaining = travel.remaining;
+                    if remaining.abs() <= 0.5 {
+                        workspace.editor_reveal_travel = None;
+                        cx.notify();
+                        return false;
+                    }
+                    let step = editor_scroll::reveal_travel_step(remaining);
+                    workspace.editor_list.scroll_by(px(step));
+                    travel.remaining = remaining - step;
+                    cx.notify();
+                    true
+                });
+                if !matches!(keep_going, Ok(true)) {
+                    return;
+                }
+            }
+        })
+        .detach();
+        true
+    }
+
     /// Offer one wheel event to a wide table. Returns whether the table took it.
     ///
     /// `true` means the caller **must** stop propagation: the gesture is the table's and the page
@@ -12254,6 +12723,32 @@ impl WorkspaceWindow {
             TableWheelClaim::Leave => false,
             TableWheelClaim::Take(next) => {
                 self.table_scroll_x.insert(key, next);
+                cx.notify();
+                true
+            }
+        }
+    }
+
+    /// Offer one wheel event to a code block whose wrapping is off. Returns whether the block took
+    /// it.
+    ///
+    /// The same rule as [`Self::scroll_table_from_wheel`], deliberately: a trackpad swipe that pans
+    /// a wide table sideways must pan a long code block sideways too, and the reader should not have
+    /// to learn two gestures for "this content is wider than the column". The claim decides between
+    /// the block and the page; when the block declines, the event is left alone so the note scrolls
+    /// (iteration 116, item 2).
+    fn scroll_code_block_from_wheel(
+        &mut self,
+        key: (DocumentId, usize),
+        delta: Point<Pixels>,
+        overflow: f32,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let current = self.code_block_scroll_x.get(&key).copied().unwrap_or(0.0);
+        match table_wheel_claim(f32::from(delta.x), f32::from(delta.y), current, overflow) {
+            TableWheelClaim::Leave => false,
+            TableWheelClaim::Take(next) => {
+                self.code_block_scroll_x.insert(key, next);
                 cx.notify();
                 true
             }
@@ -18065,6 +18560,9 @@ impl WorkspaceWindow {
             let tree_label = decorations.tree_label(&row.node.relative_path);
             let external_status = external_entry.map(|(status, _)| *status);
             let ignored = !is_folder && ignored_paths.contains(row.node.relative_path.0.as_str());
+            // The container a picture file is in, always visible at the row's right edge
+            // (iteration 116, item 5). A note and a folder have no format, so the row is unchanged.
+            let image_format = image_format_label(&row.node.kind);
 
             let disclosure = if is_folder {
                 div()
@@ -18136,7 +18634,8 @@ impl WorkspaceWindow {
                         + 18.0
                         + 16.0
                         + if external_status.is_some() { 22.0 } else { 0.0 }
-                        + if tree_label.is_some() { 13.0 } else { 0.0 };
+                        + if tree_label.is_some() { 13.0 } else { 0.0 }
+                        + if image_format.is_some() { 30.0 } else { 0.0 };
                     let rename_viewport_width = rename_lane_width(
                         *rename_lane_bounds.borrow(),
                         (sidebar_width - fixed_width).max(48.0),
@@ -18374,6 +18873,20 @@ impl WorkspaceWindow {
                                     .flex_none()
                                     .rounded_full()
                                     .bg(tree_label_color(color)),
+                            )
+                        })
+                        // The picture's container, left of the ⋯ so the menu keeps its place at
+                        // the row's end. Not hover-gated: the reader asked for it to always be
+                        // visible (iteration 116, item 5).
+                        .when_some(image_format, |actions, format| {
+                            actions.child(
+                                div()
+                                    .flex_none()
+                                    .px(rems(3.0 / 16.0))
+                                    .rounded_sm()
+                                    .text_size(rems(9.0 / 16.0))
+                                    .text_color(TEXT_MUTED.with_alpha(0.78))
+                                    .child(format),
                             )
                         })
                         .child(tree_more),
@@ -23349,7 +23862,15 @@ impl WorkspaceWindow {
         // breaks later. `caret_reveal_keeps_running` is the rule, and it is asked with the answer
         // this frame actually got.
         if let Some(until) = self.editor.pending_caret_reveal_until {
-            let answer = self.ensure_active_caret_visible_after_edit();
+            // Ask the question the request came from. An edit needs a landing with room under the
+            // caret it is about to extend; an arrow key lands on the edge and lets the next press
+            // cross it. Sharing the edit rule here made every second press a block-sized jump after
+            // the key handler had just made a line-sized one (iteration 116, correction).
+            let answer = if self.editor.pending_caret_reveal_navigation {
+                self.ensure_active_caret_visible()
+            } else {
+                self.ensure_active_caret_visible_after_edit()
+            };
             // How long the request has been alive, derived from the deadline it was given.
             let elapsed =
                 CARET_REVEAL_BUDGET.saturating_sub(until.saturating_duration_since(Instant::now()));
@@ -27134,7 +27655,9 @@ impl Render for EditorSurface {
         // The temporary per-block zoom (iteration 112, item 14). Cloned, like every other value the
         // row closure reads, so the closure never borrows the workspace during prepaint.
         let code_font_size_offset = workspace.app.settings.code_font_size_offset;
+        let code_block_wrap = workspace.app.settings.code_block_wrap;
         let code_block_zoom = workspace.code_block_zoom.clone();
+        let code_block_scroll_x = workspace.code_block_scroll_x.clone();
         let show_line_numbers = workspace.effective_line_numbers();
         let reading_mode = workspace.app.settings.reading_mode;
         let show_source = workspace.app.settings.show_markdown_source;
@@ -27406,6 +27929,19 @@ impl Render for EditorSurface {
             }
             let (round_top, round_bottom) = code_block_rounding(&map_for_list, index);
             let copy_range = code_block_copy_range(&map_for_list, &source_for_list, index);
+            // The reader's temporary code zoom belongs to the whole fenced block, not to the one
+            // row that carries the controls: the opening fence is the anchor every row of the run
+            // resolves its scale from (iteration 116, item 1).
+            let code_group = code_block_group_anchor(&map_for_list, index);
+            let code_zoom = code_group
+                .and_then(|anchor| code_block_zoom.get(&(document_id, anchor)))
+                .copied()
+                .unwrap_or(1.0);
+            let code_controls_active = code_block_is_active(&map_for_list, index);
+            let code_scroll_x = code_group
+                .and_then(|anchor| code_block_scroll_x.get(&(document_id, anchor)))
+                .copied()
+                .unwrap_or(0.0);
             // Read off the frame's snapshot of the confirmation rather than re-entering the workspace
             // during prepaint: the flag is a plain `(document, block)` pair, and the list closure is
             // rebuilt on every render, so it is current whenever the row is.
@@ -27443,10 +27979,11 @@ impl Render for EditorSurface {
                 &code_font_family,
                 code_font_size_offset,
                 reading_mode,
-                code_block_zoom
-                    .get(&(document_id, index))
-                    .copied()
-                    .unwrap_or(1.0),
+                code_zoom,
+                code_controls_active,
+                code_block_wrap,
+                code_group,
+                code_scroll_x,
                 show_source,
                 table_last_row,
                 image_source_pin == Some((document_id, index)),

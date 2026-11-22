@@ -61,13 +61,12 @@ fn parser_options() -> Options {
 /// them, and a blank line between entries would both split the block and turn the appendix into a
 /// column of separate paragraphs.
 ///
-/// CommonMark spells a hard break two ways and this is the backslash one rather than two trailing
-/// spaces. Two spaces are invisible, so both the trailing-whitespace rule (MD009 runs with
-/// `br_spaces = 0`) and most editors' trim-on-save silently delete them and glue the appendix back
-/// together; the backslash says the same thing in a form that survives both. It is also what keeps
-/// the plugin's own output a fixed point -- cleaning an already-cleaned document must be a no-op,
-/// which it would not be if the appendix wrote the very whitespace the cleanup exists to remove.
-const APPENDIX_LINE_BREAK: &str = "\\\n";
+/// CommonMark spells a hard break two ways, and this is the **two trailing spaces** form rather than
+/// the backslash one (iteration 116, item 3). The reader's request was explicit: keep the break, do
+/// not add a blank line, and prefer the two spaces a Markdown author normally types. The cleanup's
+/// own trailing-whitespace rule therefore keeps a run the parser reads as a hard break instead of
+/// rewriting it, so cleaning an already-cleaned document remains a fixed point.
+const APPENDIX_LINE_BREAK: &str = "  \n";
 
 /// The thematic break that separates the Links appendix from the note's own prose.
 ///
@@ -715,8 +714,8 @@ fn is_protected_end(tag: TagEnd) -> bool {
 /// MD064 (no-multiple-consecutive-spaces) for one inline run of source.
 ///
 /// A run that reaches the end of its line is left alone: that is a trailing run, and the
-/// trailing-whitespace rule is its single owner -- including the decision to keep a hard break in the
-/// backslash form. Collapsing it here would make two rules disagree about the same bytes.
+/// trailing-whitespace rule is its single owner -- including the decision to keep a hard break spelled
+/// as two trailing spaces. Collapsing it here would make two rules disagree about the same bytes.
 fn collect_horizontal_space_edits(source: &str, range: Range<usize>, edits: &mut Vec<TextEdit>) {
     if range.start > range.end || range.end > source.len() {
         return;
@@ -915,12 +914,12 @@ fn last_content_line_end(source: &str, dropped: &[usize]) -> (usize, bool) {
 
 /// MD009 (no-trailing-spaces): strip the whitespace a line does not need.
 ///
-/// The rule is configured with `br_spaces = 0`, so *no* trailing space survives -- a pasted document
-/// whose every line ends in the two spaces an HTML import produces is cleaned completely. The
-/// exception the rule offers for a hard break is honoured in the form that does not need trailing
-/// whitespace: a run that CommonMark actually reads as a line break is rewritten to the backslash
-/// form, which is the same break written unambiguously. The parser tells us which runs those are, so
-/// the rewrite can never silently join two lines the author separated on purpose.
+/// The rule is configured with `br_spaces = 0`, so a pasted document whose every line ends in the
+/// two spaces an HTML import produces is cleaned completely. The one run that survives is the one
+/// the parser reads as a line break: CommonMark's hard break is written as **two trailing spaces**,
+/// and the reader's request for iteration 116 is to keep that ordinary spelling rather than rewrite
+/// it to the backslash form. The parser tells us which runs those are, so a break the author wrote
+/// on purpose is neither deleted nor silently joined.
 ///
 /// Fenced code, raw HTML blocks, tables and frontmatter keep their trailing whitespace untouched: a
 /// formatter must not rewrite the inside of code, and the rule's own `code_blocks` option defaults to
@@ -945,7 +944,9 @@ fn collect_trailing_whitespace_edits(
         }
         let run = line.end - trailing..line.end;
         let replacement = if hard_breaks.intersects(run.start, run.end) {
-            "\\"
+            // Exactly two spaces: the CommonMark hard-break spelling the reader asked to keep. Any
+            // extra spaces around it are noise and collapse into the same two.
+            "  "
         } else {
             ""
         };
@@ -1785,11 +1786,11 @@ mod tests {
     fn trailing_whitespace_goes_but_an_explicit_hard_break_survives() {
         // MD009. A line that ends in three spaces is noise; a line that ends in exactly two is
         // CommonMark's explicit hard break, and deleting those two would silently join two lines the
-        // author separated on purpose. The break is rewritten to the backslash form instead, which
-        // says the same thing without trailing whitespace.
+        // author separated on purpose. The break is kept as the two spaces the author typed
+        // (iteration 116, item 3), not rewritten to the backslash form.
         let source = "trail   \n\nkept  \njoined\n";
         let (cleaned, again) = apply_twice(source);
-        assert_eq!(cleaned, "trail\n\nkept\\\njoined\n");
+        assert_eq!(cleaned, "trail\n\nkept  \njoined\n");
         // The regression this pins: collapsing the run to a single space instead of preserving the
         // break, which renders as a soft break and joins the two lines.
         assert!(!cleaned.contains("kept \n"));
@@ -1909,12 +1910,12 @@ mod tests {
             let cleaned = annotated(source, mode);
             assert_eq!(
                 cleaned,
-                "see one [1] and two [2]\n\n---\n\nLinks:\\\n[1] https://a.example\\\n[2] https://b.example\n",
+                "see one [1] and two [2]\n\n---\n\nLinks:  \n[1] https://a.example  \n[2] https://b.example\n",
                 "{mode:?}"
             );
             // One entry per line, and no blank line splitting the block into separate paragraphs.
             assert!(!cleaned.contains("example\n\n["), "{mode:?} {cleaned:?}");
-            assert_eq!(cleaned.matches("\\\n").count(), 2, "{mode:?}");
+            assert_eq!(cleaned.matches("  \n").count(), 2, "{mode:?}");
         }
         // A single-entry appendix breaks after the label for the same reason.
         let source = "see [one](https://a.example)\n";
@@ -1925,7 +1926,7 @@ mod tests {
         );
         assert_eq!(
             cleaned,
-            "see one [1]\n\n---\n\nLinks:\\\n[1] https://a.example\n"
+            "see one [1]\n\n---\n\nLinks:  \n[1] https://a.example\n"
         );
     }
 
@@ -1945,7 +1946,7 @@ mod tests {
         let on = annotated(source, CleanupMode::Normalize);
         assert_eq!(
             on,
-            "see one [1] and two [2]\n\n---\n\nLinks:\\\n[1] https://a.example\\\n[2] https://b.example\n"
+            "see one [1] and two [2]\n\n---\n\nLinks:  \n[1] https://a.example  \n[2] https://b.example\n"
         );
     }
 

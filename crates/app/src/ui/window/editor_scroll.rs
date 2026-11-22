@@ -256,8 +256,87 @@ pub(super) fn coarse_reveal_scroll_delta(
     }
 }
 
-/// The window of editor blocks the last completed prepaint painted, and how many of them sat
-/// **fully** inside the viewport.
+/// The **minimal** pixel correction that brings one measured row wholly inside the viewport, or `0`
+/// when it already is.
+///
+/// This is keyboard navigation's reveal rule (iteration 116, correction). The caret crosses the fold
+/// one block at a time, and the row it is on is almost always painted in the list's overdraw band,
+/// so its captured edges are an exact measurement of the distance the viewport has to travel. A
+/// positive answer scrolls the document forward; a negative one backward; `0` is a settled caret.
+///
+/// Unlike [`coarse_reveal_scroll_delta`] this does **not** refuse a row the viewport cuts: for
+/// navigation the cut row is exactly the row the press has to bring in. The caller must not pass a
+/// row taller than the viewport — the shaped pass owns that case, because both edges of a tall row
+/// can be outside while the caret sits comfortably inside it.
+#[must_use]
+pub(super) fn minimal_reveal_scroll_delta(
+    row_top: f32,
+    row_bottom: f32,
+    viewport_top: f32,
+    viewport_bottom: f32,
+) -> f32 {
+    if !row_top.is_finite()
+        || !row_bottom.is_finite()
+        || !viewport_top.is_finite()
+        || !viewport_bottom.is_finite()
+        || viewport_bottom - viewport_top <= 0.5
+        || row_bottom <= row_top
+    {
+        return 0.0;
+    }
+    if row_bottom > viewport_bottom + 0.5 {
+        row_bottom - viewport_bottom
+    } else if row_top < viewport_top - 0.5 {
+        row_top - viewport_top
+    } else {
+        0.0
+    }
+}
+
+/// The fraction of an outstanding reveal travel one animation frame applies.
+///
+/// The app's page turns interpolate over a fixed nine frames; a reveal must instead absorb presses
+/// that arrive between its own frames, so it approaches its distance geometrically. At a 14 ms frame
+/// this is ~95% of the distance in nine frames — the same 126 ms the page turn takes — while a press
+/// that lands mid-flight simply adds to what is left, which is what keeps a held arrow key one
+/// continuous motion instead of a queue of interrupted ones.
+pub(super) const REVEAL_TRAVEL_FRACTION: f32 = 0.4;
+
+/// The pixel step one frame of a reveal travel applies, given what it still owes.
+#[must_use]
+pub(super) fn reveal_travel_step(remaining: f32) -> f32 {
+    if !remaining.is_finite() {
+        return 0.0;
+    }
+    remaining * REVEAL_TRAVEL_FRACTION
+}
+
+/// Where a reveal travel stands after a request, given where it stood before it.
+///
+/// Keyboard navigation's reveal is a *travel*, not a request: while the reader holds an arrow key,
+/// the next press arrives before the previous travel has finished. The two kinds of request mean
+/// different things, and the caret's line is what tells them apart:
+///
+///  * **the same line** — the deferred reveal pass re-asking after the last frame. Its distance is a
+///    fresh measurement of what is still owed, so it *replaces* the remainder. Adding it would count
+///    the same pixels twice; ignoring it would leave an estimate uncorrected.
+///  * **another line** — a new key press. That caret is one row further, and the viewport owes both
+///    corrections, so the distances add.
+#[must_use]
+pub(super) fn retarget_reveal_travel(
+    current: Option<(usize, f32)>,
+    line: usize,
+    delta: f32,
+) -> (usize, f32) {
+    match current {
+        Some((travel_line, _)) if travel_line == line => (line, delta),
+        Some((_, remaining)) => (line, remaining + delta),
+        None => (line, delta),
+    }
+}
+
+/// The window of editor blocks the last completed prepaint showed **inside the viewport**, and how
+/// many of them sat **fully** inside it.
 ///
 /// This is the one row model the reveal can state without lying. A block is a heading one moment
 /// and a five-row wrapped paragraph the next, so "how many rows fit in a viewport" has no single
@@ -265,18 +344,24 @@ pub(super) fn coarse_reveal_scroll_delta(
 /// than estimated: every block in it was laid out at the width the glyphs actually have. A reveal
 /// that keeps that many blocks above the caret's own is guaranteed to fit them again, whatever the
 /// document wraps into.
+///
+/// The range is the **visible** run, not the painted run (iteration 116, item 4). The list paints an
+/// overdraw band past the fold; a row in that band has bounds and a shaped layout, but the reader
+/// cannot see it. Treating painted overdraw as visible is what made the first `↓` past the fold a
+/// no-op.
 pub(super) struct EditorPaintedWindow {
-    /// The first block index the capture painted.
+    /// The first block index whose row overlaps the viewport.
     pub(super) first_ix: usize,
-    /// The last block index the capture painted. The list paints a contiguous run, so every index
-    /// between the two was painted too — an index inside this range is a row the reader can see,
-    /// even when the capture no longer carries its bounds (a row the current frame invalidated).
+    /// The last block index whose row overlaps the viewport. The list paints a contiguous run, so
+    /// every index between the two was painted too — an index inside this range is a row the reader
+    /// can see, even when the capture no longer carries its bounds (a row the current frame
+    /// invalidated).
     pub(super) last_ix: usize,
     /// How many of the painted blocks sat entirely inside the viewport.
     pub(super) fully_visible: usize,
 }
 
-/// Where a reveal must **land** to bring a row the capture has not painted into view.
+/// Where a reveal must **land** to bring a row outside the visible window into view.
 ///
 /// The third reveal pass, and the one that runs on the frame an edit lands: a multi-line paste puts
 /// the caret on a line the projection has only just created, so there are no painted edges to ask

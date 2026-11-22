@@ -233,6 +233,9 @@ just run-package-backtrace  # то же для упакованного арте
 | <kbd>Cmd</kbd>+<kbd>Alt</kbd>+<kbd>P</kbd> | <kbd>Ctrl</kbd>+<kbd>Alt</kbd>+<kbd>P</kbd> | Read Aloud |
 | <kbd>Cmd</kbd>+<kbd>S</kbd> | <kbd>Ctrl</kbd>+<kbd>S</kbd> | Атомарное сохранение с BLAKE3 |
 | <kbd>Cmd</kbd>+<kbd>Shift</kbd>+<kbd>T</kbd> | <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>T</kbd> | Дерево ⟷ плоский список |
+| <kbd>Cmd</kbd>+<kbd>Shift</kbd>+<kbd>ё</kbd>/<kbd>`</kbd> | <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>`</kbd> | Inline-код: обернуть выделение в `` `…` ``; без выделения вставить `` `` `` в каретку |
+| <kbd>Fn</kbd>+<kbd>↑</kbd>/<kbd>↓</kbd> | <kbd>PgUp</kbd>/<kbd>PgDn</kbd> | Страница вверх/вниз: двигается вьюпорт, каретка стоит на месте |
+| <kbd>Fn</kbd>+<kbd>←</kbd>/<kbd>→</kbd> | <kbd>Home</kbd>/<kbd>End</kbd> | Каретка в начало/конец строки (<kbd>Shift</kbd> — с выделением) |
 
 ---
 

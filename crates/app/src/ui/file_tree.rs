@@ -1,7 +1,7 @@
 use inkvault_core::{
     FileId, VaultRelativePath,
     session::TreeSortMode,
-    vault::{VaultNode, VaultNodeKind, VaultTreeSnapshot},
+    vault::{ImageKind, VaultNode, VaultNodeKind, VaultTreeSnapshot},
 };
 use std::{
     cmp::Ordering,
@@ -13,6 +13,22 @@ pub struct VisibleTreeRow {
     pub node: VaultNode,
     pub depth: usize,
     pub expanded: bool,
+}
+
+/// The short format label an image row shows at its right edge (iteration 116, item 5).
+///
+/// Extension names rather than the enum's spelling, and `JPG` for both `.jpg` and `.jpeg` because
+/// that is what a reader recognises. `None` for a folder or a note, which have no container format.
+#[must_use]
+pub fn image_format_label(kind: &VaultNodeKind) -> Option<&'static str> {
+    match kind {
+        VaultNodeKind::Image(ImageKind::Png) => Some("PNG"),
+        VaultNodeKind::Image(ImageKind::Jpeg) => Some("JPG"),
+        VaultNodeKind::Image(ImageKind::Webp) => Some("WEBP"),
+        VaultNodeKind::Image(ImageKind::Gif) => Some("GIF"),
+        VaultNodeKind::Image(ImageKind::Svg) => Some("SVG"),
+        VaultNodeKind::Folder | VaultNodeKind::Markdown => None,
+    }
 }
 
 #[cfg(test)]
@@ -685,5 +701,36 @@ mod tests {
         let mut up = vec![a.clone(), b.clone(), c.clone(), d.clone()];
         assert!(move_manual_path_before(&mut up, &d, &b));
         assert_eq!(up, vec![a, d, b, c]);
+    }
+
+    /// The tree's format badge names every image container this build knows, and nothing else.
+    ///
+    /// The reader's report was specifically about pictures: a folder and a note are not formats, and
+    /// an extension chip beside either would be a second, weaker kind of name. `JPG` rather than
+    /// `JPEG` is what the row shows for both `.jpg` and `.jpeg`.
+    #[test]
+    fn image_rows_name_their_container_and_other_rows_do_not() {
+        assert_eq!(
+            image_format_label(&VaultNodeKind::Image(ImageKind::Png)),
+            Some("PNG")
+        );
+        assert_eq!(
+            image_format_label(&VaultNodeKind::Image(ImageKind::Jpeg)),
+            Some("JPG")
+        );
+        assert_eq!(
+            image_format_label(&VaultNodeKind::Image(ImageKind::Webp)),
+            Some("WEBP")
+        );
+        assert_eq!(
+            image_format_label(&VaultNodeKind::Image(ImageKind::Gif)),
+            Some("GIF")
+        );
+        assert_eq!(
+            image_format_label(&VaultNodeKind::Image(ImageKind::Svg)),
+            Some("SVG")
+        );
+        assert_eq!(image_format_label(&VaultNodeKind::Markdown), None);
+        assert_eq!(image_format_label(&VaultNodeKind::Folder), None);
     }
 }

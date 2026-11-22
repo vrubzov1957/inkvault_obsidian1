@@ -378,6 +378,19 @@ impl EditorAdapter {
         self.replace(cursor..next, "").map(Some)
     }
 
+    /// Move the caret to the start or the end of its logical line.
+    ///
+    /// `Fn+←`/`Fn+→` are `Home`/`End` on macOS, and this is the operation those keys name. The line
+    /// is the **source** line, not the visual row a soft wrap produces: the editor edits Markdown
+    /// source, and a wrapped paragraph is still one line. The terminator is not a column, so `End`
+    /// lands after the last character and typing there appends instead of starting a new line.
+    pub fn move_line_edge(&mut self, to_start: bool, modify: bool) -> CoreResult<()> {
+        let offset = self.cursor_offset().0.min(self.rope.len());
+        let span = self.line_span(offset);
+        self.move_cursor(if to_start { span.start } else { span.end }, modify, false);
+        Ok(())
+    }
+
     pub fn move_grapheme(&mut self, right: bool, modify: bool) -> CoreResult<()> {
         let current = self.cursor.offset();
         let next = if right {
@@ -1465,6 +1478,57 @@ mod batch_edit_tests {
         assert!(editor.undo());
         assert_eq!(editor.source(), "* alpha  beta\n+ gamma\n");
         assert_eq!(editor.cursor_offset(), SourceOffset(7));
+    }
+
+    /// Iteration 116: `Fn+←` / `Fn+→` are Home/End, and they move to the edge of the **source**
+    /// line.
+    ///
+    /// The terminator is not a column: `End` on the first line of a two-line note must leave the
+    /// caret before the newline, so the next typed character appends to that line rather than
+    /// starting the next one. `Shift` extends instead of collapsing, and the last line has no
+    /// terminator to stop at.
+    #[test]
+    fn home_and_end_move_the_caret_to_its_source_line_edges() {
+        let mut editor = EditorAdapter::new("alpha beta\nsecond line\nlast");
+        editor.set_cursor(SourceOffset(7), false).unwrap();
+        editor.move_line_edge(false, false).unwrap();
+        assert_eq!(
+            editor.cursor_offset(),
+            SourceOffset(10),
+            "End stops before the newline"
+        );
+        editor.move_line_edge(true, false).unwrap();
+        assert_eq!(
+            editor.cursor_offset(),
+            SourceOffset(0),
+            "Home is the line start"
+        );
+        editor.move_line_edge(true, false).unwrap();
+        assert_eq!(
+            editor.cursor_offset(),
+            SourceOffset(0),
+            "Home at the start is a no-op"
+        );
+
+        // Shift extends to the edge instead of collapsing a selection.
+        editor.set_cursor(SourceOffset(2), false).unwrap();
+        editor.move_line_edge(false, true).unwrap();
+        assert_eq!(
+            editor.selection(),
+            Some((SourceOffset(2), SourceOffset(10)))
+        );
+        assert_eq!(editor.cursor_offset(), SourceOffset(10));
+
+        // The second line still stops before its terminator; the last has none, so End is the end
+        // of the document.
+        editor.set_cursor(SourceOffset(12), false).unwrap();
+        editor.move_line_edge(false, false).unwrap();
+        assert_eq!(editor.cursor_offset(), SourceOffset(22));
+        editor.set_cursor(SourceOffset(24), false).unwrap();
+        editor.move_line_edge(false, false).unwrap();
+        assert_eq!(editor.cursor_offset(), SourceOffset(27));
+        editor.move_line_edge(true, false).unwrap();
+        assert_eq!(editor.cursor_offset(), SourceOffset(23));
     }
 
     #[test]

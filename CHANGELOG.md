@@ -1,5 +1,45 @@
 # Changelog
 
+## Iteration 116 — code-block chrome, wrapped code, hard breaks, SVG and inline code — 2026-11-22
+
+- **A code block's `−` / `+` resizes the whole block, and only shows while the caret is in it.** The
+  zoom was keyed by the row that carried the buttons, so only the opening fence changed size. It is
+  now keyed by the block's opening fence and applied to every row of the run, and the controls appear
+  with the same caret condition that reveals the ``` markers. COPY stays always visible. ADR-0259.
+- **Code blocks are two points smaller than the prose by default.** The code-font offset now defaults
+  to −2 pt; an explicit stored value is kept, and the reset button returns to −2. ADR-0259.
+- **Wrapping long code lines is a setting.** Editor settings gains "Wrap long lines in code blocks"
+  (on by default). Off, a long line keeps its width and the block pans sideways with the same
+  trackpad gesture a wide table takes; the offset is shared by every row of the block so the code
+  cannot shear. ADR-0259.
+- **The Markdown cleanup keeps a hard break as two trailing spaces.** Both a parsed break and the
+  generated Links appendix now use CommonMark's ordinary spelling instead of the backslash form, and
+  a second cleanup pass is still a no-op. Reading mode already rendered both spellings and is pinned
+  by its existing golden test. ADR-0260.
+- **`↓` past the fold scrolls on the first press.** The caret reveal's window now counts the rows the
+  reader can see, not the virtual list's painted overdraw band, so the first line below the viewport
+  is landed by index instead of being answered "already visible". ADR-0262.
+- **The caret follow scrolls smoothly in both directions, even with a key held.** A crossing travels
+  the exact pixels its row overflows by, as one continuous motion: a press that arrives mid-animation
+  extends the same travel instead of restarting it, so holding `↓` or `↑` no longer produces a series
+  of jerky starts. The row above the fold — which the virtual list never paints — is estimated from
+  the nearest painted row and corrected on the next frame, so scrolling up animates too. The reveal
+  also no longer loses the projection or waits for a pump the key repeat can outrun. ADR-0263,
+  ADR-0264.
+- **Picture rows name their container.** The file tree shows PNG, JPG, WEBP, GIF or SVG at the right
+  of an image row, just before the ⋯ menu, always visible; note and folder rows are unchanged.
+- **SVG opens like any other picture.** `.svg` classifies as an image in plain and encrypted vaults;
+  the shared image worker rasterises it with the `resvg` build gpui already pins, so both
+  `![](file.svg)` in a note and an SVG tab opened from the tree render. ADR-0261.
+- **The Mac's `Fn`+arrows page and jump within the note.** `Fn+↑` / `Fn+↓` turn the viewport by one
+  screenful (the same step as the on-screen page controls) and leave the caret where it is; `Fn+←` /
+  `Fn+→` move the caret to the start or end of its source line, with `Shift` extending the selection.
+  The platform reports those chords as the Page Up/Page Down/Home/End keys, so they work on keyboards
+  with the real keys too. ADR-0265.
+- **Inline code has its own chord: `Cmd+Shift+` / `Cmd+Shift+ё`** (and `Ctrl+Shift+` on Windows and
+  Linux). With a selection it wraps the text in backticks; with no selection it inserts a pair at the
+  caret. The chord follows the block chord's layout spellings and keeps `Cmd+Shift+C`.
+
 ## Iteration 115 — a find hit you can see, and JSON that travels — 2026-11-19
 
 - **Find in file walks the hits, and every press follows the caret's direction** (corrections after

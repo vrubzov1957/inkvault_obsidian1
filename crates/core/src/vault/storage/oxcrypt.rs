@@ -1342,6 +1342,7 @@ fn kind_for_name(name: &str) -> StorageEntryKind {
         "jpg" | "jpeg" => StorageEntryKind::Image(ImageKind::Jpeg),
         "webp" => StorageEntryKind::Image(ImageKind::Webp),
         "gif" => StorageEntryKind::Image(ImageKind::Gif),
+        "svg" => StorageEntryKind::Image(ImageKind::Svg),
         _ => StorageEntryKind::OpaqueRegularFile,
     }
 }

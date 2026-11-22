@@ -3448,6 +3448,7 @@ dependencies = [
  "objc2-foundation 0.3.2",
  "objc2-media-player",
  "regex",
+ "resvg",
  "security-framework",
  "serde",
  "serde_json",
