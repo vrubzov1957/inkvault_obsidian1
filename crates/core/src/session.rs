@@ -4,9 +4,11 @@ use atomic_write_file::AtomicWriteFile;
 use directories::ProjectDirs;
 use serde::{Deserialize, Serialize};
 use std::{
+    collections::HashMap,
     fs,
     io::Write,
     path::{Path, PathBuf},
+    time::{SystemTime, UNIX_EPOCH},
 };
 
 pub const RECENT_FILE_VIEW_LIMIT: usize = 200;
@@ -596,6 +598,13 @@ pub struct AppSettings {
     pub last_settings_section: SettingsSectionPreference,
     pub last_vault: Option<PathBuf>,
     pub recent_vaults: Vec<PathBuf>,
+    /// When each known vault was last opened, in Unix milliseconds (iteration 117, item 7).
+    ///
+    /// `recent_vaults` is already maintained newest-first, but its order is a consequence of every
+    /// writer agreeing to insert at the front. The vault selector asks a stronger question — *which
+    /// vault did I open most recently* — and this map is the answer even if a future writer appends
+    /// instead. A path with no entry falls back to its position in `recent_vaults`.
+    pub vault_last_opened_unix_ms: HashMap<PathBuf, u64>,
 }
 
 impl Default for AppSettings {
@@ -647,9 +656,17 @@ impl Default for AppSettings {
             minimap_max_columns: 96,
             last_settings_section: SettingsSectionPreference::General,
             last_vault: None,
+            vault_last_opened_unix_ms: HashMap::new(),
             recent_vaults: Vec::new(),
         }
     }
+}
+
+fn current_unix_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_millis().min(u128::from(u64::MAX)) as u64)
+        .unwrap_or(0)
 }
 
 fn truncate_utf8(value: &mut String, max_bytes: usize) {
@@ -813,12 +830,18 @@ impl AppSettings {
     pub fn remember_vault(&mut self, path: PathBuf) {
         self.recent_vaults.retain(|known| known != &path);
         self.recent_vaults.insert(0, path.clone());
-        self.last_vault = Some(path);
+        self.last_vault = Some(path.clone());
+        // The selector's order is the timestamps', not the vector's (iteration 117, item 7). A
+        // settings file written before this field existed simply has no entry and falls back to the
+        // vector's own newest-first order.
+        self.vault_last_opened_unix_ms
+            .insert(path, current_unix_ms());
     }
 
     /// Remove a vault from launcher history without touching anything inside that vault.
     pub fn forget_vault(&mut self, path: &Path) {
         self.recent_vaults.retain(|known| known != path);
+        self.vault_last_opened_unix_ms.remove(path);
         if self.last_vault.as_deref() == Some(path) {
             self.last_vault = self.recent_vaults.first().cloned();
         }
@@ -1534,6 +1557,25 @@ mod tests {
         assert_eq!(settings.recent_vaults.len(), 24);
         assert_eq!(settings.recent_vaults[0], PathBuf::from("/vault/5"));
         assert_eq!(settings.last_vault, Some(PathBuf::from("/vault/5")));
+        assert!(
+            settings
+                .vault_last_opened_unix_ms
+                .get(Path::new("/vault/5"))
+                .is_some_and(|opened| *opened > 0),
+            "an opened vault is stamped for the selector's order"
+        );
+    }
+
+    /// A settings file written before the timestamp map existed has no entries, and the selector
+    /// falls back to `recent_vaults`; the field must therefore be an additive default, not a
+    /// required key (iteration 117, item 7).
+    #[test]
+    fn vault_open_timestamps_are_additive_for_legacy_settings() {
+        let legacy: AppSettings =
+            serde_json::from_str(r#"{"schema":1,"recent_vaults":["/vault/older"]}"#)
+                .expect("legacy settings parse");
+        assert!(legacy.vault_last_opened_unix_ms.is_empty());
+        assert_eq!(legacy.recent_vaults, vec![PathBuf::from("/vault/older")]);
     }
 
     #[test]

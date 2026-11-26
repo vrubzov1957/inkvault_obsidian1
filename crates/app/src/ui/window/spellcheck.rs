@@ -45,6 +45,34 @@ impl WorkspaceWindow {
         self.spellcheck_revision = Some(outcome.revision);
     }
 
+    /// Move the last spell-check pass across an undo or redo.
+    ///
+    /// Undo and redo run outside the edit pipeline and can span more than one edit, so the ranges are
+    /// re-expressed against the moved text rather than through one `EditOutcome`. The paint gates on
+    /// `spellcheck_revision == document revision`, and leaving the old revision here is what made the
+    /// underline vanish for the frames between the history move and the next pass — the flicker the
+    /// reader reported (iteration 117, item 1).
+    pub(super) fn rebase_spellcheck_cache_across_history(
+        &mut self,
+        document_id: DocumentId,
+        previous_revision: Revision,
+        new_revision: Revision,
+        old_source: &str,
+        new_source: &str,
+    ) {
+        if self.spellcheck_document != Some(document_id)
+            || self.spellcheck_revision != Some(previous_revision)
+        {
+            return;
+        }
+        self.spellcheck_ranges =
+            rebase_ranges_by_text(old_source, new_source, &self.spellcheck_ranges).into();
+        // The corrections are keyed by word, not by offset, and the rebase already dropped every
+        // range it could not vouch for. Keeping the entries costs nothing and preserves a right-click
+        // menu opened on a word the undo did not touch.
+        self.spellcheck_revision = Some(new_revision);
+    }
+
     /// Forget the last spell-check pass: its misspelled ranges and the corrections it warmed.
     ///
     /// The two are one answer from one pass, so they are dropped together. A correction list whose

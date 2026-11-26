@@ -97,7 +97,7 @@ use gpui::{
     MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, Render, Rgba,
     ScrollWheelEvent, ShapedLine, SharedString, StatefulInteractiveElement, StyledText, TextAlign,
     TextLayout, TextRun, UTF16Selection, WeakEntity, Window, WindowControlArea, canvas, div, fill,
-    font, img, list, outline, prelude::*, px, relative, rems, size,
+    font, img, list, outline, point, prelude::*, px, relative, rems, size,
 };
 use inkvault_core::{
     DocumentId, FileId, Revision, SourceOffset, Utf16Offset, VaultRelativePath,
@@ -992,6 +992,10 @@ enum ScrollbarKind {
     /// rows is [`GIT_CHANGE_ROW_HEIGHT`] tall — headers included — so the tree's fixed-pitch
     /// arithmetic applies unchanged.
     GitChanges,
+    /// The plugin transform preview's before/after diff (iteration 117, item 3). Its rows are a
+    /// variable number of text lines, so this kind asks the list's own measured extent rather than
+    /// multiplying a pitch by a count.
+    TransformDiff,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -2427,6 +2431,29 @@ struct CodeCopyConfirmation {
     token: u64,
 }
 
+/// The pan extent one fenced code block has proven, and the frame that proved it.
+///
+/// `revision` and `typography_generation` together are the identity of the measurement: an edit can
+/// change the longest line, and a font or zoom change can change every glyph's advance. A mismatch
+/// resets the entry to the row that is being measured now instead of letting an old, larger extent
+/// keep offering pan the block no longer has.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct CodeBlockOverflow {
+    revision: Revision,
+    typography_generation: u64,
+    pixels: f32,
+}
+
+/// The larger of two measured code-block extents from the same revision.
+///
+/// Pure so the "only grows within one revision" rule can be tested without a window: 0 for NaN, and
+/// a reset is the caller's job when revision or typography differs.
+fn code_block_overflow_of(current: Option<CodeBlockOverflow>, measured: f32) -> f32 {
+    measured
+        .max(current.map(|known| known.pixels).unwrap_or(0.0))
+        .max(0.0)
+}
+
 /// How long a code block's copy control reads `COPIED` before it goes back to `COPY`.
 const CODE_COPY_CONFIRMATION_TTL: Duration = Duration::from_millis(3000);
 
@@ -2888,6 +2915,14 @@ pub struct WorkspaceWindow {
     /// number on the window rather than a `ScrollHandle` per row, because a handle is per-element and
     /// two rows tracking it would each keep their own offset.
     code_block_scroll_x: HashMap<(DocumentId, usize), f32>,
+    /// How far each fenced code block can pan when wrapping is off, in pixels (iteration 117,
+    /// item 4).
+    ///
+    /// Measured from the widest row the block has painted for the current revision and typography,
+    /// and stored in a shared cell because the row closure is what measures a line while prepaint is
+    /// running. One number per block is the whole point: a short row must slide by the same amount as
+    /// the longest one, and the wheel must be accepted over either.
+    code_block_overflow: Rc<RefCell<HashMap<(DocumentId, usize), CodeBlockOverflow>>>,
     /// Horizontal scroll offset of each rendered table, in pixels, keyed by document and by the
     /// projection's table group (iteration 86, item 3).
     ///
@@ -3584,6 +3619,7 @@ impl WorkspaceWindow {
             code_copy_token: 0,
             code_block_zoom: HashMap::new(),
             code_block_scroll_x: HashMap::new(),
+            code_block_overflow: Rc::new(RefCell::new(HashMap::new())),
             table_scroll_x: HashMap::new(),
             find_input_bounds: Rc::new(RefCell::new([None, None])),
             find_mouse_selection_anchor: None,
@@ -6996,6 +7032,7 @@ impl WorkspaceWindow {
         let edited = edit_outcome.is_some();
         if let Some(outcome) = edit_outcome.as_ref() {
             self.rebase_spellcheck_cache_after_edit(document_id, outcome);
+            self.rebase_find_cache_after_edit(document_id, outcome);
             // The command path bypasses `platform_edit_applied` — its own reveal semantics above
             // replace that pipeline's — so the spelling pipeline runs here instead: close a popup
             // the edit invalidated, and land a plan when the keystroke is a word boundary.
@@ -7106,6 +7143,10 @@ impl WorkspaceWindow {
         cx: &mut Context<Self>,
     ) {
         self.rebase_spellcheck_cache_after_edit(document_id, outcome);
+        // The find outline is a decoration over the same revision, so it follows the same edit
+        // (iteration 117, item 2). Without this, every keystroke blanked the outline until the
+        // find worker answered.
+        self.rebase_find_cache_after_edit(document_id, outcome);
         self.vertical_caret_column = None;
         self.vertical_caret_x = None;
         self.editor.dirty_since.insert(document_id, Instant::now());
@@ -12741,9 +12782,9 @@ impl WorkspaceWindow {
         &mut self,
         key: (DocumentId, usize),
         delta: Point<Pixels>,
-        overflow: f32,
         cx: &mut Context<Self>,
     ) -> bool {
+        let overflow = self.code_block_pan_overflow(key);
         let current = self.code_block_scroll_x.get(&key).copied().unwrap_or(0.0);
         match table_wheel_claim(f32::from(delta.x), f32::from(delta.y), current, overflow) {
             TableWheelClaim::Leave => false,
@@ -12753,6 +12794,22 @@ impl WorkspaceWindow {
                 true
             }
         }
+    }
+
+    /// How far the block `key` may pan right now, from the extent its rendered rows have measured.
+    ///
+    /// The entry is only trusted for the document's current revision and the current typography: a
+    /// stale measurement would let the block pan into empty space (a shorter note) or refuse pan the
+    /// block now needs (a longer one).
+    fn code_block_pan_overflow(&self, key: (DocumentId, usize)) -> f32 {
+        // The row under the pointer measured this extent in the frame that painted it, and the key
+        // names the document and the block. No revision filter here: a git historical preview has no
+        // live document revision to compare against, and the row that owns the gesture is the one
+        // that just refreshed the entry.
+        self.code_block_overflow
+            .borrow()
+            .get(&key)
+            .map_or(0.0, |measured| measured.pixels)
     }
 
     fn scroll_editor_from_minimap_wheel(
@@ -15468,6 +15525,27 @@ impl WorkspaceWindow {
                     (top_units.min(max_top_units) / max_top_units).clamp(0.0, 1.0),
                 ))
             }
+            ScrollbarKind::TransformDiff => {
+                let bounds = self.transform_diff_list.viewport_bounds();
+                let origin_y = f32::from(bounds.origin.y);
+                let viewport_height = f32::from(bounds.size.height);
+                // The diff rows are text lines of `StyledText`, measured by the list itself. Asking
+                // for the measured maximum is the only honest extent: a fixed pitch would be wrong
+                // the moment a long line wraps inside the panel.
+                let max_offset = f32::from(self.transform_diff_list.max_offset_for_scrollbar().y);
+                if viewport_height <= 0.5 || max_offset <= 0.5 {
+                    return None;
+                }
+                let total = viewport_height + max_offset;
+                let offset =
+                    -f32::from(self.transform_diff_list.scroll_px_offset_for_scrollbar().y);
+                Some((
+                    origin_y,
+                    viewport_height,
+                    (viewport_height / total).clamp(0.0, 1.0),
+                    (offset / max_offset).clamp(0.0, 1.0),
+                ))
+            }
             ScrollbarKind::RightPane => {
                 let bounds = self.outline_list.viewport_bounds();
                 let origin_y = f32::from(bounds.origin.y);
@@ -15584,6 +15662,7 @@ impl WorkspaceWindow {
             ScrollbarKind::GitHistory => self.git_history_list.scrollbar_drag_started(),
             ScrollbarKind::RightPane => self.outline_list.scrollbar_drag_started(),
             ScrollbarKind::GitChanges => self.git_changes_list.scrollbar_drag_started(),
+            ScrollbarKind::TransformDiff => self.transform_diff_list.scrollbar_drag_started(),
         }
         self.scrollbar_drag = Some(ScrollbarDrag {
             kind,
@@ -15696,6 +15775,15 @@ impl WorkspaceWindow {
                     });
                 }
             }
+            ScrollbarKind::TransformDiff => {
+                // The list owns the measured extent, so the scrollbar writes back into it in the
+                // same pixels it reported. This is the API GPUI's own scrollbar uses; inventing a
+                // row pitch here would disagree with the wrapped rows.
+                let max_offset = f32::from(self.transform_diff_list.max_offset_for_scrollbar().y);
+                let scroll_top = (max_offset * target_progress.clamp(0.0, 1.0)).max(0.0);
+                self.transform_diff_list
+                    .set_offset_from_scrollbar(point(px(0.0), px(-scroll_top)));
+            }
         }
         cx.notify();
     }
@@ -15803,6 +15891,7 @@ impl WorkspaceWindow {
             ScrollbarKind::GitHistory => self.git_history_list.scrollbar_drag_ended(),
             ScrollbarKind::RightPane => self.outline_list.scrollbar_drag_ended(),
             ScrollbarKind::GitChanges => self.git_changes_list.scrollbar_drag_ended(),
+            ScrollbarKind::TransformDiff => self.transform_diff_list.scrollbar_drag_ended(),
         }
         cx.notify();
     }
@@ -15825,6 +15914,10 @@ impl WorkspaceWindow {
             ScrollbarKind::GitChanges => {
                 ("git-changes-scrollbar-thumb", "git-changes-scrollbar-track")
             }
+            ScrollbarKind::TransformDiff => (
+                "transform-diff-scrollbar-thumb",
+                "transform-diff-scrollbar-track",
+            ),
         };
         let Some((_origin_y, viewport_height, visible_fraction, progress)) =
             self.scrollbar_metrics(kind)
@@ -16773,6 +16866,25 @@ impl WorkspaceWindow {
                 self.pending_replace_undo_reveal = None;
                 None
             };
+        // Both decoration caches describe the pre-history revision by byte offset. The old source is
+        // read *before* the move, through the same revision-addressed snapshot the render already
+        // filled, so the diff the rebase needs is available without copying the note a second time
+        // (iteration 117, item 1).
+        let history_source = self.vault.documents.get(&id).and_then(|document| {
+            let revision = document.editor.revision();
+            let spellcheck_live =
+                self.spellcheck_document == Some(id) && self.spellcheck_revision == Some(revision);
+            let find_live = self.find.open
+                && self.find.document == Some(id)
+                && self.find.revision == Some(revision);
+            (spellcheck_live || find_live).then(|| {
+                (
+                    revision,
+                    self.editor
+                        .source_snapshot(id, revision, || document.editor.source()),
+                )
+            })
+        });
         let changed = if let Some(document) = self.vault.documents.get_mut(&id) {
             let changed = if undo {
                 document.editor.undo()
@@ -16788,6 +16900,29 @@ impl WorkspaceWindow {
         } else {
             false
         };
+        if changed
+            && let Some((previous_revision, previous_source)) = history_source
+            && let Some(document) = self.vault.documents.get(&id)
+        {
+            let new_revision = document.editor.revision();
+            let new_source = self
+                .editor
+                .source_snapshot(id, new_revision, || document.editor.source());
+            self.rebase_spellcheck_cache_across_history(
+                id,
+                previous_revision,
+                new_revision,
+                &previous_source,
+                &new_source,
+            );
+            self.rebase_find_cache_across_history(
+                id,
+                previous_revision,
+                new_revision,
+                &previous_source,
+                &new_source,
+            );
+        }
         if changed {
             // `undo` restores the pre-edit cursor, so the reader would otherwise be left wherever the
             // caret happened to sit rather than at the text the replacement had overwritten. The
@@ -18405,6 +18540,8 @@ impl WorkspaceWindow {
 
     fn render_tree(&mut self, cx: &mut Context<Self>) -> gpui::Stateful<gpui::Div> {
         let _telemetry = render_telemetry::scope(Stage::SidebarTreeBuild);
+        // The row whose own context menu is open keeps a hover-like ground (iteration 117, item 5).
+        let context_menu_owner = self.context_menu.as_ref().map(|menu| menu.target().clone());
         let tree_version = self.vault.tree.version;
         let sort_mode = self.vault.tree_sort;
         let expanded_epoch = self.tree_expanded_epoch;
@@ -18762,6 +18899,9 @@ impl WorkspaceWindow {
             });
 
             let menu_weak = weak.clone();
+            let menu_owns_row = context_menu_owner
+                .as_ref()
+                .is_some_and(|target| target.owns_tree_row(id, SidebarFileView::Tree));
             let hover_group = SharedString::from(format!("tree-row-hover-{}", id.0));
             let tree_more = div()
                 .id(SharedString::from(format!("tree-more-{}", id.0)))
@@ -18829,6 +18969,11 @@ impl WorkspaceWindow {
                     } else {
                         style
                     }
+                })
+                // The menu overlay takes the pointer, so the transient hover above cannot survive the
+                // menu it opened. The owner keeps the same ground until the menu closes.
+                .when(menu_owns_row && !active, |row| {
+                    row.bg(BG_HOVER).text_color(TEXT)
                 })
                 .on_hover(move |hovered, window, app| {
                     let _ = tooltip_weak.update(app, |this, cx| {
@@ -18964,6 +19109,7 @@ impl WorkspaceWindow {
 
     fn render_flat_files(&mut self, cx: &mut Context<Self>) -> gpui::Stateful<gpui::Div> {
         let _telemetry = render_telemetry::scope(Stage::SidebarFlatBuild);
+        let context_menu_owner = self.context_menu.as_ref().map(|menu| menu.target().clone());
         // The flat view's filter is the same rule the tree uses, minus the hierarchy: a row is on
         // screen when its own name contains the query. The list has no children to keep, so there
         // is nothing to walk and no ancestors to preserve.
@@ -19320,6 +19466,9 @@ impl WorkspaceWindow {
             let tooltip_key_hover = tooltip_key.clone();
             let tooltip_headline_hover = tooltip_headline.clone();
             let tooltip_details_hover = tooltip_details.clone();
+            let menu_owns_row = context_menu_owner
+                .as_ref()
+                .is_some_and(|target| target.owns_tree_row(id, SidebarFileView::Flat));
             let mut row = div()
                 .id(SharedString::from(format!("flat-file-{}", id.0)))
                 .group(hover_group)
@@ -19348,6 +19497,9 @@ impl WorkspaceWindow {
                     } else {
                         style
                     }
+                })
+                .when(menu_owns_row && !active, |row| {
+                    row.bg(BG_HOVER).text_color(TEXT)
                 })
                 .on_hover(move |hovered, window, app| {
                     let _ = tooltip_weak.update(app, |this, cx| {
@@ -20563,6 +20715,7 @@ impl WorkspaceWindow {
             );
         }
         let zoom = self.app.settings.ui_zoom;
+        let context_menu_owner = self.context_menu.as_ref().map(|menu| menu.target().clone());
         // The pane's own row height, not a tab-strip constant: this list is a list of the right
         // pane, and a row that did not line up with the outline's rows would make switching modes
         // look like a change of surface rather than a change of content.
@@ -20657,6 +20810,13 @@ impl WorkspaceWindow {
                     )
                 })
                 .when(!active, |row| row.hover(|style| style.bg(BG_HOVER)))
+                .when(
+                    !active
+                        && context_menu_owner
+                            .as_ref()
+                            .is_some_and(|target| target.owns_tab(tab_id)),
+                    |row| row.bg(BG_HOVER).text_color(TEXT),
+                )
                 .when_some(insertion, |row, after| {
                     // A **horizontal** line, because this list stacks its rows: the gap between two of
                     // them is horizontal, and a vertical bar would read like a text caret inside the
@@ -21190,6 +21350,10 @@ impl WorkspaceWindow {
         } else {
             SidebarFileView::Tree
         };
+        let menu_owns_control = self
+            .context_menu
+            .as_ref()
+            .is_some_and(|menu| menu.target().owns_sidebar_sort(view));
         div()
             .id("sidebar-sort")
             .size(rems(26.0 / 16.0))
@@ -21199,6 +21363,7 @@ impl WorkspaceWindow {
             .justify_center()
             .cursor_pointer()
             .hover(|style| style.bg(BG_HOVER))
+            .when(menu_owns_control, |button| button.bg(BG_HOVER))
             .tooltip(|_, app| {
                 app.new(|_| ControlTooltip {
                     text: SharedString::from(tr("Sort files")),
@@ -22825,6 +22990,7 @@ impl WorkspaceWindow {
         // read-only, and it carries it on its own.
         // This frame's rows, for the drag gesture below.
         self.tab_strip_rows.borrow_mut().clear();
+        let context_menu_owner = self.context_menu.as_ref().map(|menu| menu.target().clone());
         let mut tabs = div()
             .id("tab-strip")
             .h_full()
@@ -22985,6 +23151,13 @@ impl WorkspaceWindow {
                         // painted before the label so a narrow tab clips the name rather than the
                         // colour.
                         .bg(tab_ground(active))
+                        .when(
+                            !active
+                                && context_menu_owner
+                                    .as_ref()
+                                    .is_some_and(|target| target.owns_tab(tab_id)),
+                            |row| row.bg(BG_HOVER),
+                        )
                         .when_some(tab_color, |row, color| {
                             row.child(
                                 div()
@@ -23114,6 +23287,10 @@ impl WorkspaceWindow {
         // minimal shell — a route that must not depend on having a file open. A vault with no note
         // in it still needs to reach Settings.
         let enabled = true;
+        let menu_owns_control = self
+            .context_menu
+            .as_ref()
+            .is_some_and(|menu| menu.target().owns_document_control());
         div()
             .id("document-more-control")
             .w(rems(TOPBAR_CONTROL_WIDTH / 16.0))
@@ -23129,6 +23306,7 @@ impl WorkspaceWindow {
                 })
                 .into()
             })
+            .when(menu_owns_control, |button| button.bg(BG_HOVER))
             .when(enabled, |button| {
                 button
                     .cursor_pointer()
@@ -25197,44 +25375,34 @@ impl WorkspaceWindow {
             .clamp(240.0, SIDEBAR_MAX_WIDTH);
         let query_folded = self.vault_switcher_query.trim().to_lowercase();
         let system_temporary = external_workspace_root().ok();
-        let mut paths = Vec::<std::path::PathBuf>::new();
-        if !self
-            .app
-            .settings
-            .recent_vaults
-            .iter()
-            .any(|path| path == &current)
-        {
-            paths.push(current.clone());
-        }
-        for path in self.app.settings.recent_vaults.iter().cloned() {
-            if !paths.iter().any(|known| known == &path) {
-                paths.push(path);
-            }
-        }
-        if let Some(path) = system_temporary.as_ref()
-            && !paths.iter().any(|known| known == path)
-        {
-            paths.push(path.clone());
-        }
+        // Newest first, active always at the top (iteration 117, item 7). The temporary workspace is
+        // not an ordinary vault and gets its own section below a rule.
+        let ordered = ordered_vault_entries(
+            &current,
+            &self.app.settings.recent_vaults,
+            &self.app.settings.vault_last_opened_unix_ms,
+        );
+        let normal_paths = ordered
+            .into_iter()
+            .filter(|path| system_temporary.as_ref().is_none_or(|root| root != path))
+            .collect::<Vec<_>>();
+        let temporary_path = system_temporary.filter(|_root| {
+            query_folded.is_empty() || tr("Temporary files").to_lowercase().contains(&query_folded)
+        });
 
         let mut entries = div().flex().flex_col();
-        let mut visible_count = 0usize;
-        for (index, path) in paths.into_iter().enumerate() {
-            let is_system_temporary = system_temporary.as_ref().is_some_and(|root| root == &path);
-            let name = if is_system_temporary {
-                tr("Temporary files").to_owned()
-            } else {
-                path.file_name()
-                    .and_then(|value| value.to_str())
-                    .filter(|name| !name.is_empty())
-                    .unwrap_or("Vault")
-                    .to_owned()
-            };
+        let mut normal_visible = 0usize;
+        for (index, path) in normal_paths.into_iter().enumerate() {
+            let name = path
+                .file_name()
+                .and_then(|value| value.to_str())
+                .filter(|name| !name.is_empty())
+                .unwrap_or("Vault")
+                .to_owned();
             if !query_folded.is_empty() && !name.to_lowercase().contains(&query_folded) {
                 continue;
             }
-            visible_count += 1;
+            normal_visible += 1;
             let active = path == current;
             // The active vault is a **selected row**, not an accented label (iteration 93, item 5).
             // The accent is this shell's mark for "this control is live", and a picker's current
@@ -25243,11 +25411,7 @@ impl WorkspaceWindow {
             // palettes whose accent is a strong hue (the InkVault themes' pink): a whole row lettered
             // in it read as an error or a link rather than as "you are here".
             let mut row = div()
-                .id(if is_system_temporary {
-                    SharedString::from("vault-switcher-system-temporary")
-                } else {
-                    SharedString::from(format!("vault-switcher-item-{index}"))
-                })
+                .id(SharedString::from(format!("vault-switcher-item-{index}")))
                 .w_full()
                 .h(rems(27.0 / 16.0))
                 .px_2()
@@ -25273,7 +25437,43 @@ impl WorkspaceWindow {
             }
             entries = entries.child(row);
         }
-        if visible_count == 0 {
+        if let Some(path) = temporary_path {
+            if normal_visible > 0 {
+                // The temporary workspace is a different kind of place: it is a mirror InkVault
+                // manages, not a vault the reader keeps. The rule says so before the row does
+                // (iteration 117, item 7).
+                entries = entries.child(div().my_1().h(px(1.0)).bg(BORDER));
+            }
+            let active = path == current;
+            let mut row = div()
+                .id("vault-switcher-system-temporary")
+                .w_full()
+                .h(rems(27.0 / 16.0))
+                .px_2()
+                .rounded_sm()
+                .cursor_pointer()
+                .hover(|style| style.bg(BG_HOVER).text_color(TEXT))
+                .flex()
+                .items_center()
+                .overflow_hidden()
+                .whitespace_nowrap()
+                .text_size(ui_text_px(&self.app.settings, 10.75))
+                .text_color(if active { TEXT } else { TEXT_CHROME })
+                .when(active, |row| row.bg(BG_SELECTED))
+                .child(tr("Temporary files"));
+            if active {
+                row = row.on_click(cx.listener(|this, _, _, cx| {
+                    this.close_vault_switcher(cx);
+                }));
+            } else {
+                row = row.on_click(cx.listener(move |this, _, window, cx| {
+                    this.open_known_vault(path.clone(), window, cx)
+                }));
+            }
+            entries = entries.child(row);
+            normal_visible += 1;
+        }
+        if normal_visible == 0 {
             entries = entries.child(
                 div()
                     .h(rems(28.0 / 16.0))
@@ -27658,6 +27858,7 @@ impl Render for EditorSurface {
         let code_block_wrap = workspace.app.settings.code_block_wrap;
         let code_block_zoom = workspace.code_block_zoom.clone();
         let code_block_scroll_x = workspace.code_block_scroll_x.clone();
+        let code_block_overflow = workspace.code_block_overflow.clone();
         let show_line_numbers = workspace.effective_line_numbers();
         let reading_mode = workspace.app.settings.reading_mode;
         let show_source = workspace.app.settings.show_markdown_source;
@@ -27984,6 +28185,7 @@ impl Render for EditorSurface {
                 code_block_wrap,
                 code_group,
                 code_scroll_x,
+                &code_block_overflow,
                 show_source,
                 table_last_row,
                 image_source_pin == Some((document_id, index)),

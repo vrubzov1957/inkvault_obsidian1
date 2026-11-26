@@ -1003,6 +1003,58 @@ fn spellcheck_rebase_shifts_unaffected_ranges_and_drops_edited_word() {
     assert_eq!(rebased.as_ref(), &[SourceOffset(15)..SourceOffset(19)]);
 }
 
+/// Iteration 117, item 4: a block's pan extent is the widest row seen, so a short row never shrinks
+/// it. The revision/typography reset lives in the caller; this pins the arithmetic it feeds.
+#[test]
+fn a_code_blocks_pan_extent_only_grows_within_a_measurement() {
+    let first = CodeBlockOverflow {
+        revision: Revision(7),
+        typography_generation: 2,
+        pixels: 120.0,
+    };
+    assert_eq!(code_block_overflow_of(Some(first), 40.0), 120.0);
+    assert_eq!(code_block_overflow_of(Some(first), 300.0), 300.0);
+    assert_eq!(code_block_overflow_of(None, -9.0), 0.0);
+    assert_eq!(code_block_overflow_of(None, f32::NAN), 0.0);
+}
+
+/// Iteration 117, item 2: the active find hit follows the surviving match rather than the old index.
+#[test]
+fn a_rebased_find_set_keeps_naming_the_same_match() {
+    let old = [
+        SourceOffset(2)..SourceOffset(5),
+        SourceOffset(10)..SourceOffset(13),
+        SourceOffset(20)..SourceOffset(23),
+    ];
+    // The first match was dropped by the edit: the second is now first.
+    let surviving = vec![
+        SourceOffset(10)..SourceOffset(13),
+        SourceOffset(20)..SourceOffset(23),
+    ];
+    assert_eq!(
+        super::find::rebased_active_find_index(Some(old[0].clone()), &surviving),
+        0
+    );
+    assert_eq!(
+        super::find::rebased_active_find_index(Some(old[1].clone()), &surviving),
+        0
+    );
+    // The active match survived at index 1: the answer is still one.
+    assert_eq!(
+        super::find::rebased_active_find_index(Some(old[2].clone()), &surviving),
+        1
+    );
+    // The last match went with the edited text: the set's last surviving match is named.
+    assert_eq!(
+        super::find::rebased_active_find_index(Some(old[2].clone()), &surviving[..1]),
+        0
+    );
+    assert_eq!(
+        super::find::rebased_active_find_index(Some(old[0].clone()), &[]),
+        0
+    );
+}
+
 #[test]
 fn spellcheck_rebase_drops_ranges_crossed_by_deletion() {
     let mut editor = EditorAdapter::new("one two three");

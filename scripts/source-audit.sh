@@ -1053,7 +1053,7 @@ check "sidebar width handbook bounds are centralized" bash -c 'gq -q "SIDEBAR_MI
 check "known vault list is deduplicated without forgetting older vaults" bash -c 'gq -q "pub fn remember_vault" crates/core/src/session.rs && gq -q "recent_vaults_are_deduplicated_newest_first_without_forgetting_known_vaults" crates/core/src/session.rs && ! gq -q "RECENT_VAULT_LIMIT" crates/core/src/session.rs'
 check "successful workspace startup remembers vault" grep_q 'app\.settings\.remember_vault\(init\.root\.native\.clone\(\)\)' crates/app/src/ui/window
 check "vault manager launches from footer gear/name workflow" bash -c 'gq -q "vault-switcher-trigger" crates/app/src/ui/window && gq -q "vault-manager-open" crates/app/src/ui/window && gq -q "open_vault_manager" crates/app/src/bootstrap.rs'
-check "vault switcher lists persisted recent vaults" grep_q 'self\.app\.settings\.recent_vaults\.iter\(\)\.cloned\(\)' crates/app/src/ui/window
+check "vault switcher lists persisted recent vaults" bash -c 'gq -q "ordered_vault_entries(" crates/app/src/ui/window && gq -q "&self.app.settings.recent_vaults" crates/app/src/ui/window && gq -q "&self.app.settings.vault_last_opened_unix_ms" crates/app/src/ui/window'
 check "vault switch manager action has required Russian label" bash -c 'gq -q "tr(\"Open vault manager\")" crates/app/src/ui/window && gq -q "Открыть менеджер хранилищ" crates/app/assets/locales'
 check "landing manager has recent-vault pane" grep_q 'landing-recent-vault-' crates/app/src/ui/window
 check "landing manager exposes create/open/sync/language shell" bash -c 'gq -q "landing-create-vault" crates/app/src/ui/window && gq -q "landing-open-vault" crates/app/src/ui/window && gq -q "landing-sync" crates/app/src/ui/window && gq -q "landing-language" crates/app/src/ui/window'
@@ -1859,7 +1859,13 @@ check "the editor page controls live in the top command bar instead of a floatin
 # exactly one place — `editor_list_measured_scroll_px` — where it answers "is there scrollable
 # distance at all?", which is a question about the same prepaint that no source unit can answer.
 # ADR-0143.
-check "editor scrollbar position and drag use whole-document source authority" bash -c 'gq -q "fn scrollbar_progress_from_units" crates/app/src/ui/window && gq -q "block_index_for_source_line" crates/app/src/ui/window && gq -q "document_scrollbar_progress_uses_stable_whole_document_units" crates/app/src/ui/window && ! gq -q "\.scroll_px_offset_for_scrollbar()" crates/app/src/ui/window && test "$(count_lines "\.max_offset_for_scrollbar()" crates/app/src/ui/window)" -eq 1 && gq -q "fn editor_list_measured_scroll_px" crates/app/src/ui/window'
+check "editor scrollbar position and drag use whole-document source authority" bash -c 'gq -q "fn scrollbar_progress_from_units" crates/app/src/ui/window && gq -q "block_index_for_source_line" crates/app/src/ui/window && gq -q "document_scrollbar_progress_uses_stable_whole_document_units" crates/app/src/ui/window && test "$(count_lines "\.max_offset_for_scrollbar()" crates/app/src/ui/window)" -eq 2 && test "$(count_lines "\.scroll_px_offset_for_scrollbar()" crates/app/src/ui/window)" -eq 1 && python3 -S - <<"PY88"
+s = __import__("window_source").text()
+start = s.index("ScrollbarKind::TransformDiff => {")
+end = s.index("ScrollbarKind::RightPane => {", start)
+assert "scroll_px_offset_for_scrollbar" in s[start:end], "the only pixel offset read belongs to the cleanup diff, not the editor"
+PY88
+gq -q "fn editor_list_measured_scroll_px" crates/app/src/ui/window'
 check "reading mode applies CommonMark soft and hard line-break semantics" bash -c 'gq -q "build_reading_display_map" crates/core/src/display_map/builder.rs && gq -q "reading_hard_break_marker" crates/core/src/display_map/builder.rs && gq -q "reading_mode_collapses_commonmark_soft_line_breaks_to_spaces" crates/core/tests/display_map_golden.rs && gq -q "reading_mode_preserves_commonmark_hard_line_breaks_without_markers" crates/core/tests/display_map_golden.rs'
 check "focus control uses a borderless two-diagonal-arrow icon" bash -c 'gq -q "M10 14 5.5 18.5" crates/app/assets/icons/focus-expand.svg && gq -q "M14 10 18.5 5.5" crates/app/assets/icons/focus-expand.svg && ! gq -A30 "fn render_editor_focus_control" crates/app/src/ui/window | grep -q "border_1"'
 check "scroll-to-top uses a short cancellable animation" bash -c 'gq -q "SCROLL_TO_TOP_FRAMES" crates/app/src/ui/window && gq -q "SCROLL_TO_TOP_FRAME" crates/app/src/ui/window && gq -A80 "fn scroll_editor_to_top" crates/app/src/ui/window | grep -q "background_executor().timer(SCROLL_TO_TOP_FRAME)" && gq -A80 "fn scroll_editor_to_top" crates/app/src/ui/window | grep -q "powi(3)"'

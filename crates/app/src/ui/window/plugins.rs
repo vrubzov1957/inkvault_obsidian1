@@ -755,6 +755,10 @@ impl WorkspaceWindow {
             .map(|warning| format!("{}: {}", warning.code, warning.message))
             .collect::<Vec<_>>()
             .join(" · ");
+        // The preview's complete-file diff scrolls through a virtual list, which has no bar of its
+        // own. It uses the app's shared scrollbar so the thumb geometry, the drag and the track
+        // press behave exactly like the editor's and the Git panel's (iteration 117, item 3).
+        let diff_scrollbar = self.render_scrollbar(ScrollbarKind::TransformDiff, cx);
 
         div()
             .id("plugin-transform-preview")
@@ -899,12 +903,14 @@ impl WorkspaceWindow {
                             .child(
                                 div()
                                     .id("plugin-transform-diff-scroll")
+                                    .relative()
                                     .flex_1()
                                     .min_h(rems(0.0 / 16.0))
                                     .overflow_hidden()
                                     .rounded_lg()
                                     .bg(BG_CODE)
-                                    .child(diff),
+                                    .child(diff)
+                                    .child(diff_scrollbar),
                             ),
                     ),
             )

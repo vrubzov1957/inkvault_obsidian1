@@ -576,6 +576,57 @@ fn strong_delimiters_are_never_reinterpreted_as_single_emphasis() {
     }
 }
 
+/// Iteration 117, item 6: the underscore spellings are the same constructs as the asterisk ones, and
+/// an intraword underscore is still an identifier rather than a delimiter.
+#[test]
+fn underscore_emphasis_and_strong_match_their_asterisk_spellings() {
+    let map = build_display_map("_italic_ and __bold__ after", Revision(18), 99);
+    assert_eq!(map.blocks[0].visible_text(), "italic and bold after");
+    assert!(map.blocks[0].runs.iter().any(|run| matches!(
+        run,
+        VisualRun::Text {
+            style: TextStyleId::Emphasis,
+            text,
+            ..
+        } if text == "italic"
+    )));
+    assert!(map.blocks[0].runs.iter().any(|run| matches!(
+        run,
+        VisualRun::Text {
+            style: TextStyleId::Strong,
+            text,
+            ..
+        } if text == "bold"
+    )));
+
+    // CommonMark: `_` cannot open or close inside a word.
+    let identifier = build_display_map("call snake_case_name here", Revision(19), 99);
+    assert_eq!(
+        identifier.blocks[0].visible_text(),
+        "call snake_case_name here"
+    );
+    assert!(!identifier.blocks[0].runs.iter().any(|run| matches!(
+        run,
+        VisualRun::Text {
+            style: TextStyleId::Emphasis | TextStyleId::Strong,
+            ..
+        }
+    )));
+}
+
+/// The caret reveal contract is the delimiters', not the asterisk's: touching `_` shows it, and a
+/// caret away from the pair keeps the italic run without its markers.
+#[test]
+fn underscore_markers_reveal_when_the_caret_touches_them() {
+    use inkvault_core::display_map::build_display_map_with_cursor;
+
+    let source = "_italic_ tail";
+    let away = build_display_map_with_cursor(source, Revision(20), 99, Some(SourceOffset(10)));
+    assert_eq!(away.blocks[0].visible_text(), "italic tail");
+    let touching = build_display_map_with_cursor(source, Revision(20), 0, Some(SourceOffset(4)));
+    assert_eq!(touching.blocks[0].visible_text(), source);
+}
+
 /// Iteration 90, item 5: the closing stars of a line that ends with them have no glyph after them,
 /// so the only caret positions that can reach them are the one inside the run and the one at its
 /// end. The end used to be excluded, which left `**Proxy**` clickable past the glyphs and impossible

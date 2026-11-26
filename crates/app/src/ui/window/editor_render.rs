@@ -965,8 +965,12 @@ pub(super) fn render_editor_block(
     code_block_wrap: bool,
     // The opening fence row of this block, when this row is inside one. The wheel key.
     code_group: Option<usize>,
-    // The block's shared horizontal offset, in pixels, before this row clamps it to its own overflow.
+    // The block's shared horizontal offset, in pixels, before this row clamps it to the block's
+    // measured overflow.
     code_scroll_x: f32,
+    // The block's measured pan extent, shared by every row and by the wheel (iteration 117, item 4).
+    code_block_overflow: &Rc<RefCell<HashMap<(DocumentId, usize), CodeBlockOverflow>>>,
+
     // The document is being read as **source**: every Markdown marker is visible everywhere, so the
     // projection never replaced an image with its source and there is nothing for the image row to
     // add. Read by the image branch alone (iteration 97, item 7).
@@ -2194,7 +2198,31 @@ pub(super) fn render_editor_block(
             );
             f32::from(shaped.width)
         };
-        let code_overflow = (code_text_width - code_available_width).max(0.0);
+        let row_overflow = (code_text_width - code_available_width).max(0.0);
+        // One extent for the whole block, not one per row (iteration 117, item 4). The widest row
+        // seen for this revision and typography is the block's natural width, so a short row pans by
+        // the same distance as the long one instead of clamping itself back to zero.
+        let code_overflow = if code_block_wrap {
+            0.0
+        } else if let Some(group) = code_group {
+            let key = (document_id, group);
+            let mut measured = code_block_overflow.borrow_mut();
+            let current = measured.get(&key).copied().filter(|known| {
+                known.revision == revision && known.typography_generation == typography_generation
+            });
+            let pixels = code_block_overflow_of(current, row_overflow);
+            measured.insert(
+                key,
+                CodeBlockOverflow {
+                    revision,
+                    typography_generation,
+                    pixels,
+                },
+            );
+            pixels
+        } else {
+            row_overflow
+        };
         let code_offset = clamp_table_scroll(code_scroll_x, code_overflow);
         let cached_line = shaped_line
             .as_ref()
@@ -2249,10 +2277,7 @@ pub(super) fn render_editor_block(
             text_layout = Some(PendingEditorBlockLayout::text(layout, 0));
         }
         row = row.child(content);
-        if !code_block_wrap
-            && code_overflow > 0.0
-            && let Some(group) = code_group
-        {
+        if !code_block_wrap && let Some(group) = code_group {
             let scroll_weak = (*weak).clone();
             let scroll_key = (document_id, group);
             row = row.child(
@@ -2272,12 +2297,8 @@ pub(super) fn render_editor_block(
                                 let delta = event.delta.pixel_delta(window.line_height());
                                 let claimed = weak
                                     .update(cx, |workspace, cx| {
-                                        workspace.scroll_code_block_from_wheel(
-                                            scroll_key,
-                                            delta,
-                                            code_overflow,
-                                            cx,
-                                        )
+                                        workspace
+                                            .scroll_code_block_from_wheel(scroll_key, delta, cx)
                                     })
                                     .unwrap_or(false);
                                 if claimed {

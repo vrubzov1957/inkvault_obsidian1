@@ -428,6 +428,70 @@ impl WorkspaceWindow {
             && self.find.result_options == self.find.options
     }
 
+    /// Move the match set across one edit, so the outline does not disappear for the frames between
+    /// the keystroke and the worker's answer (iteration 117, item 2).
+    ///
+    /// The rule is the spell-check cache's rule: a range wholly before or after the edit keeps its
+    /// match and shifts by the length change; a range the edit intersects is dropped, because the
+    /// text it named no longer exists. `find.revision` advances with the document, which is exactly
+    /// what keeps [`Self::find_match_set_is_live_for`] true until the authoritative pass lands.
+    pub(super) fn rebase_find_cache_after_edit(
+        &mut self,
+        document_id: DocumentId,
+        outcome: &EditOutcome,
+    ) {
+        let previous_revision = Revision(outcome.revision.0.saturating_sub(1));
+        if !self.find_matches_belong_to(document_id, previous_revision) {
+            return;
+        }
+        let inserted = self
+            .vault
+            .documents
+            .get(&document_id)
+            .and_then(|document| {
+                document
+                    .editor
+                    .slice(outcome.new_range.start.0..outcome.new_range.end.0)
+            })
+            .unwrap_or_default();
+        let rebased =
+            rebase_source_ranges_after_edit(&self.find.ranges, outcome, &inserted).to_vec();
+        self.adopt_rebased_find_ranges(rebased, outcome.revision);
+    }
+
+    /// Move the match set across an undo or redo, whose span is a text difference rather than one
+    /// `EditOutcome` (iteration 117, item 1).
+    pub(super) fn rebase_find_cache_across_history(
+        &mut self,
+        document_id: DocumentId,
+        previous_revision: Revision,
+        new_revision: Revision,
+        old_source: &str,
+        new_source: &str,
+    ) {
+        if !self.find_matches_belong_to(document_id, previous_revision) {
+            return;
+        }
+        let rebased =
+            super::spellcheck::rebase_ranges_by_text(old_source, new_source, &self.find.ranges);
+        self.adopt_rebased_find_ranges(rebased, new_revision);
+    }
+
+    fn find_matches_belong_to(&self, document_id: DocumentId, revision: Revision) -> bool {
+        self.find.open
+            && self.find.document == Some(document_id)
+            && self.find.revision == Some(revision)
+            && self.find.result_query == self.find.query
+            && self.find.result_options == self.find.options
+    }
+
+    fn adopt_rebased_find_ranges(&mut self, ranges: Vec<Range<SourceOffset>>, revision: Revision) {
+        let active = self.find.ranges.get(self.find.active_index).cloned();
+        self.find.active_index = rebased_active_find_index(active, &ranges);
+        self.find.ranges = ranges.into();
+        self.find.revision = Some(revision);
+    }
+
     /// [`Self::find_match_set_is_live_for`] against the live document and revision.
     #[must_use]
     fn find_match_set_is_live(&self) -> bool {
@@ -1534,4 +1598,22 @@ impl WorkspaceWindow {
         };
         Some((label, Hsla::from(TEXT_MUTED.with_alpha(alpha))))
     }
+}
+
+/// Which match the counter should name after a rebase removed some of the old set.
+///
+/// The active hit is a **match**, not an index: if the edit dropped it, the first surviving hit at
+/// or after its start takes its place; if every later hit went too, the last surviving one does. An
+/// empty set can only be index zero.
+pub(super) fn rebased_active_find_index(
+    active: Option<Range<SourceOffset>>,
+    ranges: &[Range<SourceOffset>],
+) -> usize {
+    active
+        .and_then(|range| {
+            ranges
+                .iter()
+                .position(|candidate| candidate.start.0 >= range.start.0)
+        })
+        .unwrap_or_else(|| ranges.len().saturating_sub(1))
 }

@@ -64,12 +64,41 @@ pub(super) enum ContextMenuTarget {
     Tab(TabId),
 }
 
+impl ContextMenuTarget {
+    /// Whether this menu belongs to one sidebar row. The owner keeps a hover-like ground while its
+    /// menu is open, because the menu overlay takes the pointer and a transient `hover` would
+    /// vanish at the exact moment the reader needs to see what the menu is about (iteration 117,
+    /// item 5).
+    pub(super) fn owns_tree_row(&self, file_id: FileId, view: SidebarFileView) -> bool {
+        matches!(self, Self::Tree(owner, owner_view) if *owner == file_id && *owner_view == view)
+    }
+
+    pub(super) fn owns_tab(&self, tab_id: TabId) -> bool {
+        matches!(self, Self::Tab(owner) if *owner == tab_id)
+    }
+
+    pub(super) fn owns_document_control(&self) -> bool {
+        matches!(self, Self::Document)
+    }
+
+    pub(super) fn owns_sidebar_sort(&self, view: SidebarFileView) -> bool {
+        matches!(self, Self::SidebarSort(owner_view) if *owner_view == view)
+    }
+}
+
 #[derive(Clone, Debug)]
 pub(super) struct ContextMenuState {
     position: Point<Pixels>,
     target: ContextMenuTarget,
     /// Set when the editor menu was opened over a misspelled word.
     pub(super) spelling: Option<ContextMenuSpelling>,
+}
+
+impl ContextMenuState {
+    /// The surface this menu names, for the owner's persistent hover ground.
+    pub(super) fn target(&self) -> &ContextMenuTarget {
+        &self.target
+    }
 }
 
 /// A spelling request raised by the editor's right-click menu.

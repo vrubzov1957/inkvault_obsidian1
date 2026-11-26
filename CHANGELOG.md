@@ -1,5 +1,32 @@
 # Changelog
 
+## Iteration 117 — stable decorations, one code pan, menu owners and underscore italics — 2026-11-26
+
+- **Undo and redo no longer blink the spell-check underlines.** `Cmd+Z` and `Shift+Cmd+Z` move the
+  document past the revision the cached ranges described, so the wave vanished until the next system
+  pass. The cache is now rebased by the text difference across the history move, exactly as it is
+  across typing. ADR-0266.
+- **Find hits keep their outline while the note is edited.** An edit advanced the document revision
+  but not the match set, which blanked every outline on each keystroke until the find worker answered.
+  The set is now rebased with the edit and the active hit follows the surviving match. ADR-0266.
+- **The Markdown cleanup preview has a scrollbar.** The complete-file before/after diff now draws the
+  app's vertical scrollbar, measured from the list's own extent so wrapped lines cannot make the thumb
+  lie. ADR-0267.
+- **A code block pans as one block.** With wrapping off, every row used to clamp the shared offset to
+  its own width, so only long lines moved and a short line refused the gesture; selecting mixed-length
+  lines could stop horizontal scrolling entirely. The block now has one measured pan extent, shared by
+  every row and by the wheel. ADR-0268.
+- **An element keeps the hover ground while its context menu is open.** Tree and flat rows, tabs, the
+  document `⋯` control and the sidebar sort control no longer look untouched under their own menu; the
+  ground follows the menu's target, not the pointer. ADR-0269.
+- **`_italic_` and `__strong__` render like their asterisk spellings.** The display map now knows both
+  underscore delimiters and keeps the caret-reveal contract, while CommonMark's intraword rule leaves
+  `snake_case_name` alone. ADR-0270.
+- **The vault selector is newest-first and separates the temporary workspace.** Every open records a
+  last-opened timestamp; the normal list sorts by it (active vault first, old files falling back to
+  their recent order), and the managed Temporary files workspace sits below its own horizontal rule,
+  with the bottom actions under theirs. ADR-0271.
+
 ## Iteration 116 — code-block chrome, wrapped code, hard breaks, SVG and inline code — 2026-11-22
 
 - **A code block's `−` / `+` resizes the whole block, and only shows while the caret is in it.** The

@@ -349,6 +349,16 @@ impl WorkspaceWindow {
                         (format!("{}-{block}", document.0), *offset)
                     })
                     .collect::<std::collections::BTreeMap<_, _>>(),
+                // The block's measured pan extent, so a probe can tell a zero-width row from a block
+                // that simply has not painted a wide line yet (iteration 117, item 4).
+                "code_overflow": self
+                    .code_block_overflow
+                    .borrow()
+                    .iter()
+                    .map(|((document, block), measured)| {
+                        (format!("{}-{block}", document.0), measured.pixels)
+                    })
+                    .collect::<std::collections::BTreeMap<_, _>>(),
                 "first_item": self.editor_list.bounds_for_item(0).map(|bounds| {
                     serde_json::json!({
                         "top": f32::from(bounds.top()),

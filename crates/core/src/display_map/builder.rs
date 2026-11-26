@@ -1974,12 +1974,43 @@ fn project_inline(
             )
         })
         .or_else(|| {
+            // Underscore spellings are the same two constructs as their asterisk forms (iteration
+            // 117, item 6). `__` is checked before `_` for the same reason `**` is checked before
+            // `*`: a single-underscore delimiter must never consume one byte of a double.
+            project_delimited(
+                text,
+                base,
+                cursor,
+                InlineDelimiter {
+                    marker: "__",
+                    style: TextStyleId::Strong,
+                },
+                default_style,
+                reveal,
+                &mut out,
+            )
+        })
+        .or_else(|| {
             project_delimited(
                 text,
                 base,
                 cursor,
                 InlineDelimiter {
                     marker: "*",
+                    style: TextStyleId::Emphasis,
+                },
+                default_style,
+                reveal,
+                &mut out,
+            )
+        })
+        .or_else(|| {
+            project_delimited(
+                text,
+                base,
+                cursor,
+                InlineDelimiter {
+                    marker: "_",
                     style: TextStyleId::Emphasis,
                 },
                 default_style,
@@ -2407,6 +2438,11 @@ fn project_delimited(
     if marker == "*" && !is_isolated_asterisk(text, cursor) {
         return None;
     }
+    // Underscore delimiters cannot open a run inside a word (CommonMark's intraword rule):
+    // `snake_case_word` is an identifier, not emphasis (iteration 117, item 6).
+    if marker.starts_with('_') && !underscore_delimiter_can_open(text, cursor, marker) {
+        return None;
+    }
     let content_start = cursor + marker.len();
     // A delimiter only opens when it **hugs** its text (iteration 91, item 10). `a * b * c` is
     // arithmetic, not emphasis, and every editor the reader compared against draws it as
@@ -2503,6 +2539,7 @@ fn find_closing_delimiter(text: &str, content_start: usize, marker: &str) -> Opt
             && !is_escaped(text, candidate)
             && delimiter_hugs_its_text(text, candidate, true)
             && (marker != "*" || is_isolated_asterisk(text, candidate))
+            && (!marker.starts_with('_') || underscore_delimiter_can_close(text, candidate, marker))
         {
             // A run of three stars closes **both** an inner emphasis and the outer strong:
             // `**bold *title***`. The outer strong must take the run's **last** two stars, leaving
@@ -2549,6 +2586,77 @@ fn is_isolated_asterisk(text: &str, offset: usize) -> bool {
         && text.as_bytes().get(offset + 1) != Some(&b'*')
 }
 
+/// Whether a `_` or `__` delimiter may open at `offset`.
+///
+/// CommonMark treats `_` differently from `*`: it cannot open inside a word, so `snake_case_name` is
+/// one identifier and not an emphasis run (iteration 117, item 6). A single underscore also must not
+/// take a byte from `__`, the same isolation rule the two asterisk spellings follow.
+fn underscore_delimiter_can_open(text: &str, offset: usize, marker: &str) -> bool {
+    let bytes = text.as_bytes();
+    if marker == "_" {
+        if bytes.get(offset) != Some(&b'_') {
+            return false;
+        }
+        if offset
+            .checked_sub(1)
+            .and_then(|previous| bytes.get(previous))
+            == Some(&b'_')
+            || bytes.get(offset + 1) == Some(&b'_')
+        {
+            return false;
+        }
+    } else if marker == "__" {
+        if !text[offset..].starts_with("__") {
+            return false;
+        }
+        if offset
+            .checked_sub(1)
+            .and_then(|previous| bytes.get(previous))
+            == Some(&b'_')
+            || bytes.get(offset + 2) == Some(&b'_')
+        {
+            return false;
+        }
+    } else {
+        return false;
+    }
+    !text
+        .get(..offset)
+        .and_then(|before| before.chars().next_back())
+        .is_some_and(char::is_alphanumeric)
+}
+
+/// Whether a `_` or `__` delimiter may close at `offset`; the mirror of
+/// [`underscore_delimiter_can_open`] for the byte after the marker.
+fn underscore_delimiter_can_close(text: &str, offset: usize, marker: &str) -> bool {
+    let bytes = text.as_bytes();
+    if marker == "_" {
+        if offset
+            .checked_sub(1)
+            .and_then(|previous| bytes.get(previous))
+            == Some(&b'_')
+            || bytes.get(offset + 1) == Some(&b'_')
+        {
+            return false;
+        }
+    } else if marker == "__" {
+        if offset
+            .checked_sub(1)
+            .and_then(|previous| bytes.get(previous))
+            == Some(&b'_')
+            || bytes.get(offset + 2) == Some(&b'_')
+        {
+            return false;
+        }
+    } else {
+        return false;
+    }
+    !text
+        .get(offset + marker.len()..)
+        .and_then(|after| after.chars().next())
+        .is_some_and(char::is_alphanumeric)
+}
+
 /// Consume a backslash-escaped punctuation character as the literal it names (iteration 91, item
 /// 10).
 ///
@@ -2591,7 +2699,8 @@ fn next_special(text: &str, cursor: usize) -> Option<usize> {
     while at < bytes.len() {
         let byte = bytes[at];
         match byte {
-            b'[' | b'$' | b'*' | b'`' | b'\\' => return Some(at),
+            // `_` is an emphasis delimiter since iteration 117, item 6.
+            b'[' | b'$' | b'*' | b'_' | b'`' | b'\\' => return Some(at),
             // `![[` and `![` open an embed; `==`, `%%` and `~~` are two identical bytes. Both
             // questions are about the *next* byte, so they share one arm and one lookup.
             b'!' if bytes.get(at + 1) == Some(&b'[') => return Some(at),
@@ -2710,7 +2819,7 @@ fn char_len_at(text: &str, offset: usize) -> usize {
 fn is_construct_opener(byte: u8) -> bool {
     matches!(
         byte,
-        b'\\' | b'%' | b'$' | b'!' | b'[' | b'=' | b'*' | b'~' | b'`'
+        b'\\' | b'%' | b'$' | b'!' | b'[' | b'=' | b'*' | b'_' | b'~' | b'`'
     )
 }
 
@@ -2793,7 +2902,7 @@ fn construct_end_at(text: &str, cursor: usize) -> Option<usize> {
         let target_start = label_close + 2;
         return Some(target_start + text[target_start..].find(')')? + 1);
     }
-    for marker in ["==", "**", "~~", "`", "*"] {
+    for marker in ["==", "**", "__", "~~", "`", "*", "_"] {
         if !text[cursor..].starts_with(marker) {
             continue;
         }
@@ -2801,6 +2910,9 @@ fn construct_end_at(text: &str, cursor: usize) -> Option<usize> {
             continue;
         }
         if marker == "*" && !is_isolated_asterisk(text, cursor) {
+            continue;
+        }
+        if marker.starts_with('_') && !underscore_delimiter_can_open(text, cursor, marker) {
             continue;
         }
         let content_start = cursor + marker.len();

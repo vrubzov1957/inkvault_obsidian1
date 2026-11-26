@@ -511,3 +511,21 @@ Changes to the architectural rules in the implementation handbook require an ADR
 - [ADR-0265](0265-iteration-116-fn-arrows-are-page-and-line-keys.md) — macOS delivers `Fn`+arrows
   as the named Page Up/Page Down/Home/End keys; the page keys reuse the viewport page turn and leave
   the caret alone, and Home/End move the caret to the source line edges.
+- [ADR-0266](0266-iteration-117-decoration-caches-follow-history-moves.md) — undo, redo and every
+  ordinary edit rebase the live spell-check and find ranges by the text difference, so a decoration
+  survives the revision move instead of blinking until the next asynchronous pass.
+- [ADR-0267](0267-iteration-117-the-cleanup-diff-has-its-own-scrollbar.md) — the plugin transform
+  preview draws the app's own vertical scrollbar from the diff list's measured extent rather than a
+  fixed row pitch.
+- [ADR-0268](0268-iteration-117-a-code-block-pans-as-one-measured-block.md) — a wrap-off fenced block
+  pans by one shared extent measured from its widest painted row, and the wheel is accepted over every
+  row of the block.
+- [ADR-0269](0269-iteration-117-a-context-menus-owner-keeps-the-hover-ground.md) — the tree/flat row,
+  tab, document control or sort control whose context menu is open keeps the hover ground while the
+  overlay owns the pointer.
+- [ADR-0270](0270-iteration-117-underscore-emphasis-uses-commonmark-intraword-rule.md) — `_` and `__`
+  project as emphasis and strong with CommonMark's intraword prohibition, so `snake_case` stays
+  literal and the caret reveal follows the delimiters.
+- [ADR-0271](0271-iteration-117-vault-selector-order-and-temporary-section.md) — the vault selector
+  orders by persisted last-opened timestamps and puts the managed temporary workspace below its own
+  rule, above the unchanged bottom actions.
