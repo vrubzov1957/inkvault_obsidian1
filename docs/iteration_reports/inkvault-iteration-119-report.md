@@ -167,8 +167,9 @@ signing secrets are configured. Both are recorded with manual steps below.
   empty probe shows the service is absent.
 - A second Windows CI run failed 32 spelling tests because `core.autocrlf` rewrote the bundled
   Hunspell `.dic`/`.aff` files and their embedded checksums rejected the bytes. That would also
-  break spellchecking in the shipped Windows package, so `.gitattributes` marks both extensions
-  `-text`; the dictionaries are no longer normalised at checkout.
+  break spellchecking in the shipped Windows package, so `.gitattributes` marks the whole
+  `crates/core/data/spelling` directory `-text` (the licence texts are checksummed too); neither is
+  normalised at checkout.
 - The same run showed `SyncIncomplete` for every encrypted-vault create: the provider flushed a
   just-written file through a read-only handle, and Windows refuses `FlushFileBuffers` there. The
   file is now opened for writing before `sync_all`, which the existing
@@ -177,6 +178,8 @@ signing secrets are configured. Both are recorded with manual steps below.
   workflow now distinguishes an ad-hoc signature (expected rejection, reported) from a Developer ID
   build (must pass), so an unsigned release can still be verified without pretending Gatekeeper
   accepted it.
+- The publish job could not resolve `actions/download-artifact@v7.0.1` (no such release). It was
+  moved to `v8.0.2`, the current major Dependabot already points at; the other Actions pins exist.
 - A third Windows CI run found that `Utf8PathBuf::from_path_buf` keeps the host separator, so a scan
   on Windows produced `notes\daily.md` and every backend rejected it as `InvalidPath`; nested notes
   could not be loaded. `VaultRoot::relative_utf8`, the scan and the external workspace now share
