@@ -220,9 +220,12 @@ mod tests {
     #[test]
     fn every_cargo_feature_is_reported_when_it_is_compiled_in() {
         const APP_MANIFEST: &str = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml"));
+        // A Windows checkout has CRLF line endings, and a header split that only knows `\n` then
+        // finds no table at all (iteration 119, the Windows CI job).
+        let manifest = APP_MANIFEST.replace("\r\n", "\n");
         // The section header, not the word: the manifest mentions `[features]` in a comment above
         // the dependencies, and splitting on the bare word treated that comment as the table.
-        let table = APP_MANIFEST
+        let table = manifest
             .split("\n[features]\n")
             .nth(1)
             .and_then(|rest| rest.split("\n[").next())

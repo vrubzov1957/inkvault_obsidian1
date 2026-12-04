@@ -1412,10 +1412,23 @@ mod tests {
         };
         use std::sync::Arc;
 
+        // A test thread is named `module::test`; `:` is not a legal file-name character on Windows,
+        // so the label is reduced to portable characters (iteration 119, the Windows CI job).
+        let label: String = std::thread::current()
+            .name()
+            .unwrap_or("test")
+            .chars()
+            .map(|character| {
+                if character.is_ascii_alphanumeric() {
+                    character
+                } else {
+                    '-'
+                }
+            })
+            .collect();
         let temp = std::env::temp_dir().join(format!(
-            "inkvault-image-resolver-{}-{}",
-            std::process::id(),
-            std::thread::current().name().unwrap_or("test")
+            "inkvault-image-resolver-{}-{label}",
+            std::process::id()
         ));
         std::fs::create_dir_all(&temp).expect("create resolver test directory");
         let root = VaultRoot::open(&temp).expect("open resolver test directory");

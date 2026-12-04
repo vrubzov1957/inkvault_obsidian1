@@ -3749,10 +3749,11 @@ mod tests {
             Some(&PathBuf::from("/opt/homebrew/bin"))
         );
 
-        let path = child_search_path(
-            Some(std::ffi::OsStr::new("/usr/bin:/bin:/usr/sbin:/sbin")),
-            &directories,
-        );
+        // The separator belongs to the host: a literal `:` is one entry on Windows, which is what
+        // made this test pass on Unix and fail there (iteration 119, the Windows CI job).
+        let separator = if cfg!(windows) { ";" } else { ":" };
+        let inherited = ["/usr/bin", "/bin", "/usr/sbin", "/sbin"].join(separator);
+        let path = child_search_path(Some(std::ffi::OsStr::new(&inherited)), &directories);
         let entries: Vec<PathBuf> = std::env::split_paths(&path).collect();
         assert_eq!(entries.first(), Some(&PathBuf::from("/opt/homebrew/bin")));
         assert!(entries.contains(&PathBuf::from("/usr/bin")));
@@ -3763,8 +3764,10 @@ mod tests {
     /// current directory" — is never passed on to Git.
     #[test]
     fn the_child_path_is_deduplicated_and_drops_empty_entries() {
+        let separator = if cfg!(windows) { ";" } else { ":" };
+        let inherited = format!("/usr/bin{separator}{separator}/usr/bin");
         let path = child_search_path(
-            Some(std::ffi::OsStr::new("/usr/bin::/usr/bin")),
+            Some(std::ffi::OsStr::new(&inherited)),
             &[
                 PathBuf::from("/opt/homebrew/bin"),
                 PathBuf::from("/usr/bin"),
