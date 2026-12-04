@@ -148,6 +148,15 @@ have "$cargo_bin" || die "cargo is not on PATH, and no Windows cargo was found t
 # So the shader-compiler lookup asks the same rustc which architecture it targets, instead of
 # guessing from `uname -m` (which describes the shell, not the toolchain).
 export INKVAULT_RUSTC_BIN="$rustc_bin"
+# Pin the compiler for the whole packaging run, not just for rustc probes. `$cargo_bin` is the
+# toolchain binary, but a build script that calls `rustc` by name would otherwise find the rustup
+# shim on PATH and resolve the runner's *default* channel. When that default differs from the pin,
+# two build scripts can start two rustup installs at once and both fail inside the toolchain
+# (iteration 119, the Windows release job). `cargo_toolchain.sh --run` does the same for `just`.
+export RUSTC="$rustc_bin"
+case "$cargo_bin" in
+*/*) export PATH="$(dirname "$cargo_bin"):$PATH" ;;
+esac
 
 host_triple="$("$rustc_bin" -vV | sed -n 's/^host: //p')"
 case "$host_triple" in

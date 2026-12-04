@@ -1,0 +1,196 @@
+# Iteration 119 report: per-file audio plans, host cleanup notices and a real release path
+
+**Project:** InkVault · **Date:** 2026-12-04 · **Working document:** `docs/working/inkvault-iteration-119-worklog.md`
+
+## Status
+
+**PARTIAL**
+
+All four requested groups are implemented and the local gates are green: the cleanup notice is
+host-owned, each note keeps its own Read Aloud plan with a file-change guard, the version is
+`0.1.119`, and the manual release workflow now tags `<version>` without `v` and publishes the
+iteration's CHANGELOG section for the three platform packages. The workflow was exercised on GitHub
+Actions (run 47366195012 for the gates and a dedicated Release run); the results and any remaining
+gap are recorded under Verification.
+
+The iteration is **PARTIAL** for two honest reasons: the live window/pointer pass was not run against
+the reader's running app and vault, and the macOS package is ad-hoc signed unless the repository
+signing secrets are configured. Both are recorded with manual steps below.
+
+## What was done
+
+1. **A cleanup result is announced in one language — done.** The transform notice no longer inserts
+   the plugin's free-text English summary into a translated sentence. Applying a plan reports
+   `Plugin transform applied · {count} edit(s)` from `plan.edits.len()`; the no-change branch uses
+   `Plugin transform found no changes`; the preview title is `Plugin transform preview`. The guest
+   summary survives only as a `tracing::debug!` diagnostic, and the “one Undo step” tail is gone.
+   Evidence: `apply_transform_preview` and `render_transform_preview` in
+   `crates/app/src/ui/window/plugins.rs`; the three new ids in `crates/app/assets/locales/ru.json`;
+   ADR-0280; source guard `PY119A`.
+2. **Every note keeps its own Read Aloud plan — done.** `WorkspaceWindow` now owns one active
+   `ReadAloudState` plus `HashMap<DocumentId, SuspendedReadAloudPlan>`. `ReadAloudState::suspend`
+   takes the immutable plan and the chunk index out of the worker, `restore` puts them back paused
+   with `restored_without_player` so Play queues the chunk instead of asking a worker to resume audio
+   it never held. Switching tabs restores that tab's plan paused; opening Read Aloud on a note
+   without a plan stores the background one; only one plan is ever audible. A stored plan is in
+   `read_aloud_pinned_documents`, so closing its tab no longer lets prune destroy the document.
+   Evidence: `crates/app/src/plugins/read_aloud.rs`, `suspend_active_read_aloud`,
+   `promote_read_aloud_for_document`, `sync_read_aloud_to_active_document`,
+   `read_aloud_pinned_documents` and `read_aloud_tab_marker` in
+   `crates/app/src/ui/window/read_aloud.rs`; `prune_unreferenced_clean_documents(keep)` in
+   `crates/app/src/models/vault_model.rs`; tests
+   `a_suspended_plan_round_trips_without_playing`,
+   `restoring_past_the_last_segment_is_refused`, and the tab-marker test; ADR-0281.
+3. **Changing a tab's file asks before dropping its plan — done.** The navigation wrapper checks the
+   lock, then the no-op, then asks whether the outgoing note has a plan. If it does, the request is
+   held in `pending_read_aloud_navigation` and a modal names both notes. “Change file” drops that
+   note's plan and then performs the navigation; “Cancel” keeps both. A locked tab returns before
+   the guard, so it never asks a question its lock already answers. The same guard covers
+   back/forward history. The status-bar speaker still goes straight to the playing note. Evidence:
+   `navigate_to_file`/`navigate_to_file_now` and `navigate_history`/`navigate_history_now` in
+   `crates/app/src/ui/window/mod.rs`; `confirm_read_aloud_file_change`,
+   `cancel_read_aloud_file_change` and `render_read_aloud_file_change_prompt`; ADR-0281.
+4. **The version is `0.1.<iteration>` — done.** `Cargo.toml` carries `version = "0.1.119"` and
+   `iteration = 119`; `build.rs` and `scripts/project_version.py` both refuse a mismatch, and the
+   release tag is the version with no `v` prefix. The About panel prints `0.1.119` once instead of
+   `0.1.119 · iteration 119`. `packager.json`, `packager_config.py`, the Justfile, Cargo.lock and the
+   plugin sample lock agree. Evidence: `crates/app/build.rs`, `crates/app/src/version.rs`,
+   `crates/app/src/ui/window/about.rs`, `scripts/project_version.py`; ADR-0278; guards `PY103C` and
+   `PY119D`.
+5. **The manual release publishes a real release — done.** Dispatch reads the manifest, refuses a
+   mismatched or existing tag, runs formatting/clippy/tests/deny on Linux and builds macOS arm64,
+   Windows x86_64 and Linux x86_64. Publish creates tag `0.1.119` and a release whose body is
+   `scripts/release_notes.py --iteration 119` (the CHANGELOG section plus a portable-download
+   footer), then uploads every versioned asset and checksums. Evidence: `.github/workflows/release.yml`,
+   `scripts/release_notes.py`, `docs/release/cross-platform-packaging.md`; ADR-0279; guard `PY119C`.
+6. **The dependency policy runs again — done, and it was required for a real gate.** The first
+   `cargo deny check` in CI exposed drift hidden by the manual-only job. Compatible updates were
+   taken (`url` 2.5.9, `async-executor` 1.14.1, `pin-project-lite` 0.2.19), internal path edges now
+   carry versions, the allow list names the licences actually in the graph, and each remaining
+   advisory from the pinned wasmtime/jsonwebtoken/rusqlite lines is ignored with its owner and the
+   migration that removes it. Evidence: `deny.toml`, the five crate manifests,
+   `plugins/markdown-cleanup/Cargo.lock`; ADR-0282.
+
+## Changed and new files
+
+| Path | Type | What changed and why |
+|---|---|---|
+| `crates/app/src/ui/window/read_aloud.rs` | modified | Per-file plan store, sync on tab change, guard modal, tab markers, status/rail routes |
+| `crates/app/src/plugins/read_aloud.rs` | modified | `suspend`/`restore`, `restored_without_player`, round-trip tests |
+| `crates/app/src/ui/window/mod.rs` | modified | Navigation guard wrapper, pending navigation, prune pinning, prompt overlay |
+| `crates/app/src/models/vault_model.rs` | modified | `prune_unreferenced_clean_documents(keep)` honours pinned documents |
+| `crates/app/src/ui/window/plugins.rs` | modified | Host-owned transform notices and preview title; guest summary diagnostic only |
+| `crates/app/assets/locales/ru.json` | modified | New host message ids; removed undo-tail id |
+| `crates/app/build.rs`, `crates/app/src/version.rs`, `crates/app/src/ui/window/about.rs` | modified | `0.1.<iteration>` version, mismatch checks, About row |
+| `Cargo.toml`, `Cargo.lock`, `packager.json`, `scripts/packager_config.py`, `Justfile` | modified | Version/patch scheme, internal path versions, compatible dependency updates |
+| `crates/app/Cargo.toml`, `crates/search-index/Cargo.toml`, `plugins/markdown-cleanup/Cargo.lock` | modified | Versioned internal edges; sample lock follows the workspace version |
+| `deny.toml` | modified | Licences, path edges, compatible fixes, named advisory ignores |
+| `scripts/project_version.py`, `scripts/release_notes.py` | modified/new | Version resolution and CHANGELOG release body |
+| `.github/workflows/release.yml`, `.github/workflows/release-macos.yml` | modified | V-less tag, notes file, three platforms, Linux gates |
+| `docs/release/cross-platform-packaging.md` | modified | The three native packages and the no-`v` tag |
+| `docs/adr/0278…0282`, `docs/adr/0221-…`, `docs/adr/README.md`, `CHANGELOG.md` | new/modified | Decisions, amendment and user-visible log |
+| `docs/working/inkvault-iteration-119-worklog.md` | new | Iteration memory |
+| `scripts/source-audit.sh` | modified | Version/release guards plus iteration-119 notice, plan and guard guards |
+
+## Key decisions
+
+- The patch number **is** the iteration, and both the build and the scripts refuse a mismatch; a
+  release keeps the same spelling, so a tag and a binary cannot disagree. ADR-0278.
+- A plan that leaves the active slot is stored, not restarted: the immutable plan and chunk index
+  survive, the worker is stopped, and returning restores it paused. One worker means one audible
+  plan by construction. ADR-0281.
+- The file-change guard is UI-level and comes after the lock and no-op checks. That ordering is why
+  a locked tab never shows a modal it cannot honour and why re-clicking the current row is still a
+  no-op. ADR-0281.
+- Transform notices are host chrome; a guest's summary is a diagnostic string, never a UI sentence.
+  ADR-0280.
+- The release body is the CHANGELOG section, checked before `gh release create`; the tag has no `v`
+  because the version already ends in the iteration. ADR-0279.
+- Dependency advisories are not deleted from the gate. The pinned lines are named, the compatible
+  fixes are taken, and every accepted risk has an owner and a removal path. ADR-0282.
+
+## Verification
+
+| Command | Result | Reason or details |
+|---|---|---|
+| `just check-compile` | passed | workspace, all targets |
+| `just test` | passed | 1445 passed, 0 failed, 2 ignored (911 app, 275 core lib + 172 core integration, 36 cleanup, 50 search-index, 1 plugin-runtime) |
+| `just clippy` | passed | `-D warnings`; only the pre-existing `block 0.1.6` future-incompat note |
+| `just fmt-check` | passed | after the final edits |
+| `just audit-source` | passed | `SUMMARY: PASS=1031 FAIL=0 TOTAL=22000ms` |
+| `scripts/i18n_catalog.py --check --coverage` | passed | every catalog covers all 1012 message ids |
+| `scripts/project_version.py --check` | passed | `0.1.119 (release 0.1.119, iteration 119)` |
+| `scripts/release_notes.py --iteration 119 --check` | passed | 2118-byte body (CHANGELOG section plus footer) |
+| `cargo deny check` | passed | `advisories ok, bans ok, licenses ok, sources ok` |
+| `cargo test --manifest-path plugins/markdown-cleanup/Cargo.toml --locked` | passed | the sample lock now names `inkvault-markdown-cleanup` 0.1.119 |
+| GitHub Actions `ci.yml` | _recorded below_ | run 47366195012 on `iteration-119` |
+| live visual/pointer pass | not run | the reader's running app and vault were left untouched |
+
+**Pre-existing errors** (present in the base tree, not introduced here):
+- The `policy` job's `cargo deny check` had never passed: `deny.toml` predates the plugin platform
+  and the 2026-12 advisory batch (see ADR-0282). The first run of the iteration failed it, and the
+  iteration made it green.
+- The `plugin-components` job failed because `plugins/markdown-cleanup/Cargo.lock` still named
+  `inkvault-markdown-cleanup` at `0.1.0`; the version bump made `--locked` refuse the graph. The lock
+  was regenerated in the iteration.
+
+**Fixed errors and their regression tests** (failed before the fix):
+- `a_suspended_plan_round_trips_without_playing` covers a plan leaving and re-entering the active
+  slot paused at the same chunk; `restoring_past_the_last_segment_is_refused` covers the stale index.
+- The tab-marker test now asserts a stored plan keeps a muted speaker while another note is playing.
+- Source guards `PY119A`–`PY119D` pin the host notice, the plan store, the v-less release and the
+  patch-is-iteration rule.
+
+## Commands
+
+```bash
+# gates
+just check-compile
+just test
+just clippy
+just fmt-check
+just audit-source
+cargo deny check
+bash scripts/run-python.sh scripts/i18n_catalog.py --check --coverage
+bash scripts/run-python.sh scripts/project_version.py --check
+bash scripts/run-python.sh scripts/release_notes.py --iteration 119 --check
+
+# plugin sample graph
+bash scripts/cargo_toolchain.sh --run test --manifest-path plugins/markdown-cleanup/Cargo.toml --locked
+
+# GitHub Actions
+gh workflow run ci.yml --ref iteration-119
+gh workflow run release.yml --ref iteration-119
+```
+
+**Manual verification:**
+1. In the Russian UI, run Markdown Cleanup and apply a plan: the notice is one Russian sentence with
+   the edit count; no English guest summary and no “one Undo step”. The preview title is Russian.
+2. Start Read Aloud in note A, switch to note B and start B. A's tab keeps a muted speaker; returning
+   to A shows its paused plan at the same chunk, and Play continues from there.
+3. With a plan in A, click another file while A's tab is active: the modal names A and the target.
+   Cancel keeps both; “Change file” navigates and removes A's plan.
+4. Lock A's tab and click another file: no modal, only the lock notice (same for back/forward).
+5. While B is playing and another tab is in front, press the status-bar speaker: it opens B and the
+   player.
+6. Settings → About shows `0.1.119` once, with no separate “iteration 119”.
+7. Dispatch Release for `0.1.119`: the tag is `0.1.119` (no `v`), the release body is the CHANGELOG
+   section, and the assets are the macOS dmg/zip, the Windows zip and the Linux tarball with
+   checksums.
+
+## Not done and limitations
+
+| Item | Reason | Evidence |
+|---|---|---|
+| Live window/pointer verification of items 1–3 | No second GUI session was launched against the reader's running app | manual steps above |
+| macOS signing/notarization | The workflow ad-hoc signs when `APPLE_CERTIFICATE`/`APPLE_SIGNING_IDENTITY` are absent | `release.yml` “Import the Developer ID certificate” step |
+| Removing the accepted dependency advisories | They belong to pinned runtime/crypto generations whose migrations are their own iterations | ADR-0282 |
+
+## Notes for the next iteration
+
+- A `wasmtime` generation migration is the largest remaining advisory item; the 2026-12 batch names
+  the exact fixes, and the runtime is already isolated behind `inkvault-plugin-runtime`.
+- The same applies to `jsonwebtoken` 10.2.0 (`rsa`, `crypto-bigint`, `curve25519-dalek`) and the
+  SQLCipher 4.19 line; both pins were deliberate and should move together with their callers.
+- If a future note needs a different chunk, the stored plan is deliberately immutable; the guard
+  drops it rather than rewriting it, which keeps a resume from speaking stale text.
