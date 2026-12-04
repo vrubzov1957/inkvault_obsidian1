@@ -6,6 +6,7 @@ use async_channel::{Receiver, Sender};
 use inkvault_core::{
     DocumentId, Revision, SourceOffset,
     display_map::{TextStyleId, VisualBlock, VisualRun, build_display_map},
+    markdown::is_thematic_break,
 };
 use std::{sync::Arc, thread};
 
@@ -291,7 +292,7 @@ fn wrap_block_rows(block: &VisualBlock, max_columns: u16) -> Vec<Arc<[MinimapCel
 
     // The editor renders horizontal rules as a divider, not as three Markdown characters.
     let visible = styled.iter().map(|item| item.ch).collect::<String>();
-    if !block.raw_reveal && matches!(visible.trim(), "---" | "***" | "___") {
+    if !block.raw_reveal && is_thematic_break(visible.trim()) {
         let cells = (0..max_columns)
             .map(|column| MinimapCell {
                 column: column as u16,

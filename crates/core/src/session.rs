@@ -574,6 +574,14 @@ pub struct AppSettings {
     /// `bool` with the container's `#[serde(default)]`, so an older settings file opens on the tree,
     /// which is also the factory default.
     pub sidebar_flat_files: bool,
+    /// Remember [`Self::sidebar_flat_files`] **per vault** instead of once for the whole app
+    /// (iteration 118, item 8).
+    ///
+    /// Off by default, which is the behaviour every earlier version had: the next window opens in
+    /// the file view the reader chose last, wherever that was. On, a vault with its own remembered
+    /// view reopens that way and only a vault with no stored choice falls back to the app-wide flag.
+    /// A plain `bool` with the container's serde default, so an older settings file reads as off.
+    pub remember_sidebar_view_per_vault: bool,
     /// Show the right-hand pane. Its width is independent of the left sidebar's.
     pub right_pane_visible: bool,
     /// Reveal the two side panels as **floating overlays on a window-edge hover** instead of keeping
@@ -648,6 +656,7 @@ impl Default for AppSettings {
             vertical_tabs: false,
             flat_list_two_line: false,
             sidebar_flat_files: false,
+            remember_sidebar_view_per_vault: false,
             right_pane_visible: false,
             floating_sidebars: false,
             right_pane_width: RIGHT_PANE_DEFAULT_WIDTH,
@@ -971,6 +980,10 @@ pub struct VaultSession {
     /// Top visible item restored independently for the hierarchical and flat Files views.
     pub sidebar_tree_top_path: Option<VaultRelativePath>,
     pub sidebar_flat_top_path: Option<VaultRelativePath>,
+    /// The file view this vault was last left in: `None` until the reader chooses one while
+    /// [`AppSettings::remember_sidebar_view_per_vault`] is on. Additive and serde-default, so an
+    /// older session file keeps falling back to the app-wide setting.
+    pub sidebar_flat_files: Option<bool>,
     pub per_file_cursor_and_scroll_lru: Vec<FileCursorScrollState>,
     /// Derived launcher history. These live in the app-support session cache, never in vault Markdown.
     pub spotlight_files: Vec<FrecencyEntry>,
@@ -994,6 +1007,7 @@ impl Default for VaultSession {
             sidebar_follow_active_file: false,
             sidebar_tree_top_path: None,
             sidebar_flat_top_path: None,
+            sidebar_flat_files: None,
             per_file_cursor_and_scroll_lru: Vec::new(),
             spotlight_files: Vec::new(),
             spotlight_commands: Vec::new(),
@@ -2146,5 +2160,26 @@ mod tests {
             restored.tab_flows[0].locked,
             "the field that was already there must not be disturbed by the one that was added"
         );
+    }
+
+    /// Item 8 is additive: an older settings file reads the app-wide behaviour, and an older
+    /// session keeps no per-vault choice. Once written, both survive a round trip.
+    #[test]
+    fn the_per_vault_file_view_preference_is_additive_and_round_trips() {
+        let settings: AppSettings =
+            serde_json::from_str("{}").expect("an empty settings object is the defaults");
+        assert!(!settings.remember_sidebar_view_per_vault);
+
+        let session: VaultSession =
+            serde_json::from_str(r#"{"schema":1}"#).expect("an old session still loads");
+        assert_eq!(session.sidebar_flat_files, None);
+
+        let chosen = VaultSession {
+            sidebar_flat_files: Some(true),
+            ..VaultSession::default()
+        };
+        let text = serde_json::to_string(&chosen).expect("serialize");
+        let restored: VaultSession = serde_json::from_str(&text).expect("deserialize");
+        assert_eq!(restored.sidebar_flat_files, Some(true));
     }
 }

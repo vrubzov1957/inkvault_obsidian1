@@ -7,7 +7,8 @@ use super::{
 use crate::{
     Revision, SourceOffset,
     markdown::{
-        FrontmatterPart, LineStyle, classify_line, frontmatter, projection::markdown_list_prefix,
+        FrontmatterPart, LineStyle, classify_line, frontmatter, is_thematic_break,
+        projection::markdown_list_prefix,
     },
 };
 use std::sync::Arc;
@@ -1337,23 +1338,7 @@ fn reading_indented_code(line: &str) -> bool {
 }
 
 fn reading_thematic_break(line: &str) -> bool {
-    let mut marker = None::<char>;
-    let mut count = 0usize;
-    for ch in line.trim().chars() {
-        if ch.is_whitespace() {
-            continue;
-        }
-        if !matches!(ch, '-' | '*' | '_') {
-            return false;
-        }
-        match marker {
-            None => marker = Some(ch),
-            Some(expected) if expected != ch => return false,
-            Some(_) => {}
-        }
-        count += 1;
-    }
-    count >= 3
+    is_thematic_break(line)
 }
 
 fn source_lines(source: &str) -> Vec<SourceLine<'_>> {

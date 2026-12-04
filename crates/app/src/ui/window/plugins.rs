@@ -305,7 +305,13 @@ impl WorkspaceWindow {
                     elapsed_ms = elapsed.as_millis() as u64,
                     "complete transform preview prepared"
                 );
-                workspace.transform_diff_list.reset(diff.rows.len());
+                // Seed every unmeasured row with the row's own baseline height. Without the hint the
+                // list knows only the overdrawn rows, so the thumb starts near full height and then
+                // shrinks and jumps as the reader scrolls new rows into measurement (item 1).
+                workspace.transform_diff_list.reset_with_uniform_height(
+                    diff.rows.len(),
+                    px(TRANSFORM_PREVIEW_ROW_HINT_PX * workspace.app.settings.ui_zoom),
+                );
                 workspace.pending_transform_preview = Some(PendingTransformPreview {
                     plan,
                     rows: diff.rows,

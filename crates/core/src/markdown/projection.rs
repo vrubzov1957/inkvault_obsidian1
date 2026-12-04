@@ -95,6 +95,33 @@ fn task_marker_len(after_marker: &str) -> usize {
     }
 }
 
+/// CommonMark thematic break: three or more `-`, `*` or `_`, all the same, spaces allowed between.
+///
+/// This is the one rule the display map, the separator command and the editor row renderer all ask,
+/// so a line of four or more markers (`----`) is a rule everywhere rather than only where the
+/// paragraph join happens to look. `trim` makes the leading and trailing whitespace part of the
+/// question, exactly as CommonMark does.
+#[must_use]
+pub fn is_thematic_break(line: &str) -> bool {
+    let mut marker = None::<char>;
+    let mut count = 0usize;
+    for ch in line.trim().chars() {
+        if ch.is_whitespace() {
+            continue;
+        }
+        if !matches!(ch, '-' | '*' | '_') {
+            return false;
+        }
+        match marker {
+            None => marker = Some(ch),
+            Some(expected) if expected != ch => return false,
+            Some(_) => {}
+        }
+        count += 1;
+    }
+    count >= 3
+}
+
 #[must_use]
 pub fn classify_line(line: &str) -> LineStyle {
     let t = line.trim_start();
@@ -123,4 +150,33 @@ pub fn classify_line(line: &str) -> LineStyle {
 
 fn is_ordered_list(text: &str) -> bool {
     markdown_list_prefix(text).is_some_and(|prefix| prefix.indent_len == 0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The reader's report: a line of more than three dashes (`----`) is a thematic break, not a
+    /// paragraph. The renderer used to test only the exact three-character spellings, even though
+    /// the display map's paragraph join already recognised the longer run.
+    #[test]
+    fn a_thematic_break_accepts_any_run_of_three_or_more_markers() {
+        for line in [
+            "---",
+            "----",
+            "------------------------",
+            "--- ",
+            "  ----",
+            "- - -",
+            "***",
+            "* * *",
+            "___",
+            "_ _ _ _",
+        ] {
+            assert!(is_thematic_break(line), "{line:?} is a thematic break");
+        }
+        for line in ["", "--", "**", "__", "-*-", "--x", "***a", "text"] {
+            assert!(!is_thematic_break(line), "{line:?} is not a rule");
+        }
+    }
 }

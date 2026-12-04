@@ -502,6 +502,16 @@ const TABLE_ADD_COLUMN_GUTTER: f32 = 16.0;
 /// which is also what a table followed immediately by a paragraph needed.
 const TABLE_ADD_ROW_BAND: f32 = 12.0;
 const TRANSFORM_PREVIEW_OVERDRAW_PX: f32 = 96.0;
+
+/// The height hint for one transform-preview diff row, in logical pixels before `ui_zoom`.
+///
+/// The rows are virtualized, so GPUI measures only the painted/overdrawn ones and sizes the
+/// scrollbar thumb from that partial height. On a complete-file preview that made the thumb start
+/// almost full-height and then shrink and jump as each scrolled-in row was measured. The row's own
+/// `min_h` is `17/16 rem`, i.e. 17 px at the baseline rem; seeding every unmeasured row with that
+/// height gives the thumb the real document's scale from the first frame, and the measured rows
+/// replace the hint as they paint (iteration 118, item 1).
+const TRANSFORM_PREVIEW_ROW_HINT_PX: f32 = 17.0;
 const GIT_STATUS_DELAY: Duration = Duration::from_millis(140);
 const GIT_CHANGES_REFRESH_INTERVAL: Duration = Duration::from_secs(2);
 const GIT_HISTORY_LIMIT: usize = 100;
@@ -3336,7 +3346,15 @@ impl WorkspaceWindow {
         .detach();
 
         // Read before `app` is moved into the struct: the sidebar mode is built in the same literal.
-        let restore_flat_files = app.settings.sidebar_flat_files;
+        // With the per-vault preference on, this vault's own choice wins; an older vault with no
+        // stored choice falls back to the app-wide flag (iteration 118, item 8).
+        let restore_flat_files = if app.settings.remember_sidebar_view_per_vault {
+            init.session
+                .sidebar_flat_files
+                .unwrap_or(app.settings.sidebar_flat_files)
+        } else {
+            app.settings.sidebar_flat_files
+        };
         let last_persisted_session = init.session.clone();
         let initial_tree_scroll_restore = init.session.sidebar_tree_top_path.clone();
         let initial_flat_scroll_restore = init.session.sidebar_flat_top_path.clone();
@@ -6795,14 +6813,23 @@ impl WorkspaceWindow {
             return;
         }
 
-        // A selected Markdown span followed by Shift+8 uses the existing italic wrapper instead
-        // of inserting a stray asterisk. Code/plain-text documents intentionally keep ordinary
-        // text-input semantics.
-        if event.keystroke.modifiers.shift
-            && !event.keystroke.modifiers.platform
+        // A selected Markdown span followed by `*` or `_` uses the existing emphasis toggle instead
+        // of replacing the selection with the typed marker. Both are CommonMark emphasis delimiters;
+        // the toggle removes the marker when the selection already carries the same one, so the
+        // gesture sets and clears italics rather than destroying the words (iteration 118, item 7).
+        // Code/plain-text documents intentionally keep ordinary text-input semantics. The marker is
+        // read from `key_char` first because Shift+8 and Shift+minus report the shifted character
+        // there on some layouts while `key` still names `8` / `-`.
+        let typed_emphasis = event
+            .keystroke
+            .key_char
+            .as_deref()
+            .filter(|character| matches!(*character, "*" | "_"))
+            .or_else(|| matches!(key, "*" | "_").then_some(key));
+        if !event.keystroke.modifiers.platform
             && !event.keystroke.modifiers.control
             && !event.keystroke.modifiers.alt
-            && (key == "*" || event.keystroke.key_char.as_deref() == Some("*"))
+            && let Some(marker) = typed_emphasis
         {
             let can_wrap = self
                 .vault
@@ -6814,7 +6841,7 @@ impl WorkspaceWindow {
                         && document.editor.selection().is_some_and(|(a, b)| a != b)
                 });
             if can_wrap {
-                self.apply_markdown_wrap("*", cx);
+                self.apply_markdown_wrap(marker, cx);
                 cx.stop_propagation();
                 return;
             }
@@ -14710,10 +14737,26 @@ impl WorkspaceWindow {
     /// preference, which only [`Self::show_file_tree`] and [`Self::show_flat_files`] write.
     #[must_use]
     fn sidebar_file_panel_mode(&self) -> SidebarPanelMode {
-        if self.app.settings.sidebar_flat_files {
+        if self.preferred_sidebar_flat_files() {
             SidebarPanelMode::FlatFiles
         } else {
             SidebarPanelMode::Tree
+        }
+    }
+
+    /// Whether the Files view should be the flat list, honouring the optional per-vault memory.
+    ///
+    /// The app-wide setting remains the fallback: a vault that has never recorded a choice while
+    /// the preference is on behaves exactly like the old build until the reader makes one.
+    #[must_use]
+    fn preferred_sidebar_flat_files(&self) -> bool {
+        if self.app.settings.remember_sidebar_view_per_vault {
+            self.vault
+                .session
+                .sidebar_flat_files
+                .unwrap_or(self.app.settings.sidebar_flat_files)
+        } else {
+            self.app.settings.sidebar_flat_files
         }
     }
 
@@ -14725,6 +14768,15 @@ impl WorkspaceWindow {
     /// skipped when the value did not change, so a click on the already-active view does not touch
     /// the settings file.
     fn remember_sidebar_file_view(&mut self, flat: bool, cx: &mut Context<Self>) {
+        if self.app.settings.remember_sidebar_view_per_vault {
+            if self.vault.session.sidebar_flat_files == Some(flat) {
+                return;
+            }
+            self.vault.session.sidebar_flat_files = Some(flat);
+            self.mark_session_dirty();
+            cx.notify();
+            return;
+        }
         if self.app.settings.sidebar_flat_files == flat {
             return;
         }

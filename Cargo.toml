@@ -19,10 +19,10 @@ edition = "2024"
 rust-version = "1.99"
 license = "LicenseRef-Proprietary"
 
-# The iteration this tree is (iteration 117, ADR-0221).
+# The iteration this tree is (iteration 118, ADR-0221).
 #
 # This table and `[workspace.package] version` above are the **only** two numbers in the repository:
-# `crates/app/build.rs` joins them into `0.1.0-117` and injects that into the binary, and
+# `crates/app/build.rs` joins them into `0.1.0-118` and injects that into the binary, and
 # `scripts/project_version.py` answers the same string to every packaging script and recipe. No Rust
 # file, and no script, spells either number a second time.
 #
@@ -30,7 +30,7 @@ license = "LicenseRef-Proprietary"
 # "this is a release": the suffix is dropped, the binary reports `0.1.0`, and no consumer can ever
 # see a trailing `-`.
 [workspace.metadata.inkvault]
-iteration = 117
+iteration = 118
 
 [workspace.dependencies]
 # `gpui-pre` is the rolling republish of Zed's `gpui` main branch; its library is named `gpui`,

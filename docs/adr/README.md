@@ -529,3 +529,19 @@ Changes to the architectural rules in the implementation handbook require an ADR
 - [ADR-0271](0271-iteration-117-vault-selector-order-and-temporary-section.md) — the vault selector
   orders by persisted last-opened timestamps and puts the managed temporary workspace below its own
   rule, above the unchanged bottom actions.
+- [ADR-0272](0272-iteration-118-the-diff-thumb-starts-at-the-files-height.md) — the cleanup diff list
+  seeds unmeasured rows with the row's baseline height so the scrollbar describes the whole file from
+  the first frame instead of growing while the reader scrolls.
+- [ADR-0273](0273-iteration-118-a-cleanup-edit-must-change-bytes.md) — a cleanup edit whose
+  replacement equals the bytes it replaces is dropped before transport, and the cleanup unifies every
+  thematic break spelling to `---`.
+- [ADR-0274](0274-iteration-118-one-thematic-break-rule.md) — one `is_thematic_break` accepts any run
+  of three or more `-`/`*`/`_` with spaces for the display map, separator, row renderer and minimap.
+- [ADR-0275](0275-iteration-118-the-formula-cover-bleeds-past-advances.md) — the inline-formula source
+  cover grows a line-scaled 1–3 px on each horizontal side, where glyph ink and the spell wave reach
+  past the advance rectangle.
+- [ADR-0276](0276-iteration-118-typed-emphasis-markers-toggle-the-selection.md) — typing `*` or `_`
+  over a Markdown selection uses the existing emphasis toggle instead of replacing the words.
+- [ADR-0277](0277-iteration-118-the-file-view-can-belong-to-the-vault.md) — the tree-or-flat choice
+  can be stored in the vault session behind an opt-in setting, with the app-wide flag as the
+  fallback.

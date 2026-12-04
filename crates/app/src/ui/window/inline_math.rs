@@ -101,6 +101,34 @@ pub(super) fn inline_formula_fit(
     Some(((width * scale).max(1.0), (height * scale).max(1.0)))
 }
 
+/// How far the source-cover quad reaches past the measured run on each side.
+///
+/// A text run's rectangle comes from glyph **advances**, while the ink of the first and last glyph
+/// (and the spell-check wave under them) can reach a pixel or two past those advances. The cover
+/// used to stop exactly on the advance, so a corner of the source `\` and of the red underline stayed
+/// visible around a typeset formula. The bleed scales with the line and is bounded, so a zoomed
+/// editor gets the same optical overlap rather than a fixed device-pixel fringe (item 3).
+#[must_use]
+pub(super) fn inline_formula_mask_bleed(line_height: f32) -> f32 {
+    (line_height * 0.125).clamp(1.0, 3.0)
+}
+
+/// The quad that covers one visual row of a formula's source, slightly wider than the measured run.
+///
+/// Only the horizontal edges grow: the row's vertical band is already the full line box, and growing
+/// it would paint over the neighbouring row's descenders.
+#[must_use]
+pub(super) fn inline_formula_mask_bounds(
+    rect: &gpui::Bounds<Pixels>,
+    line_height: Pixels,
+) -> gpui::Bounds<Pixels> {
+    let bleed = px(inline_formula_mask_bleed(f32::from(line_height)));
+    gpui::Bounds::new(
+        Point::new(rect.origin.x - bleed, rect.origin.y),
+        size(rect.size.width + bleed * 2.0, line_height),
+    )
+}
+
 /// Where a `width`-wide picture starts inside a span of `rect_width` at `rect_left`.
 ///
 /// **Centred**, because the picture and the source are different widths and the difference has to go
@@ -243,10 +271,7 @@ pub(super) fn inline_math_overlay(
                     // union box — a union of two rows would paint over the text *beside* the formula
                     // on both of them.
                     for rect in &rects {
-                        window.paint_quad(fill(
-                            gpui::Bounds::new(rect.origin, size(rect.size.width, band)),
-                            mask,
-                        ));
+                        window.paint_quad(fill(inline_formula_mask_bounds(rect, band), mask));
                     }
                     // Centred in the line box rather than baseline-aligned: the raster carries its
                     // own padding, so its baseline is not the text's, and centring is the only
@@ -330,6 +355,25 @@ mod tests {
 
     fn span(range: Range<usize>) -> Range<SourceOffset> {
         SourceOffset(range.start)..SourceOffset(range.end)
+    }
+
+    /// The reader's report: a typeset formula left a corner of the source glyph and of the red
+    /// spell wave visible at the edges. The cover now extends a small, line-scaled bleed on both
+    /// horizontal edges while keeping the row's own vertical band.
+    #[test]
+    fn the_formula_cover_bleeds_past_the_measured_run_without_growing_vertically() {
+        let rect = gpui::Bounds::new(Point::new(px(10.0), px(4.0)), size(px(40.0), px(17.0)));
+        let band = px(17.0);
+        let bleed = inline_formula_mask_bleed(17.0);
+        assert!((1.0..=3.0).contains(&bleed));
+        let cover = inline_formula_mask_bounds(&rect, band);
+        assert_eq!(f32::from(cover.origin.x), 10.0 - bleed);
+        assert_eq!(f32::from(cover.origin.y), 4.0);
+        assert_eq!(f32::from(cover.size.width), 40.0 + bleed * 2.0);
+        assert_eq!(cover.size.height, band);
+        // The bleed follows the line rather than a fixed device-pixel fringe.
+        assert!(inline_formula_mask_bleed(34.0) > inline_formula_mask_bleed(17.0));
+        assert_eq!(inline_formula_mask_bleed(0.0), 1.0);
     }
 
     #[test]

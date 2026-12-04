@@ -284,13 +284,18 @@ fn cleanup_with(source: &str, mode: CleanupMode, annotations_enabled: bool) -> C
                 hard_break_ranges.push(range.clone());
                 collect_horizontal_space_edits(source, range, &mut prose_edits);
             }
-            Event::Code(_)
+            Event::Rule if protected_depth == 0 && inline_html_depth == 0 => {
+                if let Some(edit) = thematic_break_canonical_edit(source, range) {
+                    structural_edits.push(edit);
+                }
+            }
+            Event::Rule
+            | Event::Code(_)
             | Event::InlineMath(_)
             | Event::DisplayMath(_)
             | Event::FootnoteReference(_)
             | Event::SoftBreak
             | Event::HardBreak
-            | Event::Rule
             | Event::TaskListMarker(_)
             | Event::Text(_) => {}
         }
@@ -388,7 +393,7 @@ fn cleanup_with(source: &str, mode: CleanupMode, annotations_enabled: bool) -> C
         });
     }
 
-    let edits = coalesce_edit_batches(source, canonicalize_edits(edits));
+    let edits = coalesce_edit_batches(source, canonicalize_edits(source, edits));
     let (name, no_changes, warning) = if full {
         (
             "Full cleanup",
@@ -1664,7 +1669,7 @@ fn push_paired_highlight_deletions(source: &str, markers: &[usize], edits: &mut 
     }
 }
 
-fn canonicalize_edits(mut edits: Vec<TextEdit>) -> Vec<TextEdit> {
+fn canonicalize_edits(source: &str, mut edits: Vec<TextEdit>) -> Vec<TextEdit> {
     edits.retain(|edit| edit.range.start <= edit.range.end);
     edits.sort_by(|left, right| {
         left.range
@@ -1685,9 +1690,55 @@ fn canonicalize_edits(mut edits: Vec<TextEdit>) -> Vec<TextEdit> {
         }) {
             continue;
         }
+        // A rule that rewrites a run into the bytes it already has is not an edit. Keeping it would
+        // make the preview highlight unchanged text and make Apply answer "no source change" — the
+        // exact report when a document already ended its lines with the hard-break spelling.
+        if source
+            .get(edit.range.clone())
+            .is_some_and(|current| current == edit.replacement.as_str())
+        {
+            continue;
+        }
         result.push(edit);
     }
     result
+}
+
+/// Unify every CommonMark thematic break to the canonical three-dash spelling.
+///
+/// `pulldown-cmark` already reports a line of four or more markers, spaces between them, or the
+/// `*`/`_` spellings as [`Event::Rule`]. The app's renderer now draws all of them as a rule, and the
+/// cleanup makes the source say the same thing in one spelling. The edit covers only the marker run,
+/// so leading indentation, a blockquote prefix and trailing whitespace stay where the author put
+/// them; a break already spelled `---` produces no edit at all.
+fn thematic_break_canonical_edit(source: &str, range: Range<usize>) -> Option<TextEdit> {
+    if range.start > range.end || range.end > source.len() {
+        return None;
+    }
+    let line_start = source[..range.start]
+        .rfind('\n')
+        .map_or(0, |index| index + 1);
+    let line_end = source[range.start..]
+        .find('\n')
+        .map_or(source.len(), |index| range.start + index);
+    let line = &source[line_start..line_end];
+    let marker_start = line
+        .char_indices()
+        .find(|(_, ch)| matches!(ch, '-' | '*' | '_'))?
+        .0;
+    let marker_end = line
+        .char_indices()
+        .rev()
+        .find(|(_, ch)| matches!(ch, '-' | '*' | '_'))?
+        .0
+        + 1;
+    if &line[marker_start..marker_end] == "---" {
+        return None;
+    }
+    Some(TextEdit {
+        range: line_start + marker_start..line_start + marker_end,
+        replacement: "---".into(),
+    })
 }
 
 const CLEANUP_BATCH_MAX_REPLACEMENT_BYTES: usize = 256 * 1024;
@@ -2207,15 +2258,37 @@ mod tests {
         );
     }
 
+    /// The reader asked the cleanup to unify thematic breaks. `pulldown-cmark` already reports every
+    /// CommonMark spelling as a rule, so the cleanup rewrites the marker run to `---` while leaving
+    /// the paragraph structure, indentation and surrounding blank lines alone. The writer's own
+    /// three-dash break stays byte-identical, and a second pass finds nothing.
     #[test]
-    fn thematic_breaks_are_left_byte_identical_instead_of_mdformat_style_rewrite() {
-        let source = "alpha\n\n***\n\n___\n\n---\n\nomega\n";
+    fn thematic_breaks_are_unified_to_three_dashes() {
+        let source = "alpha\n\n***\n\n___\n\n---\n\n----\n\n- - -\n\nomega\n";
         for mode in [CleanupMode::Normalize, CleanupMode::Simplify] {
             let cleaned = apply(source, &transform(source, mode).edits);
-            assert!(cleaned.contains("\n***\n"));
-            assert!(cleaned.contains("\n___\n"));
-            assert!(cleaned.contains("\n---\n"));
+            assert_eq!(cleaned.matches("\n---\n").count(), 5, "{cleaned:?}");
+            assert!(!cleaned.contains("***"), "{cleaned:?}");
+            assert!(!cleaned.contains("___"), "{cleaned:?}");
+            assert!(!cleaned.contains("----"), "{cleaned:?}");
+            assert!(!cleaned.contains("- - -"), "{cleaned:?}");
+            assert_eq!(cleaned, apply(&cleaned, &transform(&cleaned, mode).edits));
         }
+    }
+
+    /// A document whose only candidate was already the canonical spelling must produce **no edits**.
+    /// The reported defect was the preview showing two unchanged trailing-space runs as changes and
+    /// Apply then answering "no source change"; a no-op edit is never a change.
+    #[test]
+    fn an_already_clean_hard_break_produces_no_edits() {
+        let source = "first line  \nsecond line  \nthird line\n";
+        let output = transform(source, CleanupMode::Normalize);
+        assert!(output.edits.is_empty(), "{:?}", output.edits);
+        assert_eq!(
+            output.summary,
+            "Markdown already matches partial cleanup rules"
+        );
+        assert!(output.warnings.is_empty());
     }
 
     #[test]
@@ -2294,11 +2367,13 @@ mod tests {
             let cleaned = apply(source, &transform(source, mode).edits);
             assert!(cleaned.contains("Title\n-\n"), "{mode:?} {cleaned:?}");
         }
-        // Thematic breaks are three or more markers and are never empty items either.
+        // Thematic breaks are three or more markers and are never empty items either. Since
+        // iteration 118 the cleanup also unifies their spelling to `---`.
         let source = "alpha\n\n***\n\nomega\n";
         for mode in [CleanupMode::Normalize, CleanupMode::Simplify] {
             let cleaned = apply(source, &transform(source, mode).edits);
-            assert!(cleaned.contains("\n***\n"), "{mode:?} {cleaned:?}");
+            assert!(cleaned.contains("\n---\n"), "{mode:?} {cleaned:?}");
+            assert!(!cleaned.contains("***"), "{mode:?} {cleaned:?}");
         }
     }
 

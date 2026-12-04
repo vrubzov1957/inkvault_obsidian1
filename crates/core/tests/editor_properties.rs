@@ -132,6 +132,24 @@ fn markdown_wrap_toggles_selection_without_splitting_utf8() {
     assert_eq!(editor.source(), "привет");
 }
 
+/// Item 7 types `_` as well as `*`; both single markers are CommonMark emphasis, and the selection
+/// toggle must remove the same marker it added rather than replacing the words.
+#[test]
+fn markdown_underscore_wrap_toggles_the_same_selection() {
+    let mut editor = EditorAdapter::new("привет");
+    editor
+        .select(SourceOffset(0), SourceOffset("привет".len()))
+        .expect("selection");
+    editor.toggle_markdown_wrap("_").expect("italic");
+    assert_eq!(editor.source(), "_привет_");
+    assert_eq!(
+        editor.selection(),
+        Some((SourceOffset(1), SourceOffset(1 + "привет".len())))
+    );
+    editor.toggle_markdown_wrap("_").expect("unitalic");
+    assert_eq!(editor.source(), "привет");
+}
+
 #[test]
 fn markdown_heading_toggle_targets_current_line() {
     let mut editor = EditorAdapter::new("alpha\nbeta");

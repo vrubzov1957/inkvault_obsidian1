@@ -1,7 +1,7 @@
 use crate::{
     CoreError, CoreResult, Revision, SourceOffset,
     document::{BatchEditError, SourceTextEdit},
-    markdown::projection::markdown_list_prefix,
+    markdown::{is_thematic_break, projection::markdown_list_prefix},
 };
 use floem_editor_core::{
     cursor::Cursor,
@@ -540,7 +540,7 @@ impl EditorAdapter {
         };
         let line = line.as_str();
 
-        if is_thematic_break_line(line) {
+        if is_thematic_break(line) {
             return Ok(None);
         }
 
@@ -1422,30 +1422,6 @@ fn markdown_heading_prefix_len(line: &str) -> Option<usize> {
         .map(|_| hashes + 1)
 }
 
-/// CommonMark thematic break: three or more `-`, `*` or `_`, all the same, spaces allowed between.
-///
-/// The same rule the display map uses to render a rule, kept here so the insert command can tell
-/// whether the caret is already on one.
-fn is_thematic_break_line(line: &str) -> bool {
-    let mut marker = None::<char>;
-    let mut count = 0usize;
-    for ch in line.trim().chars() {
-        if ch.is_whitespace() {
-            continue;
-        }
-        if !matches!(ch, '-' | '*' | '_') {
-            return false;
-        }
-        match marker {
-            None => marker = Some(ch),
-            Some(expected) if expected != ch => return false,
-            Some(_) => {}
-        }
-        count += 1;
-    }
-    count >= 3
-}
-
 #[cfg(test)]
 mod batch_edit_tests {
     use super::*;
@@ -1609,9 +1585,9 @@ mod batch_edit_tests {
     }
 
     #[test]
-    fn is_thematic_break_line_accepts_only_commonmark_breaks() {
+    fn is_thematic_break_accepts_only_commonmark_breaks() {
         for line in ["---", "- - -", "-----", "***", "* * *", "___", "  ---  "] {
-            assert!(is_thematic_break_line(line), "{line:?} is a thematic break");
+            assert!(is_thematic_break(line), "{line:?} is a thematic break");
         }
         for line in [
             "",
@@ -1624,10 +1600,7 @@ mod batch_edit_tests {
             "text",
             "- - - - x",
         ] {
-            assert!(
-                !is_thematic_break_line(line),
-                "{line:?} is not a thematic break"
-            );
+            assert!(!is_thematic_break(line), "{line:?} is not a thematic break");
         }
     }
 

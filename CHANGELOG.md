@@ -1,5 +1,30 @@
 # Changelog
 
+## Iteration 118 — an honest diff thumb, real cleanup edits, longer rules and per-vault views — 2026-12-04
+
+- **The Markdown cleanup preview's scrollbar describes the whole file from its first frame.** The diff
+  list used to measure only painted rows, so the thumb started almost full height and then jumped and
+  shrank while scrolling. Every unmeasured row now carries the row's own 17 px baseline as a height
+  hint. ADR-0272.
+- **Applying an already-clean file no longer answers “no source change” after a highlighted preview.**
+  The cleanup emitted `"  " -> "  "` for the CommonMark hard break it deliberately preserves; no-op
+  edits are now dropped before transport, so a clean document produces no preview and no plan.
+  ADR-0273.
+- **Inline formulas no longer leave a pixel of their LaTeX at the edges.** The source cover extends a
+  line-scaled 1–3 px past the measured run, hiding the corner of a leading `\` and the red spell wave
+  under it. ADR-0275.
+- **A line of four or more dashes is a horizontal rule.** One `is_thematic_break` accepts any run of
+  three or more `-`/`*`/`_` with spaces for the display map, the separator command, the row renderer
+  and the minimap. The cleanup unifies every spelling to `---`. ADR-0273, ADR-0274.
+- **The tab and folder context menus copy a relative path.** A tab menu gained “Copy relative path”,
+  and a folder row now offers the same row the file row already had.
+- **Typing `*` or `_` over a selection toggles emphasis instead of replacing the words.** Both
+  CommonMark delimiters use the existing selection toggle in Markdown notes; bold remains `Cmd+B`.
+  ADR-0276.
+- **The tree-or-flat Files view can be remembered per vault.** A new Interface setting, off by
+  default, stores each vault's own choice in its session and falls back to the app-wide flag.
+  ADR-0277.
+
 ## Iteration 117 — stable decorations, one code pan, menu owners and underscore italics — 2026-11-26
 
 - **Undo and redo no longer blink the spell-check underlines.** `Cmd+Z` and `Shift+Cmd+Z` move the

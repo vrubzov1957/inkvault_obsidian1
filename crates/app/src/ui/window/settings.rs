@@ -590,7 +590,20 @@ impl SettingsWindow {
                     (workspace.app.settings.ui_zoom - settings.ui_zoom).abs() >= f32::EPSILON;
                 let top_line = workspace.editor_list.logical_scroll_top().item_ix;
                 let top_source_line = workspace.editor.source_line_for_block_index(top_line);
+                let remember_view_before = workspace.app.settings.remember_sidebar_view_per_vault;
+                let current_flat_view = workspace.preferred_sidebar_flat_files();
                 workspace.app.settings = settings.clone();
+                // Turning the per-vault memory on adopts the view already on screen instead of
+                // waiting for the next click; turning it off copies that view back to the app-wide
+                // fallback, so the next vault does not reopen on a stale choice (item 8).
+                if settings.remember_sidebar_view_per_vault && !remember_view_before {
+                    if workspace.vault.session.sidebar_flat_files.is_none() {
+                        workspace.vault.session.sidebar_flat_files = Some(current_flat_view);
+                        workspace.mark_session_dirty();
+                    }
+                } else if !settings.remember_sidebar_view_per_vault && remember_view_before {
+                    workspace.app.settings.sidebar_flat_files = current_flat_view;
+                }
                 workspace.git.next_auto_commit_due = None;
                 workspace.read_aloud.follow = settings.read_aloud.follow;
                 workspace.read_aloud_backend = workspace
@@ -3082,6 +3095,11 @@ impl SettingsWindow {
                 } else {
                     tr("Off")
                 };
+                let remember_view = if self.settings.remember_sidebar_view_per_vault {
+                    tr("On")
+                } else {
+                    tr("Off")
+                };
                 let vertical_tabs = if self.settings.vertical_tabs {
                     tr("On")
                 } else {
@@ -3260,6 +3278,25 @@ impl SettingsWindow {
                                 cx.notify();
                             }),
                         ),
+                    )
+                    .child(div().h(px(1.0)).bg(BORDER))
+                    .child(
+                        Self::setting_row(
+                            &self.settings,
+                            tr("Remember the file view per vault"),
+                            tr("Keep the tree-or-flat-list choice with each vault instead of once for the whole app. Off keeps one app-wide choice, so switching vaults keeps the view you were just in. On, a vault reopens in its own last view; the app-wide choice remains the fallback until a vault records one."),
+                        )
+                        .child(Self::control_button(
+                            &self.settings,
+                            "settings-window-remember-file-view-per-vault",
+                            remember_view,
+                            cx.listener(|this, _, _, cx| {
+                                this.settings.remember_sidebar_view_per_vault =
+                                    !this.settings.remember_sidebar_view_per_vault;
+                                this.apply_to_workspace(cx);
+                                cx.notify();
+                            }),
+                        )),
                     )
                     .child(div().h(px(1.0)).bg(BORDER))
                     .child(

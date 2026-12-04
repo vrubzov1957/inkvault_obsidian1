@@ -158,7 +158,9 @@ Primary references:
 - <https://mdformat.readthedocs.io/en/stable/users/plugins.html>
 - <https://github.com/hukkin/mdformat>
 
-**Decision:** do not copy mdformat's thematic-break rewrite into Markdown Cleanup. `---`, `***` and `___` stay byte-identical in this iteration. The cleanup feature is deliberately lossy in named ways but preserves physical structure, and `---` also overlaps with frontmatter delimiters in Markdown ecosystems. Bullet canonicalization to `-` is retained because it directly matches the requested cleanup behavior without changing block boundaries.
+**Decision (iteration 21):** do not copy mdformat's 70-character underscore rewrite into Markdown Cleanup. `---`, `***` and `___` stayed byte-identical in that iteration. The cleanup feature is deliberately lossy in named ways but preserves physical structure, and `---` also overlaps with frontmatter delimiters in Markdown ecosystems. Bullet canonicalization to `-` is retained because it directly matches the requested cleanup behavior without changing block boundaries.
+
+**Amendment (iteration 118):** the renderer now treats *any* run of three or more `-`/`*`/`_` as one thematic break, and the reader asked the cleanup to unify the spellings. Both cleanup modes therefore rewrite the marker run to `---` and leave indentation, a blockquote prefix and trailing whitespace to their owning rules. This is not mdformat's 70-character underscore style: the canonical output is the ordinary three dashes, and a `---` break remains byte-identical. ADR-0273 and ADR-0274 record the decision and the shared recognition rule.
 
 ## 8. Verification boundary
 

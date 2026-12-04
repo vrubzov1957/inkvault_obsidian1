@@ -1141,9 +1141,22 @@ impl WorkspaceWindow {
                                 cx.notify();
                             })),
                     )
-                    .when(can_reveal_native_path, |panel| {
-                        panel.child(div().h(rems(1.0 / 16.0)).my_1().bg(BORDER))
-                    })
+                    // The tab's own path, for the same reason the tree row offers it: the note's
+                    // location inside the vault is what another note, a terminal or a bug report
+                    // needs. A tab that shows no file dims the row instead of hiding it (item 5).
+                    .child(
+                        item_base("context-tab-copy-relative-path")
+                            .child(tr("Copy relative path"))
+                            .when(tab_file.is_none(), |row| row.opacity(0.4))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if let Some(file_id) = tab_file {
+                                    this.copy_tree_relative_path(file_id, cx);
+                                }
+                                this.context_menu = None;
+                                cx.notify();
+                            })),
+                    )
+                    .child(div().h(rems(1.0 / 16.0)).my_1().bg(BORDER))
                     .child(
                         checked_row_trailing(
                             "context-tab-lock",
@@ -1364,25 +1377,28 @@ impl WorkspaceWindow {
                     .node(file_id)
                     .is_some_and(|node| !matches!(node.kind, VaultNodeKind::Folder));
                 if is_file {
-                    panel = panel
-                        .child(
-                            item_base("context-insert-into-note")
-                                .child(tr("Insert into current file"))
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.insert_tree_node_into_active_note(file_id, cx);
-                                    cx.notify();
-                                })),
-                        )
-                        .child(
-                            item_base("context-copy-relative-path")
-                                .child(tr("Copy relative path"))
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.copy_tree_relative_path(file_id, cx);
-                                    cx.notify();
-                                })),
-                        )
-                        .child(div().h(rems(1.0 / 16.0)).my_1().bg(BORDER));
+                    panel = panel.child(
+                        item_base("context-insert-into-note")
+                            .child(tr("Insert into current file"))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.insert_tree_node_into_active_note(file_id, cx);
+                                cx.notify();
+                            })),
+                    );
                 }
+                // The path belongs to a folder as much as to a file: the reader copies a folder's
+                // relative path to paste it into a note, a terminal or another tool. The insert row
+                // above stays file-only because a folder is not linkable (item 6).
+                panel = panel
+                    .child(
+                        item_base("context-copy-relative-path")
+                            .child(tr("Copy relative path"))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.copy_tree_relative_path(file_id, cx);
+                                cx.notify();
+                            })),
+                    )
+                    .child(div().h(rems(1.0 / 16.0)).my_1().bg(BORDER));
                 // `.gitignore` is a repository rule, so the row exists only while the vault has a
                 // repository. Exactly **one** row is offered, chosen from the invisible per-path
                 // state loaded from `.gitignore`: Add when no rule names the path, Remove when one

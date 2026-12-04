@@ -10,6 +10,7 @@ use gpui::{FontStyle, FontWeight, HighlightStyle, Hsla, Rgba, UnderlineStyle, px
 use inkvault_core::{
     SourceOffset,
     display_map::{CodeBlockPart, EmbeddedImageContentKey, TextStyleId, VisualBlock, VisualRun},
+    markdown::is_thematic_break,
 };
 use std::{ops::Range, sync::Arc};
 
@@ -771,7 +772,7 @@ pub fn prepare_with_document_language(
     PreparedBlock {
         is_rule: !block.raw_reveal
             && block.block_style != TextStyleId::Frontmatter
-            && matches!(trimmed, "---" | "***" | "___"),
+            && is_thematic_break(trimmed),
         selection_covers_row: selection_covers_block(decorations.selection.as_ref(), &block.source),
         is_blank: text.is_empty() && (!has_source_content || !has_visible_run),
         is_hidden_only: has_source_content && text.is_empty() && !has_visible_run,
@@ -2267,6 +2268,32 @@ mod tests {
             decorations.selection.as_ref(),
             &rule.source
         ));
+    }
+
+    /// Item 4: the reader wrote `----`, which CommonMark reads as a rule. The display map already
+    /// joined the paragraph around it; the row renderer used to match only the exact three-character
+    /// spellings, so the line painted as text.
+    #[test]
+    fn a_rule_longer_than_three_markers_paints_as_a_rule() {
+        for source in ["alpha\n\n----\n\nbeta", "alpha\n\n* * * *\n\nbeta"] {
+            let map = inkvault_core::display_map::build_display_map(
+                source,
+                inkvault_core::Revision(1),
+                usize::MAX,
+            );
+            let rule = map
+                .blocks
+                .iter()
+                .find(|block| {
+                    let text = &source[block.source.start.0..block.source.end.0];
+                    text.starts_with("----") || text.starts_with("* * *")
+                })
+                .expect("the map projects the rule row");
+            assert!(
+                prepare(rule, &BlockDecorations::default()).is_rule,
+                "{source:?} must paint the longer marker run as a rule"
+            );
+        }
     }
 
     /// A rule row inside a selection the rule is *not* part of stays unmarked: the band is the row's,
