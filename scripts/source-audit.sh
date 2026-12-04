@@ -15021,6 +15021,21 @@ assert "number must be the iteration" in build, (
 print("ok")
 PY119D'
 
+check "Iteration 119 the README installs the published release archives" bash -c 'python3 -S - <<"PY119E"
+from pathlib import Path
+
+readme = Path("README.md").read_text(encoding="utf-8")
+assert "releases/latest" in readme, "the README does not link the release page"
+assert "macos-arm64.dmg" in readme, "the macOS disk image is not named"
+assert "windows-x86_64.zip" in readme, "the Windows archive is not named"
+assert "linux-x86_64.tar.gz" in readme, "the Linux archive is not named"
+assert "xattr -dr com.apple.quarantine /Applications/InkVault.app" in readme, (
+    "the README no longer explains how to clear the quarantine on an ad-hoc macOS build"
+)
+assert "./InkVault/inkvault" in readme, "the README does not say how to launch the Linux binary"
+print("ok")
+PY119E'
+
 check "Iteration 110 the iteration has its documents and the case book has its cases" bash -c 'python3 -S - <<"PY110C"
 import re
 from pathlib import Path

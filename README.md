@@ -181,6 +181,39 @@ flowchart LR
 
 ## 🚀 Быстрый старт
 
+### Установка из готового релиза
+
+Скачайте архив для своей платформы со страницы
+[Releases](https://github.com/vrubzov1957/inkvault_obsidian1/releases/latest):
+
+| Платформа | Файл | Что делать |
+|---|---|---|
+| macOS (Apple Silicon) | `InkVault-<версия>-macos-arm64.dmg` | Открыть dmg, перетащить `InkVault.app` в `Applications` |
+| Windows x86_64 | `InkVault-<версия>-windows-x86_64.zip` | Распаковать в любую папку, запустить `InkVault.exe` |
+| Linux x86_64 | `InkVault-<версия>-linux-x86_64.tar.gz` | `tar -xzf …`, затем `./InkVault/inkvault` |
+
+**macOS: первый запуск.** Пакет ad-hoc подписан (без Developer ID и нотаризации), поэтому
+Gatekeeper не пустит его с первого двойного клика. В Finder нажмите правой кнопкой на
+`InkVault` → **Открыть** → **Открыть**. Если macOS пишет, что приложение повреждено,
+снимите карантин у уже перемещённого в `Applications` приложения:
+
+```bash
+xattr -dr com.apple.quarantine /Applications/InkVault.app
+```
+
+После этого запускайте `InkVault` обычным способом. Портативный `.zip` содержит тот же
+`InkVault.app` и работает из любой папки.
+
+**Windows: SmartScreen.** При первом запуске выберите **Подробнее** → **Выполнить в любом
+случае**: сборка не подписана платным сертификатом.
+
+**Проверка контрольной суммы.** Рядом с каждым архивом лежит `.sha256`:
+
+```bash
+shasum -a 256 -c InkVault-<версия>-macos-arm64.dmg.sha256   # macOS/Linux
+certutil -hashfile InkVault-<версия>-windows-x86_64.zip SHA256  # Windows
+```
+
 ### Требования
 - **Rust 1.99** — управляется через `rust-toolchain.toml`
 - **`just`** — `cargo install just`
