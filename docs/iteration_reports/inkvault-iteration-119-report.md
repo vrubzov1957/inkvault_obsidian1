@@ -161,6 +161,14 @@ signing secrets are configured. Both are recorded with manual steps below.
   Hunspell `.dic`/`.aff` files and their embedded checksums rejected the bytes. That would also
   break spellchecking in the shipped Windows package, so `.gitattributes` marks both extensions
   `-text`; the dictionaries are no longer normalised at checkout.
+- The same run showed `SyncIncomplete` for every encrypted-vault create: the provider flushed a
+  just-written file through a read-only handle, and Windows refuses `FlushFileBuffers` there. The
+  file is now opened for writing before `sync_all`, which the existing
+  `cryptomator_provider` integration test covers on Windows.
+- The macOS package then failed verification because `spctl` rejects an ad-hoc build by design. The
+  workflow now distinguishes an ad-hoc signature (expected rejection, reported) from a Developer ID
+  build (must pass), so an unsigned release can still be verified without pretending Gatekeeper
+  accepted it.
 
 **Fixed errors and their regression tests** (failed before the fix):
 - `a_suspended_plan_round_trips_without_playing` covers a plan leaving and re-entering the active

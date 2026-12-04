@@ -23,6 +23,9 @@
   the 2026-12 advisory batch; `url`, `async-executor` and `pin-project-lite` take their compatible
   fixes, internal path edges carry versions, and every remaining pinned-runtime advisory is listed
   with the migration that will remove it. ADR-0282.
+- **Windows fixes found by the release matrix.** Creating an encrypted vault no longer fails with
+  `SyncIncomplete` (the flush used a read-only handle), the bundled Hunspell dictionaries keep
+  their checksums across a checkout, and four tests no longer assume Unix separators or paths.
 
 ## Iteration 118 — an honest diff thumb, real cleanup edits, longer rules and per-vault views — 2026-12-04
 
