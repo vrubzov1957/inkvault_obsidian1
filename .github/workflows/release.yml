@@ -193,7 +193,16 @@ jobs:
           test -n "$APP_PATH"
           test -n "$DMG_PATH"
           codesign --verify --deep --strict --verbose=2 "$APP_PATH"
-          spctl --assess --type execute --verbose "$APP_PATH"
+          # Gatekeeper can only accept a Developer ID build with a notarization ticket. An ad-hoc
+          # build is *expected* to be rejected here (the reader opens it from the context menu), so
+          # that answer must not fail an otherwise valid release. A non-ad-hoc build still has to
+          # pass.
+          if codesign -dv "$APP_PATH" 2>&1 | grep -q 'Signature=adhoc'; then
+            spctl --assess --type execute --verbose "$APP_PATH" ||
+              printf 'Gatekeeper rejected the ad-hoc build, as expected.\n'
+          else
+            spctl --assess --type execute --verbose "$APP_PATH"
+          fi
           xcrun stapler validate "$APP_PATH" || true
           xcrun stapler validate "$DMG_PATH" || true
           hdiutil verify "$DMG_PATH"

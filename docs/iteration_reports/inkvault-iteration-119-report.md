@@ -151,6 +151,16 @@ signing secrets are configured. Both are recorded with manual steps below.
   `cargo-packager` starts notarization when the variables exist rather than when they are non-empty.
   `package_macos.sh` now unsets the empty credential variables, so "not configured" means the same
   thing locally and in CI.
+- The Windows CI job found four tests that encoded Unix assumptions: two git `PATH` tests hard-coded
+  `:` as the separator, the inline-image temp directory embedded a test name containing `:`, the
+  version test split `Cargo.toml` on LF only (a Windows checkout is CRLF), and the system
+  spellcheck test expected a working spell service. The tests now use the host separator, sanitize
+  the temporary label, normalise line endings, and skip the spell probe under `CI` only when an
+  empty probe shows the service is absent.
+- A second Windows CI run failed 32 spelling tests because `core.autocrlf` rewrote the bundled
+  Hunspell `.dic`/`.aff` files and their embedded checksums rejected the bytes. That would also
+  break spellchecking in the shipped Windows package, so `.gitattributes` marks both extensions
+  `-text`; the dictionaries are no longer normalised at checkout.
 
 **Fixed errors and their regression tests** (failed before the fix):
 - `a_suspended_plan_round_trips_without_playing` covers a plan leaving and re-entering the active

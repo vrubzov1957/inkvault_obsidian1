@@ -283,7 +283,14 @@ impl OxcryptFormat8Engine {
         if !info.encrypted_path.is_file() || !canonical.starts_with(root) {
             return Err(StorageError::CorruptContainer);
         }
-        File::open(&info.encrypted_path)
+        // `sync_all` flushes the handle, and Windows refuses FlushFileBuffers on a handle opened
+        // read-only. The file was just written by the provider, so open it for writing to pay for
+        // the flush rather than turning every encrypted create into SyncIncomplete on Windows
+        // (iteration 119, the Windows CI job).
+        OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&info.encrypted_path)
             .and_then(|file| file.sync_all())
             .map_err(|_| StorageError::SyncIncomplete)?;
         if let Some(parent) = info.encrypted_path.parent() {
