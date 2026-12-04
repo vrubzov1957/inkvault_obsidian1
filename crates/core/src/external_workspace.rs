@@ -843,10 +843,9 @@ fn relative_from_root(
     let relative = path.strip_prefix(root).map_err(|_| {
         ExternalWorkspaceError::InvalidSession("mirror escaped managed root".into())
     })?;
-    let utf8 = relative
-        .to_str()
-        .ok_or_else(|| ExternalWorkspaceError::NonUtf8Path(path.to_path_buf()))?;
-    Ok(VaultRelativePath(Utf8PathBuf::from(utf8)))
+    let utf8 = crate::paths::normalized_relative(relative)
+        .map_err(|_| ExternalWorkspaceError::NonUtf8Path(path.to_path_buf()))?;
+    Ok(VaultRelativePath(utf8))
 }
 
 fn display_name_from_path(path: &Path) -> Option<String> {

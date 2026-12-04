@@ -11,6 +11,22 @@ pub struct VaultRoot {
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct VaultRelativePath(pub Utf8PathBuf);
 
+/// Turn a host-relative `Path` into the logical, slash-separated spelling every storage backend
+/// validates.
+///
+/// `Utf8PathBuf::from_path_buf` preserves the host separator, so a Windows scan would answer
+/// `notes\daily.md` and `validate_logical_path` would reject it as `InvalidPath` (iteration 119,
+/// the Windows CI job). A literal backslash is a legal file-name character on Unix and is left
+/// alone there; on Windows it can only be a separator.
+pub(crate) fn normalized_relative(relative: &Path) -> Result<Utf8PathBuf, PathBuf> {
+    let utf8 = Utf8PathBuf::from_path_buf(relative.to_path_buf())?;
+    if cfg!(windows) {
+        Ok(Utf8PathBuf::from(utf8.as_str().replace('\\', "/")))
+    } else {
+        Ok(utf8)
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum VaultEntryKind {
     Folder,
@@ -42,7 +58,7 @@ impl VaultRoot {
         let rel = path
             .strip_prefix(&self.native)
             .map_err(|_| CoreError::OutsideVault(path.to_path_buf()))?;
-        let rel = Utf8PathBuf::from_path_buf(rel.to_path_buf()).map_err(CoreError::NonUtf8Path)?;
+        let rel = normalized_relative(rel).map_err(CoreError::NonUtf8Path)?;
         Ok(VaultRelativePath(rel))
     }
 
@@ -84,5 +100,22 @@ impl VaultRelativePath {
             return Some(to.clone());
         }
         Some(VaultRelativePath(to.0.join(suffix)))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The logical spelling is slash-separated on Windows even though the host hands back
+    /// `notes\daily.md`; on Unix a backslash is a legal file-name character and must survive.
+    #[test]
+    fn a_native_relative_path_becomes_the_logical_spelling() {
+        let logical = normalized_relative(Path::new("notes\\daily.md")).expect("utf8");
+        if cfg!(windows) {
+            assert_eq!(logical.as_str(), "notes/daily.md");
+        } else {
+            assert_eq!(logical.as_str(), "notes\\daily.md");
+        }
     }
 }

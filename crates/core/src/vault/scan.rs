@@ -4,7 +4,6 @@ use crate::{
     CoreResult, FileId, VaultRelativePath, VaultRoot,
     vault::storage::{StorageLocation, UnsupportedReason},
 };
-use camino::Utf8PathBuf;
 use std::{
     collections::HashMap,
     fs,
@@ -206,7 +205,7 @@ fn relative_or_unsupported(
             return None;
         }
     };
-    let utf8 = match Utf8PathBuf::from_path_buf(relative.to_path_buf()) {
+    let utf8 = match crate::paths::normalized_relative(relative) {
         Ok(value) => value,
         Err(non_utf8) => {
             unsupported.push(UnsupportedEntry {
