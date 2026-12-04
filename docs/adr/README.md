@@ -555,3 +555,6 @@ Changes to the architectural rules in the implementation handbook require an ADR
   message ids plus the edit count; guest free text and the “one Undo step” tail leave the UI.
 - [ADR-0281](0281-iteration-119-per-file-read-aloud-plans.md) — one active plan per window plus a
   per-document store of paused plans, with a file-change guard and tab speakers.
+- [ADR-0282](0282-iteration-119-the-dependency-policy-names-its-accepted-risks.md) — the dependency
+  gate takes its compatible updates, versions internal path edges and names every accepted
+  advisory with the pinned dependency that owns it.

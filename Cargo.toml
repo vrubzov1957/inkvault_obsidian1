@@ -67,7 +67,7 @@ hkdf = "=0.12.4"
 sha2 = "=0.10.9"
 # Cryptomator Format 8 provider. Vendored exact upstream commit (see
 # `vendor/oxcrypt-core/UPSTREAM.md`); path dependency so the build never follows a branch.
-oxcrypt-core = { path = "vendor/oxcrypt-core", default-features = false }
+oxcrypt-core = { version = "0.3.0", path = "vendor/oxcrypt-core", default-features = false }
 jsonwebtoken = "=10.2.0"
 base64 = "=0.22.1"
 uuid = { version = "=1.26.0", features = ["v4"] }

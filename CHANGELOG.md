@@ -19,6 +19,10 @@
 - **The release pipeline publishes a real release.** Manual dispatch prepares the version, runs the
   macOS/Windows/Linux gates and builds, then publishes tag `0.1.119` (no `v`) with the iteration's
   CHANGELOG section as the release description and the three portable packages as assets. ADR-0279.
+- **The dependency policy runs again.** `cargo deny check` had drifted behind the plugin platform and
+  the 2026-12 advisory batch; `url`, `async-executor` and `pin-project-lite` take their compatible
+  fixes, internal path edges carry versions, and every remaining pinned-runtime advisory is listed
+  with the migration that will remove it. ADR-0282.
 
 ## Iteration 118 — an honest diff thumb, real cleanup edits, longer rules and per-vault views — 2026-12-04
 

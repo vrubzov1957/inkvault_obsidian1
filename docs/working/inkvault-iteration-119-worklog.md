@@ -113,6 +113,10 @@ Constraints from the user and the repository:
   `gates`. Linux is preferred but not a reason to restructure platform-neutral code (ADR-0279).
 - **Branching.** Iteration work happens on `iteration-119`; GitHub Actions runs are used to debug the
   Linux/Windows jobs before the branch is merged and released.
+- **Dependency policy.** The first real `cargo deny check` in CI showed drift the manual-only job had
+  hidden. Compatible updates are taken, path edges carry versions, and the remaining pinned-runtime
+  advisories are ignored with the owner and the migration that removes them (ADR-0282). The plugin
+  sample's own lockfile is refreshed because it names a workspace crate whose version moved.
 
 ## Verification log
 
@@ -123,5 +127,9 @@ Constraints from the user and the repository:
 | 2026-12-04 | `just fmt` / `just fmt-check` | passed | — |
 | 2026-12-04 | `i18n_catalog.py --check --coverage` | passed | 1012 message ids |
 | 2026-12-04 | `project_version.py --check` | passed | `0.1.119` |
-| 2026-12-04 | `just test` | running | log `tmp/iter119-test.log` |
-| 2026-12-04 | `just audit-source` | running | log `tmp/iter119-audit.log` |
+| 2026-12-04 | `just test` | passed | 1445 passed, 0 failed, 2 ignored |
+| 2026-12-04 | `just clippy` | passed | `-D warnings`; only the pre-existing `block 0.1.6` future-incompat note |
+| 2026-12-04 | `just audit-source` | passed | `SUMMARY: PASS=1031 FAIL=0 TOTAL=22000ms` |
+| 2026-12-04 | `scripts/release_notes.py --iteration 119 --check` | passed | 1766 bytes |
+| 2026-12-04 | `cargo deny check` | passed | `advisories ok, bans ok, licenses ok, sources ok`, after ADR-0282 |
+| 2026-12-04 | `gh workflow run ci.yml --ref iteration-119` | see report | run 47364190166 surfaced the policy and plugin-lock drift this log records |

@@ -9,6 +9,35 @@ all-features = false
 [advisories]
 version = 2
 yanked = "deny"
+# Unmaintained transitive crates are a maintenance signal, not a vulnerability in this build. They
+# stay in scope so a new one is visible, and the known set is ignored explicitly below; a
+# *vulnerability* is never ignored without naming the pinned dependency that owns it.
+unmaintained = "all"
+ignore = [
+  { id = "RUSTSEC-2024-0436", reason = "paste via the pinned GPUI and image stacks; no maintained release in their lines" },
+  { id = "RUSTSEC-2026-0192", reason = "ttf-parser via the pinned GPUI text stack" },
+  { id = "RUSTSEC-2026-0206", reason = "rustybuzz via the pinned GPUI SVG stack" },
+  { id = "RUSTSEC-2026-0370", reason = "zvariant via the pinned GPUI Linux session stack" },
+  { id = "RUSTSEC-2026-0371", reason = "zbus_names via the pinned GPUI Linux session stack" },
+  { id = "RUSTSEC-2026-0372", reason = "zvariant_derive via the pinned GPUI Linux session stack" },
+  { id = "RUSTSEC-2026-0543", reason = "chrono via the pinned GPUI notification stack" },
+  { id = "RUSTSEC-2023-0071", reason = "rsa 0.9 via jsonwebtoken 10.2.0, pinned exactly; no fixed 0.9 release exists" },
+  { id = "RUSTSEC-2026-0387", reason = "crypto-bigint 0.5 via the same pinned jsonwebtoken 10.2.0" },
+  { id = "RUSTSEC-2026-0620", reason = "curve25519-dalek 4.1 via the same pinned jsonwebtoken 10.2.0" },
+  { id = "RUSTSEC-2026-0502", reason = "sqlcipher-src 419.0.6 via the pinned rusqlite 0.41.0; the line has no patched release" },
+  # wasmtime 48.0.8 is the pinned runtime generation (see the Cargo.toml note). The 2026-12 batch is
+  # fixed in the next generation, whose migration is its own iteration; plugins are untrusted and
+  # these failures are abort/DoS, not host memory disclosure.
+  { id = "RUSTSEC-2026-0566", reason = "wasmtime 48.0.8 pinned; fix requires the next runtime generation" },
+  { id = "RUSTSEC-2026-0567", reason = "wasmtime 48.0.8 pinned; fix requires the next runtime generation" },
+  { id = "RUSTSEC-2026-0568", reason = "wasmtime 48.0.8 pinned; fix requires the next runtime generation" },
+  { id = "RUSTSEC-2026-0569", reason = "wasmtime 48.0.8 pinned; fix requires the next runtime generation" },
+  { id = "RUSTSEC-2026-0570", reason = "wasmtime 48.0.8 pinned; fix requires the next runtime generation" },
+  { id = "RUSTSEC-2026-0571", reason = "wasmtime-wasi 48.0.8 pinned; fix requires the next runtime generation" },
+  { id = "RUSTSEC-2026-0572", reason = "wasmtime 48.0.8 pinned; fix requires the next runtime generation" },
+  { id = "RUSTSEC-2026-0573", reason = "wasmtime 48.0.8 pinned; fix requires the next runtime generation" },
+  { id = "RUSTSEC-2026-0587", reason = "wasmtime-wasi 48.0.8 pinned; fix requires the next runtime generation" },
+]
 
 [licenses]
 version = 2
@@ -17,10 +46,17 @@ allow = [
   "MIT", "Apache-2.0", "Apache-2.0 WITH LLVM-exception",
   "BSD-2-Clause", "BSD-3-Clause", "ISC", "Zlib",
   "Unicode-3.0", "Unicode-DFS-2016", "MPL-2.0",
+  # Transitive, all permissive: hexf-parse and notify carry CC0-1.0; the vendored SQLCipher build
+  # carries SQLite's blessing and the WTFPL.
+  "CC0-1.0", "blessing", "WTFPL",
+  # The five workspace crates are proprietary by `[workspace.package] license`.
+  "LicenseRef-Proprietary",
 ]
 
 [bans]
 multiple-versions = "warn"
+# Internal path dependencies carry a version now, so the wildcard rule keeps its meaning for the
+# crates.io graph rather than firing on every workspace edge.
 wildcards = "deny"
 
 [sources]
