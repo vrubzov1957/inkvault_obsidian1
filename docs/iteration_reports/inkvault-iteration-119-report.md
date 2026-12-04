@@ -185,6 +185,10 @@ signing secrets are configured. Both are recorded with manual steps below.
   positional was still the asset glob, so `gh` named the release and tag after
   `release/INSTALL.txt`; that throwaway release was deleted and the command now passes `"$TAG"`
   explicitly. A source guard pins the tag position so it cannot regress.
+- The first successful publish tagged `main` (iteration 118) because `gh release create` defaults
+  its target to the default branch. The release was deleted and the command now passes
+  `--target "$GITHUB_SHA"`, so the tag names the commit that was actually built; the guard pins it
+  too.
 - A third Windows CI run found that `Utf8PathBuf::from_path_buf` keeps the host separator, so a scan
   on Windows produced `notes\daily.md` and every backend rejected it as `InvalidPath`; nested notes
   could not be loaded. `VaultRoot::relative_utf8`, the scan and the external workspace now share

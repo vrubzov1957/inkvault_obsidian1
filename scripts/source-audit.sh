@@ -14969,6 +14969,9 @@ assert "--notes-file release-notes.md" in release, "the release has no notes fil
 assert "create \"$TAG\"" in release, (
     "the release command omits the tag and names the release after its first asset"
 )
+assert "--target \"$GITHUB_SHA\"" in release, (
+    "the tag would be created on the default branch instead of the built commit"
+)
 assert "scripts/release_notes.py" in release, "the workflow does not build the release body"
 notes = read("scripts/release_notes.py")
 assert "## Iteration {iteration}" in notes, "the notes extractor does not read the CHANGELOG"
