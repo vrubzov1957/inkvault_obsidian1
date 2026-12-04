@@ -34,7 +34,7 @@ jobs:
       - name: Create portable archive
         shell: bash
         run: python3 scripts/package_portable.py --platform linux --binary target/release/inkvault
-      - uses: actions/upload-artifact@v7.0.1
+      - uses: actions/upload-artifact@v7.0.2
         with:
           name: InkVault-linux-portable
           path: |
@@ -61,7 +61,7 @@ jobs:
         run: |
           bash ./scripts/package_windows.sh
           bash ./scripts/package_windows.sh --verify-only
-      - uses: actions/upload-artifact@v7.0.1
+      - uses: actions/upload-artifact@v7.0.2
         with:
           name: InkVault-windows-packages
           path: |
@@ -81,7 +81,7 @@ jobs:
         env:
           MACOSX_DEPLOYMENT_TARGET: '15.0'
         run: bash ./scripts/package_macos.sh
-      - uses: actions/upload-artifact@v7.0.1
+      - uses: actions/upload-artifact@v7.0.2
         with:
           name: InkVault-macos-packages
           path: |

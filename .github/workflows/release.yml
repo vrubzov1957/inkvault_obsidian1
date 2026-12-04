@@ -206,7 +206,7 @@ jobs:
           xcrun stapler validate "$APP_PATH" || true
           xcrun stapler validate "$DMG_PATH" || true
           hdiutil verify "$DMG_PATH"
-      - uses: actions/upload-artifact@v7.0.1
+      - uses: actions/upload-artifact@v7.0.2
         with:
           name: InkVault-${{ needs.prepare.outputs.version }}-macos-arm64
           if-no-files-found: error
@@ -252,7 +252,7 @@ jobs:
         run: |
           bash ./scripts/package_windows.sh
           bash ./scripts/package_windows.sh --verify-only
-      - uses: actions/upload-artifact@v7.0.1
+      - uses: actions/upload-artifact@v7.0.2
         with:
           name: InkVault-${{ needs.prepare.outputs.version }}-windows-x86_64
           if-no-files-found: error
@@ -284,7 +284,7 @@ jobs:
         run: |
           python3 scripts/package_portable.py \
             --platform linux --binary target/release/inkvault
-      - uses: actions/upload-artifact@v7.0.1
+      - uses: actions/upload-artifact@v7.0.2
         with:
           name: InkVault-${{ needs.prepare.outputs.version }}-linux-x86_64
           if-no-files-found: error
