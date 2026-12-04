@@ -1,0 +1,4 @@
+# Hunspell dictionaries are checksummed byte-for-byte at build time. A checkout that rewrites
+# their line endings (git autocrlf on Windows) fails the checksum and every spelling test.
+*.dic -text
+*.aff -text
