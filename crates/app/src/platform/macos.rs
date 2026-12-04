@@ -376,8 +376,27 @@ mod tests {
     /// underline while the worker only logs a warning. These tests drive the real system checker —
     /// in process since iteration 84, through the bridge only if that refuses — so that regression
     /// fails the suite instead of shipping as a quiet runtime warning.
+    /// See `macos_spellcheck`'s runner probe: a CI host with no working spell service flags nothing,
+    /// which is an environment fact rather than a regression. Only `CI` is allowed to skip; a
+    /// developer machine still fails on an empty scan.
+    fn runner_has_no_spell_service(probe: &str) -> bool {
+        if std::env::var_os("CI").is_none() {
+            return false;
+        }
+        let empty = spellcheck_scan(probe).is_ok_and(|scan| scan.ranges.is_empty());
+        if empty {
+            eprintln!(
+                "skipping: this CI host's system spell service flags no misspelling in {probe:?}"
+            );
+        }
+        empty
+    }
+
     #[test]
     fn system_spellcheck_answers_a_whole_document_request_with_ranges() {
+        if runner_has_no_spell_service("smaple") {
+            return;
+        }
         let source = "This is a smaple sentnce with a typo.";
         // ASCII only on purpose: the ranges are UTF-16 units, which for this string are also bytes,
         // so the slice below is meaningful. A Cyrillic assertion would need the worker's conversion.

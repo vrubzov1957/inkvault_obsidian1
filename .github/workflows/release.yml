@@ -223,6 +223,19 @@ jobs:
         # GPUI compiles its shaders with `fxc.exe` while building for Windows and only looks in
         # three places a stock runner matches none of.
         run: echo "GPUI_FXC_PATH=$(bash ./scripts/windows_fxc.sh)" >> "$GITHUB_ENV"
+      - name: Full Perl for the vendored OpenSSL build
+        shell: bash
+        # Git for Windows ships a stripped perl that openssl-src's Configure cannot use. Probe with
+        # the module it needs, install Strawberry only when the probe fails, and make it first for
+        # the packaging step (iteration 119).
+        run: |
+          if perl -MLocale::Maketext::Simple -e 'print q{}' >/dev/null 2>&1; then
+            exit 0
+          fi
+          choco install strawberryperl -y --no-progress
+          printf '%s\n' '/c/Strawberry/perl/bin' '/c/Strawberry/c/bin' >> "$GITHUB_PATH"
+          export PATH="/c/Strawberry/perl/bin:/c/Strawberry/c/bin:$PATH"
+          perl -MLocale::Maketext::Simple -e 'print q{}' >/dev/null
       - name: Build, verify and stage the program folder and archive
         shell: bash
         env:

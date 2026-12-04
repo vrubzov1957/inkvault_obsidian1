@@ -240,7 +240,11 @@ if [ "$verify_only" -eq 0 ]; then
     build_log="$root/target/logs/package-windows-build.log"
     # `--locked` keeps the release binary identical to the one CI builds. The log is kept because a
     # release build is minutes long and the actionable line is often hundreds of lines above the end.
-    if ! "$cargo_bin" build -p inkvault-app --release --locked 2>&1 | tee "$build_log"; then
+    # `--run` also finds a complete Perl for the vendored OpenSSL build. Git for Windows ships a
+    # stripped `perl` that cannot run `Configure`, and the resulting error names neither Perl nor
+    # the dependency (iteration 119, the second Windows release job).
+    if ! bash "$root/scripts/cargo_toolchain.sh" --run build -p inkvault-app --release --locked \
+        2>&1 | tee "$build_log"; then
         diagnose_build_failure "$build_log"
         exit 1
     fi

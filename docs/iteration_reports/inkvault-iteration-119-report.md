@@ -133,6 +133,11 @@ signing secrets are configured. Both are recorded with manual steps below.
 - The `plugin-components` job failed because `plugins/markdown-cleanup/Cargo.lock` still named
   `inkvault-markdown-cleanup` at `0.1.0`; the version bump made `--locked` refuse the graph. The lock
   was regenerated in the iteration.
+- The first Windows release job failed inside `rustup`: `package_windows.sh` used the pinned
+  toolchain's absolute `cargo` but left `rustc` to the PATH shim, so build scripts that call `rustc`
+  by name resolved the runner's default channel and two of them started rustup installs at once.
+  The script now exports the resolved `rustc` and puts its directory first, as
+  `cargo_toolchain.sh --run` already did.
 
 **Fixed errors and their regression tests** (failed before the fix):
 - `a_suspended_plan_round_trips_without_playing` covers a plan leaving and re-entering the active

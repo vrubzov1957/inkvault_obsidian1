@@ -61,6 +61,20 @@ jobs:
         if: runner.os == 'Windows'
         shell: bash
         run: echo "GPUI_FXC_PATH=$(bash ./scripts/windows_fxc.sh)" >> "$GITHUB_ENV"
+      - name: Full Perl for the vendored OpenSSL build
+        if: runner.os == 'Windows'
+        shell: bash
+        # Git for Windows ships a stripped perl that openssl-src's Configure cannot use. Probe with
+        # the module it needs, install Strawberry only when the probe fails, and make it first for
+        # the later steps (iteration 119).
+        run: |
+          if perl -MLocale::Maketext::Simple -e 'print q{}' >/dev/null 2>&1; then
+            exit 0
+          fi
+          choco install strawberryperl -y --no-progress
+          printf '%s\n' '/c/Strawberry/perl/bin' '/c/Strawberry/c/bin' >> "$GITHUB_PATH"
+          export PATH="/c/Strawberry/perl/bin:/c/Strawberry/c/bin:$PATH"
+          perl -MLocale::Maketext::Simple -e 'print q{}' >/dev/null
       - name: Test
         run: cargo test --workspace --locked
       - name: Clippy
