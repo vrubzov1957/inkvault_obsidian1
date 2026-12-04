@@ -9,9 +9,12 @@
 All four requested groups are implemented and the local gates are green: the cleanup notice is
 host-owned, each note keeps its own Read Aloud plan with a file-change guard, the version is
 `0.1.119`, and the manual release workflow now tags `<version>` without `v` and publishes the
-iteration's CHANGELOG section for the three platform packages. The workflow was exercised on GitHub
-Actions (run 47366195012 for the gates and a dedicated Release run); the results and any remaining
-gap are recorded under Verification.
+iteration's CHANGELOG section for the three platform packages. Release run
+[47424679879](https://github.com/vrubzov1957/inkvault_obsidian1/actions/runs/47424679879) built all
+three packages and published
+[`0.1.119`](https://github.com/vrubzov1957/inkvault_obsidian1/releases/tag/0.1.119) at the built
+commit `cda0df9`; the CI matrix is green in
+[47409835522](https://github.com/vrubzov1957/inkvault_obsidian1/actions/runs/47409835522).
 
 The iteration is **PARTIAL** for two honest reasons: the live window/pointer pass was not run against
 the reader's running app and vault, and the macOS package is ad-hoc signed unless the repository
@@ -94,9 +97,11 @@ signing secrets are configured. Both are recorded with manual steps below.
 | `crates/app/Cargo.toml`, `crates/search-index/Cargo.toml`, `plugins/markdown-cleanup/Cargo.lock` | modified | Versioned internal edges; sample lock follows the workspace version |
 | `deny.toml` | modified | Licences, path edges, compatible fixes, named advisory ignores |
 | `scripts/project_version.py`, `scripts/release_notes.py` | modified/new | Version resolution and CHANGELOG release body |
-| `.github/workflows/release.yml`, `.github/workflows/release-macos.yml` | modified | V-less tag, notes file, three platforms, Linux gates |
+| `.github/workflows/release.yml`, `.github/workflows/release-macos.yml`, `.github/workflows/ci.yml` | modified | V-less tag at the built commit, notes file, three platforms, Linux gates, Windows Perl step |
+| `scripts/package_macos.sh`, `scripts/package_windows.sh` | modified | Empty notarization variables dropped; Windows build pinned to its compiler and full Perl |
+| `.gitattributes`, `crates/core/src/paths.rs`, `crates/core/src/vault/scan.rs`, `crates/core/src/external_workspace.rs`, `crates/core/src/vault/storage/oxcrypt.rs` | new/modified | Spelling data `-text`; logical Windows separators; writable-handle sync |
 | `docs/release/cross-platform-packaging.md` | modified | The three native packages and the no-`v` tag |
-| `docs/adr/0278…0282`, `docs/adr/0221-…`, `docs/adr/README.md`, `CHANGELOG.md` | new/modified | Decisions, amendment and user-visible log |
+| `docs/adr/0278…0283`, `docs/adr/0221-…`, `docs/adr/README.md`, `CHANGELOG.md` | new/modified | Decisions, amendment and user-visible log |
 | `docs/working/inkvault-iteration-119-worklog.md` | new | Iteration memory |
 | `scripts/source-audit.sh` | modified | Version/release guards plus iteration-119 notice, plan and guard guards |
 
@@ -122,16 +127,18 @@ signing secrets are configured. Both are recorded with manual steps below.
 | Command | Result | Reason or details |
 |---|---|---|
 | `just check-compile` | passed | workspace, all targets |
-| `just test` | passed | 1445 passed, 0 failed, 2 ignored (911 app, 275 core lib + 172 core integration, 36 cleanup, 50 search-index, 1 plugin-runtime) |
+| `just test` | passed | 1447 passed, 0 failed, 2 ignored (913 app, 275 core lib + 172 core integration, 36 cleanup, 50 search-index, 1 plugin-runtime) |
 | `just clippy` | passed | `-D warnings`; only the pre-existing `block 0.1.6` future-incompat note |
 | `just fmt-check` | passed | after the final edits |
 | `just audit-source` | passed | `SUMMARY: PASS=1031 FAIL=0 TOTAL=22000ms` |
 | `scripts/i18n_catalog.py --check --coverage` | passed | every catalog covers all 1012 message ids |
 | `scripts/project_version.py --check` | passed | `0.1.119 (release 0.1.119, iteration 119)` |
-| `scripts/release_notes.py --iteration 119 --check` | passed | 2118-byte body (CHANGELOG section plus footer) |
+| `scripts/release_notes.py --iteration 119 --check` | passed | 2665-byte body (CHANGELOG section plus footer) |
 | `cargo deny check` | passed | `advisories ok, bans ok, licenses ok, sources ok` |
 | `cargo test --manifest-path plugins/markdown-cleanup/Cargo.toml --locked` | passed | the sample lock now names `inkvault-markdown-cleanup` 0.1.119 |
-| GitHub Actions `ci.yml` | _recorded below_ | run 47366195012 on `iteration-119` |
+| GitHub Actions `ci.yml` | passed | [run 47409835522](https://github.com/vrubzov1957/inkvault_obsidian1/actions/runs/47409835522) on `bc3d848`: policy, plugin components and the macOS/Windows/Linux test matrix all green |
+| GitHub Actions `release.yml` | passed | [run 47424679879](https://github.com/vrubzov1957/inkvault_obsidian1/actions/runs/47424679879): gates, macOS arm64, Windows x86_64 and Linux x86_64 all green, then tag and publish |
+| Published release | passed | `0.1.119` at `cda0df9` (the built commit), with the CHANGELOG body and 9 assets (dmg, zip and tarball plus checksums and `INSTALL.txt`) |
 | live visual/pointer pass | not run | the reader's running app and vault were left untouched |
 
 **Pre-existing errors** (present in the base tree, not introduced here):
@@ -247,7 +254,7 @@ gh workflow run release.yml --ref iteration-119
 |---|---|---|
 | Live window/pointer verification of items 1–3 | No second GUI session was launched against the reader's running app | manual steps above |
 | macOS system-spellcheck tests on the CI runner | The runner's spell service returns no misspellings; the tests skip under `CI` only after an empty probe, and run on a developer Mac | the two test helpers in `platform/macos*.rs` |
-| macOS signing/notarization | The workflow ad-hoc signs when `APPLE_CERTIFICATE`/`APPLE_SIGNING_IDENTITY` are absent | `release.yml` “Import the Developer ID certificate” step |
+| macOS signing/notarization | No certificate secret is configured, so the shipped `.dmg`/`.zip` are ad-hoc signed and Gatekeeper asks for “Open”; the workflow reports that rejection without failing | `release.yml` “Import the Developer ID certificate” and “Verify the artifacts” |
 | Removing the accepted dependency advisories | They belong to pinned runtime/crypto generations whose migrations are their own iterations | ADR-0282 |
 
 ## Notes for the next iteration

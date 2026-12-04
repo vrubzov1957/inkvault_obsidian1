@@ -1,6 +1,6 @@
 # InkVault iteration 119 worklog
 
-**Started:** 2026-12-04 · **Status:** in progress · **Base:** `b0bd9ec` (iteration 118)
+**Started:** 2026-12-04 · **Status:** complete (report PARTIAL for the live GUI pass) · **Base:** `b0bd9ec` (iteration 118)
 
 ## Task intake
 
@@ -117,6 +117,17 @@ Constraints from the user and the repository:
   hidden. Compatible updates are taken, path edges carry versions, and the remaining pinned-runtime
   advisories are ignored with the owner and the migration that removes them (ADR-0282). The plugin
   sample's own lockfile is refreshed because it names a workspace crate whose version moved.
+- **Release-matrix debugging.** The first real release runs fixed six latent problems: the plugin
+  sample lock, the Windows compiler shim, the missing Strawberry Perl, empty notarization variables
+  rendered as set, `download-artifact@v7.0.1` (never published), and `gh release create` missing its
+  tag/subcommand. They are listed in the report's “Fixed errors” section; the workflow now passes
+  `--target "$GITHUB_SHA"` so the tag names the built commit.
+- **Windows portability.** The matrix also exposed `core.autocrlf` changing checksummed spelling data,
+  a read-only flush for encrypted files, host separators in scanned paths, and four Unix-only tests.
+  `.gitattributes` marks the spelling data `-text`; `normalized_relative` gives every native path the
+  logical spelling. These are product fixes, not test-only ones.
+- **Formula cover.** The iteration-118 bleed painted over a bracket written flush against `$…$`; the
+  cover now bleeds only into whitespace (ADR-0283).
 
 ## Verification log
 
@@ -127,9 +138,10 @@ Constraints from the user and the repository:
 | 2026-12-04 | `just fmt` / `just fmt-check` | passed | — |
 | 2026-12-04 | `i18n_catalog.py --check --coverage` | passed | 1012 message ids |
 | 2026-12-04 | `project_version.py --check` | passed | `0.1.119` |
-| 2026-12-04 | `just test` | passed | 1445 passed, 0 failed, 2 ignored |
 | 2026-12-04 | `just clippy` | passed | `-D warnings`; only the pre-existing `block 0.1.6` future-incompat note |
-| 2026-12-04 | `just audit-source` | passed | `SUMMARY: PASS=1031 FAIL=0 TOTAL=22000ms` |
-| 2026-12-04 | `scripts/release_notes.py --iteration 119 --check` | passed | 1766 bytes |
+| 2026-12-04 | `scripts/release_notes.py --iteration 119 --check` | passed | 2665-byte release body |
 | 2026-12-04 | `cargo deny check` | passed | `advisories ok, bans ok, licenses ok, sources ok`, after ADR-0282 |
-| 2026-12-04 | `gh workflow run ci.yml --ref iteration-119` | see report | run 47364190166 surfaced the policy and plugin-lock drift this log records |
+| 2026-12-04 | `just test` (final) | passed | 1447 passed, 0 failed, 2 ignored |
+| 2026-12-04 | `just audit-source` (final) | passed | `SUMMARY: PASS=1031 FAIL=0` |
+| 2026-12-04 | GitHub Actions `ci.yml` | passed | run 47409835522 on `bc3d848`: policy, plugins and macOS/Windows/Linux tests |
+| 2026-12-04 | GitHub Actions `release.yml` | passed | run 47424679879: three builds and publish; tag `0.1.119` at `cda0df9` |
