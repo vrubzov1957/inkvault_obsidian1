@@ -1,18 +1,18 @@
 #!/usr/bin/env python3
-"""The one place a script asks InkVault what version it is (iteration 103, ADR-0221).
+"""The one place a script asks InkVault what version it is (iteration 103, ADR-0221, ADR-0278).
 
 ``Cargo.toml`` holds both numbers and nothing else does:
 
     [workspace.package]
-    version = "0.1.0"
+    version = "0.1.119"
 
     [workspace.metadata.inkvault]
-    iteration = 103
+    iteration = 119
 
-``crates/app/build.rs`` reads the same two keys and injects ``0.1.0-103`` into the binary, so the
-number a script prints and the number the status bar shows cannot disagree. Only a **positive**
-iteration names a build: ``0``, a negative value and an absent key are all "this is a release", the
-suffix is dropped, and nothing can produce a trailing ``-``.
+The patch number **is** the iteration, and ``crates/app/build.rs`` injects the manifest version
+unchanged (``0.1.119``) into the binary. A positive iteration must equal the patch; ``iteration = 0``
+means a release and accepts any version. The two keys are the only numbers, and the version string
+never carries a suffix or a trailing ``-``.
 
 Every packaging path goes through this module rather than through its own regex:
 
@@ -22,11 +22,11 @@ Every packaging path goes through this module rather than through its own regex:
 
 Usage:
 
-    project_version.py                 the version a human reads, e.g. 0.1.0-103
-    project_version.py --release       the release alone, e.g. 0.1.0
-    project_version.py --iteration     the iteration, e.g. 103
+    project_version.py                 the version a human reads, e.g. 0.1.119
+    project_version.py --release       the declared version, e.g. 0.1.119
+    project_version.py --iteration     the iteration, e.g. 119
     project_version.py --export        shell assignments for a recipe
-    project_version.py --check         every copy of the release agrees with the manifest
+    project_version.py --check         every copy of the version agrees with the manifest
 """
 
 from __future__ import annotations
@@ -75,11 +75,10 @@ def iteration() -> int:
     Line-oriented and strict about *where* the key is: the table ends at the next `[` header, so an
     `iteration` key elsewhere in the manifest cannot be mistaken for this one.
 
-    Lenient about *whether* there is one, and that is deliberate. Only a positive integer names a
-    build; `0`, a negative number, an absent key and a value that is not a number all answer `0`,
-    which is the release case. A build that refused to run without the key would make deleting a line
-    of TOML impossible, and a join that trusted the raw value would ship `0.1.0-` — a version with a
-    hole in it — or `0.1.0--1`. The one place that joins is [`version`], guarded by `> 0`.
+    `0` and an absent key are both "this is a release". A negative value or a non-integer is a typo
+    that cannot name a build, so it fails here instead of being silently treated as a release. A
+    positive iteration must equal the version's patch component; [`check`] and [`version`] enforce
+    that agreement.
     """
     in_table = False
     for line in manifest_text().splitlines():
@@ -97,25 +96,34 @@ def iteration() -> int:
         try:
             number = int(value.strip())
         except ValueError:
-            return 0
-        return number if number > 0 else 0
+            fail(f"{ITERATION_KEY} is not an integer: {value.strip()!r}")
+        if number < 0:
+            fail(f"{ITERATION_KEY} is negative; 0 means a release")
+        return number
     return 0
 
 
 def version() -> str:
-    """The version a human reads: `0.1.0-103`, or `0.1.0` when there is no positive iteration."""
+    """The version a human reads: the manifest version, e.g. `0.1.119`."""
+    declared = release()
     number = iteration()
-    return f"{release()}-{number}" if number > 0 else release()
+    if number > 0:
+        patch = declared.split(".")
+        if len(patch) < 3 or patch[2] != str(number):
+            fail(
+                f"version {declared} and iteration {number} disagree; "
+                "the patch number must be the iteration"
+            )
+    return declared
 
 
 def check() -> None:
-    """Fail when a copy of the release disagrees with the manifest.
+    """Fail when a copy of the version disagrees with the manifest.
 
     There is exactly one copy that cannot be derived: `packager.json`, which the bundler reads from
-    disk and which cannot interpolate anything. It carries the **release**, because cargo-packager
-    receives the full `release-iteration` from `scripts/packager_config.py`; a committed file naming
-    the iteration would have to be edited on every iteration and would be wrong between the edit and
-    the package.
+    disk and which cannot interpolate anything. It carries the same version as `Cargo.toml`; a
+    committed file naming an iteration would have to be edited on every iteration and would be wrong
+    between the edit and the package.
     """
     declared = release()
     try:

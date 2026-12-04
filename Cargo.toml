@@ -14,23 +14,23 @@ exclude = ["vendor/oxcrypt-core"]
 resolver = "3"
 
 [workspace.package]
-version = "0.1.0"
+version = "0.1.119"
 edition = "2024"
 rust-version = "1.99"
 license = "LicenseRef-Proprietary"
 
-# The iteration this tree is (iteration 118, ADR-0221).
+# The iteration this tree is (iteration 119, ADR-0221, ADR-0278).
 #
-# This table and `[workspace.package] version` above are the **only** two numbers in the repository:
-# `crates/app/build.rs` joins them into `0.1.0-118` and injects that into the binary, and
-# `scripts/project_version.py` answers the same string to every packaging script and recipe. No Rust
-# file, and no script, spells either number a second time.
+# The patch number above **is** the iteration: `[workspace.package] version = "0.1.119"` and
+# `iteration = 119` below must agree, and the binary reports `0.1.119`. No suffix and no dash are
+# appended, so the version a reader sees, the artefact name and the release tag are one string.
+# `scripts/project_version.py` and `crates/app/build.rs` both enforce the agreement; no Rust file
+# spells either number a second time.
 #
-# Only a **positive** iteration names a build. `0`, a negative number and deleting the key are all
-# "this is a release": the suffix is dropped, the binary reports `0.1.0`, and no consumer can ever
-# see a trailing `-`.
+# A release tree keeps the same number: there is no separate release spelling, and no version ever
+# carries a trailing `-`.
 [workspace.metadata.inkvault]
-iteration = 118
+iteration = 119
 
 [workspace.dependencies]
 # `gpui-pre` is the rolling republish of Zed's `gpui` main branch; its library is named `gpui`,

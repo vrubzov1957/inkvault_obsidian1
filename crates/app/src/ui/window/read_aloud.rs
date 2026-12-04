@@ -403,13 +403,15 @@ impl WorkspaceWindow {
         self.search.mode = SearchMode::None;
         self.read_aloud_panel_open = true;
         self.read_aloud_settings_open = false;
+        // The panel follows the note in front of the reader. A note with its own stored plan shows
+        // that plan; a note with none releases the background plan so the reader can start one for
+        // this note without destroying the other (iteration 119, item 2).
+        if let Some(document_id) = self.vault.active_document
+            && !self.promote_read_aloud_for_document(document_id)
+        {
+            self.suspend_active_read_aloud();
+        }
         cx.notify();
-    }
-
-    fn toggle_read_aloud_panel(&mut self, cx: &mut Context<Self>) {
-        // The Activity Rail action is an opener, not a destructive toggle. Closing is explicit
-        // from the floating panel so an accidental rail click cannot stop/hide an active session.
-        self.open_read_aloud_panel(cx);
     }
 
     fn close_read_aloud_panel(&mut self, cx: &mut Context<Self>) {
@@ -731,6 +733,18 @@ impl WorkspaceWindow {
         plan: inkvault_core::speech::SpeechPlan,
         backend: SpeechBackend,
     ) -> bool {
+        let document_id = plan.document_id;
+        // A new plan in this note replaces any stored plan for the same note and leaves a plan in a
+        // different note suspended instead of discarding it (iteration 119, item 2).
+        self.suspended_read_aloud.remove(&document_id);
+        if self
+            .read_aloud
+            .plan
+            .as_ref()
+            .is_some_and(|current| current.document_id != document_id)
+        {
+            self.suspend_active_read_aloud();
+        }
         self.pending_read_aloud_document_change = None;
         self.read_aloud_accepted_stale_revision = None;
         self.read_aloud_backend = backend;
@@ -862,6 +876,7 @@ impl WorkspaceWindow {
             self.read_aloud.plan.as_ref().map(|plan| plan.document_id),
             self.read_aloud.status,
             self.read_aloud_is_audible(),
+            self.suspended_read_aloud.contains_key(&document_id),
             document_id,
         )
     }
@@ -965,7 +980,12 @@ impl WorkspaceWindow {
         } else {
             NavigationDisposition::NewTab
         };
+        // This navigation is the way back to the note whose audio is playing; the file-change guard
+        // must not ask about the note the reader is leaving (iteration 119, item 2).
+        let previous = self.suppress_read_aloud_file_guard;
+        self.suppress_read_aloud_file_guard = true;
         self.navigate_to_file(file_id, disposition);
+        self.suppress_read_aloud_file_guard = previous;
     }
 
     fn queue_read_aloud_window(&mut self, generation: u64) {
@@ -1066,6 +1086,19 @@ impl WorkspaceWindow {
     }
 
     pub(super) fn toggle_read_aloud(&mut self, cx: &mut Context<Self>) {
+        // These controls belong to the note on screen. A plan in another note may still be playing
+        // in the background; pressing Play here means "speak this note", so the other plan is stored
+        // and paused first (iteration 119, item 2).
+        if let Some(active) = self.vault.active_document
+            && !self
+                .read_aloud
+                .plan
+                .as_ref()
+                .is_some_and(|plan| plan.document_id == active)
+            && !self.promote_read_aloud_for_document(active)
+        {
+            self.suspend_active_read_aloud();
+        }
         match self.read_aloud.status {
             PlaybackStatus::Preparing | PlaybackStatus::Playing => {
                 if self.read_aloud.pause() {
@@ -1084,7 +1117,16 @@ impl WorkspaceWindow {
                     // follows carries the offset it cut to (zero when the artifact could not be cut)
                     // and anchors the clock there.
                     self.reset_read_aloud_clock();
-                    self.read_aloud_worker.resume();
+                    if self.read_aloud.take_restored_without_player() {
+                        // A stored plan was never queued in the worker. Resume would ask it to
+                        // restart audio it does not hold, so queue the paused chunk instead.
+                        self.read_aloud_worker.stop();
+                        let generation = self.read_aloud.generation;
+                        self.queue_read_aloud_window(generation);
+                        self.prefetch_read_aloud_following(generation);
+                    } else {
+                        self.read_aloud_worker.resume();
+                    }
                 }
             }
             PlaybackStatus::Error => {
@@ -1434,6 +1476,161 @@ impl WorkspaceWindow {
         cx.notify();
     }
 
+    /// Move the active plan into the per-file store, stopping its audio.
+    ///
+    /// Returns whether a live plan was stored. `Idle`, `Finished` and `Error` sessions have no queue
+    /// worth keeping, so they are dropped instead of appearing as a plan the reader could resume.
+    fn suspend_active_read_aloud(&mut self) -> bool {
+        let Some(document_id) = self.read_aloud.plan.as_ref().map(|plan| plan.document_id) else {
+            return false;
+        };
+        if matches!(
+            self.read_aloud.status,
+            PlaybackStatus::Idle | PlaybackStatus::Finished | PlaybackStatus::Error
+        ) {
+            self.read_aloud.stop();
+            self.read_aloud_worker.stop();
+            self.reset_read_aloud_clock();
+            return false;
+        }
+        let Some((plan, index)) = self.read_aloud.suspend() else {
+            return false;
+        };
+        self.read_aloud_worker.stop();
+        self.reset_read_aloud_clock();
+        self.suspended_read_aloud
+            .insert(document_id, SuspendedReadAloudPlan { plan, index });
+        true
+    }
+
+    /// Put one file's stored plan back in the active slot, paused.
+    fn restore_suspended_read_aloud(&mut self, document_id: DocumentId) -> bool {
+        let Some(suspended) = self.suspended_read_aloud.remove(&document_id) else {
+            return false;
+        };
+        self.read_aloud.restore(suspended.plan, suspended.index)
+    }
+
+    /// Make `document_id`'s plan the visible one, if it has one.
+    fn promote_read_aloud_for_document(&mut self, document_id: DocumentId) -> bool {
+        if self
+            .read_aloud
+            .plan
+            .as_ref()
+            .is_some_and(|plan| plan.document_id == document_id)
+        {
+            return true;
+        }
+        if !self.suspended_read_aloud.contains_key(&document_id) {
+            return false;
+        }
+        self.pending_read_aloud_document_change = None;
+        self.read_aloud_accepted_stale_revision = None;
+        let suspended = self.suspend_active_read_aloud();
+        let restored = self.restore_suspended_read_aloud(document_id);
+        suspended || restored
+    }
+
+    /// Whether `document_id` has a Read Aloud plan, active or stored.
+    pub(super) fn read_aloud_plan_for_document(&self, document_id: DocumentId) -> bool {
+        (self.read_aloud_session_active()
+            && self
+                .read_aloud
+                .plan
+                .as_ref()
+                .is_some_and(|plan| plan.document_id == document_id))
+            || self.suspended_read_aloud.contains_key(&document_id)
+    }
+
+    /// Documents a stored or active plan still speaks for. Their tabs may have closed.
+    pub(super) fn read_aloud_pinned_documents(&self) -> HashSet<DocumentId> {
+        let mut pinned = self
+            .suspended_read_aloud
+            .keys()
+            .copied()
+            .collect::<HashSet<_>>();
+        if self.read_aloud_session_active()
+            && let Some(plan) = self.read_aloud.plan.as_ref()
+        {
+            pinned.insert(plan.document_id);
+        }
+        pinned
+    }
+
+    /// Follow the active tab: show its stored plan if it has one.
+    ///
+    /// A plan in another note keeps playing while the reader browses a note with no plan; it is
+    /// replaced only when the reader opens the other note's Read Aloud or switches to a tab that
+    /// owns a stored plan. With the panel open the row follows the note in front of the reader, so a
+    /// note with no plan releases the background one rather than showing controls for a hidden note.
+    pub(super) fn sync_read_aloud_to_active_document(&mut self) -> bool {
+        let documents = &self.vault.documents;
+        self.suspended_read_aloud
+            .retain(|document_id, _| documents.contains_key(document_id));
+        let Some(active) = self.vault.active_document else {
+            return false;
+        };
+        if self
+            .read_aloud
+            .plan
+            .as_ref()
+            .is_some_and(|plan| plan.document_id == active)
+        {
+            return false;
+        }
+        if self.suspended_read_aloud.contains_key(&active) {
+            self.pending_read_aloud_document_change = None;
+            self.read_aloud_accepted_stale_revision = None;
+            let suspended = self.suspend_active_read_aloud();
+            return self.restore_suspended_read_aloud(active) || suspended;
+        }
+        if self.read_aloud_panel_open {
+            return self.suspend_active_read_aloud();
+        }
+        false
+    }
+
+    /// Forget one file's plan, stopping it if it is the active one.
+    fn drop_read_aloud_for_document(&mut self, document_id: DocumentId, cx: &mut Context<Self>) {
+        self.suspended_read_aloud.remove(&document_id);
+        if self
+            .read_aloud
+            .plan
+            .as_ref()
+            .is_some_and(|plan| plan.document_id == document_id)
+        {
+            self.stop_read_aloud(cx);
+        }
+    }
+
+    /// Answer the guard's "change file" button: remove the tab note's plan, then navigate.
+    pub(super) fn confirm_read_aloud_file_change(&mut self, cx: &mut Context<Self>) {
+        let Some(pending) = self.pending_read_aloud_navigation.take() else {
+            return;
+        };
+        if let Some(document_id) = self.vault.active_document {
+            self.drop_read_aloud_for_document(document_id, cx);
+        }
+        match pending {
+            PendingReadAloudNavigation::File {
+                file_id,
+                disposition,
+            } => {
+                self.navigate_to_file_now(file_id, disposition);
+            }
+            PendingReadAloudNavigation::History { back } => {
+                self.navigate_history_now(back);
+            }
+        }
+        cx.notify();
+    }
+
+    /// Answer the guard's "cancel" button: the tab and its plan both stay.
+    pub(super) fn cancel_read_aloud_file_change(&mut self, cx: &mut Context<Self>) {
+        self.pending_read_aloud_navigation = None;
+        cx.notify();
+    }
+
     fn refresh_read_aloud_after_document_change(&mut self, cx: &mut Context<Self>) {
         let Some(pending) = self.pending_read_aloud_document_change.take() else {
             return;
@@ -1622,17 +1819,13 @@ impl WorkspaceWindow {
             item,
             cx,
             |color| icons::icon(icons::TTS_SPEAKER, RAIL_ICON_SIZE, color),
-            |this, _, window, cx| {
-                // A live plan makes this icon the way **back to it**, not a switch over whatever note
-                // is on screen (iteration 98, item 9). It behaves exactly like the status-bar speaker:
-                // it brings the spoken tab forward, opens the player (even out of its minimised
-                // state) and puts the caret at the position being read. With no plan there is nothing
-                // to go back to, so the click is the plain opener it always was.
-                if this.read_aloud_session_active() {
-                    this.follow_read_aloud_position(window, cx);
-                } else {
-                    this.toggle_read_aloud_panel(cx);
-                }
+            |this, _, _window, cx| {
+                // The rail is the Read Aloud control of the **note in front of the reader**, not a
+                // route to whichever note happens to be playing. Opening it promotes this note's
+                // stored plan, or starts a blank panel for this note without destroying a plan in
+                // another tab. The status-bar speaker is the way back to the playing note
+                // (iteration 119, item 2).
+                this.open_read_aloud_panel(cx);
             },
         )
     }
@@ -2035,11 +2228,10 @@ impl WorkspaceWindow {
     ///
     /// `read_aloud_panel_open` is the reader's own answer ("I have not dismissed it"); the document
     /// check is the session's. The player is a view of the note that is being read, so it belongs on
-    /// the frame that note is in front of the reader: moving to another tab or file hides it — the
-    /// row would otherwise describe a note that is not on screen — and coming back to the spoken
-    /// note brings it back, because nothing about the session changed while the reader was away.
-    /// A session that has no plan yet (nothing has been started) is not tied to any document, so
-    /// the row is visible wherever the reader opens it from.
+    /// the frame that note is in front of the reader. A note with no plan yet is not tied to any
+    /// document, so the row is visible wherever the reader opens it from. Since iteration 119 each
+    /// note keeps its own plan: switching tabs restores that tab's plan rather than hiding the row
+    /// or replacing the other note's plan.
     pub(super) fn read_aloud_player_visible(&self) -> bool {
         if !self.read_aloud_panel_open {
             return false;
@@ -2833,6 +3025,131 @@ impl WorkspaceWindow {
             )
     }
 
+    /// The guard shown when a tab is about to replace the file whose note owns a Read Aloud plan.
+    ///
+    /// A tab switch is not a file change and never reaches this: each tab keeps its own plan. The
+    /// question is only for replacing the file *inside* a tab, which cannot keep the old note's plan
+    /// because the note is leaving the tab. A locked tab is refused before this point, so the guard
+    /// never asks a question the lock already answered.
+    pub(super) fn render_read_aloud_file_change_prompt(&self, cx: &mut Context<Self>) -> gpui::Div {
+        let Some(pending) = self.pending_read_aloud_navigation.as_ref() else {
+            return div();
+        };
+        let target = match pending {
+            PendingReadAloudNavigation::File { file_id, .. } => Some(*file_id),
+            PendingReadAloudNavigation::History { back } => {
+                let tab = self.vault.active_tab();
+                if *back {
+                    tab.and_then(|tab| tab.back.last().copied())
+                } else {
+                    tab.and_then(|tab| tab.forward.last().copied())
+                }
+            }
+        };
+        let display_name = |file_id: Option<FileId>| {
+            file_id
+                .and_then(|file_id| self.vault.tree.node(file_id))
+                .map(|node| node.name.clone())
+                .unwrap_or_else(|| tr("another note").to_owned())
+        };
+        let outgoing = self
+            .vault
+            .active_document
+            .and_then(|document_id| self.vault.documents.get(&document_id))
+            .map(|document| {
+                document
+                    .relative_path
+                    .0
+                    .file_name()
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| document.relative_path.0.as_str().to_owned())
+            })
+            .unwrap_or_else(|| tr("this note").to_owned());
+        let target = display_name(target);
+        let button = |id: &'static str| {
+            div()
+                .id(id)
+                .px_3()
+                .py_2()
+                .rounded_md()
+                .border_1()
+                .border_color(BORDER)
+                .cursor_pointer()
+                .hover(|style| style.bg(BG_HOVER))
+                .text_size(ui_text_px(&self.app.settings, 10.5))
+                .text_color(TEXT)
+        };
+        div()
+            .absolute()
+            .top(rems(0.0 / 16.0))
+            .right(rems(0.0 / 16.0))
+            .bottom(rems(0.0 / 16.0))
+            .left(rems(0.0 / 16.0))
+            .bg(BG_ROOT.with_alpha(0.62))
+            .occlude()
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(
+                div()
+                    .w(rems(560.0 / 16.0))
+                    .max_w_full()
+                    .rounded_lg()
+                    .border_1()
+                    .border_color(BORDER)
+                    .bg(BG_TAB)
+                    .shadow_lg()
+                    .px_5()
+                    .py_4()
+                    .flex()
+                    .flex_col()
+                    .gap_3()
+                    .child(
+                        div()
+                            .text_size(ui_text_px(&self.app.settings, 13.5))
+                            .text_color(TEXT)
+                            .child(tr_args(
+                                "Read Aloud has a plan for {name}",
+                                &[("name", &outgoing)],
+                            )),
+                    )
+                    .child(
+                        div()
+                            .text_size(ui_text_px(&self.app.settings, 11.0))
+                            .line_height(rems(1.15))
+                            .text_color(TEXT_MUTED)
+                            .child(tr_args(
+                                "Changing the file in this tab to {target} stops that plan and its audio. Plans in other tabs stay open.",
+                                &[("target", &target)],
+                            )),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_end()
+                            .gap_2()
+                            .child(
+                                button("read-aloud-file-change-cancel")
+                                    .child(tr("Cancel"))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.cancel_read_aloud_file_change(cx)
+                                    })),
+                            )
+                            .child(
+                                button("read-aloud-file-change-confirm")
+                                    .bg(ACCENT)
+                                    .border_color(ACCENT)
+                                    .text_color(BG_ROOT)
+                                    .child(tr("Change file"))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.confirm_read_aloud_file_change(cx)
+                                    })),
+                            ),
+                    ),
+            )
+    }
+
     /// The speaker the bottom bar shows while Read Aloud has a live player.
     ///
     /// A control rather than a readout — it is the way back to a note being read in another tab — so
@@ -2920,14 +3237,18 @@ pub(super) fn read_aloud_tab_marker(
     plan_document: Option<DocumentId>,
     status: PlaybackStatus,
     audible: bool,
+    suspended: bool,
     document_id: DocumentId,
 ) -> Option<bool> {
-    let engaged = plan_document == Some(document_id)
-        && !matches!(
+    if plan_document == Some(document_id) {
+        let engaged = !matches!(
             status,
             PlaybackStatus::Idle | PlaybackStatus::Finished | PlaybackStatus::Error
         );
-    engaged.then_some(audible)
+        return engaged.then_some(audible);
+    }
+    // A stored plan is a session the reader can return to; it is paused, so its speaker is muted.
+    suspended.then_some(false)
 }
 
 #[cfg(test)]
@@ -2942,20 +3263,26 @@ mod tests {
         // The note being read: accented while sound is playing, muted while it is preparing or
         // paused, because both are a live session with nothing coming out of the speakers.
         assert_eq!(
-            read_aloud_tab_marker(Some(spoken), PlaybackStatus::Playing, true, spoken),
+            read_aloud_tab_marker(Some(spoken), PlaybackStatus::Playing, true, false, spoken),
             Some(true)
         );
         assert_eq!(
-            read_aloud_tab_marker(Some(spoken), PlaybackStatus::Paused, false, spoken),
+            read_aloud_tab_marker(Some(spoken), PlaybackStatus::Paused, false, false, spoken),
             Some(false)
         );
         assert_eq!(
-            read_aloud_tab_marker(Some(spoken), PlaybackStatus::Preparing, false, spoken),
+            read_aloud_tab_marker(
+                Some(spoken),
+                PlaybackStatus::Preparing,
+                false,
+                false,
+                spoken
+            ),
             Some(false)
         );
         // Every other tab says nothing, even while the session is running.
         assert_eq!(
-            read_aloud_tab_marker(Some(spoken), PlaybackStatus::Playing, true, other),
+            read_aloud_tab_marker(Some(spoken), PlaybackStatus::Playing, true, false, other),
             None
         );
         // A session that has ended leaves its plan behind; the tab must not keep the speaker.
@@ -2965,15 +3292,27 @@ mod tests {
             PlaybackStatus::Error,
         ] {
             assert_eq!(
-                read_aloud_tab_marker(Some(spoken), ended, false, spoken),
+                read_aloud_tab_marker(Some(spoken), ended, false, false, spoken),
                 None,
                 "{ended:?} is not a live session"
             );
         }
         // And a tab with no document at all (an empty flow) can never be marked.
         assert_eq!(
-            read_aloud_tab_marker(Some(spoken), PlaybackStatus::Playing, true, DocumentId(9)),
+            read_aloud_tab_marker(
+                Some(spoken),
+                PlaybackStatus::Playing,
+                true,
+                false,
+                DocumentId(9)
+            ),
             None
+        );
+        // A stored plan is a paused session the reader can return to, so its tab keeps a muted
+        // speaker even while another note's plan is the active one (iteration 119, item 2).
+        assert_eq!(
+            read_aloud_tab_marker(Some(other), PlaybackStatus::Playing, true, true, spoken),
+            Some(false)
         );
     }
 }

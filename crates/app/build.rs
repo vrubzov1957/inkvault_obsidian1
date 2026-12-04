@@ -3,16 +3,17 @@
 //! ## The version comes from the manifest, never from Rust source
 //!
 //! `[workspace.package] version` and `[workspace.metadata.inkvault] iteration` in the root
-//! `Cargo.toml` are the only two numbers in the repository (ADR-0221). This script joins them into
-//! `0.1.0-111` and hands **that one string** to the compiler as `INKVAULT_VERSION`, so `version.rs`
-//! reads `env!` and spells nothing:
+//! `Cargo.toml` are the only two numbers in the repository (ADR-0221, ADR-0278). The version's
+//! patch **is** the iteration (`0.1.119` for iteration 119), and the build hands that one string to
+//! the compiler as `INKVAULT_VERSION`, so `version.rs` reads `env!` and spells nothing:
 //!
-//! * the release half is `CARGO_PKG_VERSION`, which Cargo already resolved from the workspace;
-//! * the iteration half is the `iteration` key of the metadata table, read here.
+//! * the version half is `CARGO_PKG_VERSION`, which Cargo already resolved from the workspace;
+//! * the iteration half is the `iteration` key of the metadata table, read here and checked against
+//!   the patch number.
 //!
 //! Exactly one environment variable is emitted, because exactly one number is ever displayed. The
 //! two halves are not exported separately: an exported constant nothing reads is dead code with a
-//! `pub` in front of it, and a future About panel can split `INKVAULT_VERSION` on the last `-`.
+//! `pub` in front of it, and the About panel reads the iteration from its own compile-time fact.
 //!
 //! A missing or malformed `iteration` **fails the build** rather than defaulting: a binary that
 //! silently reports `0.1.0` for every development build is exactly the confusion this exists to
@@ -111,28 +112,23 @@ fn version_parts() -> (u32, u32, u32) {
 /// Returns the iteration (`0` for a release) so the Windows resource block can report it without
 /// reading the file twice.
 ///
-/// ## The rule: only a **positive** iteration names a build
+/// ## The rule: the patch number **is** the iteration
 ///
-/// The suffix is `-<iteration>`, and it appears only when the manifest carries an integer greater
-/// than zero. Everything else is a release:
+/// The tree carries one number twice — `[workspace.package] version = "0.1.119"` and
+/// `[workspace.metadata.inkvault] iteration = 119` — and this function refuses a build where the
+/// patch and the iteration disagree. The version handed to the compiler is the manifest version
+/// unchanged: no suffix, no dash, nothing joined. A release keeps the same spelling, so a tag, a
+/// `.dmg` name, the About panel and the status readout are one string.
 ///
-/// * the key is **absent** — a checkout that has never been stamped, or a tree prepared for a
-///   release, is simply `0.1.0`;
-/// * the value is `0` — the documented spelling of "this is a release";
-/// * the value is **negative** — a pre-release marker nobody should have to reason about, treated
-///   exactly like `0` rather than joined into `0.1.0--1`;
-/// * the value is not an integer at all — a typo. This one **warns** (`cargo:warning`) and builds as
-///   a release, because refusing to build over a number that is not a number is worse than shipping
-///   a release, and staying silent about a typo is worse than both.
-///
-/// What the rule must never produce is a **trailing minus**: `0.1.0-` is not a version, it is a
-/// version with a hole in it, and every consumer — the status bar, the `.dmg` name, the Windows
-/// `VERSIONINFO` — would carry the hole. So the join happens in exactly one place, guarded by
-/// `> 0`, and `iteration` is normalised to `0` before it is returned for the resource block.
+/// * a positive iteration must equal the patch component (`0.1.119` ↔ `119`);
+/// * `iteration = 0` is a release and is accepted for any version, because a stable `0.2.0` is not
+///   an iteration count;
+/// * a negative or non-integer iteration **fails the build**: it cannot name a build and silently
+///   treating a typo as "release" was the old scheme's failure mode.
 ///
 /// The parse itself is deliberately tiny: the file is a TOML document with one integer under one
 /// named table, and anything else in that table is not this script's business. The one thing it must
-/// not do is *guess a number* — it never invents an iteration, it only decides whether there is one.
+/// not do is *guess a number* — it never invents an iteration, it only reads what the file says.
 fn emit_version() -> u32 {
     let release = env::var("CARGO_PKG_VERSION")
         .unwrap_or_else(|_| panic!("CARGO_PKG_VERSION is always set for a build script"));
@@ -153,41 +149,44 @@ fn emit_version() -> u32 {
     });
 
     let iteration = match iteration_value(&text) {
-        // The normal case: a development build names its iteration.
         Some(value) => match value.parse::<i64>() {
             Ok(number) if number > 0 => number,
-            // `0` and anything below it are releases. `-1` and `0` are the same answer; only the
-            // *sign* of a positive integer decides whether a suffix is appended.
-            Ok(_) => 0,
-            Err(_) => {
-                println!(
-                    "cargo:warning=InkVault: `{ITERATION_KEY} = {value}` under `{ITERATION_TABLE}` \
-                     is not an integer; building as a release, so the version carries no iteration \
-                     suffix"
-                );
-                0
-            }
+            Ok(0) => 0,
+            Ok(number) => panic!(
+                "InkVault: `{ITERATION_KEY} = {number}` under `{ITERATION_TABLE}` is negative; \
+                 an iteration is a positive number, and 0 means a release"
+            ),
+            Err(_) => panic!(
+                "InkVault: `{ITERATION_KEY} = {value}` under `{ITERATION_TABLE}` is not an integer"
+            ),
         },
         // No key at all is a release, not an error: a release tree does not have to carry a
         // development marker, and a build that refused to run without one would make deleting a
         // line of TOML impossible.
         None => 0,
     };
+    if iteration > 0 {
+        let patch = release
+            .split('.')
+            .nth(2)
+            .and_then(|part| part.parse::<i64>().ok())
+            .unwrap_or(-1);
+        if patch != iteration {
+            panic!(
+                "InkVault: the version `{release}` and iteration `{iteration}` disagree; the patch \
+                 number must be the iteration (for example `0.1.119` with `iteration = 119`)"
+            );
+        }
+    }
 
-    let version = if iteration > 0 {
-        format!("{release}-{iteration}")
-    } else {
-        release
-    };
-    println!("cargo:rustc-env=INKVAULT_VERSION={version}");
+    println!("cargo:rustc-env=INKVAULT_VERSION={release}");
     let iteration = u32::try_from(iteration).unwrap_or(0);
     // The About panel's other facts (iteration 104, item 2). They are emitted here rather than read at
     // run time because every one of them is fixed when the binary is compiled: a Settings window that
     // asked `std::env` at run time would report the *session's* environment, not the build's.
     //
-    // The iteration is emitted as its own number so `version.rs` never has to parse the suffix back
-    // out of the joined string — a parser there would have to re-derive the `> 0` rule in a second
-    // place, which is precisely the drift ADR-0221 removed.
+    // The iteration is emitted as its own number so the About panel and the Windows resource block
+    // do not have to parse it back out of the version string.
     println!("cargo:rustc-env=INKVAULT_BUILD_ITERATION={iteration}");
     println!(
         "cargo:rustc-env=INKVAULT_BUILD_PROFILE={}",

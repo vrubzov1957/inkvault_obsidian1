@@ -9374,11 +9374,16 @@ start = s.index("fn navigate_to_file(")
 body = s[start:]
 body = body[: body.index("\n    fn ", 1)]
 guard = body.index("&& self.vault.active_file() == Some(file_id)")
-capture = body.index("self.capture_active_view_state();")
-assert guard < capture, (
-    "the no-op decision is made before the view state is captured and restored"
-)
-branch = body[body.index("if matches!(disposition, NavigationDisposition::CurrentTab)"):capture]
+# Iteration 119 split the decision gate from the mutation: the gate owns the lock, the no-op and the
+# Read Aloud question, and returns before the inner function captures the view state.
+inner_start = s.index("fn navigate_to_file_now(")
+inner = s[inner_start : s.index("\n    fn ", inner_start)]
+capture = inner.index("self.capture_active_view_state();")
+assert "self.navigate_to_file_now(file_id, disposition)" in body
+assert body.index("return NavigationOutcome::AlreadyShown;") < body.index(
+    "self.navigate_to_file_now(file_id, disposition)"
+), "the no-op decision is made before the mutation path"
+branch = body[body.index("if matches!(disposition, NavigationDisposition::CurrentTab)"):]
 assert "self.vault.active_document.is_some()" in branch, (
     "an unloaded file is still a navigation"
 )
@@ -9386,6 +9391,7 @@ assert "self.vault.active_document.is_some()" in branch, (
 # locked refusal from a real arrival. The no-op decisions still happen before the capture.
 assert "return NavigationOutcome::AlreadyShown;" in branch
 assert "return NavigationOutcome::RefusedLocked;" in branch
+assert capture > 0
 PY81FU4'
 
 check "Iteration 81 Horizon Bright keeps its chrome white" bash -c 'python3 -S - <<"PY81FU5"
@@ -12946,11 +12952,19 @@ from pathlib import Path
 read_aloud = Path("crates/app/src/ui/window/read_aloud.rs").read_text()
 start = read_aloud.index("fn rail_read_aloud_button(")
 rail = read_aloud[start : read_aloud.index("\n    fn ", start)]
-assert "this.read_aloud_session_active()" in rail, (
-    "with a live plan the icon is a way back, not a switch over the note on screen"
+# Iteration 119 moved the "way back" to the status-bar speaker: the rail opens Read Aloud for the
+# note in front of the reader, so a plan in another note never hijacks the left-hand control.
+assert "this.open_read_aloud_panel(cx)" in rail, (
+    "the rail no longer opens Read Aloud for the note on screen"
 )
-assert "this.follow_read_aloud_position(window, cx)" in rail
-assert "this.toggle_read_aloud_panel(cx)" in rail, "with no plan there is nothing to go back to"
+assert "follow_read_aloud_position" not in rail, (
+    "the rail still jumps to whichever note is playing"
+)
+start = read_aloud.index("fn status_read_aloud_button(")
+status = read_aloud[start : read_aloud.index("\npub(super) fn ", start)]
+assert "this.follow_read_aloud_position(window, cx)" in status, (
+    "the status speaker no longer goes back to the playing note"
+)
 
 # The way back shows the player even when it was minimised: the open flag is the whole of that state.
 start = read_aloud.index("fn follow_read_aloud_position(")
@@ -13843,37 +13857,41 @@ assert "fn about_facts()" in about, "the About rows are not one shared function"
 
 root = read("Cargo.toml")
 head = root[root.index("[workspace.package]") :].split("\n[")[0]
-assert "version = \"0.1.0\"" in head, "the workspace does not declare the release number"
-assert re.search(
-    r"iteration = \d+", root[root.index("[workspace.metadata.inkvault]") :]
-), "the iteration is not a key of its own table"
-assert "\"version\": \"0.1.0\"" in read("packager.json"), "the packager manifest disagrees"
+assert re.search("version = \"0\\.1\\.\\d+\"", head), (
+    "the workspace does not declare a 0.1.<iteration> version"
+)
+iteration_match = re.search(
+    "iteration = (\\d+)", root[root.index("[workspace.metadata.inkvault]") :]
+)
+assert iteration_match, "the iteration is not a key of its own table"
+declared_iteration = iteration_match.group(1)
+assert head.split("version = \"", 1)[1].split("\"", 1)[0].endswith(
+    "." + declared_iteration
+), "the version patch is not the declared iteration"
+assert re.search("\"version\": \"0\\.1\\.\\d+\"", read("packager.json")), (
+    "the packager manifest disagrees"
+)
 
-# The build reads the same two keys. Only a **positive** iteration may name a build: a zero, a
-# negative value and an absent key all fall back to the release, because the alternative is a
-# trailing minus in every place the number is displayed.
+# The build reads the same two keys. The patch must be the iteration: no suffix, no dash, no join.
 build = read("crates/app/build.rs")
 assert "join(\"../../Cargo.toml\")" in build, "the build no longer reads the workspace manifest"
 assert "cargo:rerun-if-changed={}" in build, (
     "a manifest edit no longer rebuilds the crate, so the binary can report a stale number"
 )
-assert "cargo:rustc-env=INKVAULT_VERSION=" in build, (
-    "the build no longer hands the version to the compiler"
+assert "cargo:rustc-env=INKVAULT_VERSION={release}" in build, (
+    "the build no longer hands the manifest version to the compiler"
 )
-assert "Ok(number) if number > 0 => number," in build, (
-    "the join no longer requires a positive iteration"
+assert "format!(\"{release}-{iteration}\")" not in build, (
+    "the old dash-joined version is back"
 )
-assert "Ok(_) => 0," in build and "None => 0," in build, (
-    "a zero, negative or absent iteration no longer falls back to a release"
+assert "if patch != iteration {" in build and "number must be the iteration" in build, (
+    "the build no longer enforces that the patch is the iteration"
 )
-assert "if iteration > 0 {" in build, (
-    "the suffix is appended without a guard, which can leave a trailing minus"
+assert "Ok(0) => 0," in build and "None => 0," in build, (
+    "a zero or absent iteration no longer means a release"
 )
-assert "format!(\"{release}-{iteration}\")" in build, (
-    "the version no longer carries the iteration"
-)
-assert "the build cannot name itself without it" not in build, (
-    "a missing iteration panics the build again instead of building a release"
+assert "is negative;" in build and "is not an integer" in build, (
+    "a malformed iteration no longer fails the build"
 )
 
 # The scripts answer the same question through one resolver, and no packaging path keeps a parser of
@@ -13885,9 +13903,10 @@ assert "ITERATION_TABLE = \"[workspace.metadata.inkvault]\"" in resolver, (
 assert "ITERATION_KEY = \"iteration\"" in resolver, (
     "the script resolver reads a different key than the build"
 )
-assert "if number > 0 else release()" in resolver, (
-    "the script resolver can append an empty iteration"
+assert "patch[2] != str(number)" in resolver, (
+    "the script resolver no longer checks the patch against the iteration"
 )
+assert "return declared" in resolver, "the script resolver no longer returns the version unchanged"
 assert "return 0" in resolver, "the script resolver refuses a tree with no iteration"
 
 portable = read("scripts/package_portable.py")
@@ -14866,6 +14885,136 @@ PY116B'
 # asked for at least twenty Git edge cases so that a conflict has an answer before it happens; a book
 # that quietly loses a case, or an index row whose body was deleted, is exactly the kind of gap the
 # document exists to prevent. The count is the point, so it is asserted rather than trusted.
+check "Iteration 119 the transform notice is host text" bash -c 'python3 -S - <<"PY119A"
+from pathlib import Path
+
+
+def read(rel):
+    return Path(rel).read_text(encoding="utf-8")
+
+
+plugins = read("crates/app/src/ui/window/plugins.rs")
+assert "Plugin transform applied · {count} edit(s)" in plugins, (
+    "the apply notice is no longer built from the host template"
+)
+assert "{label} · one Undo step" not in plugins, "the undo tail is back in the transform notice"
+assert "Plugin transform found no changes" in plugins, (
+    "the no-change notice is no longer host text"
+)
+assert "preview.plan.summary.clone()" not in plugins, (
+    "a guest summary is painted again"
+)
+catalog = read("crates/app/assets/locales/ru.json")
+assert "один шаг отмены" not in catalog, "the Russian undo tail is back"
+assert "Plugin transform applied · {count} edit(s)" in catalog, (
+    "the host apply message has no Russian translation"
+)
+print("ok")
+PY119A'
+
+check "Iteration 119 every note keeps its own read aloud plan" bash -c 'python3 -S - <<"PY119B"
+from pathlib import Path
+
+
+def read(rel):
+    return Path(rel).read_text(encoding="utf-8")
+
+
+state = read("crates/app/src/plugins/read_aloud.rs")
+assert "pub fn suspend(" in state and "pub fn restore(" in state, (
+    "the plan state cannot leave and re-enter the active slot"
+)
+assert "restored_without_player" in state, (
+    "a restored plan would ask the worker to resume audio it never held"
+)
+window = read("crates/app/src/ui/window/read_aloud.rs")
+for needle in (
+    "suspended_read_aloud",
+    "suspend_active_read_aloud",
+    "restore_suspended_read_aloud",
+    "promote_read_aloud_for_document",
+    "sync_read_aloud_to_active_document",
+    "read_aloud_plan_for_document",
+    "read_aloud_pinned_documents",
+    "confirm_read_aloud_file_change",
+    "cancel_read_aloud_file_change",
+    "Read Aloud has a plan for {name}",
+):
+    assert needle in window, "missing per-file plan piece: %s" % needle
+mod = read("crates/app/src/ui/window/mod.rs")
+assert "PendingReadAloudNavigation" in mod, "the file-change guard has no pending target"
+assert "active_tab_is_locked()" in mod.split("fn navigate_to_file(", 1)[1].split("fn navigate_to_file_now(", 1)[0], (
+    "the guard can question a locked tab"
+)
+model = read("crates/app/src/models/vault_model.rs")
+assert "prune_unreferenced_clean_documents(\n        &mut self,\n        keep: &HashSet<DocumentId>,\n    )" in model, (
+    "the prune no longer accepts pinned plan documents"
+)
+print("ok")
+PY119B'
+
+check "Iteration 119 the release publishes the changelog body and a v-less tag" bash -c 'python3 -S - <<"PY119C"
+from pathlib import Path
+
+
+def read(rel):
+    return Path(rel).read_text(encoding="utf-8")
+
+
+release = read(".github/workflows/release.yml")
+assert "tag=\"${VERSION}\"" in release, "the tag still carries the v prefix"
+assert "\"v${VERSION}\"" not in release, "a v-prefixed tag is back"
+assert "--generate-notes" not in release, "the release body is a generated commit list again"
+assert "--notes-file release-notes.md" in release, "the release has no notes file"
+assert "scripts/release_notes.py" in release, "the workflow does not build the release body"
+notes = read("scripts/release_notes.py")
+assert "## Iteration {iteration}" in notes, "the notes extractor does not read the CHANGELOG"
+assert Path("docs/release/cross-platform-packaging.md").is_file()
+assert "no `v` prefix" in read("docs/release/cross-platform-packaging.md"), (
+    "the packaging guide still documents v tags"
+)
+ci = read(".github/workflows/ci.yml")
+assert "ubuntu-24.04" in ci, "the CI matrix lost Linux"
+gates = release.split("gates:", 1)[1].split("macos:", 1)[0]
+assert "ubuntu-24.04" in gates and "cargo test --workspace --locked" in gates, (
+    "the release gates no longer test Linux"
+)
+print("ok")
+PY119C'
+
+check "Iteration 119 the version patch is the iteration" bash -c 'python3 -S - <<"PY119D"
+import json
+import re
+from pathlib import Path
+
+
+def read(rel):
+    return Path(rel).read_text(encoding="utf-8")
+
+
+manifest = read("Cargo.toml")
+version = re.search(r"^version = \"([^\"]+)\"", manifest, re.M).group(1)
+iteration = int(re.search(r"^iteration = (\d+)", manifest, re.M).group(1))
+assert version == "0.1.%d" % iteration, (
+    "the manifest version %s does not end in the iteration %d" % (version, iteration)
+)
+assert version.count("-") == 0, "the version still carries a dash"
+assert json.loads(read("packager.json"))["version"] == version, (
+    "packager.json disagrees with the manifest"
+)
+resolver = read("scripts/project_version.py")
+assert "patch[2] != str(number)" in resolver, "the resolver lost the patch/iteration check"
+assert "return declared" in resolver, "the resolver joins a suffix again"
+build = read("crates/app/build.rs")
+assert "cargo:rustc-env=INKVAULT_VERSION={release}" in build, (
+    "the build joins a suffix again"
+)
+assert "number must be the iteration" in build, (
+    "the build no longer refuses a mismatch"
+)
+print("ok")
+PY119D'
+
 check "Iteration 110 the iteration has its documents and the case book has its cases" bash -c 'python3 -S - <<"PY110C"
 import re
 from pathlib import Path

@@ -17,23 +17,24 @@ export GPUI_FXC_PATH := `bash ./scripts/windows_fxc.sh`
 cargo := "bash ./scripts/cargo_toolchain.sh --run"
 export INKVAULT_RUSTC_BIN := `bash ./scripts/cargo_toolchain.sh --rustc`
 
-# The version is configuration, not source (ADR-0221). `Cargo.toml`'s `[workspace.package] version`
-# and `[workspace.metadata.inkvault] iteration` are the only two numbers in the repository, and
+# The version is configuration, not source (ADR-0221, ADR-0278). `Cargo.toml`'s
+# `[workspace.package] version` and `[workspace.metadata.inkvault] iteration` are the only two
+# numbers in the repository, and the patch number is the iteration (`0.1.119` for 119).
 # `scripts/project_version.py` is the one thing a recipe asks. `crates/app/build.rs` reads the same
-# two keys for the binary, so `just version`, the status bar and the `.dmg` in `dist/` are the same
+# two keys for the binary, so `just version`, the About panel and the `.dmg` in `dist/` are the same
 # string by construction rather than by discipline. No recipe below spells a number.
 python := "bash ./scripts/run-python.sh"
 
 default:
     @just --list
 
-# The version this tree is: `0.1.0-111`, or `0.1.0` when the manifest names no positive iteration.
+# The version this tree is: `0.1.119`.
 version:
     @{{python}} ./scripts/project_version.py
 
-# Fail when a copy of the release disagrees with the manifest. `packager.json` is the one copy that
-# cannot be derived, so it is the one a drift check can catch; the packager itself is handed the full
-# `release-iteration` at package time and never reads the committed file's number.
+# Fail when a copy of the version disagrees with the manifest. `packager.json` is the one copy that
+# cannot be derived, so it is the one a drift check can catch; the packager is handed the same string
+# at package time and never reads the committed file's number.
 version-check:
     @{{python}} ./scripts/project_version.py --check
 

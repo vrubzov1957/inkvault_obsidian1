@@ -3,6 +3,9 @@
 - Status: Accepted
 - Date: 2026-10-30
 - Scope: iteration 103, item 3 (correction of ADR-0219)
+- Amended by: ADR-0278 (iteration 119) — the patch number is now the iteration (`0.1.119`), the
+  version has no `-<iteration>` suffix, and the release tag has no `v` prefix. The configuration
+  principle and the single-resolver rule below still hold; the join described here is historical.
 - Supersedes: ADR-0219 ("the version is one string, and the development channel appends the
   iteration"), whose decision clause read: "**One module, `crates/app/src/version.rs`, with two
   inputs and one answer.** … `ITERATION` is a `u32` constant in that module. A constant rather than

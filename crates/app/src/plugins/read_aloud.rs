@@ -479,6 +479,10 @@ pub struct ReadAloudState {
     /// processing it. Hold that already-produced terminal event until Resume so Pause never
     /// advances the visible/logical chunk index.
     deferred_finished: Option<SpeakEvent>,
+    /// A plan restored from the per-file store has no worker queue behind it: it is paused so the
+    /// reader can come back to it, but pressing Play must queue the chunk rather than send `Resume`
+    /// to a worker that never saw it (iteration 119, item 2).
+    restored_without_player: bool,
 }
 
 /// What [`ReadAloudState::started`] decided about a worker `Started` event.
@@ -520,6 +524,7 @@ impl ReadAloudState {
         self.buffer.clear();
         self.slow_prefetch = false;
         self.deferred_finished = None;
+        self.restored_without_player = false;
         self.plan = Some(plan);
         Some((self.generation, segment))
     }
@@ -706,6 +711,49 @@ impl ReadAloudState {
         self.buffer.clear();
         self.slow_prefetch = false;
         self.deferred_finished = None;
+        self.restored_without_player = false;
+    }
+
+    /// Take the live plan out of the worker's hands and return it for per-file storage.
+    ///
+    /// The worker is stopped by the caller, which is what makes "only one plan plays" true by
+    /// construction: the plan that leaves the active slot has no player left. The returned index is
+    /// the chunk the reader was on, so a later restore resumes the same place rather than the top.
+    pub fn suspend(&mut self) -> Option<(SpeechPlan, usize)> {
+        let plan = self.plan.take()?;
+        let index = self.index;
+        self.stop();
+        Some((plan, index))
+    }
+
+    /// Put a suspended plan back in the active slot, paused and silent.
+    ///
+    /// No worker request is sent: the plan is visible to the reader and its transport says "paused",
+    /// and [`Self::take_restored`] tells the Play handler that it must queue the chunk instead of
+    /// asking a worker to resume audio it has never prepared.
+    pub fn restore(&mut self, plan: SpeechPlan, index: usize) -> bool {
+        if index >= plan.segments.len() {
+            return false;
+        }
+        self.generation = self.generation.wrapping_add(1).max(1);
+        self.index = index;
+        self.status = PlaybackStatus::Paused;
+        self.audible = false;
+        self.error = None;
+        self.buffer.clear();
+        self.slow_prefetch = false;
+        self.deferred_finished = None;
+        self.restored_without_player = true;
+        self.plan = Some(plan);
+        true
+    }
+
+    /// Whether the paused plan came from the per-file store and has no worker queue behind it.
+    ///
+    /// Consumed by the Play handler when it has decided to queue the chunk; a restored plan that is
+    /// simply left paused keeps the flag.
+    pub fn take_restored_without_player(&mut self) -> bool {
+        std::mem::take(&mut self.restored_without_player)
     }
 
     /// Seek within the immutable speech plan without changing generation. The worker can reuse
@@ -718,6 +766,7 @@ impl ReadAloudState {
         self.audible = false;
         self.error = None;
         self.deferred_finished = None;
+        self.restored_without_player = false;
         Some((self.generation, segment))
     }
 
@@ -2075,6 +2124,40 @@ mod tests {
         assert!(!state.follow);
         assert!(!state.is_audible());
         assert_eq!(state.status, PlaybackStatus::Idle);
+    }
+
+    /// A suspended plan leaves the active slot completely, and a restore brings the same document,
+    /// revision and chunk back as paused with no worker queue behind it (iteration 119, item 2).
+    #[test]
+    fn a_suspended_plan_round_trips_without_playing() {
+        let mut state = ReadAloudState::default();
+        let first = plan();
+        let (generation, _) = state.start(first.clone()).expect("plan starts");
+        state.index = 1;
+
+        let (suspended, index) = state.suspend().expect("a live plan suspends");
+        assert_eq!(index, 1);
+        assert_eq!(state.status, PlaybackStatus::Idle);
+        assert!(state.plan.is_none());
+        assert!(state.generation > generation);
+
+        assert!(state.restore(suspended.clone(), index));
+        assert_eq!(state.status, PlaybackStatus::Paused);
+        assert_eq!(state.plan.as_ref(), Some(&first));
+        assert_eq!(state.index, 1);
+        assert!(!state.is_audible());
+        assert!(state.take_restored_without_player());
+        assert!(!state.take_restored_without_player());
+    }
+
+    /// A stored index that no longer exists in the plan is refused instead of producing a paused
+    /// session whose Play would panic on a missing segment.
+    #[test]
+    fn restoring_past_the_last_segment_is_refused() {
+        let mut state = ReadAloudState::default();
+        assert!(!state.restore(plan(), 2));
+        assert_eq!(state.status, PlaybackStatus::Idle);
+        assert!(state.plan.is_none());
     }
 
     #[test]

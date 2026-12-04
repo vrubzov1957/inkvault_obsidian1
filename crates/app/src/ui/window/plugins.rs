@@ -254,12 +254,10 @@ impl WorkspaceWindow {
             return;
         }
         if plan.edits.is_empty() {
-            let message = if plan.summary.is_empty() {
-                tr("Plugin transform found no changes").to_owned()
-            } else {
-                plan.summary.clone()
-            };
-            self.show_notice(message);
+            // The guest's summary is free text from the plugin and arrives in the plugin's own
+            // language. A notice is host chrome, so it uses the host's message and ignores that
+            // summary; otherwise the UI mixed two languages in one sentence (iteration 119, item 1).
+            self.show_notice(tr("Plugin transform found no changes"));
             cx.notify();
             return;
         }
@@ -353,7 +351,15 @@ impl WorkspaceWindow {
             return;
         }
         let document_id = preview.plan.document_id;
-        let summary = preview.plan.summary.clone();
+        let edits = preview.plan.edits.len();
+        // The guest summary stays a diagnostic fact: it is not painted (the notice is host text),
+        // but a plugin author reading the log can still see what the guest claimed.
+        tracing::debug!(
+            target: "inkvault::plugins",
+            summary = %preview.plan.summary,
+            edits,
+            "applying transform plan"
+        );
         let result = self.vault.documents.get_mut(&document_id).map(|document| {
             let result = document
                 .editor
@@ -367,14 +373,12 @@ impl WorkspaceWindow {
             Some(Ok(Some(outcome))) => {
                 self.platform_edit_applied(document_id, &outcome, cx);
                 self.reset_minimap_for_navigation();
-                let label = if summary.is_empty() {
-                    tr("Plugin transform applied").to_owned()
-                } else {
-                    summary
-                };
+                // One host sentence: the count is host data and the wording is translated. The old
+                // form pasted the plugin's English summary into a translated frame and added a
+                // "one Undo step" tail the reader did not ask for (iteration 119, item 1).
                 self.show_notice(crate::i18n::tr_args(
-                    "{label} · one Undo step",
-                    &[("label", &label)],
+                    "Plugin transform applied · {count} edit(s)",
+                    &[("count", &edits.to_string())],
                 ));
             }
             Some(Ok(None)) => self.show_notice(tr("Plugin transform produced no source change")),
@@ -638,11 +642,9 @@ impl WorkspaceWindow {
         let Some(preview) = self.pending_transform_preview.as_ref() else {
             return div().id("plugin-transform-preview-empty");
         };
-        let summary = if preview.plan.summary.is_empty() {
-            tr("Plugin transform").to_owned()
-        } else {
-            preview.plan.summary.clone()
-        };
+        // Host chrome uses the host language: the guest summary is a plugin's free text and is not
+        // translated. The source line under it still names the plugin, command and edit count.
+        let summary = tr("Plugin transform preview").to_owned();
         let rows = preview.rows.clone();
         let preview_font_family = self.app.settings.editor_font_family.clone();
         let preview_font_size = ui_text_px(&self.app.settings, 10.5);

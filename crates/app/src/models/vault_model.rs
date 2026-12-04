@@ -556,7 +556,10 @@ pub fn unreferenced_tombstones(
 }
 
 impl VaultModel {
-    pub fn prune_unreferenced_clean_documents(&mut self) -> Vec<DocumentId> {
+    pub fn prune_unreferenced_clean_documents(
+        &mut self,
+        keep: &HashSet<DocumentId>,
+    ) -> Vec<DocumentId> {
         let referenced = self
             .tabs
             .iter()
@@ -571,7 +574,8 @@ impl VaultModel {
             .documents
             .iter()
             .filter_map(|(document_id, document)| {
-                (!referenced.contains(&document.file_id)
+                (!keep.contains(document_id)
+                    && !referenced.contains(&document.file_id)
                     && matches!(document.disk.save_state, SaveState::Clean))
                 .then_some((*document_id, document.file_id))
             })

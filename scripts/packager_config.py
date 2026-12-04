@@ -3,8 +3,8 @@
 
 The committed ``packager.json`` is the base configuration; the two numbers that decide *what this
 build is* come from the workspace manifest through :mod:`project_version`, so the packaged artifact
-is named ``InkVault-0.1.0-103-macos-arm64.dmg`` for the same reason the status bar says
-``v0.1.0-103``: one config file, one answer, for the binary and for the bundle (ADR-0221).
+is named ``InkVault-0.1.119-macos-arm64.dmg`` for the same reason the About panel says ``0.1.119``:
+one config file, one answer, for the binary and for the bundle (ADR-0221, ADR-0278).
 
 Why a raw JSON string instead of a file: when ``--config`` points at a *file*,
 cargo-packager changes the working directory to that file's parent before resolving the
@@ -125,9 +125,9 @@ def resolve() -> dict:
             '"Not a directory (os error 20)" without it'
         )
 
-    # The version is derived, not read from the base file: `packager.json` carries the release so the
-    # bundler has something valid on its own, and this is what turns it into `0.1.0-103` — the same
-    # string `crates/app/build.rs` put in the binary (ADR-0221).
+    # The version is derived, not read from the base file: `packager.json` carries the same version so
+    # the bundler has something valid on its own, and this is what hands it to cargo-packager — the
+    # same string `crates/app/build.rs` put in the binary (ADR-0221, ADR-0278).
     set_path(config, "version", project_version.version())
 
     for variable, dotted in ENV_OVERRIDES.items():

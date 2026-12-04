@@ -5,7 +5,7 @@ on:
   workflow_dispatch:
     inputs:
       expected_tag:
-        description: 'Optional release tag to verify (for example v0.1.0)'
+        description: 'Optional release tag to verify (for example 0.1.119)'
         required: false
         type: string
 
@@ -28,7 +28,7 @@ jobs:
           EXPECTED_TAG: ${{ inputs.expected_tag }}
         run: |
           version="$(awk -F '"' '/^version = / {print $2; exit}' Cargo.toml)"
-          test "$EXPECTED_TAG" = "v${version}"
+          test "$EXPECTED_TAG" = "${version}"
       - name: Install the pinned toolchain
         shell: bash
         run: rustup show

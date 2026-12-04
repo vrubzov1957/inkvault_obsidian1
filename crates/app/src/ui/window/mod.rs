@@ -874,6 +874,9 @@ enum NavigationOutcome {
     AlreadyShown,
     /// A locked tab was asked to change its file. Nothing was navigated and nothing moved.
     RefusedLocked,
+    /// The tab's note has a Read Aloud plan, so the file change is waiting for the reader's answer.
+    /// Nothing was navigated yet.
+    DeferredReadAloud,
     /// The file has no surface to navigate to (an unsupported kind), or it is gone from the tree.
     Unsupported,
 }
@@ -2346,6 +2349,29 @@ struct PendingReadAloudDocumentChange {
     resume_after_keep: bool,
 }
 
+/// A Read Aloud plan whose tab/note is not the active one.
+///
+/// Only one plan is active because only one worker plays; the rest keep their immutable plan and the
+/// chunk they were paused on. The document is pinned while it has an entry here, so closing the tab
+/// does not destroy the plan (iteration 119, item 2).
+#[derive(Clone, Debug)]
+struct SuspendedReadAloudPlan {
+    plan: inkvault_core::speech::SpeechPlan,
+    index: usize,
+}
+
+/// The navigation the file-change guard is holding until the reader answers.
+#[derive(Clone, Copy, Debug)]
+enum PendingReadAloudNavigation {
+    File {
+        file_id: FileId,
+        disposition: NavigationDisposition,
+    },
+    History {
+        back: bool,
+    },
+}
+
 /// A queued editor scroll: which source line to bring into view, and where in the viewport it
 /// belongs.
 ///
@@ -2634,6 +2660,14 @@ pub struct WorkspaceWindow {
     pending_tts_consent: Option<PendingTtsConsent>,
     pending_read_aloud_document_change: Option<PendingReadAloudDocumentChange>,
     read_aloud_accepted_stale_revision: Option<(DocumentId, Revision)>,
+    /// Paused plans that belong to other notes. Exactly one plan (`read_aloud`) is active at a time;
+    /// this map is what lets each file keep its own plan (iteration 119, item 2).
+    suspended_read_aloud: HashMap<DocumentId, SuspendedReadAloudPlan>,
+    /// A file change held back because the tab's current note has a Read Aloud plan.
+    pending_read_aloud_navigation: Option<PendingReadAloudNavigation>,
+    /// Set only while the status speaker / reveal opens the spoken file, which must never be
+    /// stopped by the file-change guard it is itself a route to.
+    suppress_read_aloud_file_guard: bool,
     plugin_request_generation: u64,
     plugin_in_flight: Option<u64>,
     plugin_preview_build_in_flight: Option<u64>,
@@ -3534,6 +3568,9 @@ impl WorkspaceWindow {
             pending_tts_consent: None,
             pending_read_aloud_document_change: None,
             read_aloud_accepted_stale_revision: None,
+            suspended_read_aloud: HashMap::new(),
+            pending_read_aloud_navigation: None,
+            suppress_read_aloud_file_guard: false,
             plugin_request_generation: 0,
             plugin_in_flight: None,
             plugin_preview_build_in_flight: None,
@@ -3936,6 +3973,9 @@ impl WorkspaceWindow {
                 changed = true;
             }
         }
+        // Follow the active tab: a note with a stored plan gets it back (paused); a note with none
+        // leaves a background plan playing unless the panel is open (iteration 119, item 2).
+        changed |= self.sync_read_aloud_to_active_document();
         // A session cannot outlive the note it speaks. A plan is `(document_id, revision)`-bound
         // (ADR-0035), and the vault prunes a *clean* document once no tab references it — so
         // closing the tab of a clean note being read leaves a plan naming a document that no longer
@@ -5889,14 +5929,65 @@ impl WorkspaceWindow {
         });
     }
 
-    /// Navigate a tab to `file_id`, and say what actually happened.
+    /// Navigate a tab to `file_id`, holding the request behind the Read Aloud guard when the tab's
+    /// current note has a plan (iteration 119, item 2).
     ///
-    /// The answer exists because navigation has two halves that used to be indistinguishable at the
-    /// call site: *changing the tab* and *the follow-up the gesture wants* (focus the body, reveal a
-    /// row, start a rename). A locked tab deliberately refuses the first half; a caller that assumed
-    /// the second half anyway moved the locked note's caret to its first line — the reader's "create
-    /// a note in a pinned tab and it jumps to the top of the old note" (iteration 90, item 7).
+    /// The guard is only for a change *inside* the active tab. A new tab never replaces the note the
+    /// reader is looking at, so it cannot disturb that note's plan, and a locked tab refuses the
+    /// navigation before the guard so it never asks a question it cannot act on.
     fn navigate_to_file(
+        &mut self,
+        file_id: FileId,
+        disposition: NavigationDisposition,
+    ) -> NavigationOutcome {
+        // A locked tab is pinned to the file it shows. Refusing here rather than only inside the
+        // model is what lets the user be told why the click did nothing, and it keeps the Read Aloud
+        // guard from asking a question the lock already answered.
+        if matches!(disposition, NavigationDisposition::CurrentTab)
+            && self.vault.active_tab_is_locked()
+            && self.vault.active_file() != Some(file_id)
+        {
+            self.show_notice(tr("Tab is locked — unlock it first"));
+            return NavigationOutcome::RefusedLocked;
+        }
+        // Re-selecting the file the current tab already shows is not navigation (iteration 81,
+        // follow-up). It used to run the whole capture → re-create → restore cycle and land the note
+        // back at the top, which is the one thing the reader did not ask for: clicking the row you
+        // are already reading must leave the note exactly where it is. Nothing below would change
+        // any state, so the honest answer is to do nothing but keep the row selected. An image tab
+        // has no document by design, so "the tab already shows it" is decided by the tab itself.
+        let is_image = self
+            .vault
+            .tree
+            .node(file_id)
+            .is_some_and(|node| matches!(&node.kind, VaultNodeKind::Image(_)));
+        if matches!(disposition, NavigationDisposition::CurrentTab)
+            && self.vault.active_file() == Some(file_id)
+            && (self.vault.active_document.is_some() || is_image)
+        {
+            self.vault.selected_node = Some(file_id);
+            self.request_sidebar_reveal_for_active_file();
+            self.context_menu = None;
+            return NavigationOutcome::AlreadyShown;
+        }
+        if matches!(disposition, NavigationDisposition::CurrentTab)
+            && !self.suppress_read_aloud_file_guard
+            && self.vault.active_file() != Some(file_id)
+            && self
+                .vault
+                .active_document
+                .is_some_and(|document_id| self.read_aloud_plan_for_document(document_id))
+        {
+            self.pending_read_aloud_navigation = Some(PendingReadAloudNavigation::File {
+                file_id,
+                disposition,
+            });
+            return NavigationOutcome::DeferredReadAloud;
+        }
+        self.navigate_to_file_now(file_id, disposition)
+    }
+
+    fn navigate_to_file_now(
         &mut self,
         file_id: FileId,
         disposition: NavigationDisposition,
@@ -5921,21 +6012,6 @@ impl WorkspaceWindow {
         {
             self.show_notice(tr("Tab is locked — unlock it first"));
             return NavigationOutcome::RefusedLocked;
-        }
-        // Re-selecting the file the current tab already shows is not navigation (iteration 81,
-        // follow-up). It used to run the whole capture → re-create → restore cycle and land the note
-        // back at the top, which is the one thing the reader did not ask for: clicking the row you
-        // are already reading must leave the note exactly where it is. Nothing below would change
-        // any state, so the honest answer is to do nothing but keep the row selected. An image tab
-        // has no document by design, so "the tab already shows it" is decided by the tab itself.
-        if matches!(disposition, NavigationDisposition::CurrentTab)
-            && self.vault.active_file() == Some(file_id)
-            && (self.vault.active_document.is_some() || is_image)
-        {
-            self.vault.selected_node = Some(file_id);
-            self.request_sidebar_reveal_for_active_file();
-            self.context_menu = None;
-            return NavigationOutcome::AlreadyShown;
         }
         let relative_path = node.relative_path.clone();
         self.capture_active_view_state();
@@ -5973,6 +6049,7 @@ impl WorkspaceWindow {
         if self.editor_focus_mode_active() {
             self.persist_vault_presentation();
         }
+        self.sync_read_aloud_to_active_document();
         NavigationOutcome::Opened
     }
 
@@ -5982,6 +6059,7 @@ impl WorkspaceWindow {
     }
 
     fn open_empty_tab(&mut self) {
+        self.pending_read_aloud_navigation = None;
         self.capture_active_view_state();
         self.search.pending_jump = None;
         self.reset_git_view_for_navigation();
@@ -5999,6 +6077,7 @@ impl WorkspaceWindow {
         if self.vault.active_tab == Some(tab_id) {
             return;
         }
+        self.pending_read_aloud_navigation = None;
         self.capture_active_view_state();
         self.search.pending_jump = None;
         self.reset_git_view_for_navigation();
@@ -6026,9 +6105,32 @@ impl WorkspaceWindow {
                 .touch_spotlight_file(&path, unix_now_ms());
         }
         self.mark_session_dirty();
+        self.sync_read_aloud_to_active_document();
     }
 
     fn navigate_history(&mut self, back: bool) {
+        let has_history = if back {
+            self.vault.can_go_back()
+        } else {
+            self.vault.can_go_forward()
+        };
+        if !has_history {
+            return;
+        }
+        if !self.suppress_read_aloud_file_guard
+            && !self.vault.active_tab_is_locked()
+            && self
+                .vault
+                .active_document
+                .is_some_and(|document_id| self.read_aloud_plan_for_document(document_id))
+        {
+            self.pending_read_aloud_navigation = Some(PendingReadAloudNavigation::History { back });
+            return;
+        }
+        self.navigate_history_now(back);
+    }
+
+    fn navigate_history_now(&mut self, back: bool) {
         // Only warn when the history step would otherwise have happened: a locked tab with nothing
         // to go back to should stay silent rather than claim the lock is what stopped it.
         let has_history = if back {
@@ -6066,6 +6168,7 @@ impl WorkspaceWindow {
                 .touch_spotlight_file(&path, unix_now_ms());
         }
         self.mark_session_dirty();
+        self.sync_read_aloud_to_active_document();
     }
 
     fn capture_active_view_state(&mut self) {
@@ -17569,7 +17672,8 @@ impl WorkspaceWindow {
         for document_id in unreferenced_tombstones(&self.vault.documents, &self.vault.tabs) {
             self.drop_tombstone(document_id);
         }
-        for document_id in self.vault.prune_unreferenced_clean_documents() {
+        let pinned = self.read_aloud_pinned_documents();
+        for document_id in self.vault.prune_unreferenced_clean_documents(&pinned) {
             self.editor.dirty_since.remove(&document_id);
             self.editor.save_in_flight.remove(&document_id);
             self.pending_external_exports.remove(&document_id);
@@ -28819,6 +28923,7 @@ impl Render for WorkspaceWindow {
             let tts_consent_overlay = self.render_tts_consent_overlay(cx);
             let read_aloud_document_change_prompt =
                 self.render_read_aloud_document_change_prompt(cx);
+            let read_aloud_file_change_prompt = self.render_read_aloud_file_change_prompt(cx);
             let vault_switcher = self.render_vault_switcher(cx);
             let activity_rail_plugin_overflow = self.render_activity_rail_plugin_overflow(cx);
             let file_tooltip_overlay = self.render_file_tooltip_overlay(window);
@@ -28894,6 +28999,7 @@ impl Render for WorkspaceWindow {
                     .child(notice)
                     .child(tts_consent_overlay)
                     .child(read_aloud_document_change_prompt)
+                    .child(read_aloud_file_change_prompt)
                     .child(vault_switcher)
                     .child(activity_rail_plugin_overflow)
                     .child(git_history_popup)

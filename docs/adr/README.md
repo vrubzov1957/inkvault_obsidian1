@@ -545,3 +545,13 @@ Changes to the architectural rules in the implementation handbook require an ADR
 - [ADR-0277](0277-iteration-118-the-file-view-can-belong-to-the-vault.md) — the tree-or-flat choice
   can be stored in the vault session behind an opt-in setting, with the app-wide flag as the
   fallback.
+- [ADR-0278](0278-iteration-119-the-version-patch-is-the-iteration.md) — the version's patch number is
+  the iteration (`0.1.119`), the build and scripts refuse a mismatch, and no suffix or `v` prefix is
+  added.
+- [ADR-0279](0279-iteration-119-the-release-body-is-the-changelog.md) — the manual release publishes
+  tag `<version>` and uses the iteration's CHANGELOG section as its body, after the three-platform
+  gates and builds.
+- [ADR-0280](0280-iteration-119-transform-notices-are-host-text.md) — transform notices are host
+  message ids plus the edit count; guest free text and the “one Undo step” tail leave the UI.
+- [ADR-0281](0281-iteration-119-per-file-read-aloud-plans.md) — one active plan per window plus a
+  per-document store of paused plans, with a file-change guard and tab speakers.

@@ -13,8 +13,8 @@
 #   2. `gates` runs the same checks a pull request does (formatting, clippy, the workspace tests).
 #   3. `macos`, `windows` and `linux` build on native runners in parallel, and each uploads an
 #      artifact whose *name* carries the version.
-#   4. `publish` creates tag `v<version>` and a GitHub Release, and uploads every artifact under a
-#      versioned asset name.
+#   4. `publish` creates tag `<version>` (no `v` prefix) and a GitHub Release whose body is the
+#      iteration's CHANGELOG section, and uploads every artifact under a versioned asset name.
 #
 # Nothing is published until every platform succeeded: `publish` needs all three build jobs.
 name: Release
@@ -25,7 +25,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Release tag (default: v<version> from Cargo.toml). Must match the manifest.'
+        description: 'Release tag (default: <version> from Cargo.toml). Must match the manifest; no v prefix.'
         required: false
         type: string
       draft:
@@ -65,7 +65,7 @@ jobs:
           # Actions artifact names below are built from these outputs, which is how a downloaded
           # file can name the build it came from.
           eval "$(python3 scripts/project_version.py --export)"
-          tag="v${VERSION}"
+          tag="${VERSION}"
           if [ -n "$REQUESTED_TAG" ] && [ "$REQUESTED_TAG" != "$tag" ]; then
             printf 'release: the requested tag %s does not match the manifest (%s)\n' \
               "$REQUESTED_TAG" "$tag" >&2
@@ -324,6 +324,17 @@ jobs:
           done
           ls -l release
           test -n "$(ls release)"
+      - name: Write the release notes from the iteration
+        shell: bash
+        env:
+          ITERATION: ${{ needs.prepare.outputs.iteration }}
+        run: |
+          # The release body is the CHANGELOG section a reader can review before the button is
+          # pressed. GitHub's generated commit list is not a release description, which is why this
+          # is a checked input rather than GitHub's generated commit list.
+          python3 scripts/release_notes.py --iteration "$ITERATION" > release-notes.md
+          python3 scripts/release_notes.py --iteration "$ITERATION" --check
+          test -s release-notes.md
       - name: Create the tag and the release
         shell: bash
         env:
@@ -332,9 +343,10 @@ jobs:
           VERSION: ${{ needs.prepare.outputs.version }}
           DRAFT: ${{ needs.prepare.outputs.draft }}
         run: |
-          # `gh release create` creates the tag at the checked-out commit. `--generate-notes` reads
-          # the previous tag, which is why the checkout above keeps the full history.
-          args=(release "release/"* --title "InkVault ${VERSION}" --generate-notes)
+          # `gh release create` creates the tag at the checked-out commit. The tag has no `v`
+          # prefix: the version already ends in the iteration, and a reader asked for one spelling
+          # (iteration 119).
+          args=(release "release/"* --title "InkVault ${VERSION}" --notes-file release-notes.md)
           if [ "$DRAFT" = "true" ]; then
             args+=(--draft)
           fi

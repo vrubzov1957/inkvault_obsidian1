@@ -24,15 +24,10 @@ pub(super) struct AboutFact {
 
 /// The About panel's rows, in reading order.
 ///
-/// A function rather than a constant because the labels are message ids and the values are formatted
-/// (`release · iteration 104`), and a test reads the same function the panel paints.
+/// A function rather than a constant because the labels are message ids and the values are formatted,
+/// and a test reads the same function the panel paints.
 pub(super) fn about_facts() -> Vec<AboutFact> {
     let info = crate::version::build_info();
-    let build = if info.iteration > 0 {
-        format!("{} · iteration {}", info.release, info.iteration)
-    } else {
-        info.release.to_owned()
-    };
     let features = crate::version::build_features();
     let features = if features.is_empty() {
         tr("none").to_owned()
@@ -46,7 +41,7 @@ pub(super) fn about_facts() -> Vec<AboutFact> {
         },
         AboutFact {
             label: tr("Release"),
-            value: build,
+            value: info.release.to_owned(),
         },
         AboutFact {
             label: tr("Build"),
@@ -270,24 +265,23 @@ mod tests {
         assert_eq!(facts.first().map(|fact| fact.label), Some(tr("Version")));
     }
 
-    /// A release build says its release and nothing about an iteration. The row is built from the
-    /// same numbers the panel prints, so it cannot claim `iteration 0` for a tree without one.
+    /// The version *is* the release under the patch-is-iteration scheme, so the two rows agree and
+    /// neither repeats "iteration N" after the number (iteration 119, ADR-0278).
     #[test]
-    fn the_release_row_drops_the_iteration_when_there_is_none() {
+    fn the_release_row_is_the_version_without_a_repeated_iteration() {
         let info = crate::version::build_info();
-        let release = about_facts()
-            .into_iter()
+        let facts = about_facts();
+        let release = facts
+            .iter()
             .find(|fact| fact.label == tr("Release"))
             .expect("a Release row")
-            .value;
-        if info.iteration > 0 {
-            assert_eq!(
-                release,
-                format!("{} · iteration {}", info.release, info.iteration)
-            );
-        } else {
-            assert_eq!(release, info.release);
-            assert!(!release.contains("iteration"));
-        }
+            .value
+            .clone();
+        assert_eq!(release, info.release);
+        assert_eq!(release, info.version);
+        assert!(
+            !release.contains("iteration"),
+            "the version already ends in the iteration: {release}"
+        );
     }
 }

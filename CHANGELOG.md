@@ -1,5 +1,25 @@
 # Changelog
 
+## Iteration 119 — per-file audio plans, a host-owned cleanup notice and a real release path — 2026-12-04
+
+- **Every note keeps its own Read Aloud plan.** Starting a plan in another tab no longer destroys the
+  first one: the reader's note stores its immutable plan and the chunk it was paused on, a tab
+  speaker marks it, and returning to the note restores it paused. Only one plan plays at a time;
+  pressing Play on another plan pauses the one in the background. ADR-0281.
+- **Changing a tab's file asks before dropping its audio plan.** If the note in the tab has a plan,
+  a modal names the plan and offers “Change file” (remove that plan, then navigate) or “Cancel”.
+  A locked tab never shows the question because the lock already refuses the change. The status-bar
+  speaker still goes straight to the note whose audio is playing. ADR-0281.
+- **A cleanup result is announced in one language.** The notice after applying a transform is now
+  host text, built from the edit count; the plugin's English summary and the “one Undo step” tail no
+  longer leak into the Russian UI. ADR-0280.
+- **The version is `0.1.<iteration>`.** `0.1.119` replaces `0.1.0-119` in the binary, the packaging
+  scripts, the About panel and the release tag; the patch number and the iteration must agree.
+  ADR-0278.
+- **The release pipeline publishes a real release.** Manual dispatch prepares the version, runs the
+  macOS/Windows/Linux gates and builds, then publishes tag `0.1.119` (no `v`) with the iteration's
+  CHANGELOG section as the release description and the three portable packages as assets. ADR-0279.
+
 ## Iteration 118 — an honest diff thumb, real cleanup edits, longer rules and per-vault views — 2026-12-04
 
 - **The Markdown cleanup preview's scrollbar describes the whole file from its first frame.** The diff
