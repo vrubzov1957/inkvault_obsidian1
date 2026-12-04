@@ -63,7 +63,14 @@ signing secrets are configured. Both are recorded with manual steps below.
    `scripts/release_notes.py --iteration 119` (the CHANGELOG section plus a portable-download
    footer), then uploads every versioned asset and checksums. Evidence: `.github/workflows/release.yml`,
    `scripts/release_notes.py`, `docs/release/cross-platform-packaging.md`; ADR-0279; guard `PY119C`.
-6. **The dependency policy runs again — done, and it was required for a real gate.** The first
+6. **A formula cover no longer clips a neighbouring bracket — done.** The inline-formula source
+   cover still bleeds 1–3 px to hide the source `\` corner and the spell wave, but only on a side
+   that faces whitespace or a line edge. `($\sum |I + iQ|^2$)` keeps both parentheses; a spaced
+   formula keeps the iteration-118 fix. Evidence: `inline_formula_bleed_sides` and the mask bounds
+   in `crates/app/src/ui/window/inline_math.rs`; tests `the_cover_bleeds_only_into_whitespace` and
+   the extended `the_formula_cover_bleeds_past_the_measured_run_without_growing_vertically`;
+   ADR-0283.
+7. **The dependency policy runs again — done, and it was required for a real gate.** The first
    `cargo deny check` in CI exposed drift hidden by the manual-only job. Compatible updates were
    taken (`url` 2.5.9, `async-executor` 1.14.1, `pin-project-lite` 0.2.19), internal path edges now
    carry versions, the allow list names the licences actually in the graph, and each remaining
@@ -80,6 +87,7 @@ signing secrets are configured. Both are recorded with manual steps below.
 | `crates/app/src/ui/window/mod.rs` | modified | Navigation guard wrapper, pending navigation, prune pinning, prompt overlay |
 | `crates/app/src/models/vault_model.rs` | modified | `prune_unreferenced_clean_documents(keep)` honours pinned documents |
 | `crates/app/src/ui/window/plugins.rs` | modified | Host-owned transform notices and preview title; guest summary diagnostic only |
+| `crates/app/src/ui/window/inline_math.rs` | modified | Formula cover bleeds only into whitespace, keeping a flush bracket visible |
 | `crates/app/assets/locales/ru.json` | modified | New host message ids; removed undo-tail id |
 | `crates/app/build.rs`, `crates/app/src/version.rs`, `crates/app/src/ui/window/about.rs` | modified | `0.1.<iteration>` version, mismatch checks, About row |
 | `Cargo.toml`, `Cargo.lock`, `packager.json`, `scripts/packager_config.py`, `Justfile` | modified | Version/patch scheme, internal path versions, compatible dependency updates |
@@ -169,6 +177,11 @@ signing secrets are configured. Both are recorded with manual steps below.
   workflow now distinguishes an ad-hoc signature (expected rejection, reported) from a Developer ID
   build (must pass), so an unsigned release can still be verified without pretending Gatekeeper
   accepted it.
+- A third Windows CI run found that `Utf8PathBuf::from_path_buf` keeps the host separator, so a scan
+  on Windows produced `notes\daily.md` and every backend rejected it as `InvalidPath`; nested notes
+  could not be loaded. `VaultRoot::relative_utf8`, the scan and the external workspace now share
+  `normalized_relative`, which replaces the separator on Windows and leaves a literal backslash
+  alone on Unix.
 
 **Fixed errors and their regression tests** (failed before the fix):
 - `a_suspended_plan_round_trips_without_playing` covers a plan leaving and re-entering the active
@@ -209,8 +222,10 @@ gh workflow run release.yml --ref iteration-119
 4. Lock A's tab and click another file: no modal, only the lock notice (same for back/forward).
 5. While B is playing and another tab is in front, press the status-bar speaker: it opens B and the
    player.
-6. Settings → About shows `0.1.119` once, with no separate “iteration 119”.
-7. Dispatch Release for `0.1.119`: the tag is `0.1.119` (no `v`), the release body is the CHANGELOG
+6. Write `($\sum |I + iQ|^2$)` in a note: both parentheses are fully visible and the formula is
+   typeset between them. Write ` $\sum$ ` with spaces: the LaTeX fringe stays covered.
+7. Settings → About shows `0.1.119` once, with no separate “iteration 119”.
+8. Dispatch Release for `0.1.119`: the tag is `0.1.119` (no `v`), the release body is the CHANGELOG
    section, and the assets are the macOS dmg/zip, the Windows zip and the Linux tarball with
    checksums.
 

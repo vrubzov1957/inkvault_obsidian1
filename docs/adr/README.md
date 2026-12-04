@@ -558,3 +558,6 @@ Changes to the architectural rules in the implementation handbook require an ADR
 - [ADR-0282](0282-iteration-119-the-dependency-policy-names-its-accepted-risks.md) — the dependency
   gate takes its compatible updates, versions internal path edges and names every accepted
   advisory with the pinned dependency that owns it.
+- [ADR-0283](0283-iteration-119-correction-the-formula-cover-bleeds-only-into-whitespace.md) — the
+  inline-formula source cover bleeds only into whitespace, so a bracket written flush against
+  `$…$` is not clipped by the cover.

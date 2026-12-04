@@ -59,6 +59,12 @@ pub(super) struct InlineMathPicture {
     pub image: Arc<gpui::RenderImage>,
     pub width: u32,
     pub height: u32,
+    /// Whether the cover may reach past the span on this side. It may only reach into whitespace:
+    /// the bleed exists to hide a glyph's ink and the spell wave, but a parenthesis written flush
+    /// against the formula has ink of its own in the same pixels, and covering it is the reader's
+    /// "the brackets are cut" report (iteration 119, item 5).
+    pub bleed_left: bool,
+    pub bleed_right: bool,
 }
 
 /// How large to draw a formula inside a span of `span_width` × `line_height`.
@@ -121,12 +127,35 @@ pub(super) fn inline_formula_mask_bleed(line_height: f32) -> f32 {
 pub(super) fn inline_formula_mask_bounds(
     rect: &gpui::Bounds<Pixels>,
     line_height: Pixels,
+    bleed_left: bool,
+    bleed_right: bool,
 ) -> gpui::Bounds<Pixels> {
-    let bleed = px(inline_formula_mask_bleed(f32::from(line_height)));
+    let bleed = inline_formula_mask_bleed(f32::from(line_height));
+    let left = if bleed_left { bleed } else { 0.0 };
+    let right = if bleed_right { bleed } else { 0.0 };
     gpui::Bounds::new(
-        Point::new(rect.origin.x - bleed, rect.origin.y),
-        size(rect.size.width + bleed * 2.0, line_height),
+        Point::new(rect.origin.x - px(left), rect.origin.y),
+        size(rect.size.width + px(left + right), line_height),
     )
+}
+
+/// Which horizontal sides of a formula may take the source-cover bleed.
+///
+/// The bleed hides a pixel of the source glyph's ink and the spell wave, but it must not paint over
+/// a neighbouring glyph. A formula written flush against `(` or `,` therefore gets no bleed on that
+/// side; a formula surrounded by spaces (or at a line edge) keeps it. The span is the whole `$…$`,
+/// so the character inspected is the one the reader sees next to the formula, not the marker.
+#[must_use]
+pub(super) fn inline_formula_bleed_sides(source: &str, span: &Range<SourceOffset>) -> (bool, bool) {
+    let whitespace_before = source
+        .get(..span.start.0)
+        .and_then(|text| text.chars().next_back())
+        .is_none_or(char::is_whitespace);
+    let whitespace_after = source
+        .get(span.end.0..)
+        .and_then(|text| text.chars().next())
+        .is_none_or(char::is_whitespace);
+    (whitespace_before, whitespace_after)
 }
 
 /// Where a `width`-wide picture starts inside a span of `rect_width` at `rect_left`.
@@ -271,7 +300,15 @@ pub(super) fn inline_math_overlay(
                     // union box — a union of two rows would paint over the text *beside* the formula
                     // on both of them.
                     for rect in &rects {
-                        window.paint_quad(fill(inline_formula_mask_bounds(rect, band), mask));
+                        window.paint_quad(fill(
+                            inline_formula_mask_bounds(
+                                rect,
+                                band,
+                                picture.bleed_left,
+                                picture.bleed_right,
+                            ),
+                            mask,
+                        ));
                     }
                     // Centred in the line box rather than baseline-aligned: the raster carries its
                     // own padding, so its baseline is not the text's, and centring is the only
@@ -338,11 +375,14 @@ pub(super) fn inline_math_pictures(
             height,
         } = state
         {
+            let (bleed_left, bleed_right) = inline_formula_bleed_sides(source, &span.source);
             pictures.push(InlineMathPicture {
                 visible: span.visible.clone(),
                 image,
                 width,
                 height,
+                bleed_left,
+                bleed_right,
             });
         }
     }
@@ -366,14 +406,44 @@ mod tests {
         let band = px(17.0);
         let bleed = inline_formula_mask_bleed(17.0);
         assert!((1.0..=3.0).contains(&bleed));
-        let cover = inline_formula_mask_bounds(&rect, band);
+        let cover = inline_formula_mask_bounds(&rect, band, true, true);
         assert_eq!(f32::from(cover.origin.x), 10.0 - bleed);
         assert_eq!(f32::from(cover.origin.y), 4.0);
         assert_eq!(f32::from(cover.size.width), 40.0 + bleed * 2.0);
         assert_eq!(cover.size.height, band);
+        // Flush against a bracket the cover stops at the measured edge on that side.
+        let flush = inline_formula_mask_bounds(&rect, band, false, false);
+        assert_eq!(f32::from(flush.origin.x), 10.0);
+        assert_eq!(f32::from(flush.size.width), 40.0);
+        let left_only = inline_formula_mask_bounds(&rect, band, true, false);
+        assert_eq!(f32::from(left_only.origin.x), 10.0 - bleed);
+        assert_eq!(f32::from(left_only.size.width), 40.0 + bleed);
         // The bleed follows the line rather than a fixed device-pixel fringe.
         assert!(inline_formula_mask_bleed(34.0) > inline_formula_mask_bleed(17.0));
         assert_eq!(inline_formula_mask_bleed(0.0), 1.0);
+    }
+
+    /// The reader's second report: `($\sum |I + iQ|^2$)` lost the brackets because the cover's
+    /// bleed painted over them. The bleed belongs to whitespace only.
+    #[test]
+    fn the_cover_bleeds_only_into_whitespace() {
+        let source = "ей ($\\sum |I + iQ|^2$), увидим";
+        let start = source.find('$').expect("opening marker");
+        let end = source.rfind('$').expect("closing marker") + 1;
+        assert_eq!(
+            inline_formula_bleed_sides(source, &span(start..end)),
+            (false, false)
+        );
+        let spaced = "ей $\\sum$ видим";
+        let start = spaced.find('$').expect("opening marker");
+        let end = spaced.rfind('$').expect("closing marker") + 1;
+        assert_eq!(
+            inline_formula_bleed_sides(spaced, &span(start..end)),
+            (true, true)
+        );
+        // A line edge is not a glyph: both sides may bleed there.
+        let alone = "$x$";
+        assert_eq!(inline_formula_bleed_sides(alone, &span(0..3)), (true, true));
     }
 
     #[test]

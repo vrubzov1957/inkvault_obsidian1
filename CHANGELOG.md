@@ -26,6 +26,9 @@
 - **Windows fixes found by the release matrix.** Creating an encrypted vault no longer fails with
   `SyncIncomplete` (the flush used a read-only handle), the bundled Hunspell dictionaries keep
   their checksums across a checkout, and four tests no longer assume Unix separators or paths.
+- **A formula no longer covers a bracket written against it.** The source cover's pixel bleed now
+  applies only to a side that faces whitespace, so `($\sum |I + iQ|^2$)` keeps both parentheses
+  while a spaced formula still hides the LaTeX fringe. ADR-0283.
 
 ## Iteration 118 — an honest diff thumb, real cleanup edits, longer rules and per-vault views — 2026-12-04
 
