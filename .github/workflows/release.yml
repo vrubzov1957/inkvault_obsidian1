@@ -368,7 +368,7 @@ jobs:
           # `gh release create` creates the tag at the checked-out commit. The tag has no `v`
           # prefix: the version already ends in the iteration, and a reader asked for one spelling
           # (iteration 119).
-          args=(release "release/"* --title "InkVault ${VERSION}" --notes-file release-notes.md)
+          args=(release create "release/"* --title "InkVault ${VERSION}" --notes-file release-notes.md)
           if [ "$DRAFT" = "true" ]; then
             args+=(--draft)
           fi
