@@ -179,6 +179,16 @@ requested_identity="$(config_field macos.signingIdentity)"
 # also needs it defined.
 developer_id=""
 
+# GitHub Actions renders an unset secret as an *empty string*, and cargo-packager starts notarytool
+# when the credential variables exist rather than when they are non-empty. An ad-hoc build then dies
+# in notarytool with "Team ID must be at least 3 characters" after the whole build (iteration 119).
+# Remove the empty ones so "not configured" is the same thing here and in CI.
+for credential in APPLE_ID APPLE_PASSWORD APPLE_TEAM_ID APPLE_KEYCHAIN_PROFILE; do
+    if [ -z "${!credential:-}" ]; then
+        unset "$credential"
+    fi
+done
+
 notarization_configured=0
 if [ -n "${APPLE_KEYCHAIN_PROFILE:-}" ] ||
     { [ -n "${APPLE_ID:-}" ] && [ -n "${APPLE_PASSWORD:-}" ] && [ -n "${APPLE_TEAM_ID:-}" ]; }; then

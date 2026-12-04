@@ -138,6 +138,19 @@ signing secrets are configured. Both are recorded with manual steps below.
   by name resolved the runner's default channel and two of them started rustup installs at once.
   The script now exports the resolved `rustc` and puts its directory first, as
   `cargo_toolchain.sh --run` already did.
+- The second Windows release job then failed in `openssl-src`: Git for Windows ships a stripped
+  `perl` that cannot run OpenSSL's `Configure`. The workflow probes for the module OpenSSL needs,
+  installs Strawberry Perl only when the probe fails, and `package_windows.sh` builds through
+  `cargo_toolchain.sh --run`, which runs the same check for a developer.
+- The macOS CI job failed two `NSSpellChecker` tests because that runner's spell service flags
+  nothing, not even a known typo; the same tests pass on a developer Mac. Both tests now skip only
+  when `CI` is set and a probe scan is empty, and print why, so a real regression on a machine with
+  a working service still fails.
+- The first macOS release package (ad-hoc, because no certificate is configured) died in
+  `notarytool` with empty credentials: GitHub renders an unset secret as an empty string, and
+  `cargo-packager` starts notarization when the variables exist rather than when they are non-empty.
+  `package_macos.sh` now unsets the empty credential variables, so "not configured" means the same
+  thing locally and in CI.
 
 **Fixed errors and their regression tests** (failed before the fix):
 - `a_suspended_plan_round_trips_without_playing` covers a plan leaving and re-entering the active
@@ -188,6 +201,7 @@ gh workflow run release.yml --ref iteration-119
 | Item | Reason | Evidence |
 |---|---|---|
 | Live window/pointer verification of items 1–3 | No second GUI session was launched against the reader's running app | manual steps above |
+| macOS system-spellcheck tests on the CI runner | The runner's spell service returns no misspellings; the tests skip under `CI` only after an empty probe, and run on a developer Mac | the two test helpers in `platform/macos*.rs` |
 | macOS signing/notarization | The workflow ad-hoc signs when `APPLE_CERTIFICATE`/`APPLE_SIGNING_IDENTITY` are absent | `release.yml` “Import the Developer ID certificate” step |
 | Removing the accepted dependency advisories | They belong to pinned runtime/crypto generations whose migrations are their own iterations | ADR-0282 |
 
