@@ -181,8 +181,10 @@ signing secrets are configured. Both are recorded with manual steps below.
 - The publish job could not resolve `actions/download-artifact@v7.0.1` (no such release). It was
   moved to `v8.0.2`, the current major Dependabot already points at; the other Actions pins exist.
 - The publish command itself was missing the `create` subcommand (`args=(release …)`), a latent
-  error from the workflow's first version that no run had reached. It is now
-  `gh release create …`, which is what `gh release` expects before any tag or asset.
+  error from the workflow's first version that no run had reached. After adding it, the first
+  positional was still the asset glob, so `gh` named the release and tag after
+  `release/INSTALL.txt`; that throwaway release was deleted and the command now passes `"$TAG"`
+  explicitly. A source guard pins the tag position so it cannot regress.
 - A third Windows CI run found that `Utf8PathBuf::from_path_buf` keeps the host separator, so a scan
   on Windows produced `notes\daily.md` and every backend rejected it as `InvalidPath`; nested notes
   could not be loaded. `VaultRoot::relative_utf8`, the scan and the external workspace now share

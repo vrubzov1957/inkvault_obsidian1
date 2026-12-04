@@ -14966,6 +14966,9 @@ assert "tag=\"${VERSION}\"" in release, "the tag still carries the v prefix"
 assert "\"v${VERSION}\"" not in release, "a v-prefixed tag is back"
 assert "--generate-notes" not in release, "the release body is a generated commit list again"
 assert "--notes-file release-notes.md" in release, "the release has no notes file"
+assert "create \"$TAG\"" in release, (
+    "the release command omits the tag and names the release after its first asset"
+)
 assert "scripts/release_notes.py" in release, "the workflow does not build the release body"
 notes = read("scripts/release_notes.py")
 assert "## Iteration {iteration}" in notes, "the notes extractor does not read the CHANGELOG"
