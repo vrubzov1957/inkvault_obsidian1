@@ -62,7 +62,10 @@ signing secrets are configured. Both are recorded with manual steps below.
    `PY119D`.
 5. **The manual release publishes a real release — done.** Dispatch reads the manifest, refuses a
    mismatched or existing tag, runs formatting/clippy/tests/deny on Linux and builds macOS arm64,
-   Windows x86_64 and Linux x86_64. Publish creates tag `0.1.119` and a release whose body is
+   Windows x86_64 and Linux x86_64. The README now links the release page and gives the download,
+   launch and checksum steps per platform, including
+   `xattr -dr com.apple.quarantine /Applications/InkVault.app` for the ad-hoc macOS app. Publish
+   creates tag `0.1.119` and a release whose body is
    `scripts/release_notes.py --iteration 119` (the CHANGELOG section plus a portable-download
    footer), then uploads every versioned asset and checksums. Evidence: `.github/workflows/release.yml`,
    `scripts/release_notes.py`, `docs/release/cross-platform-packaging.md`; ADR-0279; guard `PY119C`.
@@ -100,6 +103,7 @@ signing secrets are configured. Both are recorded with manual steps below.
 | `.github/workflows/release.yml`, `.github/workflows/release-macos.yml`, `.github/workflows/ci.yml` | modified | V-less tag at the built commit, notes file, three platforms, Linux gates, Windows Perl step |
 | `scripts/package_macos.sh`, `scripts/package_windows.sh` | modified | Empty notarization variables dropped; Windows build pinned to its compiler and full Perl |
 | `.gitattributes`, `crates/core/src/paths.rs`, `crates/core/src/vault/scan.rs`, `crates/core/src/external_workspace.rs`, `crates/core/src/vault/storage/oxcrypt.rs` | new/modified | Spelling data `-text`; logical Windows separators; writable-handle sync |
+| `README.md` | modified | Download/install steps per platform, macOS quarantine command and checksum checks |
 | `docs/release/cross-platform-packaging.md` | modified | The three native packages and the no-`v` tag |
 | `docs/adr/0278…0283`, `docs/adr/0221-…`, `docs/adr/README.md`, `CHANGELOG.md` | new/modified | Decisions, amendment and user-visible log |
 | `docs/working/inkvault-iteration-119-worklog.md` | new | Iteration memory |
@@ -133,7 +137,7 @@ signing secrets are configured. Both are recorded with manual steps below.
 | `just audit-source` | passed | `SUMMARY: PASS=1031 FAIL=0 TOTAL=22000ms` |
 | `scripts/i18n_catalog.py --check --coverage` | passed | every catalog covers all 1012 message ids |
 | `scripts/project_version.py --check` | passed | `0.1.119 (release 0.1.119, iteration 119)` |
-| `scripts/release_notes.py --iteration 119 --check` | passed | 2665-byte body (CHANGELOG section plus footer) |
+| `scripts/release_notes.py --iteration 119 --check` | passed | body valid; 2665 bytes at publish |
 | `cargo deny check` | passed | `advisories ok, bans ok, licenses ok, sources ok` |
 | `cargo test --manifest-path plugins/markdown-cleanup/Cargo.toml --locked` | passed | the sample lock now names `inkvault-markdown-cleanup` 0.1.119 |
 | GitHub Actions `ci.yml` | passed | [run 47409835522](https://github.com/vrubzov1957/inkvault_obsidian1/actions/runs/47409835522) on `bc3d848`: policy, plugin components and the macOS/Windows/Linux test matrix all green |

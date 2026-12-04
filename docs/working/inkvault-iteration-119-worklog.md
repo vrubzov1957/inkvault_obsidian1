@@ -142,6 +142,7 @@ Constraints from the user and the repository:
 | 2026-12-04 | `scripts/release_notes.py --iteration 119 --check` | passed | 2665-byte release body |
 | 2026-12-04 | `cargo deny check` | passed | `advisories ok, bans ok, licenses ok, sources ok`, after ADR-0282 |
 | 2026-12-04 | `just test` (final) | passed | 1447 passed, 0 failed, 2 ignored |
-| 2026-12-04 | `just audit-source` (final) | passed | `SUMMARY: PASS=1031 FAIL=0` |
+| 2026-12-04 | `just audit-source` (final) | passed | `SUMMARY: PASS=1032 FAIL=0`, including the README install guard |
 | 2026-12-04 | GitHub Actions `ci.yml` | passed | run 47409835522 on `bc3d848`: policy, plugins and macOS/Windows/Linux tests |
 | 2026-12-04 | GitHub Actions `release.yml` | passed | run 47424679879: three builds and publish; tag `0.1.119` at `cda0df9` |
+| 2026-12-04 | README install instructions | added | release link, three archives, quarantine command and checksums; guard `PY119E` |

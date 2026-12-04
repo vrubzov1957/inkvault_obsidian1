@@ -29,6 +29,9 @@
 - **A formula no longer covers a bracket written against it.** The source cover's pixel bleed now
   applies only to a side that faces whitespace, so `($\sum |I + iQ|^2$)` keeps both parentheses
   while a spaced formula still hides the LaTeX fringe. ADR-0283.
+- **The README now says how to install a release.** It names the macOS, Windows and Linux archives,
+  gives the launch steps, and includes `xattr -dr com.apple.quarantine /Applications/InkVault.app`
+  for the ad-hoc macOS package; the checksum commands are beside them.
 
 ## Iteration 118 — an honest diff thumb, real cleanup edits, longer rules and per-vault views — 2026-12-04
 
