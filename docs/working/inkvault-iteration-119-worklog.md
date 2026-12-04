@@ -128,6 +128,10 @@ Constraints from the user and the repository:
   logical spelling. These are product fixes, not test-only ones.
 - **Formula cover.** The iteration-118 bleed painted over a bracket written flush against `$…$`; the
   cover now bleeds only into whitespace (ADR-0283).
+- **Post-release Actions policy.** Every workflow is `workflow_dispatch`-only and Dependabot is fully
+  commented out while this is the temporary public repository; each header says where the event
+  triggers return (ADR-0284). Guard `PY119F` refuses a new automatic trigger or an active Dependabot
+  config.
 
 ## Verification log
 
@@ -146,3 +150,4 @@ Constraints from the user and the repository:
 | 2026-12-04 | GitHub Actions `ci.yml` | passed | run 47409835522 on `bc3d848`: policy, plugins and macOS/Windows/Linux tests |
 | 2026-12-04 | GitHub Actions `release.yml` | passed | run 47424679879: three builds and publish; tag `0.1.119` at `cda0df9` |
 | 2026-12-04 | README install instructions | added | release link, three archives, quarantine command and checksums; guard `PY119E` |
+| 2026-12-05 | Actions manual-only audit | passed | all five workflows `workflow_dispatch`-only, Dependabot commented; guard `PY119F`, `PASS=1033 FAIL=0` |

@@ -561,3 +561,6 @@ Changes to the architectural rules in the implementation handbook require an ADR
 - [ADR-0283](0283-iteration-119-correction-the-formula-cover-bleeds-only-into-whitespace.md) — the
   inline-formula source cover bleeds only into whitespace, so a bracket written flush against
   `$…$` is not clipped by the cover.
+- [ADR-0284](0284-iteration-119-actions-stay-manual-on-the-temporary-repository.md) — every workflow
+  is `workflow_dispatch`-only and Dependabot stays off while this is the temporary repository; the
+  event triggers are commented with the permanent repository as their home.

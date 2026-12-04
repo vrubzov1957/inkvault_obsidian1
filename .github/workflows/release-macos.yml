@@ -1,6 +1,8 @@
 name: Release macOS
 run-name: Release macOS${{ inputs.expected_tag && format(' · {0}', inputs.expected_tag) || '' }}
 
+# Manual-only on this temporary public repository: a release is a decision, and a macOS build must
+# not start from a push, tag or schedule. Event triggers belong on the permanent repository.
 on:
   workflow_dispatch:
     inputs:

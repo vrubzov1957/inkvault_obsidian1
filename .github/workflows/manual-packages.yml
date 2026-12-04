@@ -1,5 +1,8 @@
 name: Manual packages
 
+# Manual-only by design on this temporary public repository: packaging is a deliberate hand-off,
+# never an event. A permanent repository may add a tag trigger later; this one must not start runs
+# on its own.
 on:
   workflow_dispatch:
 

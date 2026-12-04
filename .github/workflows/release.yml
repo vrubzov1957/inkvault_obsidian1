@@ -1,5 +1,9 @@
 # The one release pipeline (iteration 104, item 2e).
 #
+# Manual-only on this temporary public repository: no push, tag, release or schedule trigger. Every
+# run starts from the Actions tab, so nothing spends minutes or publishes from this tree on its own.
+# Event-driven releases are a decision for the permanent public repository, not this one.
+#
 # Manual by design: the maintainers decide *when* a version ships, and the version itself lives in
 # `Cargo.toml` — `[workspace.package] version` and `[workspace.metadata.inkvault] iteration` — which
 # `scripts/project_version.py` reads. Nothing in this file spells a version, and nothing in it edits

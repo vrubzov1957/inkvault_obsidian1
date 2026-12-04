@@ -15036,6 +15036,46 @@ assert "./InkVault/inkvault" in readme, "the README does not say how to launch t
 print("ok")
 PY119E'
 
+check "Iteration 119 Actions stay manual on the temporary repository" bash -c 'python3 -S - <<"PY119F"
+import re
+from pathlib import Path
+
+
+def on_block(text):
+    lines = text.splitlines()
+    start = next(index for index, line in enumerate(lines) if line.rstrip() == "on:")
+    block = []
+    for line in lines[start + 1 :]:
+        if line and not line.startswith((" ", "\t", "#")):
+            break
+        block.append(line)
+    return "\n".join(block)
+
+
+automatic = re.compile(
+    r"^  (push|pull_request|pull_request_target|schedule|release|workflow_run|workflow_call|repository_dispatch):",
+    re.MULTILINE,
+)
+workflows = sorted(Path(".github/workflows").glob("*.yml"))
+assert len(workflows) == 5, "a workflow appeared or disappeared without this guard being checked"
+for path in workflows:
+    text = path.read_text(encoding="utf-8")
+    assert "workflow_dispatch:" in text, f"{path.name} lost its manual trigger"
+    assert not automatic.search(on_block(text)), f"{path.name} has an automatic event trigger"
+    head = text.split("on:", 1)[0]
+    assert "temporary" in head and "permanent" in head, (
+        f"{path.name} does not say why it is manual and where automation returns"
+    )
+dependabot = Path(".github/dependabot.yml").read_text(encoding="utf-8")
+assert all(
+    not line.strip() or line.lstrip().startswith("#") for line in dependabot.splitlines()
+), "dependabot.yml is active again"
+assert "permanent public repository" in dependabot, (
+    "dependabot.yml does not say where updates return"
+)
+print("ok")
+PY119F'
+
 check "Iteration 110 the iteration has its documents and the case book has its cases" bash -c 'python3 -S - <<"PY110C"
 import re
 from pathlib import Path

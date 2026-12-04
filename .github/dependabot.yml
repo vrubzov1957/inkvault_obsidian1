@@ -1,11 +1,13 @@
-# Auto-run disabled 2026-09-20 to stop spending GitHub Actions minutes.
+# Auto-run disabled while this repository is temporary. Nothing here may start on its own: no
+# scheduled pull requests, no automatic Actions runs, no traffic against a tree that is about to be
+# replaced.
 #
-# Dependabot version updates only run while this file carries an active config,
-# so commenting the whole thing out switches them off. To re-enable, uncomment
-# everything below — the configuration itself is unchanged.
+# Dependabot version updates only run while this file carries an active config, so commenting the
+# whole thing out switches them off. Dependabot *security* updates are a separate repository setting
+# and are disabled there as well.
 #
-# Note: Dependabot *security* updates are a separate repository setting driven
-# by alerts, not by this file, and are left as they were.
+# Re-enable both together on the permanent public repository: uncomment the config below and turn
+# security updates back on in Settings -> Code security. The configuration itself is unchanged.
 #
 # version: 2
 # updates:

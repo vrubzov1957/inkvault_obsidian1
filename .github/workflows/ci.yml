@@ -1,12 +1,15 @@
 name: CI
 
+# Manual-only on this temporary public repository. There is no push, pull_request, schedule,
+# release or workflow_run trigger: every run starts from the Actions tab. Automatic runs will be
+# restored when the project moves to its permanent public repository, not on this temporary one.
 on:
-  # Auto-run disabled 2026-09-20 to stop spending GitHub Actions minutes.
-  # Uncomment the trigger below to re-enable automatic runs.
+  # Disabled while the repository is temporary: an event-driven run here spends Actions minutes and
+  # validates a tree that is about to be replaced. Uncomment pull_request on the permanent repository.
   # pull_request:
   workflow_dispatch:
 
-# Intentionally no push trigger during the current stabilization phase.
+# Intentionally no push trigger while the repository is temporary.
 concurrency:
   group: ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: true

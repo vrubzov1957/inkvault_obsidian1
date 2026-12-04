@@ -1,6 +1,9 @@
 name: Scheduled audit
 
+# Manual-only on this temporary public repository: the nightly audit is triggered by hand until the
+# project moves to its permanent public repository. Restore the schedule there, not here.
 on:
+  # Restore on the permanent repository; every run costs Actions minutes and this tree is temporary.
   # schedule:
   #   - cron: '17 3 * * *'
   workflow_dispatch:
