@@ -1,6 +1,6 @@
 # InkVault iteration 120 worklog
 
-**Started:** 2026-12-05 · **Status:** implementation complete, final gates running · **Base:** `63cd733` (iteration 119)
+**Started:** 2026-12-05 · **Status:** complete (report PARTIAL for the live GUI pass) · **Base:** `63cd733` (iteration 119)
 
 ## Task intake
 
