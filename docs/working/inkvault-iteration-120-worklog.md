@@ -2,6 +2,12 @@
 
 **Started:** 2026-12-05 · **Status:** complete (report PARTIAL for the live GUI pass) · **Base:** `63cd733` (iteration 119)
 
+> **Follow-up, 2026-12-06.** The first pass still keyed the row and the plan store by note. The
+> reader then reported that opening the row made it appear in every tab and that switching tabs
+> paused the audio. The implementation was reworked to key both by tab; see
+> [Follow-up: per-tab plans](#follow-up-per-tab-plans-2026-12-06). The earlier plan and decisions
+> below are kept as history and are superseded by ADR-0286.
+
 ## Task intake
 
 The reader reports one concrete defect in the iteration-119 Read Aloud work and asks for the
@@ -110,3 +116,52 @@ document pinning through prune. The defect is in the **panel** state, not the pl
 | 2026-12-05 | `just clippy` | passed | `-D warnings`; only the pre-existing `block 0.1.6` future-incompat note |
 | 2026-12-05 | `cargo deny check` | passed | after `wasmtime`/`wasmtime-wasi` 48.0.11 and the ignore cleanup |
 | 2026-12-05 | `just check-compile` | passed | final incremental run on `0.1.120` |
+
+## Follow-up: per-tab plans (2026-12-06)
+
+The reader's second report showed that per-note identity was still wrong:
+
+- opening the row from the plugin rail showed it in every tab;
+- switching tabs stopped the plan that was playing;
+- two tabs showing the same note shared one plan, one chunk position and one highlight.
+
+The audio pipeline is still single. The reader described the intended shape precisely: plans are
+fully tab-independent; the shared pipeline just follows whichever plan is the current source, and
+starting audio in another tab pauses the previous source.
+
+### Decisions
+
+- `ReadAloudPanel { open: HashSet<TabId>, focus_hidden: bool }`. There is no window-wide `enabled`
+  switch any more. `−`/`×` remove one tab; focus mode only sets `focus_hidden`.
+- `suspended_read_aloud: HashMap<TabId, SuspendedReadAloudPlan>` stores paused plans by tab.
+- `read_aloud_tab: Option<TabId>` names the tab that owns `ReadAloudState` and the worker. Starting a
+  plan in another tab stores the current plan under its owner first; a tab switch never does.
+- `read_aloud_tab_plan`, `read_aloud_tab_index`, `read_aloud_tab_status` and
+  `read_aloud_active_segment` answer about a tab. The player row, preview, counter, timeline, text
+  highlight and in-chunk band all use them.
+- Tab speakers are grey for any stored/paused plan and accented only for the audible owner. The
+  status-bar speaker activates the owner tab before revealing the position.
+- Keyboard transport acts on the active tab; OS media keys act on the audio owner.
+- Close deletes one tab's plan; closing a tab calls `forget_read_aloud_tab`. `prune_read_aloud_tabs`
+  replaces the old tab-switch sync and only drops unreachable state.
+- Focus mode hides all rows without forgetting the open set (ADR-0007).
+
+### Verification
+
+| Date | Command | Result | Notes |
+|---|---|---|---|
+| 2026-12-06 | `just fmt` / `just fmt-check` | passed | after the per-tab edits |
+| 2026-12-06 | `just check-compile` | passed | workspace compiles |
+| 2026-12-06 | `just test -- read_aloud` | passed | 43 focused Read Aloud tests, including the per-tab panel, marker and position rules |
+| 2026-12-06 | `just test` | passed | 1452 passed, 0 failed, 2 ignored |
+| 2026-12-06 | `just clippy` | passed | `-D warnings`; only the pre-existing `block 0.1.6` future-incompat note |
+| 2026-12-06 | `just audit-source` | passed | `SUMMARY: PASS=1034 FAIL=0`, `PY120A` proves the per-tab shape |
+| 2026-12-06 | `cargo deny check` | passed | Wasmtime 48.0.11; no 48-line ignores left |
+| 2026-12-06 | version / i18n checks | passed | `0.1.120`, 1012 message ids |
+
+### Remaining limitation
+
+The live GUI pass is still not run against the reader's running app and vault. The report lists the
+manual steps: open the row in one tab, start audio in another, switch tabs without a pause, verify
+independent chunk counters/highlights, close/minimise one tab, use the status speaker and close the
+audible tab.

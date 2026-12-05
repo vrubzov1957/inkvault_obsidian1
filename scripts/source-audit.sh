@@ -2734,7 +2734,7 @@ check "Iteration 45 keeps OmniVoice on the reviewed server anchor" bash -c 'gq -
 # units end with a sentence-final mark) and widens it to every unit rather than only the last of a
 # paragraph. The provider-neutral cleanup clauses are untouched.
 check "Iteration 45 speech cleanup is provider-neutral and terminates spoken units" bash -c 'gq -q "fn finalize_spoken_unit" crates/core/src/speech.rs && gq -q "current.ch == '\'';'\''" crates/core/src/speech.rs && gq -q "speech_projection_terminates_lines_and_replaces_strong_clause_markers" crates/core/src/speech.rs'
-check "Iteration 45 loading UI blocks duplicate Start and animates without provider events" bash -c 'gq -q "let preparing = self.read_aloud.status == PlaybackStatus::Preparing" crates/app/src/ui/window && gq -q "window.request_animation_frame()" crates/app/src/ui/window && gq -q "loading_spinner_glyph()" crates/app/src/ui/window && gq -q "PlaybackStatus::Idle | PlaybackStatus::Finished" crates/app/src/ui/window'
+check "Iteration 45 loading UI blocks duplicate Start and animates without provider events" bash -c 'gq -q "let preparing = owns_player && row_status == PlaybackStatus::Preparing" crates/app/src/ui/window && gq -q "window.request_animation_frame()" crates/app/src/ui/window && gq -q "loading_spinner_glyph()" crates/app/src/ui/window && gq -q "PlaybackStatus::Idle | PlaybackStatus::Finished" crates/app/src/ui/window'
 # Restated by Iteration 53 (ADR-0048): the pause still takes the player away and still remembers the
 # chunk, but what it remembers is now the chunk *and the position the audio had reached*, so the
 # field is `paused_chunk` rather than a bare `resume_request`.
@@ -3435,7 +3435,7 @@ assert "page_editor_viewport" not in gesture, (
     "no paging either: one gesture, one answer, derived from the scroll position"
 )
 PY51B'
-check "Iteration 51 editor fullscreen remembers and restores the Read Aloud panel" bash -c 'gq -q "read_aloud_panel_was_open" crates/app/src/ui/window && gq -q "fn sync_editor_focus_mode_panels" crates/app/src/ui/window && gq -q "fn focus_mode_panel_transition" crates/app/src/ui/window && gq -q "editor_fullscreen_remembers_whether_read_aloud_was_visible" crates/app/src/ui/window && python3 -S - <<"PY51C"
+check "Iteration 51 editor fullscreen hides and restores the Read Aloud rows" bash -c 'gq -q "fn sync_editor_focus_mode_panels" crates/app/src/ui/window && gq -q "set_focus_hidden(focus_active)" crates/app/src/ui/window && gq -q "focus_mode_hides_the_rows_without_forgetting_which_tabs_had_them" crates/app/src/ui/window && python3 -S - <<"PY51C"
 from pathlib import Path
 s = __import__("window_source").text()
 # Focus mode can end without the toggle (last tab closed, empty-workspace repair), so every clear
@@ -3579,7 +3579,7 @@ def body(name):
     return s[start : s.index("\n    fn ", start + 10)]
 
 
-toggle = body("toggle_read_aloud(")
+toggle = body("toggle_read_aloud_for_tab(")
 pause_arm = toggle.index("PlaybackStatus::Preparing | PlaybackStatus::Playing")
 paused_arm = toggle.index("PlaybackStatus::Paused", pause_arm)
 # Each assertion is scoped to its own arm. Searching the whole toggle instead would find the call in
@@ -3598,18 +3598,18 @@ assert paused_body.index("read_aloud.resume()") < paused_body.index("reset_read_
 
 # Every boundary resets it. Stop, close and a fresh plan are the three the user named; a seek is the
 # fourth place the chunk can change without a `Started` event. Since iteration 120 close drops the
-# plan of the closed note through `drop_read_aloud_for_document`, which stops the active plan and
-# resets the clock there; the close body itself no longer owns that call.
+# plan of the closed tab through `drop_read_aloud_for_tab`, which stops the shared player through
+# `stop_read_aloud_state`; the close body itself no longer owns that call.
 for name in (
-    "stop_read_aloud",
+    "stop_read_aloud_state",
     "start_read_aloud_plan",
 ):
     assert "reset_read_aloud_clock()" in body(name), name + " must reset the in-chunk clock"
 close = body("close_read_aloud_panel")
 assert "reset_read_aloud_clock()" in close or (
-    "drop_read_aloud_for_document" in close
-    and "stop_read_aloud" in body("drop_read_aloud_for_document")
-    and "reset_read_aloud_clock()" in body("stop_read_aloud")
+    "drop_read_aloud_for_tab" in close
+    and "stop_read_aloud_state" in body("drop_read_aloud_for_tab")
+    and "reset_read_aloud_clock()" in body("stop_read_aloud_state")
 ), "close must reset the clock through the plan it stops"
 
 seek = body("seek_read_aloud_to")
@@ -5791,16 +5791,13 @@ assert "icons::icon(icons::TTS_SPEAKER, 12.0, ACCENT)" not in trail, (
 )
 assert "if self.read_aloud_targets_active_document() {" in trail, trail
 predicate = body("read_aloud_targets_active_document")
-assert "self.read_aloud_targets_document(document_id)" in predicate, (
-    "the icon is about this note, not about Read Aloud in general"
-)
-per_document = body("read_aloud_targets_document")
-assert "self.read_aloud_tab_marker(document_id).is_some()" in per_document, (
-    "the active-document question is the per-document one, so the breadcrumb and the tab cannot disagree"
+assert "self.read_aloud_tab_plan(tab_id).is_some()" in predicate, (
+    "the icon is about the active tab own plan, not about whichever tab owns the player"
 )
 marker = body("read_aloud_tab_marker")
-assert "self.read_aloud.plan.as_ref().map(|plan| plan.document_id)" in marker
-assert "self.read_aloud.status" in marker
+assert "self.read_aloud_tab == Some(tab_id)" in marker
+assert "self.read_aloud_is_audible()" in marker
+assert "self.suspended_read_aloud.contains_key(&tab_id)" in marker
 assert "PlaybackStatus::Idle | PlaybackStatus::Finished | PlaybackStatus::Error" in source, (
     "a paused session still counts; a stopped or failed one does not"
 )
@@ -10291,7 +10288,7 @@ assert "TAB_LABEL_STRIPE_ALPHA" in helpers, "the stripe is faded (ADR-0164)"
 PY87D'
 
 check "Iteration 87 the tab speaker names only the note that is speaking" bash -c '
-  gq -q "the_tab_speaker_names_only_the_spoken_note_and_only_a_live_session" crates/app/src/ui/window/read_aloud.rs &&
+  gq -q "the_tab_speaker_marks_stored_plans_grey_and_only_the_audible_one_accented" crates/app/src/ui/window/read_aloud.rs &&
   python3 -S - <<"PY87E"
 from pathlib import Path
 marker = Path("crates/app/src/ui/window/read_aloud.rs").read_text(encoding="utf-8")
@@ -10302,20 +10299,21 @@ window = __import__("window_source").text()
 assert "pub(super) fn read_aloud_tab_marker(" in marker
 body = marker[marker.rindex("pub(super) fn read_aloud_tab_marker(") :]
 body = body[: body.index("\n}")]
-assert "plan_document == Some(document_id)" in body, "the tab must be asked about its own note"
+assert "if owns_player {" in body, "only the tab that owns the player can be accented"
 for status in ("PlaybackStatus::Idle", "PlaybackStatus::Finished", "PlaybackStatus::Error"):
     assert status in body, status + " must not keep the speaker"
 assert "engaged.then_some(audible)" in body
-# The method that the strip calls hands the plan document to that function and nothing else.
+assert "stored.then_some(false)" in body, "a stored plan keeps a grey speaker"
+# The method that the strip calls hands the tab own ownership to that function and nothing else.
 method = marker[marker.index("pub(super) fn read_aloud_tab_marker(") :]
 method = method[: method.index("\n    }")]
-assert "self.read_aloud.plan.as_ref().map(|plan| plan.document_id)" in method
+assert "self.read_aloud_tab == Some(tab_id)" in method
 assert "self.read_aloud_is_audible()" in method
-# The strip asks about the tab own file, not the active document: that is the whole point of the mark.
+assert "self.suspended_read_aloud.contains_key(&tab_id)" in method
+# The strip asks about the tab own plan, not the active document or the player document.
 strip = window[window.index("fn render_tabbar(") :]
 strip = strip[: strip.index("\n    fn ", 10)]
-assert "read_aloud_tab_marker(document_id)" in strip
-assert "self.vault.active_document" not in strip[strip.index("let document_id") : strip.index("let spoken")]
+assert "self.read_aloud_tab_marker(tab_id)" in strip
 PY87E'
 
 check "Iteration 87 the markdown-cleanup plugin collapses a run of dots" bash -c '
@@ -12973,11 +12971,11 @@ assert "this.follow_read_aloud_position(window, cx)" in status, (
     "the status speaker no longer goes back to the playing note"
 )
 
-# The way back shows the player even when it was minimised: enabling the window switch and clearing
-# the dismissal of the spoken note is the whole of that state (iteration 120).
+# The way back opens the row of the tab that *owns* the audible plan, not the active tab row.
 start = read_aloud.index("fn follow_read_aloud_position(")
 follow = read_aloud[start : read_aloud.index("\n    fn ", start)]
-assert "self.read_aloud_panel.open(spoken);" in follow, "a minimised player stays minimised"
+assert "let owner = self.read_aloud_tab.or(self.vault.active_tab);" in follow
+assert "self.read_aloud_panel.open(owner);" in follow, "a minimised player stays minimised"
 assert "self.reveal_spoken_document()" in follow
 PY98H'
 
@@ -14940,8 +14938,10 @@ for needle in (
     "suspended_read_aloud",
     "suspend_active_read_aloud",
     "restore_suspended_read_aloud",
-    "promote_read_aloud_for_document",
-    "sync_read_aloud_to_active_document",
+    "prune_read_aloud_tabs",
+    "read_aloud_tab_plan",
+    "read_aloud_tab_index",
+    "drop_read_aloud_for_tab",
     "read_aloud_plan_for_document",
     "read_aloud_pinned_documents",
     "confirm_read_aloud_file_change",
@@ -15084,7 +15084,7 @@ assert "permanent public repository" in dependabot, (
 print("ok")
 PY119F'
 
-check "Iteration 120 the Read Aloud row closes per note" bash -c 'python3 -S - <<"PY120A"
+check "Iteration 120 plans and rows belong to one tab" bash -c 'python3 -S - <<"PY120A"
 from pathlib import Path
 
 
@@ -15093,47 +15093,112 @@ def read(rel):
 
 
 window = read("crates/app/src/ui/window/read_aloud.rs")
-assert "struct ReadAloudPanel" in window, "the row has no per-note state"
-assert "dismissed: HashSet<DocumentId>" in window, "the row cannot remember a dismissed note"
-assert "fn visible(&self, active: Option<DocumentId>) -> bool" in window
-assert "fn dismiss(&mut self, active: Option<DocumentId>)" in window
+mod = read("crates/app/src/ui/window/mod.rs")
 
 
 def body(name, next_name):
     return window.split("fn " + name, 1)[1].split("fn " + next_name, 1)[0]
 
 
+# The row is per tab: an open set keyed by TabId plus focus mode independent hide flag.
+assert "struct ReadAloudPanel" in window
+assert "open: HashSet<TabId>" in window, "the row is not keyed by tab"
+assert "focus_hidden: bool" in window, "focus mode has no independent presentation flag"
+assert "dismissed: HashSet<DocumentId>" not in window, "the row is still keyed by document"
+assert "enabled: bool" not in window, "a window-wide switch is back"
+assert "fn visible(&self, tab: Option<TabId>) -> bool" in window
+assert "fn dismiss(&mut self, tab: Option<TabId>)" in window
+assert "fn retain_tabs(" in window
+
+# Close removes one tab plan; minimise only one tab row. Neither touches another tab.
 close = body("close_read_aloud_panel", "minimize_read_aloud_panel")
-assert "self.dismiss_read_aloud_panel();" in close, "close no longer dismisses the row"
-assert "self.read_aloud.stop();" not in close, (
-    "close still stops whichever plan is active, not the closed tab plan"
-)
-assert "self.drop_read_aloud_for_document(document_id, cx);" in close, (
-    "close does not drop the plan of the closed note"
-)
+assert "self.vault.active_tab" in close, "close does not name the tab it closes"
+assert "self.drop_read_aloud_for_tab(tab_id, cx);" in close
+assert "self.read_aloud.stop();" not in close, "close still stops whichever plan is live"
 minimize = body("minimize_read_aloud_panel", "dismiss_read_aloud_panel")
-assert "self.dismiss_read_aloud_panel();" in minimize, "minimise is not per note"
+assert "self.dismiss_read_aloud_panel();" in minimize
 assert "self.read_aloud.stop();" not in minimize, "minimise stops playback again"
+
 dismiss = body("dismiss_read_aloud_panel", "open_read_aloud_settings")
-assert "self.read_aloud_panel.dismiss(active);" in dismiss
-assert "any_tab_shows_row" in dismiss and "set_enabled(false)" in dismiss, (
-    "the window switch is never cleared when every tab has closed the row"
-)
-sync = body("sync_read_aloud_to_active_document", "drop_read_aloud_for_document")
-assert "if !self.read_aloud_panel.visible(Some(active))" in sync, (
-    "a dismissed tab can still restore or pause a plan on switch"
-)
-assert "read_aloud_panel\n            .retain_documents" in sync, (
-    "pruned documents keep their dismissal"
-)
+assert "self.read_aloud_panel.dismiss(self.vault.active_tab);" in dismiss
+assert "any_tab_shows_row" not in dismiss, "close still reasons about the whole window"
+
+# Switching tabs only prunes unreachable state; it never restores or pauses a plan.
+prune = body("prune_read_aloud_tabs", "forget_read_aloud_tab")
+assert ".retain_tabs(|tab_id| tabs.contains(&tab_id))" in prune
+assert "suspended_read_aloud.retain" in prune
+assert "restore_suspended_read_aloud" not in prune, "a tab switch restores a plan"
+assert "suspend_active_read_aloud" not in prune, "a tab switch pauses a plan"
+assert "sync_read_aloud_to_active_document" not in window
+assert "promote_read_aloud_for_document" not in window
+
+# The row always describes the active tab own plan.
 visible = body("read_aloud_player_visible", "render_read_aloud_player")
-assert "read_aloud_panel_visible()" in visible, "the row no longer asks per-note visibility"
-assert "read_aloud_panel_open" not in window, "the old window-wide bool is back"
-mod = read("crates/app/src/ui/window/mod.rs")
-assert "read_aloud_panel: read_aloud::ReadAloudPanel" in mod, "the window does not own the state"
-assert "read_aloud_panel.enabled()" in mod, "focus mode no longer reads the window switch"
-assert "read_aloud_panel.set_enabled(panel_open)" in mod, "focus mode no longer restores the switch"
-assert "read_aloud_panel_open" not in mod, "the old window-wide bool is back in the window"
+assert "read_aloud_panel_visible()" in visible
+assert "active_document" not in visible, "the row is still gated by a document"
+
+# Starting audio in another tab is the only cross-tab action: it stores the current plan.
+toggle = body("toggle_read_aloud_for_tab", "start_read_aloud_for_tab")
+assert "self.suspend_active_read_aloud();" in toggle, "the other tab audio is not paused"
+assert "self.restore_suspended_read_aloud(tab_id);" in toggle
+assert "self.read_aloud_tab != Some(tab_id)" in toggle
+
+start = body("start_read_aloud_plan", "approve_pending_tts_consent")
+assert "current_tab != tab_id" in start, "starting a tab does not identify the previous owner"
+assert "self.read_aloud_tab = Some(tab_id);" in start, "the player has no owning tab"
+
+suspend = body("suspend_active_read_aloud", "restore_suspended_read_aloud")
+assert "self.read_aloud_tab.take()" in suspend
+assert ".insert(tab_id, SuspendedReadAloudPlan" in suspend, "the plan is not stored by tab"
+restore = body("restore_suspended_read_aloud", "read_aloud_plan_for_document")
+assert "self.read_aloud_tab = Some(tab_id);" in restore, "a restored plan has no owner"
+
+index = body("read_aloud_tab_index", "read_aloud_tab_status")
+assert "read_aloud_row_index" in index, "the row has no per-tab chunk position"
+status = body("read_aloud_tab_status", "read_aloud_tab_is_live")
+assert "read_aloud_row_status" in status, "a stored plan does not read as paused"
+
+# The rendered row takes plan, chunk and status from the active tab, never from the shared player.
+render = body("render_read_aloud_player", "render_tts_consent_overlay")
+assert "let row_plan = tab_id.and_then(|tab_id| self.read_aloud_tab_plan(tab_id));" in render
+assert "let row_index = tab_id.map_or(0, |tab_id| self.read_aloud_tab_index(tab_id));" in render
+assert "let row_status = tab_id.map_or(PlaybackStatus::Idle" in render
+assert "self.read_aloud_status_label_for(row_status)" in render
+assert "self.read_aloud.index" not in render, "the row still renders the shared player chunk"
+assert "self.read_aloud.status" not in render, "the row still renders the shared player status"
+assert "self.read_aloud_current_tab" not in render
+
+# The text highlight and the in-chunk band use the same per-tab plan and index.
+highlight = body("read_aloud_highlights", "keep_read_aloud_plan_after_document_change")
+assert "self.read_aloud_tab_plan(tab_id)" in highlight, "the highlight still follows the player alone"
+segment = body("read_aloud_active_segment", "read_aloud_tab_marker")
+assert "read_aloud_tab_plan(tab_id)" in segment and "read_aloud_tab_index(tab_id)" in segment
+estimate = body("estimate_read_aloud_offset", "update_read_aloud_offset")
+assert "self.read_aloud_tab != Some(tab_id)" in estimate, "the band can bleed across tabs"
+
+# The window stores plans by TabId and remembers the owning tab.
+assert "suspended_read_aloud: HashMap<TabId, SuspendedReadAloudPlan>" in mod
+assert "read_aloud_tab: Option<TabId>" in mod
+assert "read_aloud_panel_was_open" not in mod, "the retired window switch is back"
+assert "read_aloud_panel.set_focus_hidden(focus_active)" in mod
+assert "self.prune_read_aloud_tabs();" in mod
+assert "self.forget_read_aloud_tab(tab_id);" in mod, "closing a tab leaks its plan"
+assert "toggle_read_aloud_live(cx)" in mod, "media keys no longer follow the audible plan"
+assert "move_read_aloud_live" in mod
+assert "self.read_aloud_tab_marker(tab_id)" in mod, "a tab icon still asks about a document"
+assert "read_aloud_active_segment()" in mod, "the editor highlight still reads the shared player"
+
+# Regression tests that prove the UI rules without a live window.
+for test in (
+    "opening_the_read_aloud_row_is_per_tab",
+    "closing_the_read_aloud_row_dismisses_only_its_own_tab",
+    "an_empty_window_has_no_read_aloud_row",
+    "focus_mode_hides_the_rows_without_forgetting_which_tabs_had_them",
+    "pruned_tabs_lose_their_rows",
+    "the_tab_speaker_marks_stored_plans_grey_and_only_the_audible_one_accented",
+    "a_stored_plan_reports_a_paused_blank_row_position",
+):
+    assert test in window, "missing per-tab regression test: " + test
 print("ok")
 PY120A'
 

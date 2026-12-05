@@ -2334,7 +2334,10 @@ struct PendingTtsConsent {
 
 #[derive(Clone)]
 enum PendingTtsAction {
-    Playback(inkvault_core::speech::SpeechPlan),
+    Playback {
+        plan: inkvault_core::speech::SpeechPlan,
+        tab_id: TabId,
+    },
     Recording {
         plan: inkvault_core::speech::SpeechPlan,
         file_name: String,
@@ -2349,11 +2352,12 @@ struct PendingReadAloudDocumentChange {
     resume_after_keep: bool,
 }
 
-/// A Read Aloud plan whose tab/note is not the active one.
+/// A Read Aloud plan whose tab does not own the shared player.
 ///
-/// Only one plan is active because only one worker plays; the rest keep their immutable plan and the
-/// chunk they were paused on. The document is pinned while it has an entry here, so closing the tab
-/// does not destroy the plan (iteration 119, item 2).
+/// Only one plan is audible at a time because there is one audio pipeline; the rest keep their
+/// immutable plan and the chunk they were paused on. The key is the tab, so two tabs showing the same
+/// note keep two independent positions. The document is pinned while a plan names it, so editing
+/// and pruning cannot pull the text out from under a background plan (ADR-0286).
 #[derive(Clone, Debug)]
 struct SuspendedReadAloudPlan {
     plan: inkvault_core::speech::SpeechPlan,
@@ -2614,15 +2618,13 @@ pub struct WorkspaceWindow {
     read_aloud_recording_name: Option<String>,
     read_aloud_render_queue: VecDeque<QueuedTtsRender>,
     read_aloud_backend: SpeechBackend,
-    /// The Read Aloud player row: a window-wide "the reader wants it" switch plus the notes that
-    /// individually closed it. Closing the row in one tab dismisses that note only; the other tabs
-    /// keep the row they were showing (iteration 120).
+    /// The Read Aloud player row: which tabs currently show it. Opening the row adds one tab;
+    /// `−`/`×` remove one tab. Editor focus mode hides all rows without forgetting them
+    /// (ADR-0286).
     read_aloud_panel: read_aloud::ReadAloudPanel,
-    /// Remembered value of the window-wide Read Aloud row switch across an editor-fullscreen
-    /// period. Focus mode is transient (ADR-0007), so it clears the switch rather than dismissing
-    /// notes, and this flag tells the exit whether to restore it. Per-note dismissals survive
-    /// underneath, so a tab the reader closed before entering stays closed after leaving.
-    read_aloud_panel_was_open: bool,
+    /// The tab whose plan owns the shared audio pipeline. `None` means nothing is audible; a plan in
+    /// any other tab lives in `suspended_read_aloud` (ADR-0286).
+    read_aloud_tab: Option<TabId>,
     /// The caret offset Read Aloud follow last placed, while it owns the caret. The pump compares
     /// the live caret against it to detect a caret the user moved by hand, which ends follow.
     read_aloud_follow_caret: Option<SourceOffset>,
@@ -2662,9 +2664,10 @@ pub struct WorkspaceWindow {
     pending_tts_consent: Option<PendingTtsConsent>,
     pending_read_aloud_document_change: Option<PendingReadAloudDocumentChange>,
     read_aloud_accepted_stale_revision: Option<(DocumentId, Revision)>,
-    /// Paused plans that belong to other notes. Exactly one plan (`read_aloud`) is active at a time;
-    /// this map is what lets each file keep its own plan (iteration 119, item 2).
-    suspended_read_aloud: HashMap<DocumentId, SuspendedReadAloudPlan>,
+    /// Paused plans that belong to other tabs. Exactly one plan (`read_aloud`) owns the shared
+    /// pipeline at a time; this map is what lets each tab keep its own plan and its own chunk
+    /// position (ADR-0286).
+    suspended_read_aloud: HashMap<TabId, SuspendedReadAloudPlan>,
     /// A file change held back because the tab's current note has a Read Aloud plan.
     pending_read_aloud_navigation: Option<PendingReadAloudNavigation>,
     /// Set only while the status speaker / reveal opens the spoken file, which must never be
@@ -3545,7 +3548,7 @@ impl WorkspaceWindow {
             read_aloud_render_queue: VecDeque::new(),
             read_aloud_backend: SpeechBackend::System,
             read_aloud_panel: read_aloud::ReadAloudPanel::default(),
-            read_aloud_panel_was_open: false,
+            read_aloud_tab: None,
             read_aloud_follow_caret: None,
             read_aloud_chunk_started_at: None,
             read_aloud_started_index: None,
@@ -3975,9 +3978,10 @@ impl WorkspaceWindow {
                 changed = true;
             }
         }
-        // Follow the active tab: a note with a stored plan gets it back (paused); a note with none
-        // leaves a background plan playing unless the panel is open (iteration 119, item 2).
-        changed |= self.sync_read_aloud_to_active_document();
+        // Plans belong to tabs now: a tab switch is not a player action, so the pump only drops
+        // state whose tab or document the vault has closed. It never promotes, restores or pauses a
+        // plan merely because the reader changed tabs (ADR-0286).
+        changed |= self.prune_read_aloud_tabs();
         // A session cannot outlive the note it speaks. A plan is `(document_id, revision)`-bound
         // (ADR-0035), and the vault prunes a *clean* document once no tab references it — so
         // closing the tab of a clean note being read leaves a plan naming a document that no longer
@@ -4345,6 +4349,17 @@ impl WorkspaceWindow {
         let Some(document_id) = self.read_aloud.plan.as_ref().map(|plan| plan.document_id) else {
             return false;
         };
+        // The plan belongs to a tab, and that is the tab the reader must be taken to. Choosing "any
+        // tab showing the file" would move them to a different tab that happens to show the same
+        // note but owns another plan (ADR-0286).
+        if let Some(tab_id) = self.read_aloud_tab
+            && self.vault.tabs.iter().any(|tab| tab.id == tab_id)
+        {
+            if self.vault.active_tab != Some(tab_id) {
+                self.activate_tab_flow(tab_id);
+            }
+            return self.vault.active_document == Some(document_id);
+        }
         if self.vault.active_document == Some(document_id) {
             return true;
         }
@@ -4378,13 +4393,13 @@ impl WorkspaceWindow {
             match event {
                 // The pause key and the headphone button arrive as one toggle, which is exactly
                 // what the toolbar's play/pause control means.
-                MediaSessionEvent::Toggle => self.toggle_read_aloud(cx),
+                MediaSessionEvent::Toggle => self.toggle_read_aloud_live(cx),
                 // The system only offers a distinct Play when it believes we are paused, so acting
                 // only from `Paused` keeps a stray Play from starting speech the user never asked
                 // for.
                 MediaSessionEvent::Play => {
                     if self.read_aloud.status == PlaybackStatus::Paused {
-                        self.toggle_read_aloud(cx);
+                        self.toggle_read_aloud_live(cx);
                     }
                 }
                 MediaSessionEvent::Pause => {
@@ -4392,13 +4407,13 @@ impl WorkspaceWindow {
                         self.read_aloud.status,
                         PlaybackStatus::Preparing | PlaybackStatus::Playing
                     ) {
-                        self.toggle_read_aloud(cx);
+                        self.toggle_read_aloud_live(cx);
                     }
                 }
                 // The forward transport button is "next chunk", which for a queue of spoken
                 // segments is what a track skip means.
-                MediaSessionEvent::Next => self.move_read_aloud(1, false, cx),
-                MediaSessionEvent::Previous => self.move_read_aloud(-1, false, cx),
+                MediaSessionEvent::Next => self.move_read_aloud_live(1, false, cx),
+                MediaSessionEvent::Previous => self.move_read_aloud_live(-1, false, cx),
                 MediaSessionEvent::Stop => self.stop_read_aloud(cx),
             }
             changed = true;
@@ -6051,7 +6066,7 @@ impl WorkspaceWindow {
         if self.editor_focus_mode_active() {
             self.persist_vault_presentation();
         }
-        self.sync_read_aloud_to_active_document();
+        self.prune_read_aloud_tabs();
         NavigationOutcome::Opened
     }
 
@@ -6107,7 +6122,7 @@ impl WorkspaceWindow {
                 .touch_spotlight_file(&path, unix_now_ms());
         }
         self.mark_session_dirty();
-        self.sync_read_aloud_to_active_document();
+        self.prune_read_aloud_tabs();
     }
 
     fn navigate_history(&mut self, back: bool) {
@@ -6170,7 +6185,7 @@ impl WorkspaceWindow {
                 .touch_spotlight_file(&path, unix_now_ms());
         }
         self.mark_session_dirty();
-        self.sync_read_aloud_to_active_document();
+        self.prune_read_aloud_tabs();
     }
 
     fn capture_active_view_state(&mut self) {
@@ -17644,6 +17659,9 @@ impl WorkspaceWindow {
         if !self.vault.close_tab(tab_id) {
             return;
         }
+        // A plan belongs to its tab. Closing the tab removes the row and the plan, and stops the
+        // shared player only if that tab owned it; another tab's plan is never touched (ADR-0286).
+        self.forget_read_aloud_tab(tab_id);
         if self.vault.active_file().is_none() {
             let focus_cleared = self
                 .app
@@ -20916,10 +20934,9 @@ impl WorkspaceWindow {
             let active = self.vault.active_tab == Some(tab_id);
             let locked = tab.locked;
             let tab_color = tab.color;
-            let document_id =
-                file_id.and_then(|file_id| self.vault.file_to_document.get(&file_id).copied());
-            let spoken =
-                document_id.and_then(|document_id| self.read_aloud_tab_marker(document_id));
+            // The marker is a fact about *this tab's* plan, not about whichever tab happens to be
+            // active or whichever document the shared player is speaking (ADR-0286).
+            let spoken = self.read_aloud_tab_marker(tab_id);
             let label = self.tab_display_label(file_id);
             if !self.vertical_tabs_filter.matches(&label) {
                 continue;
@@ -23205,10 +23222,7 @@ impl WorkspaceWindow {
                 // the glyph, accented only while sound is actually playing. The tab's *own* document
                 // is what is asked about, not the active one — the whole point is that the reader can
                 // see which of several tabs is speaking when they are looking at another.
-                let document_id =
-                    file_id.and_then(|file_id| self.vault.file_to_document.get(&file_id).copied());
-                let spoken =
-                    document_id.and_then(|document_id| self.read_aloud_tab_marker(document_id));
+                let spoken = self.read_aloud_tab_marker(tab_id);
                 let label = self.tab_display_label(file_id);
                 let select = div()
                     .id(SharedString::from(format!("tab-select-{}", tab_id.0)))
@@ -23493,25 +23507,15 @@ impl WorkspaceWindow {
     /// Keep the transient panel composition coherent with the editor's fullscreen mode.
     ///
     /// Focus mode hides the sidebar, the tab strip and the status bar, but the Read Aloud row is a
-    /// floating overlay that would otherwise keep covering the fullscreen editor. Entering focus
-    /// mode therefore clears the window-wide switch — never a per-note dismissal, because hiding the
-    /// shell must not stop an active speech session and must not decide for a tab — and leaving
-    /// restores the switch only when it was on. A tab the reader had closed stays closed.
-    ///
-    /// The remembered flag is also the idempotence guard: after the first call the switch is
-    /// already off, so a repeated call cannot overwrite the remembered state with `false`.
+    /// surface of the editor column and would otherwise keep covering the fullscreen editor. This
+    /// sets one window-wide presentation flag; it never removes a tab from the panel's open set and
+    /// never stops a plan. Leaving focus mode therefore restores exactly the tabs that had a row,
+    /// including a row the reader had opened before entering (ADR-0286).
     ///
     /// Focus mode can end outside `toggle_editor_focus_mode` (the last tab closing, or the tick that
-    /// repairs an empty workspace), so every path that clears it routes through here instead of
-    /// restoring the panel itself.
+    /// repairs an empty workspace), so every path that clears it routes through here.
     fn sync_editor_focus_mode_panels(&mut self, focus_active: bool) {
-        let (panel_open, remembered) = focus_mode_panel_transition(
-            self.read_aloud_panel.enabled(),
-            self.read_aloud_panel_was_open,
-            focus_active,
-        );
-        self.read_aloud_panel.set_enabled(panel_open);
-        self.read_aloud_panel_was_open = remembered;
+        self.read_aloud_panel.set_focus_hidden(focus_active);
         if focus_active {
             self.read_aloud_settings_open = false;
         }
@@ -27977,7 +27981,7 @@ impl Render for EditorSurface {
         };
         if workspace.read_aloud.is_audible()
             && workspace.read_aloud_highlights(document_id, revision)
-            && let Some(segment) = workspace.read_aloud.current()
+            && let Some(segment) = workspace.read_aloud_active_segment()
         {
             let mut combined = search_matches.iter().cloned().collect::<Vec<_>>();
             combined.extend(segment.source_ranges.iter().cloned());

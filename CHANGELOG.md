@@ -1,12 +1,15 @@
 # Changelog
 
-## Iteration 120 — a Read Aloud row that closes per tab — 2026-12-05
+## Iteration 120 — Read Aloud plans and rows belong to tabs — 2026-12-06
 
-- **Closing the Read Aloud row in one tab leaves the other tabs' rows and plans alone.** The row now
-  has a window-wide switch plus a per-note dismissal: `×` stops and removes only the current note's
-  plan, `−` keeps it, and every other tab keeps the row it was showing. Switching to a tab whose row
-  is closed no longer pauses the background plan either; opening that row is what brings its plan
-  back. ADR-0285.
+- **Read Aloud is now per tab.** Opening the row in one tab no longer shows it in every tab, and
+  switching tabs no longer pauses the plan that was playing. Every tab keeps its own plan, its own
+  chunk position in the player row and its own text highlight; the same note open in two tabs has two
+  independent plans. There is still one audio pipeline, so starting playback in another tab pauses
+  the previous plan at its chunk and leaves it resumable. `×` removes only that tab's plan, `−` only
+  that tab's row, and closing a tab forgets both. Tab speakers are grey for any tab with a plan and
+  accented only for the plan that is audible; the status-bar speaker opens the audible plan's tab.
+  ADR-0286.
 - **The Wasmtime line takes its patch security release.** `wasmtime` and `wasmtime-wasi` move from
   `48.0.8` to `48.0.11`, which clears the December 2026 component/Cranelift/RustSec batch; the named
   ignores for the previous batch are removed because this patch fixes them too. ADR-0282.

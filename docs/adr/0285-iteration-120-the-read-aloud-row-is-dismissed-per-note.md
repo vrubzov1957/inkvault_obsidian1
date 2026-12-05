@@ -1,6 +1,9 @@
 # ADR-0285: iteration 120 — the Read Aloud row is dismissed per note
 
-**Status:** accepted · **Date:** 2026-12-05
+**Status:** superseded by ADR-0286 · **Date:** 2026-12-05
+
+> ADR-0286 replaces the per-note `enabled`/`dismissed` state with per-tab rows and per-tab plans.
+> This record is kept for the reasoning that led to it; its stated behaviour is no longer current.
 
 ## Context
 

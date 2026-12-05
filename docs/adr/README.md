@@ -565,5 +565,7 @@ Changes to the architectural rules in the implementation handbook require an ADR
   is `workflow_dispatch`-only and Dependabot stays off while this is the temporary repository; the
   event triggers are commented with the permanent repository as their home.
 - [ADR-0285](0285-iteration-120-the-read-aloud-row-is-dismissed-per-note.md) — the Read Aloud row
-  has a window-wide switch plus a per-note dismissal, so closing it in one tab leaves every other
-  tab's row and plan alone; a hidden tab no longer restores or pauses a plan on switch.
+  was first made per note; superseded by ADR-0286, which keys the row and the plan by tab.
+- [ADR-0286](0286-iteration-120-read-aloud-plans-and-rows-belong-to-tabs.md) — Read Aloud plans, rows,
+  chunk positions and highlights belong to tabs; one shared audio pipeline follows the tab that
+  started it, and starting audio elsewhere pauses the previous plan.

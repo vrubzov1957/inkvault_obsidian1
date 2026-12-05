@@ -279,30 +279,6 @@ fn a_tab_ground_is_the_theme_surface_and_the_label_is_a_faded_stripe() {
     assert!(distance(stripe, inactive) < distance(swatch, inactive));
 }
 
-/// Editor fullscreen must hide the Read Aloud palette and bring it back only when it was on
-/// screen before, so that a palette the user closed is not resurrected by a fullscreen round
-/// trip. It also has to be idempotent: focus mode can be re-entered without an intervening exit
-/// (the toggle, the empty-workspace tick and the last-tab close all call it).
-#[test]
-fn editor_fullscreen_remembers_whether_read_aloud_was_visible() {
-    // Open palette, enter, leave: it comes back.
-    let (open, remembered) = focus_mode_panel_transition(true, false, true);
-    assert!(!open && remembered);
-    let (open, remembered) = focus_mode_panel_transition(open, remembered, false);
-    assert!(open && !remembered);
-    // Closed palette, enter, leave: it stays closed.
-    let (open, remembered) = focus_mode_panel_transition(false, false, true);
-    assert!(!open && !remembered);
-    let (open, remembered) = focus_mode_panel_transition(open, remembered, false);
-    assert!(!open && !remembered);
-    // Re-entering while already in focus mode cannot overwrite the memory with `false`.
-    let (open, remembered) = focus_mode_panel_transition(true, false, true);
-    let (open, remembered) = focus_mode_panel_transition(open, remembered, true);
-    assert!(!open && remembered);
-    let (open, _) = focus_mode_panel_transition(open, remembered, false);
-    assert!(open);
-}
-
 #[test]
 fn rename_target_preserves_file_extension_but_not_folder_suffixes() {
     assert_eq!(

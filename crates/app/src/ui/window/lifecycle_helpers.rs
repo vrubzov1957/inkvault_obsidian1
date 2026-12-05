@@ -358,23 +358,3 @@ impl StoredFileMeta {
         }
     }
 }
-
-/// Pure form of the editor-fullscreen panel memory, so the transition table is testable without a
-/// live window. Returns `(panel_open, remembered_visibility)`.
-///
-/// Entering focus mode always hides the palette and remembers whether it was visible; leaving
-/// restores it only when it was. Because `remembered` is returned unchanged while focus mode is
-/// active, a repeated entry cannot overwrite the memory with the already-minimised state.
-pub(super) fn focus_mode_panel_transition(
-    panel_open: bool,
-    remembered: bool,
-    focus_active: bool,
-) -> (bool, bool) {
-    if focus_active {
-        (false, remembered || panel_open)
-    } else if remembered {
-        (true, false)
-    } else {
-        (panel_open, false)
-    }
-}

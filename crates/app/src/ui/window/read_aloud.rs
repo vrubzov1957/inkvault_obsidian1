@@ -6,64 +6,67 @@
 use super::*;
 use crate::i18n::{tr, tr_args};
 
-/// The window's Read Aloud player row, and the notes that individually hid it.
+/// Which tabs currently show the Read Aloud player row.
 ///
-/// The row is one surface, but it belongs to the note in front of the reader: the same state has to
-/// answer "does this window want a row at all" and "which notes have the reader dismissed it". The
-/// first half is `enabled` — it is what editor focus mode temporarily clears (ADR-0007) — and the
-/// second is `dismissed`, where `×` and `−` land. Closing the row in one tab therefore hides it and
-/// stops that tab's plan, while every other tab keeps the row it was already showing (iteration
-/// 120).
+/// A row is a surface of *one tab*: opening it from the plugin rail, the keyboard or the player
+/// itself adds that tab to `open`, and `−`/`×` remove it. There is deliberately no window-wide
+/// "enabled" bit any more — that bit was what made one tab's row appear in every other tab
+/// (iteration 120 follow-up).
+///
+/// Editor focus mode still hides every row while the fullscreen editor is on screen. That is a
+/// presentation fact about the window, so it is one independent flag (`focus_hidden`) and it never
+/// forgets which tabs had their row open. Leaving focus mode therefore restores exactly the rows the
+/// reader left behind, and opening focus mode cannot close a tab's row or stop its plan (ADR-0007,
+/// ADR-0286).
 #[derive(Default)]
 pub(super) struct ReadAloudPanel {
-    enabled: bool,
-    dismissed: HashSet<DocumentId>,
+    open: HashSet<TabId>,
+    focus_hidden: bool,
 }
 
 impl ReadAloudPanel {
-    /// Whether the row belongs on screen for `active`.
+    /// Whether the row belongs on screen for `tab`.
     ///
-    /// With no document in front of the reader there is no per-note answer, so the window-wide flag
-    /// alone decides; that is the blank row opened from an empty flow.
-    pub(super) fn visible(&self, active: Option<DocumentId>) -> bool {
-        self.enabled && active.is_none_or(|document_id| !self.dismissed.contains(&document_id))
+    /// An empty flow still has a `TabId`; a window with no tab at all has no editor column to put
+    /// the row in, so it is correctly invisible.
+    pub(super) fn visible(&self, tab: Option<TabId>) -> bool {
+        !self.focus_hidden && tab.is_some_and(|tab_id| self.open.contains(&tab_id))
     }
 
-    /// Enable the row and forget a previous dismissal for the note in front of the reader.
-    pub(super) fn open(&mut self, active: Option<DocumentId>) {
-        self.enabled = true;
-        if let Some(document_id) = active {
-            self.dismissed.remove(&document_id);
+    /// Show the row for one tab, without touching any other tab.
+    pub(super) fn open(&mut self, tab: Option<TabId>) {
+        if let Some(tab_id) = tab {
+            self.open.insert(tab_id);
         }
     }
 
-    /// Hide the row for one note, or for the whole window when no note exists.
-    fn dismiss(&mut self, active: Option<DocumentId>) {
-        match active {
-            Some(document_id) => {
-                self.dismissed.insert(document_id);
-            }
-            None => self.enabled = false,
+    /// Hide the row for one tab, without touching any other tab.
+    fn dismiss(&mut self, tab: Option<TabId>) {
+        if let Some(tab_id) = tab {
+            self.open.remove(&tab_id);
         }
     }
 
-    /// The window-wide half, for editor focus mode's hide/restore pair.
-    pub(super) fn enabled(&self) -> bool {
-        self.enabled
-    }
-
-    pub(super) fn set_enabled(&mut self, enabled: bool) {
-        self.enabled = enabled;
-    }
-
-    /// Forget per-note dismissals whose document the vault has pruned.
-    fn retain_documents(&mut self, mut keep: impl FnMut(DocumentId) -> bool) {
-        self.dismissed.retain(|document_id| keep(*document_id));
+    /// Editor focus mode's window-wide hide, independent of which tabs have a row.
+    pub(super) fn set_focus_hidden(&mut self, hidden: bool) {
+        self.focus_hidden = hidden;
     }
 
     #[cfg(test)]
-    fn is_dismissed(&self, document_id: DocumentId) -> bool {
-        self.dismissed.contains(&document_id)
+    fn focus_hidden(&self) -> bool {
+        self.focus_hidden
+    }
+
+    /// Drop rows whose tab the vault has closed or pruned.
+    fn retain_tabs(&mut self, mut keep: impl FnMut(TabId) -> bool) -> bool {
+        let before = self.open.len();
+        self.open.retain(|tab_id| keep(*tab_id));
+        self.open.len() != before
+    }
+
+    /// Forget one tab immediately when it closes.
+    fn forget(&mut self, tab_id: TabId) {
+        self.open.remove(&tab_id);
     }
 }
 
@@ -256,10 +259,14 @@ impl WorkspaceWindow {
     /// Start or resume without turning an already playing session into Pause. The central launch
     /// palette exposes Start and Stop as explicit actions; pause/resume remains on the transport.
     fn start_read_aloud_from_ui(&mut self, cx: &mut Context<Self>) {
-        if matches!(
-            self.read_aloud.status,
-            PlaybackStatus::Preparing | PlaybackStatus::Playing
-        ) {
+        let live_on_active_tab = self.vault.active_tab.is_some_and(|tab_id| {
+            self.read_aloud_tab == Some(tab_id)
+                && matches!(
+                    self.read_aloud.status,
+                    PlaybackStatus::Preparing | PlaybackStatus::Playing
+                )
+        });
+        if live_on_active_tab {
             return;
         }
         self.toggle_read_aloud(cx);
@@ -421,6 +428,12 @@ impl WorkspaceWindow {
         if !self.read_aloud.is_audible() {
             return None;
         }
+        // The in-chunk band belongs to the tab that owns the audible plan. A stored plan in another
+        // tab is paused, and painting the live tab's clock over it would mix two positions.
+        let tab_id = self.vault.active_tab?;
+        if self.read_aloud_tab != Some(tab_id) {
+            return None;
+        }
         let plan = self.read_aloud.plan.as_ref()?;
         // No running anchor: the session is paused, or the chunk has not become audible yet.
         self.read_aloud_chunk_started_at?;
@@ -462,66 +475,45 @@ impl WorkspaceWindow {
 
     fn open_read_aloud_panel(&mut self, cx: &mut Context<Self>) {
         self.search.mode = SearchMode::None;
-        self.read_aloud_panel.open(self.vault.active_document);
+        // Opening the row is a fact about *this tab*. It neither promotes a stored plan nor pauses
+        // the one that is audibly playing in another tab: the row is a view, and the shared player
+        // keeps its current source until the reader presses Play here (ADR-0286).
+        self.read_aloud_panel.open(self.vault.active_tab);
         self.read_aloud_settings_open = false;
-        // The panel follows the note in front of the reader. A note with its own stored plan shows
-        // that plan; a note with none releases the background plan so the reader can start one for
-        // this note without destroying the other (iteration 119, item 2).
-        if let Some(document_id) = self.vault.active_document
-            && !self.promote_read_aloud_for_document(document_id)
-        {
-            self.suspend_active_read_aloud();
-        }
         cx.notify();
     }
 
     fn close_read_aloud_panel(&mut self, cx: &mut Context<Self>) {
-        let active = self.vault.active_document;
+        let Some(tab_id) = self.vault.active_tab else {
+            return;
+        };
         self.dismiss_read_aloud_panel();
-        // `×` stops the note whose row was closed, not whichever plan happens to be active in the
-        // background. A row is only painted for its own note (`read_aloud_player_visible`), so the
-        // two normally agree; routing through the document keeps a closed row harmless to another
-        // tab's plan if they ever do not (iteration 120).
-        if let Some(document_id) = active {
-            self.drop_read_aloud_for_document(document_id, cx);
-        } else {
-            self.stop_read_aloud(cx);
-        }
+        // `×` removes this tab's plan. If this tab is the one whose plan owns the shared player, the
+        // audio stops; a plan stored by another tab is untouched. The plan and the row belong to the
+        // same tab, so closing one cannot close the other tab's row (ADR-0286).
+        self.drop_read_aloud_for_tab(tab_id, cx);
         self.read_aloud_settings_open = false;
         self.release_read_aloud_proxy_field();
         cx.notify();
     }
 
     fn minimize_read_aloud_panel(&mut self, cx: &mut Context<Self>) {
-        // Minimize owns presentation only. Playback/render jobs, generation, buffer and provider
-        // state keep running so the Activity Rail opener can restore the exact live session.
+        // Minimize owns presentation only. If this tab's plan is the current audio source it keeps
+        // playing in the background; if it is stored it stays stored. Every other tab is untouched.
         self.dismiss_read_aloud_panel();
         self.read_aloud_settings_open = false;
         self.release_read_aloud_proxy_field();
         cx.notify();
     }
 
-    /// Hide the row for the note in front of the reader and keep every other note's row as it was.
-    ///
-    /// When the last open tab has dismissed the row there is nothing left on screen, so the
-    /// window-wide switch is cleared too. That keeps a later new tab from resurrecting a row the
-    /// reader closed everywhere (iteration 120).
+    /// Hide one tab's row and leave every other tab exactly as it was.
     fn dismiss_read_aloud_panel(&mut self) {
-        let active = self.vault.active_document;
-        self.read_aloud_panel.dismiss(active);
-        let any_tab_shows_row = self.vault.tabs.iter().any(|tab| {
-            tab.current_file
-                .and_then(|file_id| self.vault.file_to_document.get(&file_id))
-                .is_some_and(|document_id| self.read_aloud_panel.visible(Some(*document_id)))
-        });
-        if !any_tab_shows_row {
-            self.read_aloud_panel.set_enabled(false);
-        }
+        self.read_aloud_panel.dismiss(self.vault.active_tab);
     }
 
     fn open_read_aloud_settings(&mut self, cx: &mut Context<Self>) {
         self.search.mode = SearchMode::None;
-        self.read_aloud_panel.open(self.vault.active_document);
+        self.read_aloud_panel.open(self.vault.active_tab);
         self.read_aloud_settings_open = true;
         self.set_sidebar_visible(true, cx);
     }
@@ -562,7 +554,12 @@ impl WorkspaceWindow {
     }
 
     fn read_aloud_status_label(&self) -> String {
-        match self.read_aloud.status {
+        self.read_aloud_status_label_for(self.read_aloud.status)
+    }
+
+    /// The human label for one row's transport state.
+    fn read_aloud_status_label_for(&self, status: PlaybackStatus) -> String {
+        match status {
             PlaybackStatus::Idle => tr("Ready").into(),
             PlaybackStatus::Preparing => match &self.read_aloud_backend {
                 SpeechBackend::Plugin(backend) => tr_args(
@@ -814,18 +811,22 @@ impl WorkspaceWindow {
 
     fn start_read_aloud_plan(
         &mut self,
+        tab_id: TabId,
         plan: inkvault_core::speech::SpeechPlan,
         backend: SpeechBackend,
     ) -> bool {
-        let document_id = plan.document_id;
-        // A new plan in this note replaces any stored plan for the same note and leaves a plan in a
-        // different note suspended instead of discarding it (iteration 119, item 2).
-        self.suspended_read_aloud.remove(&document_id);
+        // Validate before suspending another tab's plan: a failed start must not cost the reader the
+        // background plan they already had (ADR-0286).
+        if plan.segments.get(plan.start_index).is_none() {
+            return false;
+        }
+        // A new plan in this tab replaces the plan this tab had stored and leaves the shared player
+        // alone only if this tab already owns it. A plan belonging to another tab is stored first,
+        // because the one player can speak one plan at a time (ADR-0286).
+        self.suspended_read_aloud.remove(&tab_id);
         if self
-            .read_aloud
-            .plan
-            .as_ref()
-            .is_some_and(|current| current.document_id != document_id)
+            .read_aloud_tab
+            .is_some_and(|current_tab| current_tab != tab_id)
         {
             self.suspend_active_read_aloud();
         }
@@ -835,6 +836,7 @@ impl WorkspaceWindow {
         if let Some((generation, _)) = self.read_aloud.start(plan) {
             // A new plan is a new chunk sequence: the position from whatever was spoken before must
             // not leak into the first chunk of this one.
+            self.read_aloud_tab = Some(tab_id);
             self.reset_read_aloud_clock();
             self.queue_read_aloud_window(generation);
             true
@@ -854,9 +856,9 @@ impl WorkspaceWindow {
             self.persist_app_settings();
         }
         match pending.action {
-            PendingTtsAction::Playback(plan) => {
+            PendingTtsAction::Playback { plan, tab_id } => {
                 let backend = SpeechBackend::Plugin(Box::new(pending.backend));
-                if !self.start_read_aloud_plan(plan, backend) {
+                if !self.start_read_aloud_plan(tab_id, plan, backend) {
                     self.show_notice(tr("No readable text at the caret"));
                 }
             }
@@ -927,41 +929,76 @@ impl WorkspaceWindow {
 
     /// Whether Read Aloud is engaged on the note on screen.
     ///
-    /// Engaged means a plan exists and the session has not ended: `Preparing`, `Playing` and
-    /// `Paused` all count, because a pause is a session the reader has not stopped. `Idle`,
-    /// `Finished` and `Error` do not, because there is no queue left to report. The plan carries the
-    /// document it was built for, so the answer is a statement about *this* note rather than about
-    /// Read Aloud in general.
+    /// The note on screen is the active tab's plan, live or stored. A plan in another tab is a
+    /// different session and never marks this note (ADR-0286).
     pub(super) fn read_aloud_targets_active_document(&self) -> bool {
         self.vault
-            .active_document
-            .is_some_and(|document_id| self.read_aloud_targets_document(document_id))
+            .active_tab
+            .is_some_and(|tab_id| self.read_aloud_tab_plan(tab_id).is_some())
     }
 
-    /// Whether Read Aloud is engaged on `document_id` — the per-note form of the question above.
-    ///
-    /// One rule, two questions: "the note on screen" is a *document*, and the tab strip asks about
-    /// each tab's own document rather than about the active one (iteration 87, item 6). Writing the
-    /// active-document form in terms of this one is what keeps a speaker on the tab and a player in
-    /// the pane from disagreeing about whether the same note is being read.
-    pub(super) fn read_aloud_targets_document(&self, document_id: DocumentId) -> bool {
-        self.read_aloud_tab_marker(document_id).is_some()
+    /// The plan one tab owns, whether the shared player is speaking it or it is paused.
+    pub(super) fn read_aloud_tab_plan(
+        &self,
+        tab_id: TabId,
+    ) -> Option<&inkvault_core::speech::SpeechPlan> {
+        if self.read_aloud_tab == Some(tab_id) {
+            self.read_aloud.plan.as_ref()
+        } else {
+            self.suspended_read_aloud
+                .get(&tab_id)
+                .map(|stored| &stored.plan)
+        }
     }
 
-    /// What the tab strip should mark on `document_id`'s tab, if anything (iteration 87, item 6).
+    /// The chunk one tab's plan is on. This is the tab's own position, not the player's.
+    pub(super) fn read_aloud_tab_index(&self, tab_id: TabId) -> usize {
+        read_aloud_row_index(
+            (self.read_aloud_tab == Some(tab_id)).then_some(self.read_aloud.index),
+            self.suspended_read_aloud
+                .get(&tab_id)
+                .map(|stored| stored.index),
+        )
+    }
+
+    /// The transport state one tab's row describes.
     ///
-    /// `None` is "not this tab"; `Some(false)` is a live session that is silent right now
-    /// (`Preparing` or `Paused`); `Some(true)` is sound coming out of the speakers. Three states
-    /// rather than a `bool` because the icon has two colours and the tab has to be able to say
-    /// *nothing* — a speaker on a tab whose session has ended would be a claim about a queue that no
-    /// longer exists.
-    pub(super) fn read_aloud_tab_marker(&self, document_id: DocumentId) -> Option<bool> {
+    /// Only the tab that owns the shared player has a real `PlaybackStatus`; every stored plan is
+    /// paused and silent by definition. A tab with no plan is `Idle` (a blank row ready to start).
+    pub(super) fn read_aloud_tab_status(&self, tab_id: TabId) -> PlaybackStatus {
+        read_aloud_row_status(
+            self.read_aloud_tab == Some(tab_id),
+            self.suspended_read_aloud.contains_key(&tab_id),
+            self.read_aloud.status,
+        )
+        .unwrap_or(PlaybackStatus::Idle)
+    }
+
+    /// Whether this tab currently owns the shared audio pipeline.
+    pub(super) fn read_aloud_tab_is_live(&self, tab_id: TabId) -> bool {
+        self.read_aloud_tab == Some(tab_id) && self.read_aloud.plan.is_some()
+    }
+
+    /// The chunk the active tab's row and text highlight are about.
+    pub(super) fn read_aloud_active_segment(
+        &self,
+    ) -> Option<&inkvault_core::speech::SpeechSegment> {
+        let tab_id = self.vault.active_tab?;
+        let plan = self.read_aloud_tab_plan(tab_id)?;
+        plan.segments.get(self.read_aloud_tab_index(tab_id))
+    }
+
+    /// What the tab strip should mark on `tab_id`, if anything (ADR-0286).
+    ///
+    /// `None` is "no plan in this tab"; `Some(false)` is a plan that is silent right now (stored,
+    /// `Preparing` or `Paused`); `Some(true)` is this tab owning the player while sound is actually
+    /// coming out. The question is about the tab's own plan, never about another tab's.
+    pub(super) fn read_aloud_tab_marker(&self, tab_id: TabId) -> Option<bool> {
         read_aloud_tab_marker(
-            self.read_aloud.plan.as_ref().map(|plan| plan.document_id),
+            self.read_aloud_tab == Some(tab_id),
             self.read_aloud.status,
             self.read_aloud_is_audible(),
-            self.suspended_read_aloud.contains_key(&document_id),
-            document_id,
+            self.suspended_read_aloud.contains_key(&tab_id),
         )
     }
 
@@ -1011,8 +1048,12 @@ impl WorkspaceWindow {
         // is asking to see the controls as much as the sentence. The spoken note is named
         // explicitly because the reveal below has not switched tabs yet, and its row must not stay
         // dismissed from an earlier close (iteration 120).
-        let spoken = self.read_aloud.plan.as_ref().map(|plan| plan.document_id);
-        self.read_aloud_panel.open(spoken);
+        // The speaker belongs to the tab that owns the shared player, which may not be the tab in
+        // front of the reader. Opening that tab's row (rather than the active tab's) is what makes
+        // the control take the reader to the voice rather than to whichever note happens to be
+        // visible (ADR-0286).
+        let owner = self.read_aloud_tab.or(self.vault.active_tab);
+        self.read_aloud_panel.open(owner);
         self.read_aloud_settings_open = false;
         // Resolve and focus the note first, and only then place the reader inside it: a caret
         // written before the reveal would land in whatever note happened to be on screen, at an
@@ -1171,18 +1212,49 @@ impl WorkspaceWindow {
     }
 
     pub(super) fn toggle_read_aloud(&mut self, cx: &mut Context<Self>) {
-        // These controls belong to the note on screen. A plan in another note may still be playing
-        // in the background; pressing Play here means "speak this note", so the other plan is stored
-        // and paused first (iteration 119, item 2).
-        if let Some(active) = self.vault.active_document
-            && !self
-                .read_aloud
-                .plan
-                .as_ref()
-                .is_some_and(|plan| plan.document_id == active)
-            && !self.promote_read_aloud_for_document(active)
-        {
-            self.suspend_active_read_aloud();
+        let Some(tab_id) = self.vault.active_tab else {
+            self.show_notice(tr("Open a note before Read Aloud"));
+            return;
+        };
+        self.toggle_read_aloud_for_tab(tab_id, cx);
+    }
+
+    /// The OS media transport acts on the plan that owns the shared player.
+    ///
+    /// Keyboard transport and the on-screen row act on the tab in front of the reader. The media
+    /// keys are different: they are the system's controls for whatever sound is audible *now*, so
+    /// they must keep working when the reader has switched to another tab (ADR-0286).
+    pub(super) fn toggle_read_aloud_live(&mut self, cx: &mut Context<Self>) {
+        let Some(tab_id) = self.read_aloud_tab.or(self.vault.active_tab) else {
+            self.show_notice(tr("Open a note before Read Aloud"));
+            return;
+        };
+        self.toggle_read_aloud_for_tab(tab_id, cx);
+    }
+
+    /// Start, pause, resume or retry one tab's plan.
+    ///
+    /// The shared player can hold only one plan at a time, so making another tab's plan the source
+    /// stores the current one first. That is the *only* interaction between tab plans: switching
+    /// tabs never calls this path and therefore never pauses the background audio (ADR-0286).
+    fn toggle_read_aloud_for_tab(&mut self, tab_id: TabId, cx: &mut Context<Self>) {
+        if self.read_aloud_tab != Some(tab_id) {
+            if self.suspended_read_aloud.contains_key(&tab_id) {
+                // Pause the current source before giving the player to this tab's stored plan. The
+                // restore is paused and silent; the arms below then either resume it or leave it
+                // paused, depending on the transport gesture.
+                self.suspend_active_read_aloud();
+                self.restore_suspended_read_aloud(tab_id);
+            } else if self.read_aloud.plan.is_some() {
+                // This tab has no stored plan, but another tab may be audible. Pressing Play here
+                // means "speak this tab", so the other plan is stored before a new one starts.
+                self.suspend_active_read_aloud();
+            }
+        }
+        if self.read_aloud_tab != Some(tab_id) {
+            self.start_read_aloud_for_tab(tab_id, cx);
+            cx.notify();
+            return;
         }
         match self.read_aloud.status {
             PlaybackStatus::Preparing | PlaybackStatus::Playing => {
@@ -1224,51 +1296,72 @@ impl WorkspaceWindow {
                 }
             }
             _ => {
-                let Some(document_id) = self.vault.active_document else {
-                    self.show_notice(tr("Open a note before Read Aloud"));
-                    return;
-                };
-                let Some(document) = self.vault.documents.get(&document_id) else {
-                    return;
-                };
-                let snapshot = document.snapshot();
-                let plan = build_speech_plan_with_policy(
-                    &snapshot,
-                    document.editor.cursor_offset(),
-                    document.editor.selection(),
-                    SpeechChunkPolicy::from_target(self.app.settings.read_aloud.chunk_target_chars),
-                );
-                if plan.segments.is_empty() {
-                    self.show_notice(tr("No readable text at the caret"));
-                    return;
-                }
-                let backend = match self.read_aloud_backend_from_settings() {
-                    Ok(backend) => backend,
-                    Err(error) => {
-                        self.show_notice(error);
-                        return;
-                    }
-                };
-                if let SpeechBackend::Plugin(plugin_backend) = &backend
-                    && let Some(key) = plugin_backend.approval_key()
-                    && !self.app.settings.read_aloud.approved_origins.contains(&key)
-                {
-                    self.pending_tts_consent = Some(PendingTtsConsent {
-                        backend: (**plugin_backend).clone(),
-                        action: PendingTtsAction::Playback(plan),
-                    });
-                    self.open_read_aloud_panel(cx);
-                    self.show_notice(
-                        tr("Read Aloud needs permission to send the current speech segments to the selected provider"),
-                    );
-                    return;
-                }
-                if !self.start_read_aloud_plan(plan, backend) {
-                    self.show_notice(tr("No readable text at the caret"));
-                }
+                self.start_read_aloud_for_tab(tab_id, cx);
             }
         }
         cx.notify();
+    }
+
+    /// Build a new speech plan for `tab_id` and make it the shared player's source.
+    fn start_read_aloud_for_tab(&mut self, tab_id: TabId, _cx: &mut Context<Self>) -> bool {
+        let Some(document_id) = self.document_for_tab(tab_id) else {
+            self.show_notice(tr("Open a note before Read Aloud"));
+            return false;
+        };
+        let Some(document) = self.vault.documents.get(&document_id) else {
+            return false;
+        };
+        let snapshot = document.snapshot();
+        let plan = build_speech_plan_with_policy(
+            &snapshot,
+            document.editor.cursor_offset(),
+            document.editor.selection(),
+            SpeechChunkPolicy::from_target(self.app.settings.read_aloud.chunk_target_chars),
+        );
+        if plan.segments.is_empty() {
+            self.show_notice(tr("No readable text at the caret"));
+            return false;
+        }
+        let backend = match self.read_aloud_backend_from_settings() {
+            Ok(backend) => backend,
+            Err(error) => {
+                self.show_notice(error);
+                return false;
+            }
+        };
+        if let SpeechBackend::Plugin(plugin_backend) = &backend
+            && let Some(key) = plugin_backend.approval_key()
+            && !self.app.settings.read_aloud.approved_origins.contains(&key)
+        {
+            self.pending_tts_consent = Some(PendingTtsConsent {
+                backend: (**plugin_backend).clone(),
+                action: PendingTtsAction::Playback { plan, tab_id },
+            });
+            self.read_aloud_panel.open(Some(tab_id));
+            self.show_notice(
+                tr("Read Aloud needs permission to send the current speech segments to the selected provider"),
+            );
+            return false;
+        }
+        if !self.start_read_aloud_plan(tab_id, plan, backend) {
+            self.show_notice(tr("No readable text at the caret"));
+            return false;
+        }
+        true
+    }
+
+    /// The document a tab is showing, resolved from the tab rather than from `active_document`.
+    ///
+    /// The two agree whenever the row is on screen, but the player's source of truth is the tab: a
+    /// plan must be built for the tab it belongs to, not for whichever tab happens to be active at
+    /// the instant the consent overlay is answered (ADR-0286).
+    pub(super) fn document_for_tab(&self, tab_id: TabId) -> Option<DocumentId> {
+        self.vault
+            .tabs
+            .iter()
+            .find(|tab| tab.id == tab_id)
+            .and_then(|tab| tab.current_file)
+            .and_then(|file_id| self.vault.file_to_document.get(&file_id).copied())
     }
 
     fn build_read_aloud_recording_request(
@@ -1490,6 +1583,18 @@ impl WorkspaceWindow {
     }
 
     fn seek_read_aloud_to(&mut self, segment_index: usize, cx: &mut Context<Self>) {
+        let Some(tab_id) = self.vault.active_tab else {
+            return;
+        };
+        if self.read_aloud_tab != Some(tab_id) {
+            if let Some(stored) = self.suspended_read_aloud.get_mut(&tab_id)
+                && segment_index < stored.plan.segments.len()
+            {
+                stored.index = segment_index;
+                cx.notify();
+            }
+            return;
+        }
         if segment_index == self.read_aloud.index
             && matches!(
                 self.read_aloud.status,
@@ -1517,58 +1622,119 @@ impl WorkspaceWindow {
         paragraph: bool,
         cx: &mut Context<Self>,
     ) {
-        let Some(plan) = self.read_aloud.plan.as_ref() else {
+        let Some(tab_id) = self.vault.active_tab else {
             return;
         };
-        let Some(current) = plan.segments.get(self.read_aloud.index) else {
+        self.move_read_aloud_for_tab(tab_id, delta, paragraph, cx);
+    }
+
+    /// Move the source plan the shared player is actually speaking, for the OS media keys.
+    pub(super) fn move_read_aloud_live(
+        &mut self,
+        delta: isize,
+        paragraph: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(tab_id) = self.read_aloud_tab else {
             return;
         };
-        let target_index = if paragraph {
-            let target = if delta < 0 {
-                current.paragraph.saturating_sub(1)
-            } else {
-                current.paragraph_end.saturating_add(1)
+        self.move_read_aloud_for_tab(tab_id, delta, paragraph, cx);
+    }
+
+    fn move_read_aloud_for_tab(
+        &mut self,
+        tab_id: TabId,
+        delta: isize,
+        paragraph: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let target_index = {
+            let Some(plan) = self.read_aloud_tab_plan(tab_id) else {
+                return;
             };
-            if delta < 0 {
-                plan.segments.iter().rposition(|segment| {
-                    segment.paragraph <= target && segment.paragraph_end >= target
-                })
+            let Some(current) = plan.segments.get(self.read_aloud_tab_index(tab_id)) else {
+                return;
+            };
+            if paragraph {
+                let target = if delta < 0 {
+                    current.paragraph.saturating_sub(1)
+                } else {
+                    current.paragraph_end.saturating_add(1)
+                };
+                if delta < 0 {
+                    plan.segments.iter().rposition(|segment| {
+                        segment.paragraph <= target && segment.paragraph_end >= target
+                    })
+                } else {
+                    plan.segments.iter().position(|segment| {
+                        (segment.paragraph <= target && segment.paragraph_end >= target)
+                            || segment.paragraph >= target
+                    })
+                }
             } else {
-                plan.segments.iter().position(|segment| {
-                    (segment.paragraph <= target && segment.paragraph_end >= target)
-                        || segment.paragraph >= target
+                (!plan.segments.is_empty()).then(|| {
+                    self.read_aloud_tab_index(tab_id)
+                        .saturating_add_signed(delta)
+                        .min(plan.segments.len().saturating_sub(1))
                 })
             }
-        } else {
-            (!plan.segments.is_empty()).then(|| {
-                self.read_aloud
-                    .index
-                    .saturating_add_signed(delta)
-                    .min(plan.segments.len().saturating_sub(1))
-            })
         };
-        if let Some(target_index) = target_index {
+        let Some(target_index) = target_index else {
+            return;
+        };
+        if self.read_aloud_tab == Some(tab_id) {
             self.seek_read_aloud_to(target_index, cx);
+        } else if let Some(stored) = self.suspended_read_aloud.get_mut(&tab_id)
+            && target_index < stored.plan.segments.len()
+        {
+            stored.index = target_index;
+            cx.notify();
         }
     }
 
     pub(super) fn stop_read_aloud(&mut self, cx: &mut Context<Self>) {
+        self.stop_read_aloud_state();
+        cx.notify();
+    }
+
+    /// Stop the shared player without asking for a repaint; used where the caller already does.
+    fn stop_read_aloud_state(&mut self) {
         self.pending_read_aloud_document_change = None;
         self.read_aloud_accepted_stale_revision = None;
         self.read_aloud.stop();
         self.read_aloud_worker.stop();
+        self.read_aloud_tab = None;
         self.reset_read_aloud_clock();
+    }
+
+    /// Stop or remove only the tab in front of the reader.
+    ///
+    /// A stored plan is simply forgotten; if this tab owns the shared player its audio stops. A plan
+    /// in another tab is never touched, which is what makes the keyboard's Stop per-tab (ADR-0286).
+    fn stop_read_aloud_for_active_tab(&mut self, cx: &mut Context<Self>) {
+        let Some(tab_id) = self.vault.active_tab else {
+            return;
+        };
+        self.suspended_read_aloud.remove(&tab_id);
+        if self.read_aloud_tab == Some(tab_id) {
+            self.stop_read_aloud_state();
+        }
         cx.notify();
     }
 
-    /// Move the active plan into the per-file store, stopping its audio.
+    /// Move the shared player's plan into its tab's store, stopping its audio.
     ///
     /// Returns whether a live plan was stored. `Idle`, `Finished` and `Error` sessions have no queue
     /// worth keeping, so they are dropped instead of appearing as a plan the reader could resume.
+    /// The key is the tab, not the document: two tabs may show the same note and must keep two
+    /// independent plans (ADR-0286).
     fn suspend_active_read_aloud(&mut self) -> bool {
-        let Some(document_id) = self.read_aloud.plan.as_ref().map(|plan| plan.document_id) else {
+        let Some(tab_id) = self.read_aloud_tab.take() else {
             return false;
         };
+        if self.read_aloud.plan.is_none() {
+            return false;
+        }
         if matches!(
             self.read_aloud.status,
             PlaybackStatus::Idle | PlaybackStatus::Finished | PlaybackStatus::Error
@@ -1584,55 +1750,47 @@ impl WorkspaceWindow {
         self.read_aloud_worker.stop();
         self.reset_read_aloud_clock();
         self.suspended_read_aloud
-            .insert(document_id, SuspendedReadAloudPlan { plan, index });
+            .insert(tab_id, SuspendedReadAloudPlan { plan, index });
         true
     }
 
-    /// Put one file's stored plan back in the active slot, paused.
-    fn restore_suspended_read_aloud(&mut self, document_id: DocumentId) -> bool {
-        let Some(suspended) = self.suspended_read_aloud.remove(&document_id) else {
+    /// Put one tab's stored plan back in the shared slot, paused.
+    fn restore_suspended_read_aloud(&mut self, tab_id: TabId) -> bool {
+        let Some(suspended) = self.suspended_read_aloud.remove(&tab_id) else {
             return false;
         };
-        self.read_aloud.restore(suspended.plan, suspended.index)
+        let restored = self.read_aloud.restore(suspended.plan, suspended.index);
+        if restored {
+            self.pending_read_aloud_document_change = None;
+            self.read_aloud_accepted_stale_revision = None;
+            self.read_aloud_tab = Some(tab_id);
+        }
+        restored
     }
 
-    /// Make `document_id`'s plan the visible one, if it has one.
-    fn promote_read_aloud_for_document(&mut self, document_id: DocumentId) -> bool {
-        if self
-            .read_aloud
-            .plan
-            .as_ref()
-            .is_some_and(|plan| plan.document_id == document_id)
-        {
-            return true;
-        }
-        if !self.suspended_read_aloud.contains_key(&document_id) {
-            return false;
-        }
-        self.pending_read_aloud_document_change = None;
-        self.read_aloud_accepted_stale_revision = None;
-        let suspended = self.suspend_active_read_aloud();
-        let restored = self.restore_suspended_read_aloud(document_id);
-        suspended || restored
-    }
-
-    /// Whether `document_id` has a Read Aloud plan, active or stored.
+    /// Whether the tab in front of the reader has a Read Aloud plan, live or stored.
     pub(super) fn read_aloud_plan_for_document(&self, document_id: DocumentId) -> bool {
-        (self.read_aloud_session_active()
-            && self
+        let Some(tab_id) = self.vault.active_tab else {
+            return false;
+        };
+        if self.read_aloud_tab == Some(tab_id) {
+            return self
                 .read_aloud
                 .plan
                 .as_ref()
-                .is_some_and(|plan| plan.document_id == document_id))
-            || self.suspended_read_aloud.contains_key(&document_id)
+                .is_some_and(|plan| plan.document_id == document_id);
+        }
+        self.suspended_read_aloud
+            .get(&tab_id)
+            .is_some_and(|stored| stored.plan.document_id == document_id)
     }
 
-    /// Documents a stored or active plan still speaks for. Their tabs may have closed.
+    /// Documents a stored or active plan still speaks for. Their tabs are still open.
     pub(super) fn read_aloud_pinned_documents(&self) -> HashSet<DocumentId> {
         let mut pinned = self
             .suspended_read_aloud
-            .keys()
-            .copied()
+            .values()
+            .map(|stored| stored.plan.document_id)
             .collect::<HashSet<_>>();
         if self.read_aloud_session_active()
             && let Some(plan) = self.read_aloud.plan.as_ref()
@@ -1642,54 +1800,63 @@ impl WorkspaceWindow {
         pinned
     }
 
-    /// Follow the active tab when that tab is showing its Read Aloud row.
+    /// Forget plans and rows whose tab or document the vault has closed.
     ///
-    /// A plan in another note keeps playing while the reader browses a note whose row is dismissed
-    /// or absent; it is replaced only when the reader opens that note's row or presses Play there.
-    /// With the row visible the sync restores the tab's stored plan (paused) or releases the
-    /// background plan so the visible row belongs to the note in front of the reader. A dismissed
-    /// tab therefore cannot pause the background plan merely because the reader switched to it
-    /// (iteration 120).
-    pub(super) fn sync_read_aloud_to_active_document(&mut self) -> bool {
+    /// This replaces the old "sync the player to the active tab" pass. A tab switch must not change
+    /// the shared player's source, so this function deliberately has no notion of the active tab: it
+    /// only drops state that can no longer be reached (ADR-0286).
+    pub(super) fn prune_read_aloud_tabs(&mut self) -> bool {
+        let tabs = self
+            .vault
+            .tabs
+            .iter()
+            .map(|tab| tab.id)
+            .collect::<HashSet<_>>();
         let documents = &self.vault.documents;
-        self.suspended_read_aloud
-            .retain(|document_id, _| documents.contains_key(document_id));
-        self.read_aloud_panel
-            .retain_documents(|document_id| documents.contains_key(&document_id));
-        let Some(active) = self.vault.active_document else {
-            return false;
-        };
-        if self
-            .read_aloud
-            .plan
-            .as_ref()
-            .is_some_and(|plan| plan.document_id == active)
+        let mut changed = self
+            .read_aloud_panel
+            .retain_tabs(|tab_id| tabs.contains(&tab_id));
+        let before = self.suspended_read_aloud.len();
+        self.suspended_read_aloud.retain(|tab_id, stored| {
+            tabs.contains(tab_id) && documents.contains_key(&stored.plan.document_id)
+        });
+        changed |= self.suspended_read_aloud.len() != before;
+        if let Some(tab_id) = self.read_aloud_tab
+            && (!tabs.contains(&tab_id)
+                || self
+                    .read_aloud
+                    .plan
+                    .as_ref()
+                    .is_some_and(|plan| !documents.contains_key(&plan.document_id)))
         {
-            return false;
+            self.stop_read_aloud_state();
+            changed = true;
         }
-        if !self.read_aloud_panel.visible(Some(active)) {
-            return false;
+        // The in-chunk band belongs to the plan that is both active and audible. When the reader
+        // moves to a tab that only *stores* a plan, the previous band must not bleed onto it.
+        if self.vault.active_tab != self.read_aloud_tab && self.read_aloud_offset.is_some() {
+            self.read_aloud_offset = None;
+            changed = true;
         }
-        if self.suspended_read_aloud.contains_key(&active) {
-            self.pending_read_aloud_document_change = None;
-            self.read_aloud_accepted_stale_revision = None;
-            let suspended = self.suspend_active_read_aloud();
-            return self.restore_suspended_read_aloud(active) || suspended;
-        }
-        self.suspend_active_read_aloud()
+        changed
     }
 
-    /// Forget one file's plan, stopping it if it is the active one.
-    fn drop_read_aloud_for_document(&mut self, document_id: DocumentId, cx: &mut Context<Self>) {
-        self.suspended_read_aloud.remove(&document_id);
-        if self
-            .read_aloud
-            .plan
-            .as_ref()
-            .is_some_and(|plan| plan.document_id == document_id)
-        {
-            self.stop_read_aloud(cx);
+    /// Forget one tab's row and plan when that tab closes.
+    pub(super) fn forget_read_aloud_tab(&mut self, tab_id: TabId) {
+        self.read_aloud_panel.forget(tab_id);
+        self.suspended_read_aloud.remove(&tab_id);
+        if self.read_aloud_tab == Some(tab_id) {
+            self.stop_read_aloud_state();
         }
+    }
+
+    /// Forget one tab's plan, stopping it if it owns the shared player.
+    fn drop_read_aloud_for_tab(&mut self, tab_id: TabId, cx: &mut Context<Self>) {
+        self.suspended_read_aloud.remove(&tab_id);
+        if self.read_aloud_tab == Some(tab_id) {
+            self.stop_read_aloud_state();
+        }
+        cx.notify();
     }
 
     /// Answer the guard's "change file" button: remove the tab note's plan, then navigate.
@@ -1697,8 +1864,8 @@ impl WorkspaceWindow {
         let Some(pending) = self.pending_read_aloud_navigation.take() else {
             return;
         };
-        if let Some(document_id) = self.vault.active_document {
-            self.drop_read_aloud_for_document(document_id, cx);
+        if let Some(tab_id) = self.vault.active_tab {
+            self.drop_read_aloud_for_tab(tab_id, cx);
         }
         match pending {
             PendingReadAloudNavigation::File {
@@ -1745,12 +1912,16 @@ impl WorkspaceWindow {
             ));
             return;
         }
+        let Some(tab_id) = self.read_aloud_tab else {
+            self.stop_read_aloud(cx);
+            return;
+        };
         let backend = self.read_aloud_backend.clone();
         self.read_aloud.stop();
         self.read_aloud_worker.stop();
         self.reset_read_aloud_clock();
         self.read_aloud_accepted_stale_revision = None;
-        if self.start_read_aloud_plan(plan, backend) {
+        if self.start_read_aloud_plan(tab_id, plan, backend) {
             self.show_notice(tr(
                 "Read Aloud updated to the edited note and restored the current chunk position",
             ));
@@ -1776,9 +1947,9 @@ impl WorkspaceWindow {
         revision: Revision,
     ) -> bool {
         read_aloud_highlight_for_revision(
-            self.read_aloud
-                .plan
-                .as_ref()
+            self.vault
+                .active_tab
+                .and_then(|tab_id| self.read_aloud_tab_plan(tab_id))
                 .map(|plan| (plan.document_id, plan.revision)),
             self.read_aloud_accepted_stale_revision,
             document_id,
@@ -1881,7 +2052,9 @@ impl WorkspaceWindow {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.stop_read_aloud(cx);
+        // The keyboard stops the plan of the tab in front of the reader, not a background tab's
+        // plan. The shared player stops only when that tab is the one that owns it (ADR-0286).
+        self.stop_read_aloud_for_active_tab(cx);
     }
 
     pub(super) fn on_toggle_read_aloud_follow(
@@ -2313,29 +2486,21 @@ impl WorkspaceWindow {
             )
     }
 
-    /// Whether the row is showing for the note in front of the reader.
+    /// Whether the row is showing for the tab in front of the reader.
     ///
-    /// `enabled` is the window's own answer ("the reader wants a row"); `dismissed` is the note's
-    /// answer ("I closed this row"). Both must agree before the row appears (iteration 120).
+    /// The panel is per tab: opening it in one tab never shows it in another. Focus mode hides all
+    /// rows temporarily without changing which tabs have one (ADR-0286).
     pub(super) fn read_aloud_panel_visible(&self) -> bool {
-        self.read_aloud_panel.visible(self.vault.active_document)
+        self.read_aloud_panel.visible(self.vault.active_tab)
     }
 
-    /// Whether the player belongs on screen this frame (iteration 82, item J).
+    /// Whether the player belongs on screen this frame.
     ///
-    /// The visibility check is per note; the document check is the session's. The player is a view
-    /// of the note that is being read, so it belongs on the frame that note is in front of the
-    /// reader. A note with no plan yet is not tied to any document, so the row is visible wherever
-    /// the reader opens it from. Since iteration 119 each note keeps its own plan: switching tabs
-    /// restores that tab's plan rather than hiding the row or replacing the other note's plan.
+    /// Visibility is per tab, and the row always describes *this* tab's plan: the shared player's
+    /// source may be another tab's plan, but that plan's row lives in that other tab. This is what
+    /// keeps two tabs from sharing a position (ADR-0286).
     pub(super) fn read_aloud_player_visible(&self) -> bool {
-        if !self.read_aloud_panel_visible() {
-            return false;
-        }
-        self.read_aloud
-            .plan
-            .as_ref()
-            .is_none_or(|plan| self.vault.active_document == Some(plan.document_id))
+        self.read_aloud_panel_visible()
     }
 
     /// The Read Aloud player: a composition row of the **editor column** (iteration 82, item J).
@@ -2369,17 +2534,24 @@ impl WorkspaceWindow {
             .unwrap_or(SpeechBackend::System)
             .display_name()
             .to_owned();
-        let active = !matches!(
-            self.read_aloud.status,
-            PlaybackStatus::Idle | PlaybackStatus::Finished
-        );
-        let preparing = self.read_aloud.status == PlaybackStatus::Preparing;
+        // The row is a view of the active tab's plan. It is deliberately not the shared player's
+        // state: the player may be speaking another tab while this tab keeps its own paused plan
+        // and its own chunk position (ADR-0286).
+        let tab_id = self.vault.active_tab;
+        let row_plan = tab_id.and_then(|tab_id| self.read_aloud_tab_plan(tab_id));
+        let row_index = tab_id.map_or(0, |tab_id| self.read_aloud_tab_index(tab_id));
+        let row_status = tab_id.map_or(PlaybackStatus::Idle, |tab_id| {
+            self.read_aloud_tab_status(tab_id)
+        });
+        let owns_player = tab_id.is_some_and(|tab_id| self.read_aloud_tab_is_live(tab_id));
+        let active = !matches!(row_status, PlaybackStatus::Idle | PlaybackStatus::Finished);
+        let preparing = owns_player && row_status == PlaybackStatus::Preparing;
         if preparing {
             // The loading glyph is time-derived; ask for the next frame while synthesis is pending
             // so it keeps turning even when no worker event arrives for several seconds.
             window.request_animation_frame();
         }
-        let transport_icon = match self.read_aloud.status {
+        let transport_icon = match row_status {
             PlaybackStatus::Paused => (icons::TTS_PLAY, tr("Resume")),
             PlaybackStatus::Error => (icons::TTS_RETRY, tr("Retry the current chunk")),
             PlaybackStatus::Preparing | PlaybackStatus::Playing => (icons::TTS_PAUSE, tr("Pause")),
@@ -2390,21 +2562,16 @@ impl WorkspaceWindow {
         // playback). A paused session is grey — "paused" and "playing" must not share a colour,
         // which is what `active` used to blur. Idle, finished and failed keep the ordinary text
         // colour: those are invitations to press, not states to mute.
-        let transport_color = match self.read_aloud.status {
+        let transport_color = match row_status {
             PlaybackStatus::Playing | PlaybackStatus::Preparing => ACCENT,
             PlaybackStatus::Paused => TEXT_MUTED,
             _ => TEXT,
         };
-        let status = self.read_aloud_status_label();
-        let count = self
-            .read_aloud
-            .plan
-            .as_ref()
-            .map_or(0, |plan| plan.segments.len());
-        let index = self.read_aloud.index.saturating_add(1).min(count.max(1));
-        let preview = self
-            .read_aloud
-            .current()
+        let status = self.read_aloud_status_label_for(row_status);
+        let count = row_plan.map_or(0, |plan| plan.segments.len());
+        let index = row_index.saturating_add(1).min(count.max(1));
+        let preview = row_plan
+            .and_then(|plan| plan.segments.get(row_index))
             // At most eight characters of the spoken text (iteration 83): the row is a transport,
             // not a transcript, and a long preview spent width the follow and close controls
             // needed. `compact_single_line_preview` appends the ellipsis itself when it cuts.
@@ -2420,20 +2587,14 @@ impl WorkspaceWindow {
             &self.app.settings.ui_font_family,
             f32::from(ui_text_px(&self.app.settings, 10.5)),
         );
-        let spoken_doc_mismatch = self
-            .read_aloud
-            .plan
-            .as_ref()
-            .is_some_and(|plan| self.vault.active_document != Some(plan.document_id));
+        let spoken_doc_mismatch =
+            row_plan.is_some_and(|plan| self.vault.active_document != Some(plan.document_id));
         // Which note this row is reading (iteration 82, item J). The floating card said it in words
         // and the row must too: the player is tied to one document, and a reader who switched tabs
         // needs to see *whose* audio is still playing before they decide to stop it. The name is
         // read from the plan rather than from the active document, because those are exactly the
         // two that can disagree.
-        let spoken_file = self
-            .read_aloud
-            .plan
-            .as_ref()
+        let spoken_file = row_plan
             .and_then(|plan| self.vault.documents.get(&plan.document_id))
             .map(|document| {
                 let name = document
@@ -2557,14 +2718,15 @@ impl WorkspaceWindow {
                     .saturating_mul(count)
                     .div_ceil(bucket_count);
                 let end = end.max(start.saturating_add(1)).min(count);
-                let contains_current =
-                    start <= self.read_aloud.index && self.read_aloud.index < end;
-                let target = if contains_current {
-                    self.read_aloud.index
+                let contains_current = start <= row_index && row_index < end;
+                let target = if contains_current { row_index } else { start };
+                let color = if owns_player {
+                    self.read_aloud_timeline_bucket_color(start, end)
+                } else if contains_current {
+                    TEXT_MUTED.into()
                 } else {
-                    start
+                    BORDER.into()
                 };
-                let color = self.read_aloud_timeline_bucket_color(start, end);
                 let tooltip = if end == start + 1 {
                     tr_args(
                         "Chunk {index} of {total} · click to seek · green/blue = buffered",
@@ -2613,12 +2775,13 @@ impl WorkspaceWindow {
             .items_center()
             .gap(rems(3.0 / 16.0));
         for offset in 0..4 {
-            buffer_health = buffer_health.child(
-                div()
-                    .size(rems(5.0 / 16.0))
-                    .rounded_full()
-                    .bg(self.read_aloud_buffer_state_color(offset)),
-            );
+            buffer_health = buffer_health.child(div().size(rems(5.0 / 16.0)).rounded_full().bg(
+                if owns_player {
+                    self.read_aloud_buffer_state_color(offset)
+                } else {
+                    BORDER.into()
+                },
+            ));
         }
         let render_strip =
             (render_active || render_jobs > 0).then(|| {
@@ -2934,7 +3097,7 @@ impl WorkspaceWindow {
             .map(|origin| origin.origin.clone())
             .unwrap_or_else(|| "the configured provider".into());
         let disclosure = match &pending.action {
-            PendingTtsAction::Playback(_) => "the queued speech chunks for playback",
+            PendingTtsAction::Playback { .. } => "the queued speech chunks for playback",
             PendingTtsAction::Recording { .. } => {
                 "the complete readable note for background rendering"
             }
@@ -3319,110 +3482,120 @@ impl WorkspaceWindow {
     }
 }
 
-/// The tab strip's speaker, as a rule over the session's own facts (iteration 87, item 6).
+/// The tab strip's speaker, as a rule over one tab's facts.
 ///
-/// Free rather than a method so the rule can be driven without a window: the three answers are the
-/// three things a tab can say, and every one of them is a statement about *this* tab's document.
-///
-/// The status filter is the same one [`WorkspaceWindow::read_aloud_session_active`] uses, and it has
-/// to be: `Idle` has no plan at all, while `Finished` and `Error` leave a plan behind that describes
-/// a queue nobody is reading. A speaker painted from the plan alone would therefore outlive the
-/// session on the tab that outlived it.
+/// Free rather than a method so the rule can be driven without a live window. `owns_player` is the
+/// tab whose plan the shared pipeline is currently speaking; `stored` is a tab with a paused plan;
+/// neither is a tab with no plan at all. Only the owning tab can ever be accented, and only while
+/// sound is actually coming out (ADR-0286).
 #[must_use]
 pub(super) fn read_aloud_tab_marker(
-    plan_document: Option<DocumentId>,
+    owns_player: bool,
     status: PlaybackStatus,
     audible: bool,
-    suspended: bool,
-    document_id: DocumentId,
+    stored: bool,
 ) -> Option<bool> {
-    if plan_document == Some(document_id) {
+    if owns_player {
         let engaged = !matches!(
             status,
             PlaybackStatus::Idle | PlaybackStatus::Finished | PlaybackStatus::Error
         );
         return engaged.then_some(audible);
     }
-    // A stored plan is a session the reader can return to; it is paused, so its speaker is muted.
-    suspended.then_some(false)
+    stored.then_some(false)
+}
+
+/// The row's transport state, derived only from ownership and whether a stored plan exists.
+#[must_use]
+pub(super) fn read_aloud_row_status(
+    owns_player: bool,
+    stored: bool,
+    live_status: PlaybackStatus,
+) -> Option<PlaybackStatus> {
+    if owns_player {
+        Some(live_status)
+    } else if stored {
+        Some(PlaybackStatus::Paused)
+    } else {
+        None
+    }
+}
+
+/// The row's chunk position: the owning tab's live index, else the stored index, else zero.
+#[must_use]
+pub(super) fn read_aloud_row_index(live: Option<usize>, stored: Option<usize>) -> usize {
+    live.or(stored).unwrap_or(0)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    /// A tab says one of three things about the session, and never anything about another note.
+    /// One tab's plan says one of three things, and never anything about another tab.
     #[test]
-    fn the_tab_speaker_names_only_the_spoken_note_and_only_a_live_session() {
-        let spoken = DocumentId(1);
-        let other = DocumentId(2);
-        // The note being read: accented while sound is playing, muted while it is preparing or
-        // paused, because both are a live session with nothing coming out of the speakers.
+    fn the_tab_speaker_marks_stored_plans_grey_and_only_the_audible_one_accented() {
+        // The tab that owns the shared player: accented only while sound is actually playing.
         assert_eq!(
-            read_aloud_tab_marker(Some(spoken), PlaybackStatus::Playing, true, false, spoken),
+            read_aloud_tab_marker(true, PlaybackStatus::Playing, true, false),
             Some(true)
         );
         assert_eq!(
-            read_aloud_tab_marker(Some(spoken), PlaybackStatus::Paused, false, false, spoken),
+            read_aloud_tab_marker(true, PlaybackStatus::Paused, false, true),
             Some(false)
         );
         assert_eq!(
-            read_aloud_tab_marker(
-                Some(spoken),
-                PlaybackStatus::Preparing,
-                false,
-                false,
-                spoken
-            ),
+            read_aloud_tab_marker(true, PlaybackStatus::Preparing, false, false),
             Some(false)
         );
-        // Every other tab says nothing, even while the session is running.
-        assert_eq!(
-            read_aloud_tab_marker(Some(spoken), PlaybackStatus::Playing, true, false, other),
-            None
-        );
-        // A session that has ended leaves its plan behind; the tab must not keep the speaker.
+        // A finished/errored/IDLE plan is not a session the tab should still advertise.
         for ended in [
             PlaybackStatus::Idle,
             PlaybackStatus::Finished,
             PlaybackStatus::Error,
         ] {
             assert_eq!(
-                read_aloud_tab_marker(Some(spoken), ended, false, false, spoken),
+                read_aloud_tab_marker(true, ended, false, false),
                 None,
                 "{ended:?} is not a live session"
             );
         }
-        // And a tab with no document at all (an empty flow) can never be marked.
+        // A stored plan in a *different* tab keeps a grey speaker, never an accent.
         assert_eq!(
-            read_aloud_tab_marker(
-                Some(spoken),
-                PlaybackStatus::Playing,
-                true,
-                false,
-                DocumentId(9)
-            ),
-            None
-        );
-        // A stored plan is a paused session the reader can return to, so its tab keeps a muted
-        // speaker even while another note's plan is the active one (iteration 119, item 2).
-        assert_eq!(
-            read_aloud_tab_marker(Some(other), PlaybackStatus::Playing, true, true, spoken),
+            read_aloud_tab_marker(false, PlaybackStatus::Playing, true, true),
             Some(false)
+        );
+        // A tab with no plan says nothing.
+        assert_eq!(
+            read_aloud_tab_marker(false, PlaybackStatus::Playing, true, false),
+            None
         );
     }
 
-    /// Closing the row in one note must not close it in another (iteration 120).
+    /// Opening the row in one tab must not show it in any other tab (iteration 120 follow-up).
     #[test]
-    fn closing_the_read_aloud_row_dismisses_only_its_own_note() {
-        let first = DocumentId(1);
-        let second = DocumentId(2);
+    fn opening_the_read_aloud_row_is_per_tab() {
+        let first = TabId(1);
+        let second = TabId(2);
+        let mut panel = ReadAloudPanel::default();
+        assert!(!panel.visible(Some(first)), "nothing was opened yet");
+        panel.open(Some(first));
+        assert!(panel.visible(Some(first)));
+        assert!(
+            !panel.visible(Some(second)),
+            "opening one tab's row showed it in another"
+        );
+        panel.open(Some(second));
+        assert!(panel.visible(Some(first)) && panel.visible(Some(second)));
+    }
+
+    /// Closing or minimising one tab's row leaves every other tab's row alone.
+    #[test]
+    fn closing_the_read_aloud_row_dismisses_only_its_own_tab() {
+        let first = TabId(1);
+        let second = TabId(2);
         let mut panel = ReadAloudPanel::default();
         panel.open(Some(first));
-        // An enabled window shows the row for every note that has not dismissed it, which is the
-        // iteration-119 "the row follows the reader" behaviour.
-        assert!(panel.visible(Some(first)));
-        assert!(panel.visible(Some(second)));
+        panel.open(Some(second));
 
         panel.dismiss(Some(first));
         assert!(
@@ -3430,71 +3603,79 @@ mod tests {
             "the clicked tab keeps its close"
         );
         assert!(panel.visible(Some(second)), "another tab lost its row");
-        assert!(panel.enabled(), "one note's close disabled the window");
 
-        // Opening the row again clears only that note's dismissal.
         panel.open(Some(first));
         assert!(panel.visible(Some(first)));
         assert!(panel.visible(Some(second)));
-        assert!(!panel.is_dismissed(first));
     }
 
-    /// Minimise is also per note, and must keep the window enabled for the other tabs.
+    /// A window with no tab has no editor column to paint a row in.
     #[test]
-    fn minimising_the_read_aloud_row_dismisses_only_its_own_note() {
-        let first = DocumentId(1);
-        let second = DocumentId(2);
-        let mut panel = ReadAloudPanel::default();
-        panel.open(Some(first));
-        panel.dismiss(Some(first));
-        assert!(panel.enabled());
-        assert!(panel.visible(Some(second)));
-        assert!(!panel.visible(Some(first)));
-    }
-
-    /// An empty flow has no document to key on, so closing its row is a window-wide action.
-    #[test]
-    fn an_empty_read_aloud_row_closes_the_window_switch() {
+    fn an_empty_window_has_no_read_aloud_row() {
         let mut panel = ReadAloudPanel::default();
         panel.open(None);
-        assert!(panel.visible(None));
-        panel.dismiss(None);
         assert!(!panel.visible(None));
-        assert!(!panel.enabled(), "the blank row left the window enabled");
+        assert!(panel.open.is_empty());
     }
 
-    /// Editor focus mode hides the whole window, and the per-note dismissals must survive it.
+    /// Editor focus mode hides every row and restores exactly the tabs that had one.
     #[test]
-    fn focus_mode_hides_the_row_without_forgetting_note_dismissals() {
-        let first = DocumentId(1);
-        let second = DocumentId(2);
+    fn focus_mode_hides_the_rows_without_forgetting_which_tabs_had_them() {
+        let first = TabId(1);
+        let second = TabId(2);
         let mut panel = ReadAloudPanel::default();
         panel.open(Some(first));
-        panel.dismiss(Some(first));
+        panel.open(Some(second));
+        panel.dismiss(Some(second));
 
-        panel.set_enabled(false);
+        panel.set_focus_hidden(true);
+        assert!(panel.focus_hidden());
+        assert!(!panel.visible(Some(first)));
+        assert!(!panel.visible(Some(second)));
+
+        panel.set_focus_hidden(false);
+        assert!(panel.visible(Some(first)), "focus mode forgot an open tab");
         assert!(
             !panel.visible(Some(second)),
-            "focus mode left a row on screen"
+            "focus mode resurrected a closed tab"
         );
-        panel.set_enabled(true);
-        assert!(
-            !panel.visible(Some(first)),
-            "focus mode forgot a closed note"
-        );
-        assert!(panel.visible(Some(second)));
     }
 
-    /// A pruned document must not leave an id behind that a later document could match.
+    /// A closed tab must not leave its row behind for a later tab to reuse its id.
     #[test]
-    fn pruned_documents_lose_their_dismissal() {
-        let kept = DocumentId(1);
-        let pruned = DocumentId(2);
+    fn pruned_tabs_lose_their_rows() {
+        let kept = TabId(1);
+        let pruned = TabId(2);
         let mut panel = ReadAloudPanel::default();
         panel.open(Some(kept));
-        panel.dismiss(Some(pruned));
-        panel.retain_documents(|document_id| document_id == kept);
-        assert!(!panel.is_dismissed(pruned));
-        assert!(!panel.is_dismissed(kept));
+        panel.open(Some(pruned));
+        let changed = panel.retain_tabs(|tab_id| tab_id == kept);
+        assert!(changed);
+        assert!(panel.visible(Some(kept)));
+        assert!(!panel.visible(Some(pruned)));
+        assert!(!panel.retain_tabs(|tab_id| tab_id == kept));
+    }
+
+    /// The row's own position helpers answer about the requested tab, not the active one.
+    #[test]
+    fn a_stored_plan_reports_a_paused_blank_row_position() {
+        // The pure ownership rule used by `read_aloud_tab_status` / `read_aloud_tab_index`: a tab
+        // that does not own the player is paused at its stored index, and a tab with no entry is a
+        // blank row at zero.
+        assert_eq!(
+            read_aloud_row_status(false, true, PlaybackStatus::Playing),
+            Some(PlaybackStatus::Paused)
+        );
+        assert_eq!(
+            read_aloud_row_status(false, false, PlaybackStatus::Playing),
+            None
+        );
+        assert_eq!(
+            read_aloud_row_status(true, false, PlaybackStatus::Playing),
+            Some(PlaybackStatus::Playing)
+        );
+        assert_eq!(read_aloud_row_index(None, None), 0);
+        assert_eq!(read_aloud_row_index(Some(7), None), 7);
+        assert_eq!(read_aloud_row_index(None, Some(3)), 3);
     }
 }
