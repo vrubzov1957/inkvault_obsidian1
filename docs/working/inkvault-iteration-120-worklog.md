@@ -165,3 +165,22 @@ The live GUI pass is still not run against the reader's running app and vault. T
 manual steps: open the row in one tab, start audio in another, switch tabs without a pause, verify
 independent chunk counters/highlights, close/minimise one tab, use the status speaker and close the
 audible tab.
+
+
+## Follow-up: tab state glyphs are click-through (2026-12-06)
+
+The reader reported that the speaker and padlock inside a horizontal tab were inert to the mouse:
+the area looked like the tab, but a left click did nothing. The cause was structural: `select`
+carried the activation click, while the two glyphs were painted as its siblings.
+
+- Moved the speaker and padlock into the `select` container as its trailing non-shrinking children,
+  after the flexible label. The close button remains a separate trailing control.
+- The visible order is unchanged (`[name] [speaker] [padlock] [×]`), but the first three share the
+  label's hit target: left click activates, right click opens the tab menu, double click toggles the
+  lock, and the drag candidate starts from the same press.
+- The vertical tab list already bound activation on the whole row, so it needed no change.
+- Added the tab-hit-target assertions to `PY120A`; the guard count stays 1034.
+- Decision: ADR-0287.
+
+Verification after the change: `just test` 1452 passed / 0 failed / 2 ignored, `just clippy`,
+`just fmt-check`, `just audit-source` PASS=1034 / FAIL=0.

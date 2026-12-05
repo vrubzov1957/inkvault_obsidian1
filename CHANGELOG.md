@@ -10,6 +10,9 @@
   that tab's row, and closing a tab forgets both. Tab speakers are grey for any tab with a plan and
   accented only for the plan that is audible; the status-bar speaker opens the audible plan's tab.
   ADR-0286.
+- **A tab's state glyphs no longer eat the click.** The speaker and padlock inside a tab are painted
+  as part of the label's click target, so left-clicking them activates the tab and right-clicking
+  them opens the tab menu, exactly as clicking the name or the empty tab surface does. ADR-0287.
 - **The Wasmtime line takes its patch security release.** `wasmtime` and `wasmtime-wasi` move from
   `48.0.8` to `48.0.11`, which clears the December 2026 component/Cranelift/RustSec batch; the named
   ignores for the previous batch are removed because this patch fixes them too. ADR-0282.

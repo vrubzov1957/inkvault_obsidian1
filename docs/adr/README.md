@@ -569,3 +569,6 @@ Changes to the architectural rules in the implementation handbook require an ADR
 - [ADR-0286](0286-iteration-120-read-aloud-plans-and-rows-belong-to-tabs.md) — Read Aloud plans, rows,
   chunk positions and highlights belong to tabs; one shared audio pipeline follows the tab that
   started it, and starting audio elsewhere pauses the previous plan.
+- [ADR-0287](0287-iteration-120-tab-state-glyphs-are-decoration.md) — a tab's speaker and padlock
+  are painted inside the label click target, so they activate the tab and pass the context menu
+  through instead of leaving an inert strip.

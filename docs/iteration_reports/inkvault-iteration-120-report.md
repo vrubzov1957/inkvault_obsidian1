@@ -70,7 +70,12 @@ all automated gates are green.
     `focus_mode_hides_the_rows_without_forgetting_which_tabs_had_them`; ADR-0007.
 11. **The tree is `0.1.120` / iteration 120 — done.** The manifest, path dependencies, lockfiles,
     packager configuration and version documentation agree; `project_version.py --check` passes.
-12. **The Wasmtime line takes its security patch release — done.** `cargo deny` found the December
+12. **The tab state glyphs are part of the tab click target — done.** The horizontal tab's speaker
+    and padlock were siblings of `select`, so the strip between the name and the close button looked
+    clickable but did nothing. They are now trailing children of the label's `select`: a left click
+    activates the tab, right-click opens its menu, and double-click still toggles the lock. The
+    visible order remains `[name] [speaker] [padlock] [×]`. Evidence: `render_tabbar`; ADR-0287.
+13. **The Wasmtime line takes its security patch release — done.** `cargo deny` found the December
     2026 component/Cranelift/RustSec batch against `wasmtime 48.0.8` and named `48.0.11` as the fix.
     Both `wasmtime` and `wasmtime-wasi` move to `48.0.11` (same runtime generation), the previously
     accepted ignores for 48.0.8 are removed, and `cargo deny check` is green again. Evidence:
@@ -89,6 +94,7 @@ all automated gates are green.
 | `packager.json`, `plugins/markdown-cleanup/Cargo.lock` | modified | Version follow-up |
 | `Justfile`, `crates/app/build.rs`, `crates/app/src/version.rs`, `scripts/project_version.py`, `scripts/packager_config.py` | modified | Version documentation follows the tree |
 | `docs/adr/0286-iteration-120-read-aloud-plans-and-rows-belong-to-tabs.md` | new | Per-tab plan/row decision |
+| `docs/adr/0287-iteration-120-tab-state-glyphs-are-decoration.md` | new | Tab state glyphs are inside the label click target |
 | `docs/adr/0285-iteration-120-the-read-aloud-row-is-dismissed-per-note.md`, `docs/adr/README.md` | modified | ADR-0285 marked superseded; ADR-0286 indexed |
 | `CHANGELOG.md` | modified | User-visible entry for iteration 120 |
 | `docs/working/inkvault-iteration-120-worklog.md` | new | Iteration memory |
@@ -107,6 +113,9 @@ all automated gates are green.
 - **Tab speakers are per-tab facts.** Grey marks any tab with a resumable plan; accent marks only the
   plan that is audible; a tab without a plan says nothing. The status speaker is the route back to
   the audible tab.
+- **A tab's state glyph is decoration, not a control.** It belongs to the label's click target so the
+  whole middle of the tab activates and opens the menu; only the close button is a separate control.
+  ADR-0287.
 - **Editor focus mode is presentation only.** It sets `focus_hidden` and restores the same open set.
   ADR-0007 remains unchanged.
 

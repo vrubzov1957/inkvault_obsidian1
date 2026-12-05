@@ -15188,6 +15188,19 @@ assert "move_read_aloud_live" in mod
 assert "self.read_aloud_tab_marker(tab_id)" in mod, "a tab icon still asks about a document"
 assert "read_aloud_active_segment()" in mod, "the editor highlight still reads the shared player"
 
+# The tab state glyphs are decoration inside the label click target, not inert siblings.
+strip = mod[mod.index("fn render_tabbar(") :]
+strip = strip[: strip.index("\n    fn ", 10)]
+select_start = strip.index("let select = div()")
+select_end = strip.index("let close = div()", select_start)
+select = strip[select_start:select_end]
+assert ".when_some(spoken" in select, "the speaker is outside the tab click target"
+assert ".when(locked" in select, "the padlock is outside the tab click target"
+assert "TTS_SPEAKER" not in strip[select_end:], "a sibling speaker still intercepts the middle strip"
+assert "icons::LOCK" not in strip[strip.index(".child(select)") : strip.index(".child(close)")], (
+    "a sibling padlock still intercepts the middle strip"
+)
+
 # Regression tests that prove the UI rules without a live window.
 for test in (
     "opening_the_read_aloud_row_is_per_tab",

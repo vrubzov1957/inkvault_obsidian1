@@ -23251,7 +23251,39 @@ impl WorkspaceWindow {
                             .overflow_hidden()
                             .whitespace_nowrap()
                             .child(label),
-                    );
+                    )
+                    // The state glyphs sit *inside* the label's click target. They are decoration, not
+                    // controls: a left click must activate the tab exactly as a click on the name or
+                    // the empty part of the tab does, and a right click must reach the tab's menu.
+                    // Painting them as siblings of `select` made that middle strip inert even though
+                    // it looks like the tab (ADR-0287).
+                    .when_some(spoken, |row, audible| {
+                        row.child(div().flex_none().mr_1().flex().items_center().child(
+                            icons::icon(
+                                icons::TTS_SPEAKER,
+                                12.0,
+                                if audible { ACCENT } else { ICON_MUTED },
+                            ),
+                        ))
+                    })
+                    .when(locked, |row| {
+                        row.child(
+                            div()
+                                .flex_none()
+                                .mr_1()
+                                .flex()
+                                .items_center()
+                                // The padlock itself is the signal: the shell violet at full
+                                // strength, not the bar's 16 % wash and not the muted icon colour.
+                                // It is unaffected by read-only mode -- a frozen tab is frozen on its
+                                // own, and the two states never share a gate.
+                                .child(icons::icon(
+                                    icons::LOCK,
+                                    12.0,
+                                    crate::ui::shell::locked_icon_color(),
+                                )),
+                        )
+                    });
                 // A locked tab keeps its close button: the user asked to be *told* why closing is
                 // refused, so the affordance has to stay clickable. Dimming it carries the state
                 // without removing the explanation, and the padlock next to it says why.
@@ -23342,39 +23374,11 @@ impl WorkspaceWindow {
                             )
                         })
                         .child(select)
-                        // The speaker leads the run of state glyphs and the padlock follows it, so
-                        // the tab reads `[name] [speaker] [padlock] [×]` — the order the vertical
-                        // list already uses (iteration 88, item 1). The control that closes the
-                        // note stays at the edge it has always been at. The mark is painted after
-                        // the label so a narrow tab clips the name rather than the mark that says
-                        // the note is speaking.
-                        .when_some(spoken, |row, audible| {
-                            row.child(div().flex_none().mr_1().flex().items_center().child(
-                                icons::icon(
-                                    icons::TTS_SPEAKER,
-                                    12.0,
-                                    if audible { ACCENT } else { ICON_MUTED },
-                                ),
-                            ))
-                        })
-                        .when(locked, |row| {
-                            row.child(
-                                div()
-                                    .flex_none()
-                                    .mr_1()
-                                    .flex()
-                                    .items_center()
-                                    // The padlock itself is the signal: the shell violet at full
-                                    // strength, not the bar's 16 % wash and not the muted icon
-                                    // colour. It is unaffected by read-only mode -- a frozen tab is
-                                    // frozen on its own, and the two states never share a gate.
-                                    .child(icons::icon(
-                                        icons::LOCK,
-                                        12.0,
-                                        crate::ui::shell::locked_icon_color(),
-                                    )),
-                            )
-                        })
+                        // The speaker and padlock are inside `select`, so this run reads
+                        // `[name] [speaker] [padlock]` and the close control stays at the trailing
+                        // edge as `[×]`. Keeping the glyphs in the label's hit target is what makes
+                        // them transparent to left clicks and to the tab's right-click menu
+                        // (ADR-0287).
                         .child(close)
                         // A double click on the tab locks or unlocks it, which is the same gesture the
                         // tab strip's empty area already answers to. It is bound on the whole tab — the
