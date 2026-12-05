@@ -6,6 +6,67 @@
 use super::*;
 use crate::i18n::{tr, tr_args};
 
+/// The window's Read Aloud player row, and the notes that individually hid it.
+///
+/// The row is one surface, but it belongs to the note in front of the reader: the same state has to
+/// answer "does this window want a row at all" and "which notes have the reader dismissed it". The
+/// first half is `enabled` — it is what editor focus mode temporarily clears (ADR-0007) — and the
+/// second is `dismissed`, where `×` and `−` land. Closing the row in one tab therefore hides it and
+/// stops that tab's plan, while every other tab keeps the row it was already showing (iteration
+/// 120).
+#[derive(Default)]
+pub(super) struct ReadAloudPanel {
+    enabled: bool,
+    dismissed: HashSet<DocumentId>,
+}
+
+impl ReadAloudPanel {
+    /// Whether the row belongs on screen for `active`.
+    ///
+    /// With no document in front of the reader there is no per-note answer, so the window-wide flag
+    /// alone decides; that is the blank row opened from an empty flow.
+    pub(super) fn visible(&self, active: Option<DocumentId>) -> bool {
+        self.enabled && active.is_none_or(|document_id| !self.dismissed.contains(&document_id))
+    }
+
+    /// Enable the row and forget a previous dismissal for the note in front of the reader.
+    pub(super) fn open(&mut self, active: Option<DocumentId>) {
+        self.enabled = true;
+        if let Some(document_id) = active {
+            self.dismissed.remove(&document_id);
+        }
+    }
+
+    /// Hide the row for one note, or for the whole window when no note exists.
+    fn dismiss(&mut self, active: Option<DocumentId>) {
+        match active {
+            Some(document_id) => {
+                self.dismissed.insert(document_id);
+            }
+            None => self.enabled = false,
+        }
+    }
+
+    /// The window-wide half, for editor focus mode's hide/restore pair.
+    pub(super) fn enabled(&self) -> bool {
+        self.enabled
+    }
+
+    pub(super) fn set_enabled(&mut self, enabled: bool) {
+        self.enabled = enabled;
+    }
+
+    /// Forget per-note dismissals whose document the vault has pruned.
+    fn retain_documents(&mut self, mut keep: impl FnMut(DocumentId) -> bool) {
+        self.dismissed.retain(|document_id| keep(*document_id));
+    }
+
+    #[cfg(test)]
+    fn is_dismissed(&self, document_id: DocumentId) -> bool {
+        self.dismissed.contains(&document_id)
+    }
+}
+
 impl WorkspaceWindow {
     fn plugin_tts_backend(&self, plugin_id: &str, provider_id: &str) -> Option<PluginTtsBackend> {
         let (plugin, provider) = self
@@ -401,7 +462,7 @@ impl WorkspaceWindow {
 
     fn open_read_aloud_panel(&mut self, cx: &mut Context<Self>) {
         self.search.mode = SearchMode::None;
-        self.read_aloud_panel_open = true;
+        self.read_aloud_panel.open(self.vault.active_document);
         self.read_aloud_settings_open = false;
         // The panel follows the note in front of the reader. A note with its own stored plan shows
         // that plan; a note with none releases the background plan so the reader can start one for
@@ -415,12 +476,17 @@ impl WorkspaceWindow {
     }
 
     fn close_read_aloud_panel(&mut self, cx: &mut Context<Self>) {
-        self.pending_read_aloud_document_change = None;
-        self.read_aloud_accepted_stale_revision = None;
-        self.read_aloud.stop();
-        self.read_aloud_worker.stop();
-        self.reset_read_aloud_clock();
-        self.read_aloud_panel_open = false;
+        let active = self.vault.active_document;
+        self.dismiss_read_aloud_panel();
+        // `×` stops the note whose row was closed, not whichever plan happens to be active in the
+        // background. A row is only painted for its own note (`read_aloud_player_visible`), so the
+        // two normally agree; routing through the document keeps a closed row harmless to another
+        // tab's plan if they ever do not (iteration 120).
+        if let Some(document_id) = active {
+            self.drop_read_aloud_for_document(document_id, cx);
+        } else {
+            self.stop_read_aloud(cx);
+        }
         self.read_aloud_settings_open = false;
         self.release_read_aloud_proxy_field();
         cx.notify();
@@ -429,15 +495,33 @@ impl WorkspaceWindow {
     fn minimize_read_aloud_panel(&mut self, cx: &mut Context<Self>) {
         // Minimize owns presentation only. Playback/render jobs, generation, buffer and provider
         // state keep running so the Activity Rail opener can restore the exact live session.
-        self.read_aloud_panel_open = false;
+        self.dismiss_read_aloud_panel();
         self.read_aloud_settings_open = false;
         self.release_read_aloud_proxy_field();
         cx.notify();
     }
 
+    /// Hide the row for the note in front of the reader and keep every other note's row as it was.
+    ///
+    /// When the last open tab has dismissed the row there is nothing left on screen, so the
+    /// window-wide switch is cleared too. That keeps a later new tab from resurrecting a row the
+    /// reader closed everywhere (iteration 120).
+    fn dismiss_read_aloud_panel(&mut self) {
+        let active = self.vault.active_document;
+        self.read_aloud_panel.dismiss(active);
+        let any_tab_shows_row = self.vault.tabs.iter().any(|tab| {
+            tab.current_file
+                .and_then(|file_id| self.vault.file_to_document.get(&file_id))
+                .is_some_and(|document_id| self.read_aloud_panel.visible(Some(*document_id)))
+        });
+        if !any_tab_shows_row {
+            self.read_aloud_panel.set_enabled(false);
+        }
+    }
+
     fn open_read_aloud_settings(&mut self, cx: &mut Context<Self>) {
         self.search.mode = SearchMode::None;
-        self.read_aloud_panel_open = true;
+        self.read_aloud_panel.open(self.vault.active_document);
         self.read_aloud_settings_open = true;
         self.set_sidebar_visible(true, cx);
     }
@@ -924,10 +1008,11 @@ impl WorkspaceWindow {
     fn follow_read_aloud_position(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         // The speaker is the player's other door (iteration 82, item J): it reveals the spoken note
         // *and* the row that describes it, because a reader who reaches for "where is that voice"
-        // is asking to see the controls as much as the sentence. `read_aloud_player_visible` then
-        // answers true — the active document is now the spoken one — so setting the flag is the
-        // whole of it.
-        self.read_aloud_panel_open = true;
+        // is asking to see the controls as much as the sentence. The spoken note is named
+        // explicitly because the reveal below has not switched tabs yet, and its row must not stay
+        // dismissed from an earlier close (iteration 120).
+        let spoken = self.read_aloud.plan.as_ref().map(|plan| plan.document_id);
+        self.read_aloud_panel.open(spoken);
         self.read_aloud_settings_open = false;
         // Resolve and focus the note first, and only then place the reader inside it: a caret
         // written before the reveal would land in whatever note happened to be on screen, at an
@@ -1557,16 +1642,20 @@ impl WorkspaceWindow {
         pinned
     }
 
-    /// Follow the active tab: show its stored plan if it has one.
+    /// Follow the active tab when that tab is showing its Read Aloud row.
     ///
-    /// A plan in another note keeps playing while the reader browses a note with no plan; it is
-    /// replaced only when the reader opens the other note's Read Aloud or switches to a tab that
-    /// owns a stored plan. With the panel open the row follows the note in front of the reader, so a
-    /// note with no plan releases the background one rather than showing controls for a hidden note.
+    /// A plan in another note keeps playing while the reader browses a note whose row is dismissed
+    /// or absent; it is replaced only when the reader opens that note's row or presses Play there.
+    /// With the row visible the sync restores the tab's stored plan (paused) or releases the
+    /// background plan so the visible row belongs to the note in front of the reader. A dismissed
+    /// tab therefore cannot pause the background plan merely because the reader switched to it
+    /// (iteration 120).
     pub(super) fn sync_read_aloud_to_active_document(&mut self) -> bool {
         let documents = &self.vault.documents;
         self.suspended_read_aloud
             .retain(|document_id, _| documents.contains_key(document_id));
+        self.read_aloud_panel
+            .retain_documents(|document_id| documents.contains_key(&document_id));
         let Some(active) = self.vault.active_document else {
             return false;
         };
@@ -1578,16 +1667,16 @@ impl WorkspaceWindow {
         {
             return false;
         }
+        if !self.read_aloud_panel.visible(Some(active)) {
+            return false;
+        }
         if self.suspended_read_aloud.contains_key(&active) {
             self.pending_read_aloud_document_change = None;
             self.read_aloud_accepted_stale_revision = None;
             let suspended = self.suspend_active_read_aloud();
             return self.restore_suspended_read_aloud(active) || suspended;
         }
-        if self.read_aloud_panel_open {
-            return self.suspend_active_read_aloud();
-        }
-        false
+        self.suspend_active_read_aloud()
     }
 
     /// Forget one file's plan, stopping it if it is the active one.
@@ -1742,7 +1831,7 @@ impl WorkspaceWindow {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.read_aloud_panel_open {
+        if self.read_aloud_panel_visible() {
             self.minimize_read_aloud_panel(cx);
         } else {
             self.open_read_aloud_panel(cx);
@@ -1812,7 +1901,7 @@ impl WorkspaceWindow {
             section: ActivityRailSection::System,
             key: "read-aloud".into(),
         };
-        let active = self.read_aloud_panel_open;
+        let active = self.read_aloud_panel_visible();
         self.rail_button(
             "rail-read-aloud",
             RailEntry::new(active, tr("Read Aloud")),
@@ -2224,16 +2313,23 @@ impl WorkspaceWindow {
             )
     }
 
+    /// Whether the row is showing for the note in front of the reader.
+    ///
+    /// `enabled` is the window's own answer ("the reader wants a row"); `dismissed` is the note's
+    /// answer ("I closed this row"). Both must agree before the row appears (iteration 120).
+    pub(super) fn read_aloud_panel_visible(&self) -> bool {
+        self.read_aloud_panel.visible(self.vault.active_document)
+    }
+
     /// Whether the player belongs on screen this frame (iteration 82, item J).
     ///
-    /// `read_aloud_panel_open` is the reader's own answer ("I have not dismissed it"); the document
-    /// check is the session's. The player is a view of the note that is being read, so it belongs on
-    /// the frame that note is in front of the reader. A note with no plan yet is not tied to any
-    /// document, so the row is visible wherever the reader opens it from. Since iteration 119 each
-    /// note keeps its own plan: switching tabs restores that tab's plan rather than hiding the row
-    /// or replacing the other note's plan.
+    /// The visibility check is per note; the document check is the session's. The player is a view
+    /// of the note that is being read, so it belongs on the frame that note is in front of the
+    /// reader. A note with no plan yet is not tied to any document, so the row is visible wherever
+    /// the reader opens it from. Since iteration 119 each note keeps its own plan: switching tabs
+    /// restores that tab's plan rather than hiding the row or replacing the other note's plan.
     pub(super) fn read_aloud_player_visible(&self) -> bool {
-        if !self.read_aloud_panel_open {
+        if !self.read_aloud_panel_visible() {
             return false;
         }
         self.read_aloud
@@ -3314,5 +3410,91 @@ mod tests {
             read_aloud_tab_marker(Some(other), PlaybackStatus::Playing, true, true, spoken),
             Some(false)
         );
+    }
+
+    /// Closing the row in one note must not close it in another (iteration 120).
+    #[test]
+    fn closing_the_read_aloud_row_dismisses_only_its_own_note() {
+        let first = DocumentId(1);
+        let second = DocumentId(2);
+        let mut panel = ReadAloudPanel::default();
+        panel.open(Some(first));
+        // An enabled window shows the row for every note that has not dismissed it, which is the
+        // iteration-119 "the row follows the reader" behaviour.
+        assert!(panel.visible(Some(first)));
+        assert!(panel.visible(Some(second)));
+
+        panel.dismiss(Some(first));
+        assert!(
+            !panel.visible(Some(first)),
+            "the clicked tab keeps its close"
+        );
+        assert!(panel.visible(Some(second)), "another tab lost its row");
+        assert!(panel.enabled(), "one note's close disabled the window");
+
+        // Opening the row again clears only that note's dismissal.
+        panel.open(Some(first));
+        assert!(panel.visible(Some(first)));
+        assert!(panel.visible(Some(second)));
+        assert!(!panel.is_dismissed(first));
+    }
+
+    /// Minimise is also per note, and must keep the window enabled for the other tabs.
+    #[test]
+    fn minimising_the_read_aloud_row_dismisses_only_its_own_note() {
+        let first = DocumentId(1);
+        let second = DocumentId(2);
+        let mut panel = ReadAloudPanel::default();
+        panel.open(Some(first));
+        panel.dismiss(Some(first));
+        assert!(panel.enabled());
+        assert!(panel.visible(Some(second)));
+        assert!(!panel.visible(Some(first)));
+    }
+
+    /// An empty flow has no document to key on, so closing its row is a window-wide action.
+    #[test]
+    fn an_empty_read_aloud_row_closes_the_window_switch() {
+        let mut panel = ReadAloudPanel::default();
+        panel.open(None);
+        assert!(panel.visible(None));
+        panel.dismiss(None);
+        assert!(!panel.visible(None));
+        assert!(!panel.enabled(), "the blank row left the window enabled");
+    }
+
+    /// Editor focus mode hides the whole window, and the per-note dismissals must survive it.
+    #[test]
+    fn focus_mode_hides_the_row_without_forgetting_note_dismissals() {
+        let first = DocumentId(1);
+        let second = DocumentId(2);
+        let mut panel = ReadAloudPanel::default();
+        panel.open(Some(first));
+        panel.dismiss(Some(first));
+
+        panel.set_enabled(false);
+        assert!(
+            !panel.visible(Some(second)),
+            "focus mode left a row on screen"
+        );
+        panel.set_enabled(true);
+        assert!(
+            !panel.visible(Some(first)),
+            "focus mode forgot a closed note"
+        );
+        assert!(panel.visible(Some(second)));
+    }
+
+    /// A pruned document must not leave an id behind that a later document could match.
+    #[test]
+    fn pruned_documents_lose_their_dismissal() {
+        let kept = DocumentId(1);
+        let pruned = DocumentId(2);
+        let mut panel = ReadAloudPanel::default();
+        panel.open(Some(kept));
+        panel.dismiss(Some(pruned));
+        panel.retain_documents(|document_id| document_id == kept);
+        assert!(!panel.is_dismissed(pruned));
+        assert!(!panel.is_dismissed(kept));
     }
 }

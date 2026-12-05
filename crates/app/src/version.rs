@@ -38,7 +38,7 @@
 //! component; `build.rs` refuses a build where they disagree, and so does
 //! `scripts/project_version.py`.
 
-/// The version a human reads: the manifest version, e.g. `0.1.119`.
+/// The version a human reads: the manifest version, e.g. `0.1.120`.
 pub const VERSION: &str = env!("INKVAULT_VERSION");
 
 /// [`VERSION`], as a function, for the call sites that ask for "the version".

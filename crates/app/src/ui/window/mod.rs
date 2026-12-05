@@ -2614,12 +2614,14 @@ pub struct WorkspaceWindow {
     read_aloud_recording_name: Option<String>,
     read_aloud_render_queue: VecDeque<QueuedTtsRender>,
     read_aloud_backend: SpeechBackend,
-    /// Central floating Read Aloud launch/control palette opened from the activity rail.
-    read_aloud_panel_open: bool,
-    /// Remembered Read Aloud palette visibility across an editor-fullscreen period. Focus mode is
-    /// transient (ADR-0007), so the panel is minimised rather than closed on entry and this flag is
-    /// what tells the exit whether it may come back. A panel the user closed before entering stays
-    /// closed: the flag is only set when the palette was actually on screen.
+    /// The Read Aloud player row: a window-wide "the reader wants it" switch plus the notes that
+    /// individually closed it. Closing the row in one tab dismisses that note only; the other tabs
+    /// keep the row they were showing (iteration 120).
+    read_aloud_panel: read_aloud::ReadAloudPanel,
+    /// Remembered value of the window-wide Read Aloud row switch across an editor-fullscreen
+    /// period. Focus mode is transient (ADR-0007), so it clears the switch rather than dismissing
+    /// notes, and this flag tells the exit whether to restore it. Per-note dismissals survive
+    /// underneath, so a tab the reader closed before entering stays closed after leaving.
     read_aloud_panel_was_open: bool,
     /// The caret offset Read Aloud follow last placed, while it owns the caret. The pump compares
     /// the live caret against it to detect a caret the user moved by hand, which ends follow.
@@ -3542,7 +3544,7 @@ impl WorkspaceWindow {
             read_aloud_recording_name: None,
             read_aloud_render_queue: VecDeque::new(),
             read_aloud_backend: SpeechBackend::System,
-            read_aloud_panel_open: false,
+            read_aloud_panel: read_aloud::ReadAloudPanel::default(),
             read_aloud_panel_was_open: false,
             read_aloud_follow_caret: None,
             read_aloud_chunk_started_at: None,
@@ -23490,25 +23492,25 @@ impl WorkspaceWindow {
 
     /// Keep the transient panel composition coherent with the editor's fullscreen mode.
     ///
-    /// Focus mode hides the sidebar, the tab strip and the status bar, but the Read Aloud palette is
-    /// a floating overlay that would otherwise keep covering the fullscreen editor. Entering focus
-    /// mode therefore *minimises* it — `minimize` semantics on purpose, because hiding a palette must
-    /// never stop an active speech session — and leaving restores it only when it was on screen when
-    /// focus mode began. A panel the user had closed stays closed.
+    /// Focus mode hides the sidebar, the tab strip and the status bar, but the Read Aloud row is a
+    /// floating overlay that would otherwise keep covering the fullscreen editor. Entering focus
+    /// mode therefore clears the window-wide switch — never a per-note dismissal, because hiding the
+    /// shell must not stop an active speech session and must not decide for a tab — and leaving
+    /// restores the switch only when it was on. A tab the reader had closed stays closed.
     ///
-    /// The remembered flag is also the idempotence guard: after the first call the palette is
-    /// already hidden, so a repeated call cannot overwrite the remembered state with `false`.
+    /// The remembered flag is also the idempotence guard: after the first call the switch is
+    /// already off, so a repeated call cannot overwrite the remembered state with `false`.
     ///
     /// Focus mode can end outside `toggle_editor_focus_mode` (the last tab closing, or the tick that
     /// repairs an empty workspace), so every path that clears it routes through here instead of
     /// restoring the panel itself.
     fn sync_editor_focus_mode_panels(&mut self, focus_active: bool) {
         let (panel_open, remembered) = focus_mode_panel_transition(
-            self.read_aloud_panel_open,
+            self.read_aloud_panel.enabled(),
             self.read_aloud_panel_was_open,
             focus_active,
         );
-        self.read_aloud_panel_open = panel_open;
+        self.read_aloud_panel.set_enabled(panel_open);
         self.read_aloud_panel_was_open = remembered;
         if focus_active {
             self.read_aloud_settings_open = false;

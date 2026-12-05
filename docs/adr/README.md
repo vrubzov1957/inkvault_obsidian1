@@ -564,3 +564,6 @@ Changes to the architectural rules in the implementation handbook require an ADR
 - [ADR-0284](0284-iteration-119-actions-stay-manual-on-the-temporary-repository.md) — every workflow
   is `workflow_dispatch`-only and Dependabot stays off while this is the temporary repository; the
   event triggers are commented with the permanent repository as their home.
+- [ADR-0285](0285-iteration-120-the-read-aloud-row-is-dismissed-per-note.md) — the Read Aloud row
+  has a window-wide switch plus a per-note dismissal, so closing it in one tab leaves every other
+  tab's row and plan alone; a hidden tab no longer restores or pauses a plan on switch.

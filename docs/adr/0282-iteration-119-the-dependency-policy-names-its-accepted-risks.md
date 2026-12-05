@@ -54,3 +54,11 @@ The policy is made explicit and the release gate can run it:
   job. The migration work that removes them is named, not forgotten.
 - `publish = false` was not added: the workspace crates are proprietary by their license metadata,
   and the explicit allowance records that fact without changing how Cargo would publish them.
+
+## Amendment — iteration 120, 2026-12-05
+
+The 48 line did receive a compatible patched release: `wasmtime` / `wasmtime-wasi` `48.0.11` fixes
+the December 2026 component/Cranelift batch and the earlier 48.0.9/48.0.10 advisories. The workspace
+moved to `48.0.11` through the pinned toolchain, and the wasmtime ignore group left `deny.toml`
+because the patch fixes it. No runtime-generation migration was needed, and the policy in this ADR
+is unchanged.

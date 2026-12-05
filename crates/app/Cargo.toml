@@ -15,9 +15,9 @@ path = "src/main.rs"
 # on here would mean `--no-default-features` on this crate could not switch a language off, and the
 # release gate in `docs/legal/spelling/STATUS.md` would be a mechanism that does nothing. The
 # `[features]` block at the bottom is what turns them back on for an ordinary build.
-inkvault-core = { version = "0.1.119", path = "../core", default-features = false }
-inkvault-plugin-runtime = { version = "0.1.119", path = "../plugin-runtime" }
-inkvault-search-index = { version = "0.1.119", path = "../search-index" }
+inkvault-core = { version = "0.1.120", path = "../core", default-features = false }
+inkvault-plugin-runtime = { version = "0.1.120", path = "../plugin-runtime" }
+inkvault-search-index = { version = "0.1.120", path = "../search-index" }
 gpui.workspace = true
 gpui-platform.workspace = true
 blake3.workspace = true

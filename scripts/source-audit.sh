@@ -3597,13 +3597,20 @@ assert paused_body.index("read_aloud.resume()") < paused_body.index("reset_read_
 )
 
 # Every boundary resets it. Stop, close and a fresh plan are the three the user named; a seek is the
-# fourth place the chunk can change without a `Started` event.
+# fourth place the chunk can change without a `Started` event. Since iteration 120 close drops the
+# plan of the closed note through `drop_read_aloud_for_document`, which stops the active plan and
+# resets the clock there; the close body itself no longer owns that call.
 for name in (
     "stop_read_aloud",
-    "close_read_aloud_panel",
     "start_read_aloud_plan",
 ):
     assert "reset_read_aloud_clock()" in body(name), name + " must reset the in-chunk clock"
+close = body("close_read_aloud_panel")
+assert "reset_read_aloud_clock()" in close or (
+    "drop_read_aloud_for_document" in close
+    and "stop_read_aloud" in body("drop_read_aloud_for_document")
+    and "reset_read_aloud_clock()" in body("stop_read_aloud")
+), "close must reset the clock through the plan it stops"
 
 seek = body("seek_read_aloud_to")
 seek_return = seek.index("return;")
@@ -9126,7 +9133,7 @@ end = read_aloud.index("\n    }", start)
 handler = read_aloud[start:end]
 # A toggle, not a show: the same chord closes the panel it opened, so the keyboard alone can put
 # the player away again.
-assert "if self.read_aloud_panel_open {" in handler, "the handler reads the current state"
+assert "if self.read_aloud_panel_visible() {" in handler, "the handler reads the current state"
 assert "self.minimize_read_aloud_panel(cx);" in handler and "self.open_read_aloud_panel(cx);" in handler, (
     "open and minimise are both reachable"
 )
@@ -12966,10 +12973,11 @@ assert "this.follow_read_aloud_position(window, cx)" in status, (
     "the status speaker no longer goes back to the playing note"
 )
 
-# The way back shows the player even when it was minimised: the open flag is the whole of that state.
+# The way back shows the player even when it was minimised: enabling the window switch and clearing
+# the dismissal of the spoken note is the whole of that state (iteration 120).
 start = read_aloud.index("fn follow_read_aloud_position(")
 follow = read_aloud[start : read_aloud.index("\n    fn ", start)]
-assert "self.read_aloud_panel_open = true;" in follow, "a minimised player stays minimised"
+assert "self.read_aloud_panel.open(spoken);" in follow, "a minimised player stays minimised"
 assert "self.reveal_spoken_document()" in follow
 PY98H'
 
@@ -15075,6 +15083,59 @@ assert "permanent public repository" in dependabot, (
 )
 print("ok")
 PY119F'
+
+check "Iteration 120 the Read Aloud row closes per note" bash -c 'python3 -S - <<"PY120A"
+from pathlib import Path
+
+
+def read(rel):
+    return Path(rel).read_text(encoding="utf-8")
+
+
+window = read("crates/app/src/ui/window/read_aloud.rs")
+assert "struct ReadAloudPanel" in window, "the row has no per-note state"
+assert "dismissed: HashSet<DocumentId>" in window, "the row cannot remember a dismissed note"
+assert "fn visible(&self, active: Option<DocumentId>) -> bool" in window
+assert "fn dismiss(&mut self, active: Option<DocumentId>)" in window
+
+
+def body(name, next_name):
+    return window.split("fn " + name, 1)[1].split("fn " + next_name, 1)[0]
+
+
+close = body("close_read_aloud_panel", "minimize_read_aloud_panel")
+assert "self.dismiss_read_aloud_panel();" in close, "close no longer dismisses the row"
+assert "self.read_aloud.stop();" not in close, (
+    "close still stops whichever plan is active, not the closed tab plan"
+)
+assert "self.drop_read_aloud_for_document(document_id, cx);" in close, (
+    "close does not drop the plan of the closed note"
+)
+minimize = body("minimize_read_aloud_panel", "dismiss_read_aloud_panel")
+assert "self.dismiss_read_aloud_panel();" in minimize, "minimise is not per note"
+assert "self.read_aloud.stop();" not in minimize, "minimise stops playback again"
+dismiss = body("dismiss_read_aloud_panel", "open_read_aloud_settings")
+assert "self.read_aloud_panel.dismiss(active);" in dismiss
+assert "any_tab_shows_row" in dismiss and "set_enabled(false)" in dismiss, (
+    "the window switch is never cleared when every tab has closed the row"
+)
+sync = body("sync_read_aloud_to_active_document", "drop_read_aloud_for_document")
+assert "if !self.read_aloud_panel.visible(Some(active))" in sync, (
+    "a dismissed tab can still restore or pause a plan on switch"
+)
+assert "read_aloud_panel\n            .retain_documents" in sync, (
+    "pruned documents keep their dismissal"
+)
+visible = body("read_aloud_player_visible", "render_read_aloud_player")
+assert "read_aloud_panel_visible()" in visible, "the row no longer asks per-note visibility"
+assert "read_aloud_panel_open" not in window, "the old window-wide bool is back"
+mod = read("crates/app/src/ui/window/mod.rs")
+assert "read_aloud_panel: read_aloud::ReadAloudPanel" in mod, "the window does not own the state"
+assert "read_aloud_panel.enabled()" in mod, "focus mode no longer reads the window switch"
+assert "read_aloud_panel.set_enabled(panel_open)" in mod, "focus mode no longer restores the switch"
+assert "read_aloud_panel_open" not in mod, "the old window-wide bool is back in the window"
+print("ok")
+PY120A'
 
 check "Iteration 110 the iteration has its documents and the case book has its cases" bash -c 'python3 -S - <<"PY110C"
 import re

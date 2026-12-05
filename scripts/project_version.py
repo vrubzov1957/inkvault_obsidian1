@@ -4,13 +4,13 @@
 ``Cargo.toml`` holds both numbers and nothing else does:
 
     [workspace.package]
-    version = "0.1.119"
+    version = "0.1.120"
 
     [workspace.metadata.inkvault]
-    iteration = 119
+    iteration = 120
 
 The patch number **is** the iteration, and ``crates/app/build.rs`` injects the manifest version
-unchanged (``0.1.119``) into the binary. A positive iteration must equal the patch; ``iteration = 0``
+unchanged (``0.1.120``) into the binary. A positive iteration must equal the patch; ``iteration = 0``
 means a release and accepts any version. The two keys are the only numbers, and the version string
 never carries a suffix or a trailing ``-``.
 
@@ -22,9 +22,9 @@ Every packaging path goes through this module rather than through its own regex:
 
 Usage:
 
-    project_version.py                 the version a human reads, e.g. 0.1.119
-    project_version.py --release       the declared version, e.g. 0.1.119
-    project_version.py --iteration     the iteration, e.g. 119
+    project_version.py                 the version a human reads, e.g. 0.1.120
+    project_version.py --release       the declared version, e.g. 0.1.120
+    project_version.py --iteration     the iteration, e.g. 120
     project_version.py --export        shell assignments for a recipe
     project_version.py --check         every copy of the version agrees with the manifest
 """
@@ -104,7 +104,7 @@ def iteration() -> int:
 
 
 def version() -> str:
-    """The version a human reads: the manifest version, e.g. `0.1.119`."""
+    """The version a human reads: the manifest version, e.g. `0.1.120`."""
     declared = release()
     number = iteration()
     if number > 0:

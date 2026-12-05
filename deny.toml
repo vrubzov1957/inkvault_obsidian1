@@ -25,18 +25,6 @@ ignore = [
   { id = "RUSTSEC-2026-0387", reason = "crypto-bigint 0.5 via the same pinned jsonwebtoken 10.2.0" },
   { id = "RUSTSEC-2026-0620", reason = "curve25519-dalek 4.1 via the same pinned jsonwebtoken 10.2.0" },
   { id = "RUSTSEC-2026-0502", reason = "sqlcipher-src 419.0.6 via the pinned rusqlite 0.41.0; the line has no patched release" },
-  # wasmtime 48.0.8 is the pinned runtime generation (see the Cargo.toml note). The 2026-12 batch is
-  # fixed in the next generation, whose migration is its own iteration; plugins are untrusted and
-  # these failures are abort/DoS, not host memory disclosure.
-  { id = "RUSTSEC-2026-0566", reason = "wasmtime 48.0.8 pinned; fix requires the next runtime generation" },
-  { id = "RUSTSEC-2026-0567", reason = "wasmtime 48.0.8 pinned; fix requires the next runtime generation" },
-  { id = "RUSTSEC-2026-0568", reason = "wasmtime 48.0.8 pinned; fix requires the next runtime generation" },
-  { id = "RUSTSEC-2026-0569", reason = "wasmtime 48.0.8 pinned; fix requires the next runtime generation" },
-  { id = "RUSTSEC-2026-0570", reason = "wasmtime 48.0.8 pinned; fix requires the next runtime generation" },
-  { id = "RUSTSEC-2026-0571", reason = "wasmtime-wasi 48.0.8 pinned; fix requires the next runtime generation" },
-  { id = "RUSTSEC-2026-0572", reason = "wasmtime 48.0.8 pinned; fix requires the next runtime generation" },
-  { id = "RUSTSEC-2026-0573", reason = "wasmtime 48.0.8 pinned; fix requires the next runtime generation" },
-  { id = "RUSTSEC-2026-0587", reason = "wasmtime-wasi 48.0.8 pinned; fix requires the next runtime generation" },
 ]
 
 [licenses]

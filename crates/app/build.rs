@@ -4,7 +4,7 @@
 //!
 //! `[workspace.package] version` and `[workspace.metadata.inkvault] iteration` in the root
 //! `Cargo.toml` are the only two numbers in the repository (ADR-0221, ADR-0278). The version's
-//! patch **is** the iteration (`0.1.119` for iteration 119), and the build hands that one string to
+//! patch **is** the iteration (`0.1.120` for iteration 120), and the build hands that one string to
 //! the compiler as `INKVAULT_VERSION`, so `version.rs` reads `env!` and spells nothing:
 //!
 //! * the version half is `CARGO_PKG_VERSION`, which Cargo already resolved from the workspace;
@@ -114,13 +114,13 @@ fn version_parts() -> (u32, u32, u32) {
 ///
 /// ## The rule: the patch number **is** the iteration
 ///
-/// The tree carries one number twice — `[workspace.package] version = "0.1.119"` and
-/// `[workspace.metadata.inkvault] iteration = 119` — and this function refuses a build where the
+/// The tree carries one number twice — `[workspace.package] version = "0.1.120"` and
+/// `[workspace.metadata.inkvault] iteration = 120` — and this function refuses a build where the
 /// patch and the iteration disagree. The version handed to the compiler is the manifest version
 /// unchanged: no suffix, no dash, nothing joined. A release keeps the same spelling, so a tag, a
 /// `.dmg` name, the About panel and the status readout are one string.
 ///
-/// * a positive iteration must equal the patch component (`0.1.119` ↔ `119`);
+/// * a positive iteration must equal the patch component (`0.1.120` ↔ `120`);
 /// * `iteration = 0` is a release and is accepted for any version, because a stable `0.2.0` is not
 ///   an iteration count;
 /// * a negative or non-integer iteration **fails the build**: it cannot name a build and silently
@@ -174,7 +174,7 @@ fn emit_version() -> u32 {
         if patch != iteration {
             panic!(
                 "InkVault: the version `{release}` and iteration `{iteration}` disagree; the patch \
-                 number must be the iteration (for example `0.1.119` with `iteration = 119`)"
+                 number must be the iteration (for example `0.1.120` with `iteration = 120`)"
             );
         }
     }
