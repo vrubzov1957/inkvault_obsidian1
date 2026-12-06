@@ -48,7 +48,7 @@ gpui-platform = { package = "gpui-pre-platform", version = "=0.3.9", features = 
     "wayland",
 ] }
 floem-editor-core = "=0.2.0"
-tree-sitter = "=0.26.13"
+tree-sitter = "=0.27.0"
 tree-sitter-md = { version = "=0.5.3", features = ["parser"] }
 rusqlite = { version = "=0.41.0", features = ["bundled-sqlcipher-vendored-openssl"] }
 notify-debouncer-full = "=0.7.0"
