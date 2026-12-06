@@ -247,4 +247,4 @@ python3 tools/ux-probe/ux_probe.py --port 7441 click 1147.5 400   # minimap
   row estimate not matching the painted height exactly. Removing it needs a document-wide **pixel**
   total, which GPUI cannot supply for unpainted rows; the measured height keeps the mapping
   continuous, which is the more important property.
-- No commits or pushes were made; the tree is left dirty for the reader's review.
+- Committed as `21713c2` on `main` and pushed to `origin/main` after the reader's go-ahead.

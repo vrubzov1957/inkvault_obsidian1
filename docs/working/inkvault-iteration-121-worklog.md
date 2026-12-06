@@ -236,3 +236,12 @@ this pace), which is the stutter the path removes. Raw:
 The cold-click A/B that located the one-row fallback is in `tmp/iter121d-cold-minimap.txt` (fixed)
 and `tmp/iter121d-cold-minimap-old.txt` (old fallback); the final landing is identical and the
 intermediate offset into the target block differed (156 px vs 14 px).
+
+## Merge
+
+After the reader's go-ahead, `cargo clippy --fix` was run over the workspace (it found nothing to
+rewrite), `just fmt` was applied, and the full gate set was re-run: `fmt-check`, `check-compile`,
+`clippy` (`-D warnings`), `test` (1460 passed / 0 failed / 2 ignored), `audit-source`
+(PASS=1034 FAIL=0) and `version-check` (`0.1.121`). The iteration was committed as `21713c2`
+(`fix(app+docs+audit+tools): a scrollbar that does not breathe or twitch (iteration 121)`) and
+pushed to `origin/main`.
