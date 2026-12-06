@@ -111,55 +111,35 @@ pub(super) fn editor_drag_autoscroll_step(
 
 /// Resolve one frame of editor scrollbar / minimap geometry.
 ///
-/// `observed` is the `(top_units, visible_units, at_real_bottom)` triple from
-/// `editor_scrollbar_observed_units`, i.e. the measured rows captured by the previous completed
-/// prepaint.
+/// Every number is in **visual rows**: one body-text row at
+/// [`WorkspaceWindow::editor_scrollbar_row_height`]. This is the unit a browser-class editor uses:
+/// the thumb's length is the viewport's share of the document's total height, and its position is
+/// the scroll offset divided by the scrollable distance. The document's row total comes from a
+/// synchronous, shape-keyed model, so the extent does not depend on which rows are on screen.
 ///
-/// **Both** numbers come from the capture when it exists (iteration 81, items 1 and 3; ADR-0104).
-/// The extent used to keep the settings estimate so that the thumb length would not answer to
-/// measured row heights — but the estimate is `viewport_height / a nominal row height`, scaled by a
-/// wrap factor taken from the minimap's row model, which was built at a *different column count* and
-/// arrived ~400 ms late. On a note that wraps, that made the extent both wrong and late, and because
-/// `(total - visible)` is what a progress is divided by, it also put the bottom of the track out of
-/// reach: the report was "the scrollbar reaches the bottom while a page of text remains".
-///
-/// The capture cannot answer late or at a different width — it is the previous prepaint, at the
-/// current width, one frame behind the position it is paired with. Measured heights changing under a
-/// selection was the reason the extent was frozen before, and a captured row is now one *source line*
-/// whose height does not change when the line is re-shaped, so the reason no longer applies.
-///
-/// The position still comes from `position`: the capture for a list something else moved, the stable
-/// units for a list a hand is dragging. Always preferring the capture is what removes the
-/// frame-by-frame alternation between two formulas that a wheel gesture used to produce, and it is
-/// still right for a wheel — but it is wrong for a drag, and ADR-0076 narrows the rule to say so.
-///
-/// `at_real_bottom` is passed through unchanged, from the capture, whichever authority names the
-/// position; the caller that produced it is responsible for withholding a stale end-of-document claim.
-/// It is *not* subject to `position`, because only a measurement can know that the document end is on
-/// screen, and dropping it while a hand drags would put the bottom of the track out of reach.
+/// A source-line extent was tried first and is what made the thumb breathe; a source-line *position*
+/// with a source-line extent was tried second and made it accelerate eightfold through short
+/// hard-broken lines after crawling through a wrapped paragraph. Both defects are the same mistake:
+/// a source line is not a visual row. The model this resolver reads counts the rows the glyphs will
+/// occupy, and every block's contribution is continuous at its boundary.
 pub(super) fn editor_scrollbar_frame_units(
     total_units: f32,
-    stable_visible_units: f32,
-    stable_top_units: f32,
-    observed: Option<(f32, f32, bool)>,
-    position: EditorPositionAuthority,
+    visible_units: f32,
+    top_units: f32,
 ) -> EditorScrollbarFrameUnits {
-    let (top_units, visible_units, at_real_bottom) = match observed {
-        Some((observed_top_units, observed_visible_units, at_real_bottom)) => {
-            let top = match position {
-                EditorPositionAuthority::Measured => observed_top_units,
-                EditorPositionAuthority::Stable => stable_top_units,
-            };
-            (top, observed_visible_units, at_real_bottom)
-        }
-        None => (stable_top_units, stable_visible_units, false),
-    };
     let total = total_units.max(1.0);
+    let visible = visible_units.clamp(1.0, total);
+    let top = top_units.clamp(0.0, total);
     EditorScrollbarFrameUnits {
-        total_units,
-        visible_units: visible_units.clamp(1.0, total),
-        top_units: top_units.clamp(0.0, total_units),
-        at_real_bottom,
+        total_units: total,
+        visible_units: visible,
+        top_units: top,
+        // One row of tolerance, not half: at the real bottom the viewport's row count and the
+        // document's own bottom-padding rows do not land on exactly the same fractional row (the
+        // settings pitch and the painted padding round differently). A one-row window is under a
+        // pixel of track on any real scrollbar and makes the last reachable frame report the end,
+        // instead of leaving the thumb a hair short while the list refuses to move further.
+        at_real_bottom: top + visible >= total - 1.0,
     }
 }
 
@@ -453,42 +433,6 @@ pub(super) fn reveal_landing_offset(
     })
 }
 
-/// What one captured editor row contributes to the scrollbar's **measured** geometry.
-///
-/// A captured row is one **block**, and its painted height already contains every wrapped row that
-/// block occupies. `line_source` is the block's first source line — `VisualBlock::line_index`, which
-/// is what [`super::EditorPointerRowLayout::line_index`] carries. It is *not* an offset inside the
-/// block: adding the block's range start to it double-counts, and that mistake put the thumb a
-/// document's worth too far down the track.
-///
-/// Returns `(visible fraction, the source position of the viewport's top edge)` — the fraction of the
-/// row the reader can see, and where the top edge cuts it — or `None` when the row does not overlap
-/// the viewport at all.
-///
-/// The defect this shape exists to prevent (iteration 81, item 3): the old arithmetic multiplied the
-/// hidden fraction of a row by its **block's** source-line span. On a ten-line paragraph whose first
-/// line was half hidden, that reported the viewport as starting 5 lines further down than it did, so
-/// the thumb advanced five times too fast until the paragraph scrolled past — a jerk per paragraph,
-/// under perfectly uniform scrolling.
-#[must_use]
-pub(super) fn observed_line_contribution(
-    row_top: f32,
-    row_height: f32,
-    viewport_top: f32,
-    viewport_bottom: f32,
-    line_source: f32,
-) -> Option<(f32, f32)> {
-    let row_height = row_height.max(1.0);
-    let row_bottom = row_top + row_height;
-    let overlap = (row_bottom.min(viewport_bottom) - row_top.max(viewport_top)).max(0.0);
-    if overlap <= 0.0 {
-        return None;
-    }
-    let visible_fraction = (overlap / row_height).clamp(0.0, 1.0);
-    let hidden_above = ((viewport_top - row_top) / row_height).clamp(0.0, 1.0);
-    Some((visible_fraction, line_source + hidden_above))
-}
-
 /// How many columns of body text fit in `readable_width` at `ch_advance` pixels per character.
 ///
 /// The one width authority for anything that has to *model* wrapping (iteration 81, item 1): the
@@ -512,6 +456,154 @@ pub(super) fn editor_wrap_columns(readable_width: f32, ch_advance: f32) -> usize
     (columns as usize).min(u32::MAX as usize)
 }
 
+/// The viewport's share of the document, in visual rows.
+///
+/// This is the whole extent rule: a browser scrollbar's thumb is `clientHeight / scrollHeight`, and
+/// this is the same quotient with the document's height expressed in the rows the editor paints.
+/// It depends on the viewport and the document, never on which rows are currently visible.
+#[must_use]
+pub(super) fn scrollbar_visible_rows(total_rows: f32, viewport_rows: f32) -> f32 {
+    viewport_rows.clamp(1.0, total_rows.max(1.0))
+}
+
+/// Where one block's top offset sits in the document's visual rows.
+///
+/// `offset` is the list's pixel offset inside the block, `height` its painted height (padding
+/// included where the row carries it), and `span` the block's visual-row contribution. The fraction
+/// is mapped proportionally, which is what makes the mapping continuous at a block boundary:
+/// `offset == height` gives exactly `before + span`, the next block's `before`. Mapping the offset
+/// through a source-line span instead made a wrapped paragraph advance the thumb one row per screen
+/// while the following short lines advanced it once per line — the speed change the field reported
+/// as the scrollbar jumping.
+#[must_use]
+pub(super) fn visual_row_position(before: f32, span: f32, offset: f32, height: f32) -> f32 {
+    let span = span.max(0.0);
+    let height = height.max(1.0);
+    before + (offset.abs() / height).clamp(0.0, 1.0) * span
+}
+
+/// The visual rows a single block contributes at the editor's wrap width.
+///
+/// Every block contributes at least one row; a longer line contributes
+/// `ceil(painted chars / effective columns)`. A code block that does not wrap contributes one row,
+/// because its lines are panned horizontally rather than wrapped.
+#[must_use]
+pub(super) fn block_visual_rows(
+    block: &VisualBlock,
+    columns: usize,
+    code_block_wrap: bool,
+) -> usize {
+    let columns = columns.max(1);
+    if block.code_block.is_some() && !code_block_wrap {
+        return 1;
+    }
+    let effective = crate::minimap::model::effective_columns(block.block_style, columns).max(1);
+    let chars = visible_block_chars(block);
+    chars.div_ceil(effective).max(1)
+}
+
+/// The visual rows every block contributes, in block order, at one wrap width.
+///
+/// The per-block spans are what make the scrollbar's two directions continuous: a position inside
+/// the current block is mapped proportionally through that block's own span, and the next block's
+/// prefix is exactly the previous prefix plus this span. A document-wide total alone cannot do
+/// that — it can only interpolate across the whole note, which is the source-line defect this
+/// replaces.
+#[must_use]
+pub(super) fn document_visual_row_spans(
+    blocks: &[VisualBlock],
+    columns: usize,
+    code_block_wrap: bool,
+) -> Vec<f32> {
+    blocks
+        .iter()
+        .map(|block| block_visual_rows(block, columns, code_block_wrap) as f32)
+        .collect()
+}
+
+/// Turn per-block spans into `(prefix_rows, total_rows)`.
+///
+/// `prefix_rows[i]` is the number of visual rows before block `i`, so
+/// `prefix_rows.len() == spans.len() + 1` and the last entry is the document total. `total_rows` is
+/// floored at one: an empty document still has a viewport, and a zero total would divide by zero in
+/// the extent rule.
+#[must_use]
+pub(super) fn visual_row_prefix(spans: &[f32]) -> (Vec<f32>, f32) {
+    let mut prefix = Vec::with_capacity(spans.len().saturating_add(1));
+    let mut total = 0.0_f32;
+    for span in spans {
+        prefix.push(total);
+        total += span.max(0.0);
+    }
+    prefix.push(total);
+    (prefix, total.max(1.0))
+}
+
+/// The block a visual-row offset falls in, from its prefix table.
+///
+/// The last block owns every position past its own top, so a target that lands in the editor's
+/// bottom padding is still addressed rather than discarded.
+#[must_use]
+pub(super) fn visual_row_block_index(prefix_rows: &[f32], target: f32) -> usize {
+    if prefix_rows.len() < 2 {
+        return 0;
+    }
+    let blocks = prefix_rows.len() - 1;
+    prefix_rows
+        .partition_point(|start| *start <= target)
+        .saturating_sub(1)
+        .min(blocks - 1)
+}
+
+/// The pixel offset inside a block that names a visual-row position — the inverse of
+/// [`visual_row_position`].
+///
+/// The fraction is taken from the block's own span, not from a document-wide total, which is what
+/// makes `progress -> offset -> progress` the identity block by block. The same measured height is
+/// the denominator in both directions, so a wrapped block's many rows map linearly onto its many
+/// painted pixels and the thumb advances at the same speed through it as through a block of short
+/// lines.
+#[must_use]
+pub(super) fn visual_row_offset(before: f32, span: f32, target: f32, height: f32) -> f32 {
+    let span = span.max(f32::EPSILON);
+    let height = height.max(1.0);
+    ((target - before) / span).clamp(0.0, 1.0) * height
+}
+
+/// The number of characters a block actually paints, with hidden syntax excluded.
+fn visible_block_chars(block: &VisualBlock) -> usize {
+    use inkvault_core::display_map::VisualRun;
+    let mut chars = 0usize;
+    for run in &block.runs {
+        chars = chars.saturating_add(match run {
+            VisualRun::Text { text, .. } => text.chars().count(),
+            VisualRun::Replacement { label, .. } | VisualRun::Image { label, .. } => {
+                label.chars().count()
+            }
+            VisualRun::Hidden { .. } | VisualRun::HiddenHighlight { .. } => 0,
+        });
+    }
+    chars
+}
+
+/// The progress that puts the **thumb's centre** under a press at `click_fraction` of the track.
+///
+/// The thumb is a slider: a press on the empty track means "put this place in the middle of the
+/// viewport". Its centre starts `visible_fraction / 2` below the track's top, and it has
+/// `1 - visible_fraction` of the track left to travel, so the answer is
+/// `(click - visible / 2) / (1 - visible)`. The division is the part a too-simple
+/// `click - visible / 2` omits; on a short document, where the thumb is a large share of the track,
+/// that made every press land above the pointer (ADR-0288).
+#[must_use]
+pub(super) fn scrollbar_track_progress(visible_fraction: f32, click_fraction: f32) -> f32 {
+    let visible = visible_fraction.clamp(0.0, 1.0);
+    let click = click_fraction.clamp(0.0, 1.0);
+    if visible >= 1.0 - f32::EPSILON {
+        return 0.0;
+    }
+    ((click - visible / 2.0) / (1.0 - visible)).clamp(0.0, 1.0)
+}
+
 pub(super) fn scrollbar_progress_from_units(
     top_units: f32,
     total_units: f32,
@@ -524,19 +616,15 @@ pub(super) fn scrollbar_progress_from_units(
     (top_units / max_top_units).clamp(0.0, 1.0)
 }
 
-/// The mean painted height of the captured lines belonging to `block_index`, in pixels.
+/// The mean painted height of the captured rows belonging to `block_index`, in pixels.
 ///
-/// One entry of `rows` is one *line* of one block, and its painted height already contains every
-/// wrapped row that line occupies. So the mean is that block's per-line height **with the wrap
-/// factor in it** — a block of wrapped prose answers with the height of its wrapped lines, not with
-/// the height one unwrapped row would have had.
+/// The editor's list pushes one `EditorPointerRowLayout` per item, and an item is one block, so this
+/// is the block's painted height whenever exactly one row was captured for it. Averaging (rather
+/// than summing) keeps a block that somehow contributed several rows from being counted twice, and
+/// keeps a taller-than-the-band block from being sized by only the part that happened to be on
+/// screen.
 ///
-/// The **mean** rather than the sum, deliberately: a block taller than the painted band would
-/// otherwise be sized by the part of it that happened to be on screen, and would grow as the reader
-/// scrolled through it. The mean of whatever was painted is representative instead, and it is the
-/// quantity the two directions of the scrollbar mapping both need to agree on.
-///
-/// `None` when the block contributed no usable line, which is the caller's cue to fall back to the
+/// `None` when the block contributed no usable row, which is the caller's cue to fall back to the
 /// settings estimate. Split out of `WorkspaceWindow::editor_block_line_height` so it can be tested
 /// against hand-built rows, without a text system.
 pub(super) fn measured_block_line_height(
@@ -557,6 +645,21 @@ pub(super) fn measured_block_line_height(
         count += 1;
     }
     (count > 0).then(|| total / count as f32)
+}
+
+/// The height a visual-row mapping must divide a block by when no frame has painted it yet.
+///
+/// The visual-row mapping treats its `height` argument as the block's **whole** painted height: the
+/// block's pixel offset is divided by it and the result is multiplied by the block's row span, so the
+/// denominator is what turns pixels into rows. A block that has never been painted has no measurement,
+/// and the honest estimate is therefore `span * one row` — not one row. The one-row fallback made a
+/// position inside an unpainted ten-row paragraph report about ten times too far through it, and a
+/// click target inside such a block land at the block's top; the next frame, once the block was
+/// measured, the thumb snapped back. That one-frame correction is the occasional slow stutter under a
+/// fast wheel, and the late settle after a click that named a far row.
+#[must_use]
+pub(super) fn block_height_or_estimate(measured: Option<f32>, row_height: f32, span: f32) -> f32 {
+    measured.unwrap_or_else(|| row_height.max(1.0) * span.max(1.0))
 }
 
 /// How many source lines one visual block spans, never zero.
@@ -593,12 +696,16 @@ pub(super) fn stable_block_height(line_height: f32, span: usize) -> f32 {
 
 /// How far into a block a pixel offset reaches, as a fraction of the block's stable height.
 ///
-/// The forward direction: a `ListOffset`'s `offset_in_item` to the units the thumb is placed in.
+/// The forward direction used to map a `ListOffset`'s `offset_in_item` to the units the thumb is
+/// placed in. The scrollbar itself is now in visual rows (iteration 121) and no longer calls this;
+/// it remains the counterpart of [`stable_offset_within_block`] for the source-unit mappings that
+/// still exist (the find reveal), and the round-trip tests pin the pair together.
 ///
 /// The magnitude is taken because the offset is a distance and the reader is on either side of the
 /// block's top depending on who wrote it: the app writes a positive one (see
 /// [`stable_offset_within_block`]), while GPUI's own autoscroll path can store a negative one
 /// (`list.rs:825`, `:851`). Both name the same distance.
+#[cfg(test)]
 pub(super) fn stable_fraction_within_block(
     offset_in_item: Pixels,
     line_height: f32,

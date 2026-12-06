@@ -1,5 +1,45 @@
 # Changelog
 
+## Iteration 121 — the scrollbar stops breathing and a short minimap lands where it is clicked — 2026-12-06
+
+- **The editor scrollbar is now a document-wide visual-row scrollbar.** Its length is the viewport's
+  share of the document's own wrapped rows, and its position is a continuous point in the same rows;
+  per-block spans and a prefix table make the mapping continuous at every block edge. It used to be
+  sized from the source lines currently visible and positioned by source-line spans, so scrolling
+  past a long soft-wrapped paragraph shrank the thumb, short hard-broken lines grew it again, and the
+  thumb crawled through the paragraph and leapt through the lines after it (an ~8× speed change in a
+  live measurement). The extent now changes only when the document, the width, the font, the zoom,
+  reading mode or code wrapping changes; wheel, keyboard and drag precision are unchanged. ADR-0288.
+- **A short minimap click lands where the pointer is.** When the whole document picture fits the
+  minimap panel it does not drift, so a press now names the row under the pointer instead of a fraction
+  of empty panel below it; a press under the picture goes to the end of the note. Clipped maps keep the
+  established scrollbar-position rule. ADR-0288.
+- **A scrollbar or minimap press centres the thumb correctly.** The track formula was missing its
+  division by the thumb's own travel, which put every press above the pointer on a short document.
+  ADR-0288.
+- **The thumb and the minimap band reach the bottom exactly and no longer blink there.** The last
+  block's bottom padding is counted in the document's visual-row total, the end is reported with one
+  row of rounding room, and the position comes from the list's synchronous offset instead of a
+  one-frame-old captured row. The thumb now reads exactly `1.0` at the document's end and stays there
+  under further wheel ticks, with no missing scrollbar. ADR-0288.
+- **The thumb no longer steps a few times a second at the slow tail of a scroll.** It was a laid-out
+  box, and GPUI snaps boxes and quads to a device pixel, so its top moved in 0.5 logical px jumps while
+  `progress` moved continuously. The editor thumb is now painted as a filled capsule path (paths are
+  scaled, not snapped) inside the track's canvas, with the box kept only as the hitbox; on the live
+  long-note probe every slow wheel tick moved the painted top by a new fraction, with no repeated
+  position. ADR-0288.
+- **A cold scrollbar or minimap click no longer lands inside the wrong row.** The visual-row mapping
+  estimated a block no frame had painted as **one** row tall, although its height argument is the
+  whole block; a click while the landing block was still unpainted therefore distributed the offset
+  over a single row's height. It now estimates `row_height * span` (the same estimate the extent
+  already assumed) through `editor_block_height`, and the source-unit paths keep the per-line metric.
+  ADR-0288.
+- **Pointer presses on the scrollbar and minimap are now testable on macOS.** The debug bridge's
+  `click` command dispatches a real move/press/release pair at a logical window point through
+  `Window::dispatch_event`, and the state snapshot reports the painted track and thumb rectangles
+  (plus the hover flag) so a probe can aim at them. The track jump, the minimap jump and the hover
+  transition were exercised live on the long fixture. ADR-0288.
+
 ## Iteration 120 — Read Aloud plans and rows belong to tabs — 2026-12-06
 
 - **Read Aloud is now per tab.** Opening the row in one tab no longer shows it in every tab, and

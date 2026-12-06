@@ -163,6 +163,36 @@ pub fn minimap_map_offset(
     (viewport_start_row - band_top_rows).clamp(0.0, max_offset)
 }
 
+/// Where a press at `local_ratio` of the panel lands in a **short** picture.
+///
+/// When the whole document fits the panel, the atlas is not clipped and does not drift: the picture
+/// occupies the top `total_rows / panel_rows` of the panel and row `y` of the panel is row
+/// `y / (total_rows / panel_rows)` of the document. A press below the picture is the document's end,
+/// not a fraction of blank space. When the map is clipped (`total_rows >= panel_rows`) the panel and
+/// the picture are the same height, so the ratio is already a document fraction.
+#[must_use]
+pub fn minimap_click_document_fraction(total_rows: f32, panel_rows: f32, local_ratio: f32) -> f32 {
+    let total = total_rows.max(1.0);
+    let panel = panel_rows.max(1.0);
+    let local = local_ratio.clamp(0.0, 1.0);
+    if total + 0.5 >= panel {
+        return local;
+    }
+    (local * panel / total).clamp(0.0, 1.0)
+}
+
+/// How far the band can travel on the panel, as a panel fraction.
+///
+/// The band's top runs from the panel's top to `min(total_rows, panel_rows) - slider_rows`: on a
+/// clipped map that is the panel's own travel, and on a short map it stops with the picture instead of
+/// running into the blank space below it.
+#[must_use]
+pub fn minimap_band_travel_fraction(total_rows: f32, panel_rows: f32, slider_rows: f32) -> f32 {
+    let panel = panel_rows.max(1.0);
+    let travel = (total_rows.max(1.0).min(panel) - slider_rows.max(0.0)).max(0.0);
+    (travel / panel).clamp(0.0, 1.0)
+}
+
 /// Paint a retained sampled-row atlas plus a separate viewport highlight.
 ///
 /// `viewport_rows` is the viewport's own row count -- the number of document rows the reader can see --
@@ -346,8 +376,8 @@ fn bgra(color: impl Into<Rgba>) -> [u8; 4] {
 #[cfg(test)]
 mod tests {
     use super::{
-        MinimapTextureCache, minimap_map_offset, minimap_scroll_geometry, palette,
-        visual_row_for_source_units,
+        MinimapTextureCache, minimap_band_travel_fraction, minimap_click_document_fraction,
+        minimap_map_offset, minimap_scroll_geometry, palette, visual_row_for_source_units,
     };
     use crate::minimap::MinimapSnapshot;
     use inkvault_core::{DocumentId, Revision};
@@ -385,6 +415,34 @@ mod tests {
         assert!((visual_row_for_source_units(&snapshot, 4.0, 0.5) - 1.0).abs() < 0.001);
         assert!((visual_row_for_source_units(&snapshot, 4.0, 2.5) - 4.5).abs() < 0.001);
         assert!((visual_row_for_source_units(&snapshot, 4.0, 4.0) - 7.0).abs() < 0.001);
+    }
+
+    /// Iteration 121: a short map is a complete picture, so a press names the row under the pointer.
+    ///
+    /// The panel may be much taller than the document's picture. Treating the panel fraction as a
+    /// document fraction made every press land above the picture; the conversion has to divide by the
+    /// share of the panel the picture covers, and a press in the blank space below it is the end.
+    #[test]
+    fn a_short_map_press_names_the_row_under_the_pointer() {
+        // 300 document rows in a 1000-row panel: the picture covers the first 30 %. A press halfway
+        // down the picture is the document's middle, not 15 %.
+        assert!((minimap_click_document_fraction(300.0, 1000.0, 0.15) - 0.5).abs() < 0.001);
+        assert!((minimap_click_document_fraction(300.0, 1000.0, 0.30) - 1.0).abs() < 0.001);
+        // Below the picture is the document's end, never a fraction of blank space.
+        assert_eq!(minimap_click_document_fraction(300.0, 1000.0, 0.80), 1.0);
+        // A clipped map fills the panel, so the panel fraction is already a document fraction.
+        assert!((minimap_click_document_fraction(2000.0, 1000.0, 0.42) - 0.42).abs() < 0.001);
+    }
+
+    /// Iteration 121: the band can only travel over its own picture on a short map.
+    #[test]
+    fn a_short_map_band_travels_only_over_its_picture() {
+        // 300 rows of picture, a 60-row band, in a 1000-row panel: 240 rows of travel = 24 %.
+        assert!((minimap_band_travel_fraction(300.0, 1000.0, 60.0) - 0.24).abs() < 0.001);
+        // A clipped map keeps the panel's own travel: (1000 - 60) / 1000 = 94 %.
+        assert!((minimap_band_travel_fraction(2000.0, 1000.0, 60.0) - 0.94).abs() < 0.001);
+        // A document that fits the panel entirely has nowhere to travel.
+        assert_eq!(minimap_band_travel_fraction(50.0, 1000.0, 60.0), 0.0);
     }
 
     /// Acceptance criteria 1 and 2: the band is flush with the panel's top at the start of the note and

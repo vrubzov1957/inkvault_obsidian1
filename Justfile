@@ -19,7 +19,7 @@ export INKVAULT_RUSTC_BIN := `bash ./scripts/cargo_toolchain.sh --rustc`
 
 # The version is configuration, not source (ADR-0221, ADR-0278). `Cargo.toml`'s
 # `[workspace.package] version` and `[workspace.metadata.inkvault] iteration` are the only two
-# numbers in the repository, and the patch number is the iteration (`0.1.120` for 120).
+# numbers in the repository, and the patch number is the iteration (`0.1.121` for 121).
 # `scripts/project_version.py` is the one thing a recipe asks. `crates/app/build.rs` reads the same
 # two keys for the binary, so `just version`, the About panel and the `.dmg` in `dist/` are the same
 # string by construction rather than by discipline. No recipe below spells a number.
@@ -28,7 +28,7 @@ python := "bash ./scripts/run-python.sh"
 default:
     @just --list
 
-# The version this tree is: `0.1.120`.
+# The version this tree is: `0.1.121`.
 version:
     @{{python}} ./scripts/project_version.py
 

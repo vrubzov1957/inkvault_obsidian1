@@ -3,7 +3,7 @@
 
 The committed ``packager.json`` is the base configuration; the two numbers that decide *what this
 build is* come from the workspace manifest through :mod:`project_version`, so the packaged artifact
-is named ``InkVault-0.1.120-macos-arm64.dmg`` for the same reason the About panel says ``0.1.120``:
+is named ``InkVault-0.1.121-macos-arm64.dmg`` for the same reason the About panel says ``0.1.121``:
 one config file, one answer, for the binary and for the bundle (ADR-0221, ADR-0278).
 
 Why a raw JSON string instead of a file: when ``--config`` points at a *file*,

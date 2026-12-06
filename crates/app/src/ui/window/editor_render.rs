@@ -242,6 +242,43 @@ pub(super) fn render_editor_surface_scrollbar(
     let inset = SCROLLBAR_INSET * zoom;
     let width = SCROLLBAR_WIDTH * zoom;
     let track_weak = weak.clone();
+    let hover_weak = weak.clone();
+    let track_bounds = workspace.editor_scrollbar_bounds.clone();
+    let thumb_bounds = workspace.editor_scrollbar_thumb_bounds.clone();
+    let hovered_slot = workspace.editor_scrollbar_hovered.clone();
+    let dragging = workspace
+        .scrollbar_drag
+        .is_some_and(|drag| drag.kind == ScrollbarKind::Editor);
+    let track_bounds_capture = canvas(
+        |_, _, _| (),
+        move |bounds, _, window, _| {
+            *track_bounds.borrow_mut() = Some(bounds);
+            // The thumb is painted here, at the exact y the progress yields, rather than as a
+            // positioned box: GPUI snaps every laid-out box to a device pixel, so a box can only
+            // step while `progress` — and the content it represents — moves continuously. A path is
+            // scaled to device pixels instead of snapped, so painting it in the track's canvas is
+            // what lets the thumb move in fractions. The box below is only the hitbox now.
+            let capsule = scrollbar_capsule_bounds(bounds, thumb_top, thumb_height, inset, width);
+            *thumb_bounds.borrow_mut() = Some(capsule);
+            // A path has no hover style, so the paint itself answers "is the pointer on the thumb".
+            // A drag keeps the highlight even if the pointer slips out, as pointer capture would.
+            let hovered = dragging || capsule.contains(&window.mouse_position());
+            *hovered_slot.borrow_mut() = hovered;
+            let color = if hovered {
+                Hsla::from(TEXT_MUTED)
+            } else {
+                Hsla::from(SCROLLBAR_THUMB)
+            };
+            if let Some(path) = scrollbar_capsule_path(capsule) {
+                window.paint_path(path, color);
+            }
+        },
+    )
+    .absolute()
+    .top(rems(0.0 / 16.0))
+    .right(rems(0.0 / 16.0))
+    .bottom(rems(0.0 / 16.0))
+    .left(rems(0.0 / 16.0));
     let thumb = div()
         .id("editor-scrollbar-thumb")
         .absolute()
@@ -249,9 +286,14 @@ pub(super) fn render_editor_surface_scrollbar(
         .right(px(inset))
         .w(px(width))
         .h(px((thumb_height - inset * 2.0).max(width)))
-        .rounded_full()
-        .bg(SCROLLBAR_THUMB)
-        .hover(|style| style.bg(TEXT_MUTED))
+        // No background: the capsule is painted by the track's canvas above, and a quad here would
+        // cover it with a device-pixel-snapped rectangle at a slightly different position.
+        .on_hover(move |_, _, app| {
+            // The colour is decided by the pointer's position at paint time; this listener only
+            // asks for the frame in which that decision changes (enter, leave, or a layout move
+            // under a stationary pointer).
+            let _ = hover_weak.update(app, |_, cx| cx.notify());
+        })
         // The arrow, not the inherited I-beam. The bar is painted *inside* the editor body, which
         // sets `CursorStyle::IBeam` on itself, and gpui resolves a hovered cursor by walking the
         // paint order from the deepest hitbox outwards — so a bar that names no cursor of its own
@@ -284,7 +326,79 @@ pub(super) fn render_editor_surface_scrollbar(
                 workspace.jump_scrollbar_from_pointer(ScrollbarKind::Editor, pointer_y, cx);
             });
         })
+        .child(track_bounds_capture)
         .child(thumb)
+}
+
+/// The capsule the editor scrollbar thumb is painted as, in window coordinates.
+///
+/// `track` is the painted track, `thumb_top` the un-inset travel from its top (the same value the
+/// hitbox is positioned with), and `thumb_height` the full thumb height before the inset is taken
+/// off both ends. Built here rather than read back from the laid-out box because the box edge is
+/// device-pixel snapped and would round the very fraction the path exists to preserve.
+pub(super) fn scrollbar_capsule_bounds(
+    track: Bounds<Pixels>,
+    thumb_top: f32,
+    thumb_height: f32,
+    inset: f32,
+    width: f32,
+) -> Bounds<Pixels> {
+    let left = f32::from(track.left()) + inset;
+    let top = f32::from(track.top()) + inset + thumb_top;
+    let height = (thumb_height - inset * 2.0).max(width);
+    Bounds::from_corners(
+        point(px(left), px(top)),
+        point(px(left + width), px(top + height)),
+    )
+}
+
+/// The capsule as a filled path, so the thumb can be painted at a fractional y.
+///
+/// Every quad GPUI paints is snapped to a device pixel, which would round the thumb's position back
+/// to the same 0.5 logical px steps the laid-out box had. Paths are scaled to device pixels instead
+/// of snapped, so this is the one primitive that preserves the fraction. The four corners are
+/// quarter circles of radius `width / 2` (the bar is 7 px wide at 1x, so it is a capsule at any
+/// height), approximated with the standard cubic control of `0.5522848 * radius`.
+pub(super) fn scrollbar_capsule_path(rect: Bounds<Pixels>) -> Option<gpui::Path<Pixels>> {
+    let x0 = f32::from(rect.left());
+    let y0 = f32::from(rect.top());
+    let x1 = f32::from(rect.right());
+    let y1 = f32::from(rect.bottom());
+    let width = x1 - x0;
+    let height = y1 - y0;
+    if width <= 0.0 || height <= 0.0 {
+        return None;
+    }
+    let radius = (width.min(height) * 0.5).max(0.0);
+    let control = radius * 0.552_284_8;
+    let mut builder = gpui::PathBuilder::fill();
+    builder.move_to(point(px(x0 + radius), px(y0)));
+    builder.line_to(point(px(x1 - radius), px(y0)));
+    builder.cubic_bezier_to(
+        point(px(x1), px(y0 + radius)),
+        point(px(x1 - radius + control), px(y0)),
+        point(px(x1), px(y0 + radius - control)),
+    );
+    builder.line_to(point(px(x1), px(y1 - radius)));
+    builder.cubic_bezier_to(
+        point(px(x1 - radius), px(y1)),
+        point(px(x1), px(y1 - radius + control)),
+        point(px(x1 - radius + control), px(y1)),
+    );
+    builder.line_to(point(px(x0 + radius), px(y1)));
+    builder.cubic_bezier_to(
+        point(px(x0), px(y1 - radius)),
+        point(px(x0 + radius - control), px(y1)),
+        point(px(x0), px(y1 - radius + control)),
+    );
+    builder.line_to(point(px(x0), px(y0 + radius)));
+    builder.cubic_bezier_to(
+        point(px(x0 + radius), px(y0)),
+        point(px(x0), px(y0 + radius - control)),
+        point(px(x0 + radius - control), px(y0)),
+    );
+    builder.close();
+    builder.build().ok()
 }
 
 /// The virtual filename as a styled line.

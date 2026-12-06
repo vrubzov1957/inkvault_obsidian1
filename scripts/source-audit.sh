@@ -14,7 +14,7 @@ fail=0
 # *number* of processes -- so the guards are now spread over workers.
 #
 # Every guard only *reads* the repository (verified before this was written: the nine guards whose
-# text mentions a write token mention it inside an assertion string), and the audit's own
+# text mentions a write token mention it inside an assertion string), and the audit’s own
 # `GIT_OPTIONAL_LOCKS=0` guarantees it cannot even touch the index, so running them at once is
 # safe. This process becomes the driver: it runs the preamble once, starts N copies of itself with
 # INKVAULT_AUDIT_STRIPE set, and prints their results in the original guard order.
@@ -94,7 +94,7 @@ fi
 # rather than of a slow CPU. There was no way to tell which guard was responsible,
 # so every guard is now timed individually and the slowest ones are reported.
 #
-# The clock is `date +%s%N`. Bash's own `EPOCHREALTIME` is unavailable because the
+# The clock is `date +%s%N`. Bash’s own `EPOCHREALTIME` is unavailable because the
 # system bash on macOS is 3.2, and a single extra `date` fork per guard is noise
 # next to the several greps each guard already spawns.
 # Set INKVAULT_AUDIT_TIMING=0 to skip the per-guard clock reads entirely.
@@ -128,7 +128,7 @@ check() {
     return 0
   fi
   guard_seq=$((guard_seq + 1))
-  # Stripe membership is decided on the guard's position in the file, so the driver can put the
+  # Stripe membership is decided on the guard’s position in the file, so the driver can put the
   # results back in that order and a guard keeps its identity whatever the stripe count.
   if (( audit_worker )) && (( (guard_seq - 1) % audit_stripe_n != audit_stripe_k )); then
     return 0
@@ -197,7 +197,7 @@ export GIT_OPTIONAL_LOCKS=0
 export GIT_TERMINAL_PROMPT=0
 
 # Every guard in this script asserts on the *text* of a source file, and those sources are UTF-8 (em
-# dashes, typographic quotes, Cyrillic). Python opens a file with the locale's preferred encoding
+# dashes, typographic quotes, Cyrillic). Python opens a file with the locale’s preferred encoding
 # when no encoding is given, so on a Windows host -- where that is the active ANSI code page, cp1251
 # on a Russian-locale machine -- `Path.read_text()` raises UnicodeDecodeError and the guard fails for
 # a reason that has nothing to do with what it checks. UTF-8 mode makes the default encoding UTF-8
@@ -206,13 +206,13 @@ export PYTHONUTF8=1
 
 # The python guards were written against the single `window.rs` that iteration 68 split into a
 # module directory, and they read its whole text before locating a function in it. Rather than
-# rewrite 150-odd heredocs, `scripts/window_source.py` rebuilds that one text from the module's
-# files, and this puts it on the import path. Only the audit's own heredocs set it.
+# rewrite 150-odd heredocs, `scripts/window_source.py` rebuilds that one text from the module’s
+# files, and this puts it on the import path. Only the audit’s own heredocs set it.
 export PYTHONPATH="scripts${PYTHONPATH:+:$PYTHONPATH}"
 
 # Every one of the 219 python guards runs as `python3 -S -`, and that `-S` is worth more than it
 # looks: on this host `python3 -c pass` costs 79 ms, of which 62 ms is `site` processing the
-# interpreter's `.pth` files, and `python3 -S -c pass` costs 17 ms. Times 219 that is ~13 s of the
+# interpreter’s `.pth` files, and `python3 -S -c pass` costs 17 ms. Times 219 that is ~13 s of the
 # run spent importing nothing. The guards import only the standard library (`pathlib`, `re`, `json`,
 # `hashlib`, `tomllib`, `importlib.util`) and `window_source`, none of which needs `site`, and
 # `PYTHONPATH` is on `sys.path` with or without it. Measured after the change: the report is
@@ -243,7 +243,7 @@ fi
 # Reading a source file is not equally cheap everywhere. On this host a `grep` that
 # goes through a brokered/shimmed binary measured ~270 ms per call on the largest
 # source file, while `git grep` answered the same query in ~27 ms; on a host with a
-# normal `grep` the order reverses, because `git grep` pays Git's own process
+# normal `grep` the order reverses, because `git grep` pays Git’s own process
 # startup. Hard-coding either choice would therefore make the audit slower for
 # somebody.
 #
@@ -274,7 +274,7 @@ bench_probe() {
 }
 
 if [[ -n "${INKVAULT_AUDIT_GIT_GREP:-}" ]]; then
-  # A worker inherits the driver's verdict instead of paying for the benchmark again: the two
+  # A worker inherits the driver’s verdict instead of paying for the benchmark again: the two
   # probes are three `grep -R` runs (~260 ms each here), which would cost more than a whole
   # stripe of guards.
   git_grep_ok="$INKVAULT_AUDIT_GIT_GREP"
@@ -299,7 +299,7 @@ fi
 # it can be answered from the Git index instead of walking directories and
 # re-reading files. Two costs disappear that way:
 #
-#   * `grep -R` opens every directory below the path. On this project's filesystem a
+#   * `grep -R` opens every directory below the path. On this project’s filesystem a
 #     single directory read costs ~25 ms, so a recursive grep over `crates` spent
 #     ~17 s merely enumerating directories.
 #   * the window module is ~1.4 MB and is searched by ~670 guards, so re-reading it once
@@ -419,7 +419,7 @@ gq() {
 
 # Number of matching lines under the given paths, summed across them. Guards were written
 # against one file; against the window *module directory* `grep -c` prints `file:count` per
-# file and the guard's arithmetic breaks, so the counts are added up instead.
+# file and the guard’s arithmetic breaks, so the counts are added up instead.
 #
 # The regex dialect is a *basic* one, unlike `search_q`: these guards were written with a raw
 # `grep -c`, where `(` is a literal and `\(` groups, and switching them to `-E` silently
@@ -731,8 +731,8 @@ assert "self.editor_page_remembered_target()" in target, target
 # The document end is the one place a page down has nothing to do: the list answers a request past it
 # by clamping rather than by moving, so the control has to go dim instead of pushing a page that goes
 # nowhere.
-assert "editor_scrollbar_observed_units(item_count)" in target, target
-assert "|(_, _, at_bottom)| at_bottom" in target, target
+assert ".editor_scrollbar_frame(viewport_height, item_count)" in target, target
+assert ".at_real_bottom" in target, target
 down = body("editor_page_down_target")
 assert "let target_y = editor_page_target_y(" in down, down
 assert "self.editor_page_overlap_px()," in down, down
@@ -1232,7 +1232,7 @@ check "Git research records the command-line safety spike" grep_q 'Iteration 6 c
 
 # Iteration 7: editor viewport stability, interaction polish, async search/font work, and Git MVP.
 # Re-pinned by iteration 66 (ADR-0085): the rule is unchanged -- a newline edit must not move the
-# view, and the reader's top row is preserved across it -- but *what names that row* changed from a
+# view, and the reader’s top row is preserved across it -- but *what names that row* changed from a
 # list index to the source line under the top edge, re-resolved through the new map. The restore is
 # now `scroll_to(restore)`, where `restore` is built from `block_index_for_source_line`. The window
 # grew past the old `-A90`, so the read is widened to reach the restore.
@@ -1746,13 +1746,16 @@ from pathlib import Path
 s = __import__("window_source").text()
 units = s[s.index("fn editor_scrollbar_units"):s.index("/// Returns `(origin_y", s.index("fn editor_scrollbar_units"))]
 assert "editor_scroll_visible_items" not in units
-# Iteration 81 (ADR-0104) superseded the wrap-aware extent of ADR-0084. The extent is now the measured
-# capture, and the constraint the old rule protected -- that the thumb must not resize because a row
-# was re-shaped -- is met by measuring a *source line*, whose painted height does not change when it is
-# re-shaped. No model of wrapping may size it, and the estimate is only the pre-first-paint fallback.
+# Iteration 121: the extent comes from the document-wide visual-row model, not from the rows the
+# screen happens to show, and the position comes from the list own synchronous offset.
 assert "wrap_aware_visible_units" not in units
 assert "minimap_snapshot" not in units and "visual_row_count" not in units
-assert "viewport_visual_rows.min(total_units)" in units, "the estimate stays the fallback"
+assert "editor_visual_rows_for(item_count)" in units, "the extent must read the document-wide row model"
+assert "scrollbar_visible_rows(total_units, viewport_rows)" in units
+assert "visual_row_position(before, span" in units, "the position maps through the current block"
+assert "logical_scroll_top()" in units and "editor_pointer_rows" not in units, (
+    "the position is synchronous, not a one-frame-old capture"
+)
 branch = s[s.index("ScrollbarKind::Editor => {", s.index("fn scrollbar_metrics")):s.index("fn begin_scrollbar_drag", s.index("fn scrollbar_metrics"))]
 assert "editor_scrollbar_frame(" in branch, "the render resolves through the one resolver"
 assert "editor_scrollbar_units(" not in branch, "the render may not reconcile the authorities itself"
@@ -1770,24 +1773,39 @@ check "rich clipboard preserves Obsidian-style marks brackets and list continuat
 check "embedded image cache identity is computed during DisplayMap projection" bash -c 'gq -q "EmbeddedImageContentKey" crates/core/src/display_map/model.rs && gq -q "content_key: embedded_image_content_key(target)" crates/core/src/display_map/builder.rs && gq -q "let key = source_of_bytes.cache_key(image.content_key)" crates/app/src/ui/window && ! gq -q "fn inline_image_key" crates/app/src/inline_image.rs && gq -q "Self::DataUri(_) | Self::Formula { .. } =>" crates/app/src/inline_image.rs && gq -q "projected.unwrap_or_else(|| self.hash_identity())" crates/app/src/inline_image.rs'
 check "embedded data-image decoding is bounded coalesced and non-networked" bash -c 'gq -q "inkvault-inline-image" crates/app/src/inline_image.rs && gq -q "MAX_IMAGE_DIMENSION: u32 = 8192" crates/app/src/inline_image.rs && gq -q "MAX_DECODED_IMAGE_BYTES: usize = 64 \* 1024 \* 1024" crates/app/src/inline_image.rs && gq -q "INLINE_IMAGE_CACHE_MAX_BYTES: usize = 128 \* 1024 \* 1024" crates/app/src/inline_image.rs && gq -q "last_access" crates/app/src/inline_image.rs && gq -q "evict_ready_to_fit" crates/app/src/inline_image.rs && gq -q "one_content_key_coalesces_waiters_across_document_revisions" crates/app/src/inline_image.rs && gq -q "https://example.com/image.png" crates/app/src/inline_image.rs && gq -q "window.drop_image" crates/app/src/ui/window'
 check "minimap owns exact source-to-visual prefix and fixed-pitch sticky window" bash -c 'gq -q "source_visual_starts" crates/app/src/minimap/model.rs && gq -q "MINIMAP_VISUAL_ROW_PITCH_PX: u32 = 2" crates/app/src/minimap/model.rs && gq -q "minimap_scroll_geometry" crates/app/src/ui/minimap.rs && gq -q "minimap_map_offset" crates/app/src/ui/minimap.rs && gq -q "source_to_visual_mapping_remains_exact_when_raster_rows_are_sampled" crates/app/src/minimap/worker.rs'
-check "scrollbar extent is measured from the painted rows and no wrap model sizes it" bash -c 'python3 -S - <<"PY2"
+check "the scrollbar extent is document-wide and its position is a continuous visual row" bash -c 'python3 -S - <<"PY2"
 from pathlib import Path
 s = __import__("window_source").text()
 units = s[s.index("fn editor_scrollbar_units"):s.index("/// Returns `(origin_y", s.index("fn editor_scrollbar_units"))]
-assert "source_line_count" in units
-assert "visible_units" in units and "within_item" in units
-# Iteration 81 (ADR-0104) superseded the wrap-aware extent of ADR-0084, and the "never read the minimap
-# snapshot" clause of iteration 15 stands again: a model of wrapping may not size the thumb. The extent
-# is the measured capture, so neither the snapshot nor the old scaling helper may appear here.
+# The extent is the viewport share of the document own visual rows. It must not read the minimap
+# asynchronous snapshot, a captured row, or a source line.
 assert "minimap_snapshot" not in units and "visual_row_count" not in units
 assert "wrap_aware_visible_units" not in units
+assert "editor_pointer_rows" not in units
+assert "source_line_range_for_block" not in units
+assert "editor_visual_rows_for(item_count)" in units
+assert "scrollbar_visible_rows(total_units, viewport_rows)" in units
+assert "visual_row_position(before, span" in units
 scroll = Path("crates/app/src/ui/window/editor_scroll.rs").read_text()
-frame = scroll[scroll.index("pub(super) fn editor_scrollbar_frame_units"):scroll.index("/// What one captured editor row contributes")]
-assert "observed_visible_units" in frame, "the extent must come from the capture"
-assert "stable_visible_units" in frame, "the estimate must remain the fallback"
-contrib = scroll[scroll.index("pub(super) fn observed_line_contribution"):scroll.index("pub(super) fn editor_wrap_columns")]
-assert "line_source + hidden_above" in contrib, "the top is the line, not the block span"
-assert "span" not in contrib, "a block span may not multiply a line hidden fraction"
+frame = scroll[scroll.index("pub(super) fn editor_scrollbar_frame_units"):scroll.index("/// Withdraw a scrollbar whose track the list itself says has nowhere to go.")]
+assert "let visible = visible_units.clamp(1.0, total);" in frame, (
+    "the document-wide extent is one number, clamped into its own document"
+)
+assert "at_real_bottom: top + visible >= total - 1.0," in frame, (
+    "the end claim compares the same visual-row quantities, with one row of rounding room"
+)
+forward = scroll[scroll.index("pub(super) fn visual_row_position"):scroll.index("pub(super) fn block_visual_rows")]
+assert "offset.abs() / height" in forward, (
+    "the hidden pixel distance is a magnitude, whichever side GPUI stored it from"
+)
+assert "clamp(0.0, 1.0) * span" in forward, (
+    "the block fraction is mapped through its own visual-row span"
+)
+inverse = scroll[scroll.index("pub(super) fn visual_row_offset"):scroll.index("/// The number of characters a block actually paints")]
+assert "((target - before) / span)" in inverse, (
+    "the inverse takes the fraction from the same prefix and span the forward direction uses"
+)
+assert "fn visual_row_block_index(" in scroll
 PY2'
 check "the wrap model reads the width the editor shaped at" bash -c 'python3 -S - <<"PY2"
 from pathlib import Path
@@ -1854,7 +1872,7 @@ check "Iteration 19 focus accessor is consumed without dead-code warning" bash -
 check "Iteration 19 minimap raster test has an explicit pixel array type" bash -c 'gq -q "let pixel = |x: usize, y: usize| -> \[u8; 4\]" crates/app/src/minimap/rasterizer.rs'
 check "focus shell keeps the top command bar while hiding tabs sidebar and hidden minimap work" bash -c 'gq -q "let topbar = self.render_topbar(window, cx)" crates/app/src/ui/window && gq -q "!editor_focus_active && shell.tabs_visible" crates/app/src/ui/window && gq -q "!editor_focus_active && shell.sidebar_visible" crates/app/src/ui/window && gq -A18 "fn minimap_should_reserve" crates/app/src/ui/window | grep -q "editor_focus_mode_active" && gq -A18 "fn maybe_dispatch_minimap" crates/app/src/ui/window | grep -q "editor_focus_mode_active"'
 check "the editor page controls live in the top command bar instead of a floating overlay" bash -c 'gq -q "fn render_editor_page_controls" crates/app/src/ui/window && gq -q "self.render_editor_page_controls(cx)" crates/app/src/ui/window && ! gq -q "editor-scroll-to-top-floating" crates/app/src/ui/window'
-# Iteration 89 narrowed the last clause: the scrollbar's extent and position stay whole-document
+# Iteration 89 narrowed the last clause: the scrollbar’s extent and position stay whole-document
 # source units (the pixel APIs are still banned outright), but `max_offset_for_scrollbar` is read in
 # exactly one place — `editor_list_measured_scroll_px` — where it answers "is there scrollable
 # distance at all?", which is a question about the same prepaint that no source unit can answer.
@@ -2174,7 +2192,8 @@ s=__import__("window_source").text()
 a=s.index("fn editor_scrollbar_units")
 b=s.index("fn editor_scrollbar_target_offset", a)
 chunk=s[a:b]
-assert "estimated_row" in chunk and "logical_scroll_top" in chunk
+assert "self.editor_scrollbar_row_height()" in chunk and "logical_scroll_top" in chunk
+assert "editor_visual_rows_for(item_count)" in chunk
 assert "bounds_for_item" not in chunk
 PY2'
 check "Iteration 26 virtual filename title is bold across editing states" bash -c 'gq -q "fn inline_title_styled_text" crates/app/src/ui/window && gq -A55 "fn inline_title_styled_text" crates/app/src/ui/window | grep -q "FontWeight::BOLD" && test "$(count_lines "inline_title_styled_text" crates/app/src/ui/window)" -ge 4'
@@ -2400,7 +2419,7 @@ check "Iteration 32 TTS guest contract accepts the centralized 1200-character ha
 check "Iteration 32 prepares provider audio before the audible boundary and owns temp lifetime by RAII" bash -c 'gq -q "pub struct PreparedAudio" crates/app/src/plugins/tts_host.rs && gq -q "pub fn prepare_audio" crates/app/src/plugins/tts_host.rs && gq -q "pub fn spawn_prepared_audio" crates/app/src/plugins/tts_host.rs && gq -q "_prepared_audio: Option<tts_host::PreparedAudio>" crates/app/src/plugins/read_aloud.rs && gq -q "PreparedPayload::Audio" crates/app/src/plugins/read_aloud.rs'
 check "Iteration 32 Read Aloud overlay is single-line, tooltip-enabled and follow snaps immediately" bash -c 'gq -q "compact_single_line_preview" crates/app/src/ui/window && gq -q "ControlTooltip" crates/app/src/ui/window && gq -q "icons::icon(path, 15.0" crates/app/src/ui/window && gq -q "ensure_current_read_aloud_visible" crates/app/src/ui/window && gq -q "read-aloud-player-follow" crates/app/src/ui/window'
 check "Iteration 32 header rename supports pointer drag selection" bash -c 'gq -q "rename_finish_pointer_selection" crates/app/src/ui/window && gq -A220 "fn render_inline_title_block" crates/app/src/ui/window | grep -q "on_mouse_move" && gq -A30 "fn apply_rename_pointer_press" crates/app/src/ui/window | grep -q "selection_anchor = Some"'
-check "Iteration 32 scrollbar keeps stable thumb extent but corrects progress from observed materialized geometry" bash -c 'gq -q "fn editor_scrollbar_observed_units" crates/app/src/ui/window && gq -q "stable_visible_units" crates/app/src/ui/window && gq -q "at_real_bottom" crates/app/src/ui/window && gq -q "target_progress >= 0.999" crates/app/src/ui/window'
+check "Iteration 32 scrollbar keeps a stable thumb extent and names its position in visual rows" bash -c 'gq -q "fn editor_scrollbar_frame" crates/app/src/ui/window && gq -q "editor_scrollbar_frame_units" crates/app/src/ui/window && gq -q "at_real_bottom" crates/app/src/ui/window && gq -q "visual_row_position" crates/app/src/ui/window && gq -q "target_progress >= 0.999" crates/app/src/ui/window'
 check "Iteration 32 architecture decision and report are bundled" bash -c 'test -f docs/adr/0023-playback-ready-tts-and-iteration-32-editor-corrections.md && gq -q "ADR-0023" docs/adr/README.md && gq -q "35.11. Iteration 32" docs/architecture/inkvault-implementation-foundation-handbook-v1.md && test -f docs/iteration_reports/inkvault-iteration-32-report.md'
 
 # Iteration 33: UTF-8-safe title indexing, bundled speaker rail icon, Spotlight pinned by a
@@ -2416,11 +2435,11 @@ check "Iteration 33 Spotlight height tween is time-injectable and retargets from
 # invariant is unchanged -- an edit-driven reveal is precise, revision-bound and bounded -- so the
 # guard pins the deadline, the honest three-way answer and the rule that ends the request.
 check "Iteration 33 finishes edit-driven caret reveal with a bounded precise follow-up pass" bash -c 'gq -q "CARET_REVEAL_BUDGET" crates/app/src/ui/window && gq -q "pending_caret_reveal_until" crates/app/src/models/editor_view_state.rs && gq -q "fn is_current_projection" crates/app/src/models/editor_view_state.rs && gq -q "fn reveal_active_caret" crates/app/src/ui/window && gq -q "caret_reveal_keeps_running" crates/app/src/ui/window'
-check "Iteration 33 scrollbar trusts a document-end observation only from the current scroll position" bash -c 'gq -q "editor_pointer_rows_offset" crates/app/src/ui/window && gq -q "rows_are_current" crates/app/src/ui/window && gq -q "fn editor_scrollbar_observed_units" crates/app/src/ui/window'
+check "Iteration 33/121 the scrollbar end claim is synchronous and never a stale captured row" bash -c 'gq -q "fn editor_scrollbar_frame" crates/app/src/ui/window && gq -q "at_real_bottom: top + visible >= total - 1.0" crates/app/src/ui/window && ! gq -q "fn editor_scrollbar_observed_position" crates/app/src/ui/window'
 check "Iteration 33 render telemetry reports source and projection workload volume" bash -c 'gq -q "EditorSourceBytes" crates/app/src/render_telemetry.rs && gq -q "EditorProjectionBlocks" crates/app/src/render_telemetry.rs'
 check "Iteration 33 report is bundled" bash -c 'test -f docs/iteration_reports/inkvault-iteration-33-report.md'
 
-# The Spotlight result surface drives its own tween, so the view must answer the model's
+# The Spotlight result surface drives its own tween, so the view must answer the model’s
 # "another frame needed" with `Window::request_animation_frame`. GPUI ignores a notification
 # raised during a draw phase (`Window::draw` sets one before rendering views, and
 # `WindowInvalidator::invalidate_view` refuses to dirty the window while it is active), so a
@@ -2460,12 +2479,12 @@ check "Iteration 33 repository clean recipes separate workspace artifacts from a
 # layout over measured min-content/max-content widths, and alignment moved from `justify_*` — which
 # can only move the whole text block and therefore leaves every wrapped line left-aligned — to
 # `text_align`, which needs the cell to hand the text its full width (a column stack does, through
-# the default `align-items: stretch`). The absence check is scoped with `-B20` to the cell's own
+# the default `align-items: stretch`). The absence check is scoped with `-B20` to the cell’s own
 # style chain so the many unrelated `whitespace_nowrap` call sites in this file cannot mask a
 # regression that re-adds it to the cell.
-# `git grep` refuses a pattern whose escaped parentheses do not balance, and the cell's
+# `git grep` refuses a pattern whose escaped parentheses do not balance, and the cell’s
 # `.text_align(match …` line never closes its parenthesis on the same line, so the region is anchored
-# on the paren-free `box_widths.get` and read forwards with `-A8`: that window is exactly the cell's
+# on the paren-free `box_widths.get` and read forwards with `-A8`: that window is exactly the cell’s
 # own style chain, which is what makes the absence check below meaningful.
 check "Iteration 33 rendered table cells wrap and columns use the automatic table layout" bash -c '
   gq -q "fn table_cell_box_widths" crates/app/src/ui/window &&
@@ -2671,7 +2690,7 @@ check "Iteration 40 native text input and paste replace the active editor select
 # an inverted range `replace` refuses -- which a paste or an Enter then swallowed as a no-op. The
 # insert path is the one operation every insertion goes through, so it normalizes the pair itself.
 check "editor insert normalizes the selection so a paste and an Enter replace a backwards selection" bash -c 'gq -A14 "pub fn insert(&mut self, text: &str)" crates/core/src/document/editor_adapter.rs | grep -q "anchor.0.min(head.0)" && gq -A14 "pub fn insert(&mut self, text: &str)" crates/core/src/document/editor_adapter.rs | grep -q "anchor.0.max(head.0)" && gq -q "insert_replaces_a_backwards_selection_instead_of_being_refused" crates/core/tests/editor_properties.rs && gq -q "markdown_enter_replaces_a_backwards_selection" crates/core/tests/editor_properties.rs'
-check "Iteration 40 minimap track click and marker drag are independent from accelerated wheel scrolling" bash -c 'gq -A70 "fn begin_minimap_gesture" crates/app/src/ui/window | grep -q "scrollbar_track_progress(visible_fraction, local_ratio)" && gq -A70 "fn begin_minimap_gesture" crates/app/src/ui/window | grep -q "animate_editor_scroll_to_progress(target, viewport_height, cx)" && gq -q "grab_offset_fraction" crates/app/src/ui/window && gq -A65 "fn update_minimap_drag" crates/app/src/ui/window | grep -q "grab_offset_fraction" && gq -A65 "fn update_minimap_drag" crates/app/src/ui/window | grep -q "let target = (top / travel).clamp(0.0, 1.0);" && gq -A30 "fn scroll_editor_from_minimap_wheel" crates/app/src/ui/window | grep -q "gesture.dragging"'
+check "Iteration 40 minimap track click and marker drag are independent from accelerated wheel scrolling" bash -c 'gq -A70 "fn begin_minimap_gesture" crates/app/src/ui/window | grep -q "minimap_track_click_progress(local_ratio)" && gq -A70 "fn begin_minimap_gesture" crates/app/src/ui/window | grep -q "animate_editor_scroll_to_progress(target, viewport_height, cx)" && gq -q "grab_offset_fraction" crates/app/src/ui/window && gq -A65 "fn update_minimap_drag" crates/app/src/ui/window | grep -q "grab_offset_fraction" && gq -A65 "fn update_minimap_drag" crates/app/src/ui/window | grep -q "let target = (top / travel).clamp(0.0, 1.0);" && gq -A30 "fn scroll_editor_from_minimap_wheel" crates/app/src/ui/window | grep -q "gesture.dragging"'
 check "Iteration 40 spelling discovers and intersects user/system dictionaries on macOS and Windows" bash -c 'gq -q "userPreferredLanguages" crates/app/src/platform/macos.rs && gq -q "availableLanguages" crates/app/src/platform/macos.rs && gq -q "Get-WinUserLanguageList" crates/app/src/platform/windows.rs && gq -q "get_SupportedLanguages" crates/app/src/platform/windows.rs && gq -q "Cyrillic" crates/app/src/platform/macos.rs crates/app/src/platform/windows.rs && gq -q "common = common.filter" crates/app/src/platform/macos.rs && gq -q "common.IntersectWith(misses)" crates/app/src/platform/windows.rs'
 check "Iteration 40 search health audit compares files, FTS and source metadata before targeted repair" bash -c 'gq -q "pub struct IndexExpectedDocument" crates/search-index/src/model.rs && gq -q "AuditDocuments" crates/search-index/src/model.rs crates/search-index/src/writer.rs && gq -q "document_audit_rows" crates/search-index/src/lib.rs && gq -q "fts_document_paths" crates/search-index/src/lib.rs && gq -q "outdated_paths" crates/search-index/src/model.rs crates/search-index/src/writer.rs && gq -q "health-audit expected=" crates/app/src/ui/window && gq -q "health-repair repaired=" crates/app/src/ui/window'
 check "Iteration 40 search diagnostics are guaranteed visible when render diagnostics are enabled" bash -c 'gq -q "console_diagnostics = enabled || env_enabled(\"INKVAULT_RENDER_TELEMETRY\")" crates/app/src/diagnostics.rs && test "$(count_lines "\[search-telemetry\]" crates/app/src/ui/window)" -ge 6'
@@ -2696,7 +2715,7 @@ check "Iteration 40 architecture decision and report are bundled" bash -c 'test 
 # Iteration 41: explicit search semantics, coherent editor geometry, foreground-light paste,
 # watcher-hint content verification and state-preserving sidebar/Git/TTS transitions.
 check "Iteration 41 search modes use bounded occurrence results and repaired Unicode fixtures" bash -c 'for f in search-regex search-match-case search-whole-word search-smart-match; do test -f "crates/app/assets/icons/$f.svg" || exit 1; gq -q "icons/$f.svg" crates/app/src/assets.rs || exit 1; gq -q "SEARCH_$(printf "%s" "${f#search-}" | tr "[:lower:]-" "[:upper:]_")" crates/app/src/ui/icons.rs || exit 1; done && gq -q "pub struct SearchOptions" crates/search-index/src/model.rs && gq -q "SEARCH_OCCURRENCE_LIMIT: usize = 500" crates/search-index/src/lib.rs && test -f "fixtures/search-eval/corpus/русский/порт.md" && ! find fixtures/search-eval/corpus -name "#U*" -print -quit | grep -q .'
-check "Iteration 41 minimap and spelling edits preserve completed-frame and revision coherence" bash -c 'gq -q "fn minimap_viewport_rows" crates/app/src/ui/window && gq -q "editor_scrollbar_observed_units" crates/app/src/ui/window && ! gq -q "fn minimap_interaction_height" crates/app/src/ui/window && gq -q "fn rebase_source_ranges_after_edit" crates/app/src/ui/window'
+check "Iteration 41 minimap and spelling edits preserve completed-frame and revision coherence" bash -c 'gq -q "fn minimap_viewport_rows" crates/app/src/ui/window && gq -q "self.editor_scrollbar_frame(" crates/app/src/ui/window && ! gq -q "fn minimap_interaction_height" crates/app/src/ui/window && gq -q "fn rebase_source_ranges_after_edit" crates/app/src/ui/window'
 check "Iteration 41 caret and input features include downstream wrap affinity" bash -c 'gq -q "fn caret_position_for_index" crates/app/src/ui/window && gq -q "animate_far_offscreen_enter_to_caret" crates/app/src/ui/window && gq -q "guessesForWordRange" crates/app/src/platform/macos.rs && gq -q "focus_editor_body_start" crates/app/src/ui/window && gq -q "apply_markdown_wrap(\"*\"" crates/app/src/ui/window'
 check "Iteration 73 the caret-anchored suggestion popup is gone and only the pointer menu remains" bash -c '! gq -q "fn request_spell_suggestions" crates/app/src/ui/window && ! gq -q "suggestion_requests" crates/app/src/spellcheck.rs && ! gq -q "SuggestWord" crates/app/src/platform/windows.rs && ! gq -q "INKVAULT_SPELLCHECK_WORD" crates/app/src/platform/macos.rs && gq -q "fn request_context_menu_spelling" crates/app/src/ui/window && gq -q "INKVAULT_SPELLCHECK_PATH" crates/app/src/platform/macos.rs'
 check "Iteration 41 architecture decision and handbook amendments are bundled" bash -c 'test -f docs/adr/0032-iteration-41-search-editor-geometry-and-runtime-coherence.md && gq -q "ADR-0032" docs/adr/README.md && gq -q "35.19. Iteration 41" docs/architecture/inkvault-implementation-foundation-handbook-v1.md && gq -q "35.20. Iteration 41" docs/architecture/inkvault-implementation-foundation-handbook-v1.md'
@@ -2753,22 +2772,19 @@ check "Iteration 46 running Start keeps only the accent transport icon" bash -c 
 check "Iteration 46 architecture handbook and report are bundled" bash -c 'test -f docs/adr/0037-iteration-46-tts-transport-liveness-and-render-control.md && gq -q "ADR-0037" docs/adr/README.md && gq -q "35.25. Iteration 46" docs/architecture/inkvault-implementation-foundation-handbook-v1.md && test -f docs/iteration_reports/inkvault-iteration-46-report.md'
 
 # Iteration 47: a quantity computed from two sources flickers, and a quantity nobody owns is never
-# recomputed. The editor's scrollbar thumb and minimap marker alternated between a stable estimate
+# recomputed. The editor’s scrollbar thumb and minimap marker alternated between a stable estimate
 # and a one-frame-stale measurement on nearly every wheel frame; a drag past the viewport edge had
 # no scroll owner at all; the Read Aloud highlight gate rejected the plan the user explicitly chose
 # to keep; and the sidebar resize border was narrow enough that a press landed on a tree row.
-check "Iteration 47 editor scroll chrome resolves one authority per quantity" bash -c 'gq -q "struct EditorScrollbarFrameUnits" crates/app/src/ui/window && gq -q "fn editor_scrollbar_frame_units" crates/app/src/ui/window && gq -q "last_item_fully_visible && rows_are_current" crates/app/src/ui/window && ! gq -q "if !rows_are_current" crates/app/src/ui/window && gq -q "editor_scrollbar_frame_units_never_alternate_authorities_during_a_wheel_gesture" crates/app/src/ui/window && gq -q "editor_scrollbar_frame_units_withhold_a_stale_document_end_claim" crates/app/src/ui/window && python3 -S - <<"PY47"
+check "Iteration 47/121 editor scroll chrome resolves one authority per quantity" bash -c 'gq -q "struct EditorScrollbarFrameUnits" crates/app/src/ui/window && gq -q "fn editor_scrollbar_frame_units" crates/app/src/ui/window && ! gq -q "EditorPositionAuthority" crates/app/src/ui/window && gq -q "the_scrollbar_frame_cannot_change_its_extent_or_reverse_during_a_wheel_gesture" crates/app/src/ui/window && gq -q "the_scrollbar_frame_clamps_a_position_from_a_stale_document" crates/app/src/ui/window && python3 -S - <<"PY47"
 text = __import__("window_source").text()
 
 def body(name):
     start = text.index(f"fn {name}(")
     return text[start : text.index("\n    fn ", start + 1)]
 
-# Both scrollbar surfaces must resolve their units through the one authority. These clauses used to
-# be a fixed window after each function name (`gq -A30` / `gq -A60`), which iteration 79 outgrew: the
-# flat list got its own metrics arm, and that arm sits between the name and the call. A window
-# measures the layout of the file, not the invariant, so each body is sliced instead. A third
-# surface cannot be added by lengthening a function past a number that nobody re-reads.
+# Both scrollbar surfaces must resolve their units through the one resolver. A third surface cannot be
+# added by lengthening a function past a number that nobody re-reads: each body is sliced instead.
 for surface in ("minimap_viewport_rows", "scrollbar_metrics"):
     units = body(surface)
     assert "editor_scrollbar_frame(" in units, (
@@ -2782,7 +2798,7 @@ PY47
 check "Iteration 47 drag selection owns a bounded self-stopping edge autoscroll" bash -c 'gq -q "struct EditorDragAutoscroll" crates/app/src/ui/window && gq -q "EDITOR_DRAG_AUTOSCROLL_BAND" crates/app/src/ui/window && gq -q "fn editor_drag_autoscroll_step" crates/app/src/ui/window && gq -q "fn update_editor_drag_autoscroll" crates/app/src/ui/window && gq -q "fn tick_editor_drag_autoscroll" crates/app/src/ui/window && gq -q "fn stop_editor_drag_autoscroll" crates/app/src/ui/window && gq -q "fn editor_pointer_row_for_selection" crates/app/src/ui/window && gq -q "editor_drag_autoscroll_generation" crates/app/src/ui/window && gq -q "drag_selection_autoscroll_ramps_from_the_viewport_edges" crates/app/src/ui/window && gq -q "drag_selection_resolves_the_closest_row_outside_the_painted_band" crates/app/src/ui/window'
 # Pinning symbol names is not pinning behaviour: `fn read_aloud_highlight_for_revision` is a
 # substring of `fn read_aloud_highlight_for_revision_retired`, so a name-only guard stayed green
-# while the predicate's accepted-stale clause was deleted. The clause is the invariant, so slice the
+# while the predicate’s accepted-stale clause was deleted. The clause is the invariant, so slice the
 # predicate body and assert on the clause itself.
 check "Iteration 47 Read Aloud highlights the plan or an explicitly accepted stale revision" bash -c 'python3 -S - <<"PY4"
 from pathlib import Path
@@ -2804,13 +2820,13 @@ assert "read_aloud_highlight_follows_the_plan_and_an_explicitly_accepted_stale_r
 PY4'
 check "Iteration 47 sidebar resize keeps a straddling dead zone outside the tree rows" bash -c 'gq -q "SIDEBAR_RESIZE_GRAB_WIDTH" crates/app/src/ui/window && gq -q "SIDEBAR_RESIZE_GRAB_OUTSIDE" crates/app/src/ui/window && gq -q "SIDEBAR_RESIZE_GRAB_GROUP" crates/app/src/ui/window && gq -q "sidebar-resize-handle" crates/app/src/ui/window && gq -q "sidebar-resize-indicator" crates/app/src/ui/window && gq -q "cx.stop_propagation()" crates/app/src/ui/window && test "$(count_lines "if this.sidebar_resize_active" crates/app/src/ui/window)" -ge 2'
 # A hitbox-scoped `cursor()` is resolved from the last painted *hovered* request, and the editor is
-# painted after the sidebar, so the band's own request loses on the half of the band that lies
+# painted after the sidebar, so the band’s own request loses on the half of the band that lies
 # outside the sidebar. The window-level style is the only request that overrides a hitbox-scoped
 # one, so the band must promote itself on hover as well as during the drag.
 check "Iteration 47 sidebar resize promotes the resize cursor past the editor text cursor" bash -c 'gq -q "fn sidebar_resize_owns_cursor" crates/app/src/ui/window && gq -A3 "fn sidebar_resize_owns_cursor" crates/app/src/ui/window | grep -q "sidebar_resize_active" && gq -q "sidebar_resize_hovered" crates/app/src/ui/window && gq -q "on_hover(cx.listener(|this, hovered: &bool" crates/app/src/ui/window && gq -q "set_window_cursor_style(CursorStyle::ResizeLeftRight)" crates/app/src/ui/window && test "$(count_lines "sidebar_resize_owns_cursor()" crates/app/src/ui/window)" -ge 2'
 # Blocking hover for everything behind the band also blocks the root, whose `on_mouse_move` used to
 # drive the resize. The band has to drive it itself; the release needs no counterpart because the
-# root's `on_mouse_up_out` is a capture-phase listener gated on the hitbox NOT being hovered.
+# root’s `on_mouse_up_out` is a capture-phase listener gated on the hitbox NOT being hovered.
 check "Iteration 47 sidebar resize band is a hover dead zone for what it covers" bash -c 'python3 -S - <<"PY3"
 from pathlib import Path
 text = __import__("window_source").text()
@@ -2826,7 +2842,7 @@ assert "on_mouse_up_out(" in text, "no capture-phase release path for a release 
 PY3'
 # A press on a sidebar row used to leave the row highlighted until the next press, because the row
 # background fell back to the functional `selected_node`. That selection is a rename/delete target,
-# not a visual state: only the active tab's file may carry a fixed background.
+# not a visual state: only the active tab’s file may carry a fixed background.
 check "Iteration 47 sidebar rows highlight only the active tab file" bash -c 'python3 -S - <<"PY2"
 from pathlib import Path
 text = __import__("window_source").text()
@@ -2843,9 +2859,9 @@ check "Iteration 47 architecture decision handbook amendment and report are bund
 
 # Iteration 47 (spoken-text preparation): what a provider is asked to say is decided by the host and
 # only by the host. Two layers used to decide where a sentence ends -- `inkvault-core::speech` and
-# the read-aloud plugin's line-oriented pass, with different ideas of which marks terminate one -- so
+# the read-aloud plugin’s line-oriented pass, with different ideas of which marks terminate one -- so
 # the same note was spoken differently depending on which provider happened to be selected, because
-# only the OpenAI-compatible path ran the plugin's pass.
+# only the OpenAI-compatible path ran the plugin’s pass.
 check "Iteration 47 spoken text is finalized by one authority" bash -c 'gq -Fq "fn finalize_spoken_unit(" crates/core/src/speech.rs && gq -Fq "fn is_spoken_sentence_final(" crates/core/src/speech.rs && gq -Fq "fn is_spoken_droppable_tail(" crates/core/src/speech.rs && gq -Fq "fn spoken_significant_end(" crates/core/src/speech.rs && gq -Fq "fn spoken_slice_would_grow(" crates/core/src/speech.rs && gq -A40 "fn push_unit_slices" crates/core/src/speech.rs | grep -q "finalize_spoken_unit" && ! gq -q "ensure_tts_terminal" crates/core/src/speech.rs'
 # The old terminator only fired when the last character was alphanumeric, and it stepped over a
 # closing quote without stepping over the whitespace in front of it. Every paragraph ending in a
@@ -3274,7 +3290,7 @@ assert "fn closable_tab_ids" in source, "both bulk scopes share one definition"
 PY50C'
 # Iteration 73 removed the two Move rows from the menu in favour of dragging the tab, so the move
 # rows are asserted *absent* rather than present: the invariant is that the menu has no reorder
-# entry point, because reordering is the drag's job now.
+# entry point, because reordering is the drag’s job now.
 check "Iteration 50 the tab menu closes and locks without bypassing the save path" bash -c 'gq -q "Tab(TabId)," crates/app/src/ui/window && gq -q "context-tab-close\"" crates/app/src/ui/window && gq -q "context-tab-close-others\"" crates/app/src/ui/window && gq -q "context-tab-close-right\"" crates/app/src/ui/window && gq -q "context-tab-lock\"" crates/app/src/ui/window && ! gq -q "context-tab-move-left\"" crates/app/src/ui/window && ! gq -q "context-tab-move-right\"" crates/app/src/ui/window && python3 -S - <<"PY50D"
 from pathlib import Path
 source = __import__("window_source").text()
@@ -3422,8 +3438,8 @@ assert "pub fn minimap_scroll_geometry(" in ui
 assert "pub fn minimap_map_offset(" in ui
 window = __import__("window_source").text()
 gesture = window[window.index("fn begin_minimap_gesture"):window.index("fn editor_is_historical_preview")]
-assert "scrollbar_track_progress" in gesture, (
-    "a track click names a scrollbar position, and the editor scrollbar is the source of truth"
+assert "minimap_track_click_progress" in gesture, (
+    "a track click names a scrollbar position on a clipped map and the row under the pointer on a short one"
 )
 assert "animate_editor_scroll_to_progress" in gesture, (
     "a click travels there through the editor own tween, the same ease a find hit or a page turn uses"
@@ -5042,7 +5058,7 @@ assert "sidebar_filter" not in body("maybe_dispatch_search"), (
     "a name filter never becomes a search request"
 )
 PY55P'
-check "Iteration 55 the sidebar name filter row is the tab bar's height and its clear control rides inside the field" bash -c 'gq -q "pub const FILTER_ROW_HEIGHT: f32 = 36.0;" crates/app/src/ui/filter_field.rs && gq -q "pub const FILTER_INPUT_HEIGHT: f32 = 26.0;" crates/app/src/ui/filter_field.rs && gq -q "const SIDEBAR_FILTER_CLEAR_RESERVE: f32 =" crates/app/src/ui/window && python3 -S - <<"PY55Q"
+check "Iteration 55 the sidebar name filter row is the tab bar’s height and its clear control rides inside the field" bash -c 'gq -q "pub const FILTER_ROW_HEIGHT: f32 = 36.0;" crates/app/src/ui/filter_field.rs && gq -q "pub const FILTER_INPUT_HEIGHT: f32 = 26.0;" crates/app/src/ui/filter_field.rs && gq -q "const SIDEBAR_FILTER_CLEAR_RESERVE: f32 =" crates/app/src/ui/window && python3 -S - <<"PY55Q"
 from pathlib import Path
 source = __import__("window_source").text()
 def body(name):
@@ -6240,8 +6256,11 @@ tight = re.sub(r"\s+", "", view)
 
 # The extent is the viewport own row count, from the settings-derived body-text pitch -- the same
 # authority `editor_scrollbar_units` uses -- and it is used directly (ADR-0071).
-assert "let visible_visual_rows = (viewport_height / self.editor_page_metric_row_height()) .max(1.0) .min(total_visual);" in flat, (
-    "the band extent must be measured in the viewport own visual rows"
+assert "let visible_visual_rows = (frame.visible_units / frame.total_units.max(1.0) * total_visual) .max(1.0) .min(total_visual);" in flat, (
+    "the band extent must be the same visual-row share the thumb reports"
+)
+assert "self.editor_scrollbar_frame(" in view, (
+    "the band position and extent come from the scrollbar one resolver"
 )
 assert "let span = visible_visual_rows;" in flat, flat
 # The wrap-mapped composition is gone: on a wrapped note it inflated the extent, and at the end of a note
@@ -6456,7 +6475,7 @@ jump = tight(body(s, "jump_scrollbar_from_pointer"))
 assert "letclick_fraction=((pointer_y-origin_y)/viewport_height).clamp(0.0,1.0);" in jump, (
     "the clicked track height names a scroll fraction"
 )
-assert "lettarget=self.scrollbar_track_progress(visible_fraction,click_fraction);" in jump, (
+assert "lettarget=scrollbar_track_progress(visible_fraction,click_fraction);" in jump, (
     "the press must name a scrollbar position, which is the one rule the minimap shares"
 )
 assert (
@@ -6761,9 +6780,10 @@ def tight(chunk):
     return re.sub(r"\s+", "", chunk)
 
 # A click names a scrollbar position: the clicked height becomes a progress, and the clicked point ends
-# up the centre of the viewport -- the rule the three list scrollbars already used.
+# up the centre of the thumb -- the rule the three list scrollbars already used. The division by the
+# thumb own travel is the iteration 121 correction: without it every press landed above the pointer.
 track = tight(body(s, "scrollbar_track_progress"))
-assert "(click_fraction-visible_fraction/2.0).clamp(0.0,1.0)" in track, track
+assert "((click-visible/2.0)/(1.0-visible)).clamp(0.0,1.0)" in tight(s), tight(s)
 
 # The click travels through the editor own tween, in progress space, so the last frame reaches the real
 # bottom of the note through `apply_scrollbar_progress` -- the same path a drag takes directly.
@@ -6868,8 +6888,8 @@ forward = method("editor_scrollbar_units")
 assert "self.editor_scrollbar_row_height()" in forward, (
     "the forward direction must use the shared row metric"
 )
-assert "stable_fraction_within_block(" in forward, (
-    "the forward direction must divide by the shared block height"
+assert "visual_row_position(before, span" in forward, (
+    "the forward direction maps the block offset through its own visual-row span"
 )
 
 # The inverse direction, and the defect it replaces: the in-block offset used to come from GPUI
@@ -6881,11 +6901,11 @@ assert "bounds_for_item" not in code(target), (
     "the target must not take the in-block offset from a measured row that may not exist"
 )
 flat_target = re.sub(r"\s+", " ", target)
-assert "editor_offset_for_units(map, target_units, item_count," in flat_target, (
+assert "visual_row_offset(before, span, target_units, height)" in flat_target, (
     "the target must name the in-block offset through the one shared inverse"
 )
-assert "self.editor_block_line_metric(block)" in flat_target, (
-    "the inverse direction must use the same per-block line height as the forward one"
+assert "self.editor_block_height(item_ix, span)" in flat_target, (
+    "the inverse direction must use the same whole-block height as the forward one"
 )
 # The one inverse is shared with the centred find reveal, and it is where the stable-space offset is
 # named. Asserted on the helper rather than on the caller, so the two callers cannot drift apart.
@@ -6950,18 +6970,17 @@ assert ".unwrap_or_else(|| self.editor_scrollbar_row_height())" in block_metric,
 )
 forward_flat = re.sub(r"\s+", " ", forward)
 assert (
-    "stable_fraction_within_block( logical_top.offset_in_item, "
-    "self.editor_block_line_metric(item_ix), span, )" in forward_flat
+    "visual_row_position(before, span, "
+    "f32::from(logical_top.offset_in_item), height)" in forward_flat
 ), forward_flat
-# The extent stays a whole-document, per-revision quantity: the stable fallback is the viewport row
-# count clamped to the document, and every frame with a capture is answered by the measured one. A
-# per-frame measured height as the *authority* is what the flicker ADR-0065 forbids.
-assert "let viewport_visual_rows = (viewport_height / estimated_row).max(1.0);" in forward, forward
-assert "let visible_units = viewport_visual_rows.min(total_units);" in forward, (
-    "the stable fallback is the viewport rows clamped to the document"
+# The extent is a whole-document quantity: the viewport own visual rows against the document. The
+# position is the list synchronous offset, mapped block by block.
+assert "let viewport_rows = (viewport_height / row_height).max(1.0);" in forward, forward
+assert "scrollbar_visible_rows(total_units, viewport_rows)" in forward, (
+    "the extent must be the document-wide row ratio, not the measured visible rows"
 )
-assert "self.editor_scrollbar_observed_units(item_count)" in method("editor_scrollbar_frame"), (
-    "the measured capture is preferred over the stable fallback"
+assert "let height = self.editor_block_height(item_ix, span);" in forward, (
+    "the position denominator is the whole current block height, estimated from its span when unpainted"
 )
 assert "fn a_block_is_as_tall_as_its_wrapped_lines_paint() {" in window, (
     "the wrapped-block height must be a unit test"
@@ -7296,7 +7315,7 @@ assert "bar_surface(BG_TAB_BAR, read_only)" in flat(method("render_topbar")), (
     "the header must still carry the read-only tint, on its own surface, with no help from the tabs"
 )
 PY63D'
-check "Iteration 63 a hand drag is painted where it wrote and a block is as tall as it paints" bash -c 'python3 -S - <<"PY63E"
+check "Iteration 63/121 a drag names the position it wrote and a block is as tall as it paints" bash -c 'python3 -S - <<"PY63E"
 from pathlib import Path
 import re
 window = __import__("window_source").text()
@@ -7311,91 +7330,59 @@ def method(name):
             end = min(end, found)
     return window[start:start + 1 + end]
 
-def toplevel(name):
-    start = window.index("fn " + name + "(")
-    return window[start:window.index("\n}\n", start) + 3]
-
 def chain(chunk):
-    # rustfmt may put a receiver on a line of its own, so flattening leaves "self .field". Collapse
-    # it back, or the assertion names a line break instead of the chain it claims to name.
     return re.sub(r"\s+", " ", chunk).replace(" .", ".")
 
-# One gesture, one owner: the editor thumb drag and the minimap band drag are the same hand on the
-# same surface, so one predicate answers for both. The three list scrollbars are a different surface
-# and must NOT be swept in -- their rows are one fixed height, so nothing about this applies to them.
-owns = method("editor_scroll_owned_by_hand")
-owns_flat = chain(owns)
-assert "self.scrollbar_drag" in owns_flat, owns_flat
-assert ".is_some_and(|drag| drag.kind == ScrollbarKind::Editor)" in owns_flat, (
-    "the editor thumb drag owns the editor scroll"
+# Iteration 121 removed the two-authority resolver entirely. A drag and a wheel now share one
+# synchronous position -- the list own logical offset -- so there is no stale capture to lag behind
+# and no pair of formulas to alternate between.
+assert "enum EditorPositionAuthority" not in window
+assert "fn editor_position_authority" not in window
+assert "fn editor_scroll_owned_by_hand" not in window
+units = chain(method("editor_scrollbar_units"))
+assert "self.editor_list.logical_scroll_top()" in units, (
+    "the position is the offset the drag itself wrote"
 )
-assert "self.minimap_pointer_gesture" in owns_flat, owns_flat
-assert ".is_some_and(|gesture| gesture.dragging)" in owns_flat, (
-    "the minimap band drag owns the editor scroll too, because it writes the same position"
+assert "editor_pointer_rows" not in units, (
+    "no captured row may name a drag position: it trails the list by a whole pointer move"
 )
-assert "ScrollbarKind::Tree" not in owns and "ScrollbarKind::RightPane" not in owns, (
-    "the fixed-height list scrollbars are not part of this rule"
-)
-
-# A wheel and a drag must not share an authority. A wheel moves the list by a fixed small step, so the
-# previous prepaint capture is a few pixels behind and is the better answer besides. A drag maps the
-# pointer absolute position, so one frame can move the list a whole screenful: the capture then names
-# where the viewport was, and the thumb and the minimap band are painted there and snap forward on the
-# next frame -- the reported jerk-correction with the other indicator catching up.
-authority = method("editor_position_authority")
-authority_flat = re.sub(r"\s+", " ", authority)
-assert "if self.editor_scroll_owned_by_hand() {" in authority_flat, authority_flat
-assert "EditorPositionAuthority::Stable" in authority_flat, (
-    "a hand on the scroll takes the position from the stable units the drag itself wrote"
-)
-assert "EditorPositionAuthority::Measured" in authority_flat, (
-    "everything else keeps the measured capture, which is the wheel answer ADR-0039 chose"
-)
-enum_start = window.index("enum EditorPositionAuthority {")
-enum_end = window.index("\n}", enum_start)
-enum = window[enum_start:enum_end]
-assert "Measured," in enum and "Stable," in enum, enum
-
-# The resolver itself: the position follows the authority, and the end-of-document claim does NOT --
-# only a measurement can know the tail is on screen, and dropping it while a hand drags would put the
-# bottom of the track out of reach (the regression ADR-0074 had to fix once already).
-units = toplevel("editor_scrollbar_frame_units")
-assert "position: EditorPositionAuthority," in units, (
-    "the resolver must be told which authority names the position"
-)
-assert "EditorPositionAuthority::Measured => observed_top_units," in units, units
-assert "EditorPositionAuthority::Stable => stable_top_units," in units, units
-# Iteration 81 (ADR-0104): the capture supplies **both** numbers, so the pattern names both. The end
-# claim is still passed through unchanged whichever authority names the position, and the extent is
-# the captured one either way -- a thumb whose length changes with the authority cannot round-trip.
-assert "Some((observed_top_units, observed_visible_units, at_real_bottom))" in units, (
-    "the end claim and the extent must both come from the capture even when the position does not"
-)
-assert "(top, observed_visible_units, at_real_bottom)" in units, (
-    "the authority chooses the position; the capture still supplies the extent and the end claim"
-)
-assert "None => (stable_top_units, stable_visible_units, false)," in units, (
-    "with no capture at all both authorities agree, so the choice cannot empty a frame"
+assert "scrollbar_visible_rows(total_units, viewport_rows)" in units, (
+    "the extent is one document-wide number for the whole gesture"
 )
 
-# Both indicators read the same resolver, so they cannot disagree about who owns the scroll. The
-# resolver is the one place the authority is consulted; the two surfaces ask it rather than each
-# asking the authority themselves (iteration 81, ADR-0104).
-assert "self.editor_position_authority()," in method("editor_scrollbar_frame"), (
-    "the one resolver must consult the authority"
+# The inverse uses the same measured block height, so the two directions agree block by block.
+target = chain(method("editor_scrollbar_target_offset"))
+assert "visual_row_offset(before, span, target_units, height)" in target
+assert "self.editor_block_height(item_ix, span)" in target
+assert "bounds_for_item(" not in target, (
+    "a row outside the painted band has no bounds; asking for one collapsed the drag to zero"
 )
-for surface in ("scrollbar_metrics", "minimap_viewport_rows"):
-    assert "self.editor_scrollbar_frame(" in method(surface), (
-        f"{surface} must resolve through the one resolver"
-    )
-    assert "editor_position_authority(" not in method(surface), (
-        f"{surface} must not consult the authority behind the resolver"
-    )
 
-# And the rule is a test, not a hope.
-assert "fn a_hand_drag_names_its_own_position_and_keeps_the_end_claim() {" in window, (
-    "the drag position authority must be a unit test"
+# An unpainted block height is its **whole** span, never one row. `visual_row_position` divides a
+# pixel offset inside a block by this number and multiplies by the span, so a one-row fallback
+# magnifies a position inside an unpainted paragraph by its span: a click that named a far row
+# landed at the top of the block and then settled deeper (the cold-start report).
+estimate = re.sub(r"\s+", " ", method("block_height_or_estimate"))
+assert "row_height.max(1.0) * span.max(1.0)" in estimate, (
+    "an unpainted block is estimated as its span of rows, not as one row"
 )
+
+# The editor thumb is a fractional path, not a positioned box. GPUI snaps layout boxes and quads to
+# a device pixel, so a box can only step while `progress` moves continuously; the path is scaled
+# instead of snapped. The box is left with no background and only the hitbox.
+editor_render = Path("crates/app/src/ui/window/editor_render.rs").read_text(encoding="utf-8")
+assert "fn scrollbar_capsule_path(" in editor_render, (
+    "the editor thumb capsule builder must exist"
+)
+assert "window.paint_path(path, color)" in editor_render, (
+    "the editor thumb is painted by the path primitive, not by a snap-able quad"
+)
+assert "scrollbar_capsule_path(capsule)" in editor_render
+
+# The unit tests that pin continuity and constant speed.
+assert "fn the_visual_row_mapping_round_trips_and_is_continuous_at_block_edges() {" in window
+assert "fn wrapped_and_short_blocks_advance_the_thumb_at_the_same_speed() {" in window
+assert "fn a_block_is_as_tall_as_its_wrapped_lines_paint() {" in window
 PY63E'
 check "Iteration 63 decision record and report are bundled" bash -c '
   test -f docs/adr/0073-iteration-63-a-drag-in-pixels-a-reveal-before-the-jump-and-a-table-that-selects.md &&
@@ -7770,9 +7757,9 @@ check "Iteration 64 decision record and report are bundled" bash -c '
   test -f docs/iteration_reports/inkvault-iteration-64-report.md
 '
 
-# Iteration 65 (ADR-0084): the Git-history popup hangs from its icon at the tab strip's own y; a
-# numeric-marker link label is annotated once; the editor scrollbar's visible extent accounts for the
-# editor's wrap; and the managed Temporary-files workspace maps virtual names, withholds its tree,
+# Iteration 65 (ADR-0084): the Git-history popup hangs from its icon at the tab strip’s own y; a
+# numeric-marker link label is annotated once; the editor scrollbar’s visible extent accounts for the
+# editor’s wrap; and the managed Temporary-files workspace maps virtual names, withholds its tree,
 # defaults to the flat list, closes a mirror from the row, and drops the path operations from its menu.
 check "Iteration 65 the Git-history popup starts at the top bar and overlaps the tab strip" bash -c '
   python3 -S - <<"PY65A"
@@ -7793,19 +7780,30 @@ check "Iteration 65 a numbered-marker link label is annotated once" bash -c '
   gq -q "a_numeric_marker_label_is_not_duplicated_in_the_annotation" crates/markdown-cleanup/src/lib.rs
 '
 
-check "Iteration 65 the editor scrollbar extent accounts for the editor wrap factor" bash -c '
-  python3 -S - <<"PY65C"
+check "Iteration 121 the editor scrollbar is a document-wide visual-row model with a continuous position" bash -c '
+  python3 -S - <<"PY121A"
 from pathlib import Path
 s = __import__("window_source").text()
-# Iteration 81 (ADR-0104) superseded the wrap-aware extent: the factor is no longer modelled, it is
-# measured. The helper is gone, and the extent the thumb is drawn with is the capture.
+# The extent is the viewport’s share of the document’s own visual rows, built synchronously from the
+# projection the editor paints: no capture, no worker, no source-line fiction.
 assert "fn wrap_aware_visible_units(" not in s
 units = s[s.index("fn editor_scrollbar_units"):s.index("/// Returns `(origin_y", s.index("fn editor_scrollbar_units"))]
-assert "wrap_aware_visible_units(" not in units
-assert "snapshot.source_line_count as usize == map.source_line_count" not in units
-assert "the_scrollbar_extent_and_top_are_measured_one_line_at_a_time" in s
-assert "fn observed_line_contribution(" in s
-PY65C'
+assert "self.editor_visual_rows_for(item_count)" in units
+assert "scrollbar_visible_rows(total_units, viewport_rows)" in units
+assert "visual_row_position(before, span" in units
+assert "editor_pointer_rows" not in units, "the position must not read a captured row"
+assert "source_line_range_for_block" not in units, "a source line is not a visual row"
+# The per-block spans and prefix table are what make the two directions continuous.
+scroll = Path("crates/app/src/ui/window/editor_scroll.rs").read_text()
+assert "fn document_visual_row_spans(" in scroll
+assert "fn visual_row_prefix(" in scroll
+assert "fn visual_row_position(" in scroll
+assert "fn visual_row_offset(" in scroll
+assert "fn visual_row_block_index(" in scroll
+# The regression that named this iteration: wrapped and short blocks advance at one speed.
+assert "wrapped_and_short_blocks_advance_the_thumb_at_the_same_speed" in s
+assert "the_visual_row_mapping_round_trips_and_is_continuous_at_block_edges" in s
+PY121A'
 
 check "Iteration 65 the managed Temporary-files workspace maps virtual names and is a flat name-only view" bash -c '
   gq -q "fn is_temporary_workspace" crates/app/src/ui/window &&
@@ -7832,7 +7830,7 @@ assert "context-new-note" in arm
 PY65D'
 
 # Item-created handler: the arm that destructures the event, not any of the three `send_blocking`
-# sites that construct it. Each guard below anchors on that arm's own text.
+# sites that construct it. Each guard below anchors on that arm’s own text.
 check "Iteration 65 a created file is revealed in the sidebar list" bash -c '
   python3 -S - <<"PY65E"
 from pathlib import Path
@@ -7919,8 +7917,8 @@ check "Iteration 65 decision record and report are bundled" bash -c '
   test -f docs/iteration_reports/inkvault-iteration-65-report.md
 '
 
-# Iteration 66 (ADR-0085): the find bar's match set has one live authority; an edit anchors the
-# viewport to the source line under its top edge; a tab's context menu reveals its file; and the
+# Iteration 66 (ADR-0085): the find bar’s match set has one live authority; an edit anchors the
+# viewport to the source line under its top edge; a tab’s context menu reveals its file; and the
 # outline follows the caret, on by default, moving only a row that is off screen.
 check "Iteration 66 the in-file find match set has one live authority" bash -c '
   python3 -S - <<"PY66A"
@@ -8373,7 +8371,7 @@ check "Iteration 66 decision record, worklog and report are bundled" bash -c '
 '
 
 # Iteration 67 (ADR-0088): the flat file list gains a two-line mode -- the name in bold, a one-line
-# preview of the note's text under it, the row's trailing control moved up to the name's line, and a
+# preview of the note’s text under it, the row’s trailing control moved up to the name’s line, and a
 # separator between items. The mode is one persisted setting, off by default, so a reader who never
 # asks for it sees exactly the list they had.
 check "Iteration 67 the two-line flat list is one persisted setting, off by default" bash -c '
@@ -9168,11 +9166,16 @@ from pathlib import Path
 editor = Path("crates/app/src/ui/editor.rs").read_text()
 # The value is the decision; the authority rule from iteration 61 is unchanged: the minimap reads
 # the same constant through its own conversion, so a smaller tail cannot desynchronise the two.
-assert "minimap_bottom_padding_units" in editor, "the doc still names the minimap consumer"
+assert "it is part of the scroll extent" in editor, "the doc still names the document total"
 s = __import__("window_source").text()
-assert "fn minimap_bottom_padding_units(&self) -> f32 {" in s
-assert "EDITOR_BOTTOM_PADDING / self.editor_page_metric_row_height().max(1.0)" in s, (
-    "the minimap converts the one constant, it does not keep its own"
+assert "fn minimap_bottom_padding_units" not in s, (
+    "the padding lives in the scrollbar’s own document total, not a second conversion"
+)
+assert "EDITOR_BOTTOM_PADDING * ui_zoom / row_height" in s, (
+    "the last block’s padding is counted in the same visual-row model as its text"
+)
+assert "EDITOR_TOP_PADDING * ui_zoom / row_height" in s, (
+    "and the first block’s top padding is counted the same way"
 )
 PY80G
 '
@@ -9219,19 +9222,25 @@ check "Iteration 81 decision records, worklog and report are bundled" bash -c '
 # Iteration 81 follow-up: the first attempt at items 3 and 4 shipped two mistakes that the reader
 # found immediately — a doubled source line in the scrollbar position, and a row lookup that never
 # matched, which turned every keystroke into a one-row nudge.
-check "Iteration 81 the scrollbar position reads the block first line and is never held" bash -c '
+check "Iteration 81/121 the scrollbar position is a visual row in the current block and is never held" bash -c '
   python3 -S - <<"PY81FU1"
 from pathlib import Path
 s = __import__("window_source").text()
-start = s.index("fn editor_scrollbar_observed_units(")
-body = s[start:]
-body = body[: body.index("\n    fn ", 1)]
-assert "let line_source = row.line_index;" in body, (
-    "a captured row carries its block first source line, not an offset inside it"
+# The captured-row resolver this guard used to pin is gone; the synchronous visual-row mapping replaced
+# it. A captured row can be a frame stale, and alternating between it and an estimate was the flicker.
+assert "fn editor_scrollbar_observed_position" not in s
+units = s[s.index("fn editor_scrollbar_units"):s.index("/// Returns `(origin_y", s.index("fn editor_scrollbar_units"))]
+assert "self.editor_list.logical_scroll_top()" in units, (
+    "the position is the offset the list was last asked for, not a captured row"
 )
-assert "range.start +" not in body, "adding the block start double-counts the line"
-# The extent is the raw measurement. A held extent (hysteresis) re-adopts as a step, and a step in
-# `total - visible` is a step in progress — the jerk the reader reported back.
+assert "visual_row_position(before, span" in units, (
+    "the position maps the offset through the current block’s own visual-row span"
+)
+assert "self.editor_block_height(item_ix, span)" in units, (
+    "the block’s whole painted height is the denominator, so the mapping is continuous at its edge"
+)
+# The extent is the document-wide model, never a held measurement. A held extent (hysteresis)
+# re-adopts as a step, and a step in `total - visible` is a step in progress.
 assert "latched_scrollbar_extent" not in s
 assert "adopt_scrollbar_extent" not in s
 assert "SCROLLBAR_EXTENT_TOLERANCE" not in s
@@ -9320,7 +9329,7 @@ assert "old_count == block_count" in body, (
 )
 PY81FU2D'
 
-# Iteration 81 follow-up, third round: the reader's report isolated the jump to insertion alone —
+# Iteration 81 follow-up, third round: the reader’s report isolated the jump to insertion alone —
 # deletion never moved the view — because printable characters arm two movers the backspace path
 # never arms, and both fired on a wrapped row the viewport cuts (ADR-0109).
 check "Iteration 81 a row the viewport cuts is not revealable by its edges" bash -c '
@@ -9727,12 +9736,12 @@ for keeper in (
     assert keeper in golden, "the keeper test must stay: " + keeper
 PY85D'
 
-# The reader's vault held fifteen commits that contain no note — a `.DS_Store` from the Finder, and
+# The reader’s vault held fifteen commits that contain no note — a `.DS_Store` from the Finder, and
 # a vault config written by a sidebar toggle. The timer now records notes and the vault config by
 # default, media only on request, and the trash always: a filter that skipped everything under
-# `.inkvault/` would undo iteration 83's rescued deletion.
+# `.inkvault/` would undo iteration 83’s rescued deletion.
 #
-# Iteration 109 folded the always-committed paths into one branch (the vault config, the repository's
+# Iteration 109 folded the always-committed paths into one branch (the vault config, the repository’s
 # control files and the trash) and moved the junk test into the shared `is_os_junk_path` predicate —
 # the same one `status_all` filters rows with, so the file and the filter cannot disagree (ADR-0248).
 check "Iteration 85 the timed auto-commit commits notes and config, media only on request" bash -c 'python3 -S - <<"PY85E"
@@ -10119,7 +10128,7 @@ PY86D'
 
 
 
-check "Iteration 87 the create control shares the filter row and the row is the control's" bash -c '
+check "Iteration 87 the create control shares the filter row and the row is the control’s" bash -c '
   gq -q "one_row_height_centres_every_field" crates/app/src/ui/filter_field.rs &&
   gq -q "the_filter_row_is_the_tab_strips_height" crates/app/src/ui/window/tests.rs &&
   python3 -S - <<"PY87A"
@@ -11057,7 +11066,7 @@ PY90I'
 
 # --- Iteration 91 -----------------------------------------------------------
 #
-# Eight guards, one per delivered item (item 7's root cause is in the pinned `gpui` and item 8 is
+# Eight guards, one per delivered item (item 7’s root cause is in the pinned `gpui` and item 8 is
 # research, so neither has a code guard; both are reported instead). Each one asserts the rule the
 # ADR of the same iteration states, at the place the ADR names it.
 
@@ -11724,8 +11733,8 @@ found = catalog.TR_LITERAL.findall("tr(\"one \\\n   two\")")
 assert found == ["one \\\n   two"], found
 PY95I18N'
 
-# The bundle: five decision records, the worklog, the report and the changelog entry. Iteration 94's
-# guard of this shape covered its own five; this one covers this iteration's. A decision record that
+# The bundle: five decision records, the worklog, the report and the changelog entry. Iteration 94’s
+# guard of this shape covered its own five; this one covers this iteration’s. A decision record that
 # is not indexed, a report that does not name its ADRs, or a changelog that does not carry the
 # iteration are the three ways documentation drifts away from the code, and none of them fails a
 # build on its own.
@@ -11896,9 +11905,9 @@ for number in range(176, 181):
 PY94D'
 
 # The translator handoff is a round trip, so the guard runs it: export the whole corpus into a
-# temporary directory, compare the payload against the checker's own inventory, and import it back.
+# temporary directory, compare the payload against the checker’s own inventory, and import it back.
 # A handoff file that silently loses an id is a translation nobody can paste back, and the failure
-# would only surface when the translator's answer is rejected -- the worst possible moment to find it.
+# would only surface when the translator’s answer is rejected -- the worst possible moment to find it.
 check "Iteration 94 the translator handoff exports every id and reads it back" bash -c 'python3 -S - <<"PY94E"
 import json
 import shutil
@@ -11948,7 +11957,7 @@ finally:
     shutil.rmtree(work, ignore_errors=True)
 PY94E'
 
-# --- Iteration 96: the interface's words stop being produced where they cannot be translated -----
+# --- Iteration 96: the interface’s words stop being produced where they cannot be translated -----
 #
 # Four items, and three of them are one failure seen from three angles: a string that belongs to the
 # interface was *produced* somewhere that cannot translate it. The core created a note from a
@@ -12033,7 +12042,7 @@ PY96A'
 # the paint excluded code spans, the menu asked nothing, and the plan gated on the *whole document*
 # being code. A fenced block inside a `.md` note was therefore corrected but not underlined.
 #
-# The fix is one filter at the single point where a pass becomes the window's answer, so the guard
+# The fix is one filter at the single point where a pass becomes the window’s answer, so the guard
 # counts that point. One call is the stale-revision branch and one is the fresh branch; a result that
 # is adopted through either has passed the filter, and a branch that loses it would still compile,
 # still underline prose, and still correct the code.
@@ -12082,7 +12091,7 @@ assert "pub(super) fn spelling_exclusions_for" in read("crates/app/src/ui/window
 )
 PY96B'
 
-# The find bar's controls are a glyph or two, and the editor header's are icons: their meaning lives
+# The find bar’s controls are a glyph or two, and the editor header’s are icons: their meaning lives
 # entirely in a tip, so a control without one is a control nobody can name. Both builders take the
 # tip as a parameter rather than each call site attaching its own `.tooltip`, which means the guard
 # has to read the *arguments* -- a bare literal compiles just as happily as `tr("...")` and is the
@@ -12202,7 +12211,7 @@ assert catalog.TR_IN_ANY.findall("tr_in(language, \"x\")") == []
 PY96E'
 
 # The bundle: three decision records, the worklog, the report and the changelog entry. The previous
-# iterations' guards of this shape covered their own records; this one covers this iteration's. A
+# iterations' guards of this shape covered their own records; this one covers this iteration’s. A
 # record that is not indexed, a report that does not name its ADRs, or a changelog that does not carry
 # the iteration are the three ways documentation drifts away from the code, and none of them fails a
 # build on its own.
@@ -12345,7 +12354,7 @@ mini = read("crates/app/src/minimap/worker.rs")
 assert mini.count("swap(0, 2)") <= 1, "the minimap grew a second swap"
 PY97C'
 
-# The picture's height ceiling is a number of text lines, not the 420 px constant that squeezed a
+# The picture’s height ceiling is a number of text lines, not the 420 px constant that squeezed a
 # 500x643 portrait to a third of the column (item 3b). The scale is a pure function with tests, so a
 # restored constant is a failing build, but the guard keeps a second ceiling from appearing beside it.
 check "Iteration 97 the image ceiling is typography and not a pixel constant" bash -c 'python3 -S - <<"PY97D"
@@ -12366,8 +12375,8 @@ assert render.split("#[cfg(test)]", 1)[0].count("IMAGE_MAX_HEIGHT_LINES") == 1, 
 )
 PY97D'
 
-# The media directory is the one a note can reach (item 3c): the vault's `media/` for a note inside
-# the vault, the note's own `media/` otherwise. The defect was `relative_link` returning `None` across
+# The media directory is the one a note can reach (item 3c): the vault’s `media/` for a note inside
+# the vault, the note’s own `media/` otherwise. The defect was `relative_link` returning `None` across
 # roots, which is exactly the case the second arm exists for.
 check "Iteration 97 the media folder is one the note can link against" bash -c 'python3 -S - <<"PY97E"
 from pathlib import Path
@@ -12416,7 +12425,7 @@ assert "tr(\"Committed all Git changes\")" in window, "the plain variant lost it
 PY97F'
 
 # The rename lane takes the keyboard, and the filter fields are a bool no `window.focus` releases
-# (item 4). Both click paths must release, and the header's `Enter` must mean what `Tab` means
+# (item 4). Both click paths must release, and the header’s `Enter` must mean what `Tab` means
 # (item 5): done renaming, back to the note, at the start.
 check "Iteration 97 the rename lane releases the filter and Enter starts the note" bash -c 'python3 -S - <<"PY97G"
 from pathlib import Path
@@ -14331,7 +14340,7 @@ PY109A'
 # A picture row paints no text layout, so there is no glyph index to hang a caret on and no glyph
 # geometry to answer a press. The row therefore has to register its own rectangle during prepaint and
 # answer the two edges of the construct — before `![` and after `)` — from the picture middle. Without
-# it the caret could not be placed after a picture with no newline below it, which is the reader's
+# it the caret could not be placed after a picture with no newline below it, which is the reader’s
 # report (ADR-0246).
 check "Iteration 109 a picture answers which of its two edges a caret is on" bash -c 'python3 -S - <<"PY109B"
 from pathlib import Path
@@ -14425,9 +14434,9 @@ PY109C'
 # A picture is caret-independent (ADR-0249). Two things are pinned here, because they are the two
 # halves of one decision: the projection collapses **every** image whatever the caret does, and the
 # cache key neither contains an image nor walks a line one character at a time. The second half is
-# what the reader's 2 MB note measured: the key runs every frame, before the cache is consulted, so
+# what the reader’s 2 MB note measured: the key runs every frame, before the cache is consulted, so
 # a per-byte scan there is a per-byte scan per frame.
-check "Iteration 109 a picture is caret-independent and its source is the code control's" bash -c 'python3 -S - <<"PY109F"
+check "Iteration 109 a picture is caret-independent and its source is the code control’s" bash -c 'python3 -S - <<"PY109F"
 from pathlib import Path
 
 
@@ -14568,7 +14577,7 @@ assert "fn hidden_media_keeps_the_repository_control_files" in panel, (
 )
 PY109D'
 
-# The decision records, the worklog and the report are the iteration's durable output; a build whose
+# The decision records, the worklog and the report are the iteration’s durable output; a build whose
 # ADR was written but never indexed, or whose report states no verdict, is a build that cannot be
 # audited next time.
 check "Iteration 109 the decision records, worklog and report are bundled" bash -c 'python3 -S - <<"PY109E"
@@ -14776,11 +14785,11 @@ PY110B'
 
 # Iteration 116 correction: navigation must survive the frame it happened on.
 #
-# The reader's report was that arrow keys walked the caret off the bottom of the screen and the
+# The reader’s report was that arrow keys walked the caret off the bottom of the screen and the
 # editor never followed, while wrapping/typing correction had always worked. The cause was not the
 # reveal arithmetic: `sync_reveal_to_active_cursor` dropped the projection on every line change, and
-# `reveal_active_caret` asked `current_projection()` in the same breath, so the caret's block could
-# not be named at all. The reveal's own cache key already notices a new reveal line, so the eager
+# `reveal_active_caret` asked `current_projection()` in the same breath, so the caret’s block could
+# not be named at all. The reveal’s own cache key already notices a new reveal line, so the eager
 # drop was pure loss. The second half is the retry: a frame whose painted rows are one behind can
 # only answer `Unresolved`, and keyboard navigation (unlike an edit) has no pipeline that asks again.
 check "Iteration 116 arrow navigation keeps the projection and retries the caret reveal" bash -c 'python3 -S - <<"PY116A"

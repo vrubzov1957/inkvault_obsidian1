@@ -10,7 +10,7 @@ license.workspace = true
 # the graph, so an edge that leaves `inkvault-core`'s defaults on would keep the spelling dictionaries
 # in every build, and the build-time language switch of handbook §18.3 would be decorative. This
 # crate does not use the dictionaries at all.
-inkvault-core = { version = "0.1.120", path = "../core", default-features = false }
+inkvault-core = { version = "0.1.121", path = "../core", default-features = false }
 rusqlite.workspace = true
 async-channel.workspace = true
 thiserror.workspace = true

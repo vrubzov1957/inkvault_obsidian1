@@ -33,6 +33,8 @@
 //! {"cmd":"type","text":"потмо "}
 //! {"cmd":"key","stroke":"cmd-z"}
 //! {"cmd":"resize","width":900,"height":700}
+//! {"cmd":"wheel","dx":0,"dy":-120}
+//! {"cmd":"click","x":640,"y":400}
 //! {"cmd":"quit"}
 //! ```
 //!
@@ -82,6 +84,11 @@ pub enum Command {
     /// hit-testing a real pointer gets. This is how a script opens a note, moves the caret by
     /// clicking a line, or presses a button in the chrome.
     Click { x: f32, y: f32 },
+    /// A wheel event at the editor's own centre, in logical pixels of scroll distance. Positive
+    /// `dy` moves towards the top of the document, matching the platform's wheel convention; the
+    /// command goes through `Window::dispatch_event`, so it is the same scroll path a trackpad or
+    /// wheel uses rather than a model write.
+    Wheel { dx: f32, dy: f32 },
     /// Close the application.
     Quit,
 }
@@ -222,6 +229,7 @@ enum WireCommand {
     Key { stroke: String },
     Resize { width: f32, height: f32 },
     Click { x: f32, y: f32 },
+    Wheel { dx: f32, dy: f32 },
     Quit,
 }
 
@@ -244,6 +252,7 @@ fn parse_command(line: &str) -> Result<Command, String> {
         "key" => &["cmd", "stroke"],
         "resize" => &["cmd", "width", "height"],
         "click" => &["cmd", "x", "y"],
+        "wheel" => &["cmd", "dx", "dy"],
         _ => return Err(format!("bad request: unknown command {command:?}")),
     };
     if let Some(extra) = object
@@ -271,6 +280,12 @@ fn parse_command(line: &str) -> Result<Command, String> {
                 return Err("click needs a position inside the window".to_owned());
             }
             Command::Click { x, y }
+        }
+        WireCommand::Wheel { dx, dy } => {
+            if !(dx.is_finite() && dy.is_finite()) {
+                return Err("wheel needs a finite dx and dy".to_owned());
+            }
+            Command::Wheel { dx, dy }
         }
         WireCommand::Quit => Command::Quit,
     })
@@ -302,6 +317,13 @@ mod tests {
                 height: 700.0
             })
         );
+        assert_eq!(
+            parse_command(r#"{"cmd":"wheel","dx":0,"dy":-120}"#),
+            Ok(Command::Wheel {
+                dx: 0.0,
+                dy: -120.0
+            })
+        );
         assert_eq!(parse_command(r#"{"cmd":"quit"}"#), Ok(Command::Quit));
     }
 
@@ -310,6 +332,7 @@ mod tests {
         assert!(parse_command(r#"{"cmd":"click","x":1}"#).is_err());
         assert!(parse_command(r#"{"cmd":"state","extra":1}"#).is_err());
         assert!(parse_command(r#"{"cmd":"resize","width":0,"height":700}"#).is_err());
+        assert!(parse_command(r#"{"cmd":"wheel","dx":0}"#).is_err());
         assert!(parse_command("not json").is_err());
     }
 

@@ -572,3 +572,7 @@ Changes to the architectural rules in the implementation handbook require an ADR
 - [ADR-0287](0287-iteration-120-tab-state-glyphs-are-decoration.md) — a tab's speaker and padlock
   are painted inside the label click target, so they activate the tab and pass the context menu
   through instead of leaving an inert strip.
+- [ADR-0288](0288-iteration-121-the-thumb-extent-is-a-document-wide-wrap-ratio-and-a-short-minimap-names-the-row-under-the-pointer.md)
+  — the thumb and every position are document-wide **visual rows**: per-block spans and a prefix
+  table make the mapping continuous at block edges, the extent no longer depends on the screen, a
+  track press centres the thumb, and a short minimap click names the row under the pointer.

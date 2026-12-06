@@ -1,6 +1,6 @@
 use super::model::{
     MAX_MINIMAP_ROWS, MinimapCell, MinimapInkKind, MinimapRow, MinimapRowBackground,
-    MinimapSnapshot,
+    MinimapSnapshot, effective_columns,
 };
 use async_channel::{Receiver, Sender};
 use inkvault_core::{
@@ -205,16 +205,30 @@ fn source_visual_starts(
     let mut starts = vec![0_u32; line_count.saturating_add(1)];
     let mut visual = 0usize;
     let mut next_line = 0usize;
-    for (block, row_count) in blocks.iter().zip(row_counts.iter().copied()) {
+    for (index, (block, row_count)) in blocks.iter().zip(row_counts.iter().copied()).enumerate() {
         let line = block.line_index.min(line_count.saturating_sub(1));
+        // A block may span several source lines (reading mode collapses soft line breaks). Those
+        // lines share the block's visual rows, so their starts are interpolated across that span
+        // rather than all pointing at the next block. Both directions of the mapping then stay
+        // exact inside the block, which is what a short-minimap click needs.
+        let next = blocks
+            .get(index + 1)
+            .map_or(line_count, |next| next.line_index.min(line_count))
+            .max(line + 1)
+            .min(line_count);
         while next_line <= line && next_line < line_count {
             starts[next_line] = visual.min(u32::MAX as usize) as u32;
             next_line += 1;
         }
-        visual = visual.saturating_add(row_count).min(visual_row_count);
-        if line + 1 < starts.len() {
-            starts[line + 1] = visual.min(u32::MAX as usize) as u32;
+        let span = next - line;
+        for offset in 0..span {
+            let within = row_count.saturating_mul(offset) / span.max(1);
+            if line + offset < line_count {
+                starts[line + offset] = visual.saturating_add(within).min(u32::MAX as usize) as u32;
+            }
         }
+        visual = visual.saturating_add(row_count).min(visual_row_count);
+        next_line = next;
     }
     while next_line < line_count {
         starts[next_line] = visual.min(u32::MAX as usize) as u32;
@@ -405,18 +419,6 @@ fn wrap_styled_chars(
         rows.push(cells.into());
     }
     rows
-}
-
-fn effective_columns(style: TextStyleId, max_columns: usize) -> usize {
-    // The editor's container is 83ch wide in its base font, while headings use a larger font.
-    // Reduce their logical minimap budget so wrap points follow the actual rendered width better.
-    let scale = match style {
-        TextStyleId::Heading1 => 17.0 / 28.0,
-        TextStyleId::Heading2 => 17.0 / 22.0,
-        TextStyleId::Heading3 | TextStyleId::Heading => 17.0 / 19.0,
-        _ => 1.0,
-    };
-    ((max_columns as f32 * scale).floor() as usize).clamp(8, max_columns.max(8))
 }
 
 fn visible_columns_until_source(block: &VisualBlock, target: SourceOffset) -> usize {

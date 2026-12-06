@@ -14,7 +14,7 @@ pub const EDITOR_TOP_PADDING: f32 = 36.0;
 /// *content* it is part of the scroll extent: at a typical window height the thumb reached the end
 /// of its track while the last line was still a sixth of a screen away, which reads as a scrollbar
 /// that does not match the document and skews every position the minimap derives from the same
-/// units (`minimap_bottom_padding_units`).
+/// document total.
 ///
 /// The value is the smallest one that still does the job: the top padding plus one body row, so the
 /// caret on the last line sits about 56 px clear of the bottom edge -- a comfortable typing margin

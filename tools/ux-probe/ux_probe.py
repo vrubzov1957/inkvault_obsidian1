@@ -10,6 +10,7 @@ then, from another shell:
 
     python tools/ux-probe/ux_probe.py state
     python tools/ux-probe/ux_probe.py key cmd-z
+    python tools/ux-probe/ux_probe.py wheel --dy -120
     python tools/ux-probe/ux_probe.py type "потмо "
     python tools/ux-probe/ux_probe.py shot target/ux/after-resize.png
     python tools/ux-probe/ux_probe.py watch 2.0            # resize latency, one line per frame
@@ -195,51 +196,17 @@ def _png(width: int, height: int, bgra: bytes) -> bytes:
     )
 
 
-def click(x: float, y: float) -> dict:
-    """Click at a client position, through the OS rather than the bridge.
+def click(bridge: Bridge, x: float, y: float) -> dict:
+    """Click a **logical window position** through the bridge's own dispatch path.
 
-    GPUI 0.3.9 answers `Window::dispatch_event` with a private type, so a synthetic mouse event
-    cannot be built outside the dependency. Sending the real thing is also the stronger test: it
-    goes through the same hit testing, the same focus rules and the same window activation that a
-    reader's click does.
+    The app's pump dispatches a mouse move, press and release through `Window::dispatch_event`, so
+    the click goes through the same hit testing, focus rules and handlers a reader's pointer reaches.
+    It works on every host, including macOS, where the previous Windows-only `PostMessage` route was
+    unavailable. Coordinates are window logical pixels, the same space the state snapshot reports and
+    the same space `resize` and `wheel` use; `minimap.bounds` and `editor.scrollbar_track` in the
+    snapshot are painted window rectangles, so a probe can aim at them without guessing.
     """
-    if sys.platform != "win32":
-        raise SystemExit("click is implemented for Windows here; use the host's own automation tool")
-    import ctypes
-    from ctypes import wintypes
-
-    target = _windows_window()
-    if target is None:
-        raise SystemExit(f"no visible '{WINDOW_TITLE}' window on this desktop")
-    hwnd, _rect = target
-    user32 = ctypes.WinDLL("user32", use_last_error=True)
-    # `PostMessage` rather than `SetForegroundWindow` + `mouse_event`: a foreground change is
-    # refused for a background process (Windows' focus-stealing rules), and the cursor would then
-    # click whatever window really is in front. A posted `WM_LBUTTONDOWN`/`WM_LBUTTONUP` pair is
-    # delivered to this window's own message loop, which is where GPUI's hit testing lives.
-    try:
-        scale = user32.GetDpiForWindow(hwnd) / 96.0
-    except AttributeError:  # older Windows: the app is unscaled here anyway
-        scale = 1.0
-    # Coordinates are **physical client pixels**, which is what a screenshot is: a point read off a
-    # `shot` can be passed to `click` unchanged. The logical position the app lays out in is the
-    # same point divided by the DPI scale, and it is reported so a state readout can be compared
-    # with it.
-    client_x = int(round(x))
-    client_y = int(round(y))
-    lparam = (client_y << 16) | (client_x & 0xFFFF)
-    # GPUI resolves a click against the hovered element, which is set by a mouse-move; without one
-    # the press has no hitbox to land on. Focus is sent the same way for the same reason.
-    user32.PostMessageW(hwnd, 0x0200, 0, lparam)  # WM_MOUSEMOVE
-    user32.PostMessageW(hwnd, 0x0007, 0, 0)  # WM_SETFOCUS
-    user32.PostMessageW(hwnd, 0x0201, 1, lparam)  # WM_LBUTTONDOWN, MK_LBUTTON
-    user32.PostMessageW(hwnd, 0x0202, 0, lparam)  # WM_LBUTTONUP
-    return {
-        "clicked": [x, y],
-        "client_physical": [client_x, client_y],
-        "logical": [x / scale, y / scale],
-        "scale": scale,
-    }
+    return command(bridge, {"cmd": "click", "x": float(x), "y": float(y)})
 
 
 def screenshot(path: str) -> dict:
@@ -303,12 +270,15 @@ def run_script(bridge: Bridge, path: str) -> None:
                 print(command(bridge, {"cmd": "type", "text": value}))
             elif kind == "key":
                 print(command(bridge, {"cmd": "key", "stroke": value}))
+            elif kind == "wheel":
+                dx, _, dy = value.partition(",")
+                print(command(bridge, {"cmd": "wheel", "dx": float(dx or 0), "dy": float(dy or 0)}))
             elif kind == "resize":
                 width, height = value.split()
                 print(command(bridge, {"cmd": "resize", "width": float(width), "height": float(height)}))
             elif kind == "click":
                 x, y = value.split()
-                print(json.dumps(click(float(x), float(y))))
+                print(json.dumps(click(bridge, float(x), float(y))))
             elif kind == "wait":
                 time.sleep(float(value) / 1000.0)
             elif kind == "state":
@@ -329,6 +299,9 @@ def main(argv: list[str]) -> int:
     type_parser.add_argument("text")
     key_parser = sub.add_parser("key")
     key_parser.add_argument("stroke")
+    wheel_parser = sub.add_parser("wheel")
+    wheel_parser.add_argument("--dx", type=float, default=0.0)
+    wheel_parser.add_argument("--dy", type=float, default=0.0)
     resize_parser = sub.add_parser("resize")
     resize_parser.add_argument("width", type=float)
     resize_parser.add_argument("height", type=float)
@@ -357,10 +330,12 @@ def main(argv: list[str]) -> int:
             print(command(bridge, {"cmd": "type", "text": args.text}))
         elif args.action == "key":
             print(command(bridge, {"cmd": "key", "stroke": args.stroke}))
+        elif args.action == "wheel":
+            print(command(bridge, {"cmd": "wheel", "dx": args.dx, "dy": args.dy}))
         elif args.action == "resize":
             print(command(bridge, {"cmd": "resize", "width": args.width, "height": args.height}))
         elif args.action == "click":
-            print(json.dumps(click(args.x, args.y)))
+            print(json.dumps(click(bridge, args.x, args.y)))
         elif args.action == "shot":
             print(json.dumps(screenshot(args.path)))
         elif args.action == "watch":

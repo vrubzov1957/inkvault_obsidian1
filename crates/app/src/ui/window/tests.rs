@@ -1353,46 +1353,115 @@ fn document_scrollbar_progress_uses_stable_whole_document_units() {
     assert_eq!(scrollbar_progress_from_units(0.0, 12.0, 12.0), 0.0);
 }
 
-/// Iteration 81, items 1 and 3: the thumb's extent is **measured**, and the capture is read one line
-/// at a time.
+/// Iteration 121: the thumb's position is a point in the document's **visual rows**, obtained block
+/// by block from the list's own offset. It is not read from a captured row, and it is not a source
+/// line.
 ///
-/// The old arithmetic multiplied a row's hidden fraction by its **block's** source-line span, so on a
-/// ten-line paragraph the viewport was reported as starting five lines lower than it did whenever half
-/// a line was hidden — the thumb lurched forward once per paragraph under perfectly uniform scrolling,
-/// and `(total - visible)` was wrong, so the track ran out while a page of text remained. The old
-/// extent was a settings estimate scaled by the minimap's wrap factor, which was built at the minimap's
-/// own column count and arrived ~400 ms after the width changed.
+/// A source line is the wrong unit twice over. In a wrapped paragraph one source line paints many
+/// rows, so sizing the block by its source span makes the thumb crawl through the paragraph; the
+/// short hard-broken lines after it then advance once per line, and the speed change is the jump the
+/// reader reported. The mapping below uses the block's **visual-row span** as the numerator and its
+/// **painted height** as the denominator, which is the same ratio in every block (one row per row of
+/// text) and therefore one constant speed down the whole note.
 #[test]
-fn the_scrollbar_extent_and_top_are_measured_one_line_at_a_time() {
-    // One source line of a ten-line paragraph, painted 20 px tall, with the viewport's top edge 5 px
-    // into it. Its block spans ten source lines; the answer must still be "a quarter of a line".
-    let (visible, top) = observed_line_contribution(100.0, 20.0, 105.0, 900.0, 40.0)
-        .expect("the row overlaps the viewport");
-    assert!(
-        (visible - 0.75).abs() < 0.0001,
-        "visible fraction was {visible}"
-    );
-    assert!((top - 40.25).abs() < 0.0001, "top was {top}");
-
-    // A row fully inside the viewport contributes exactly one line and does not move the top.
-    let (visible, top) =
-        observed_line_contribution(200.0, 20.0, 105.0, 900.0, 41.0).expect("inside");
-    assert!((visible - 1.0).abs() < 0.0001);
-    assert!((top - 41.0).abs() < 0.0001);
-
-    // A row below the viewport contributes nothing at all, so it cannot inflate the extent.
-    assert_eq!(
-        observed_line_contribution(1_000.0, 20.0, 105.0, 900.0, 90.0),
-        None
-    );
-    // Neither can one entirely above it.
-    assert_eq!(
-        observed_line_contribution(10.0, 20.0, 105.0, 900.0, 1.0),
-        None
-    );
+fn the_thumb_position_is_a_visual_row_inside_the_current_block() {
+    // Half-way through a block that contributes 10 rows is five rows in.
+    assert!((visual_row_position(40.0, 10.0, 100.0, 200.0) - 45.0).abs() < 1e-6);
+    // The block's bottom edge is exactly the next block's prefix — no gap, no overlap.
+    assert!((visual_row_position(40.0, 10.0, 200.0, 200.0) - 50.0).abs() < 1e-6);
+    // Offsets are magnitudes; GPUI's own autoscroll can store a negative one.
+    assert!((visual_row_position(0.0, 10.0, -100.0, 200.0) - 5.0).abs() < 1e-6);
+    // A block with no painted height still maps without dividing by zero.
+    assert!(visual_row_position(0.0, 4.0, 0.0, 0.0).is_finite());
 }
 
-/// Iteration 81, item 1: the wrap model's column count is the editor's own width, not a setting.
+/// The point of the per-block mapping: a fixed pixel step advances the same number of rows per pixel
+/// through a block of wrapped prose and a block of short hard-broken lines.
+///
+/// This is the exact regression the field reported. In a wrapped paragraph a block can be 810 px
+/// tall and contribute 27 rows (`0.0333 rows/px`); a short line can be 30 px tall and contribute one
+/// row (also `0.0333 rows/px`). The old source-line mapping gave the paragraph one row for the same
+/// 810 px, so it advanced about 27 times slower inside it and then leapt when the short lines began.
+#[test]
+fn wrapped_and_short_blocks_advance_the_thumb_at_the_same_speed() {
+    for step_px in [4.0_f32, 12.0, 24.0, 30.0] {
+        let wrapped = visual_row_position(0.0, 27.0, step_px, 810.0);
+        let short = visual_row_position(0.0, 1.0, step_px, 30.0);
+        assert!(
+            (wrapped - short).abs() < 1e-4,
+            "a {step_px} px step moved {wrapped} wrapped rows and {short} short rows"
+        );
+    }
+}
+
+/// The inverse is the exact inverse: `progress -> offset -> progress` is the identity for every
+/// block, and the block edges are continuous.
+#[test]
+fn the_visual_row_mapping_round_trips_and_is_continuous_at_block_edges() {
+    let spans = [27.0_f32, 1.0, 1.0, 8.0, 4.0];
+    let (prefix, total) = visual_row_prefix(&spans);
+    assert!((total - 41.0).abs() < 1e-6);
+    let heights = [810.0_f32, 30.0, 30.0, 240.0, 120.0];
+
+    let mut edge = 0.0;
+    for (block, (&span, &height)) in spans.iter().zip(heights.iter()).enumerate() {
+        let before = prefix[block];
+        assert!(
+            (before - edge).abs() < 1e-6,
+            "prefix {block} was not continuous"
+        );
+        for fraction in [0.0_f32, 0.001, 0.25, 0.5, 0.75, 0.999] {
+            let target = before + fraction * span;
+            let offset = visual_row_offset(before, span, target, height);
+            let back = visual_row_position(before, span, offset, height);
+            assert!(
+                (back - target).abs() < 1e-3,
+                "block {block} fraction {fraction}: {target} came back as {back}"
+            );
+        }
+        // The bottom of a block names the next block's top, exactly.
+        let bottom = visual_row_position(before, span, height, height);
+        assert!((bottom - (before + span)).abs() < 1e-4);
+        edge += span;
+    }
+
+    // A target inside a block resolves to that block, not to a document-wide average.
+    assert_eq!(visual_row_block_index(&prefix, 0.0), 0);
+    assert_eq!(visual_row_block_index(&prefix, 26.9), 0);
+    assert_eq!(visual_row_block_index(&prefix, 27.0), 1);
+    assert_eq!(visual_row_block_index(&prefix, 29.5), 3);
+    assert_eq!(visual_row_block_index(&prefix, 1_000.0), 4);
+}
+
+/// The extent is the viewport's share of the document, in the same rows — a browser's
+/// `clientHeight / scrollHeight`, not a count of the lines that happen to be on screen.
+#[test]
+fn the_thumb_extent_is_the_viewport_share_of_the_visual_rows() {
+    // Ten of a hundred rows: a tenth of the track.
+    assert!((scrollbar_visible_rows(100.0, 10.0) - 10.0).abs() < 1e-6);
+    // A viewport taller than the document is the whole document, not more than the track.
+    assert!((scrollbar_visible_rows(20.0, 90.0) - 20.0).abs() < 1e-6);
+    // Even a document of one row keeps a non-empty thumb.
+    assert!((scrollbar_visible_rows(1.0, 0.0) - 1.0).abs() < 1e-6);
+}
+
+/// Iteration 121: a press on the empty track names a place, and the place becomes the **centre of
+/// the thumb** — not its top.
+///
+/// The thumb's centre starts `visible / 2` below the track's top and has `1 - visible` of the track
+/// left to travel, so the progress is `(click - visible / 2) / (1 - visible)`. Leaving out the
+/// division made a press on a short document — where the thumb is a large share of the track — land
+/// above the pointer.
+#[test]
+fn a_track_press_centres_the_thumb_on_the_pointer() {
+    assert!((scrollbar_track_progress(0.0, 0.5) - 0.5).abs() < 0.0001);
+    assert!((scrollbar_track_progress(0.2, 0.5) - 0.5).abs() < 0.0001);
+    assert!((scrollbar_track_progress(0.5, 0.5) - 0.5).abs() < 0.0001);
+    assert!((scrollbar_track_progress(0.5, 0.75) - 1.0).abs() < 0.0001);
+    assert!((scrollbar_track_progress(0.5, 0.25) - 0.0).abs() < 0.0001);
+    assert!((scrollbar_track_progress(1.0, 0.4) - 0.0).abs() < 0.0001);
+}
+
 #[test]
 fn the_wrap_model_reads_the_width_the_glyphs_have() {
     // 700 px of readable column at 7 px per character is 100 columns — not the 83 the readable cap
@@ -1747,177 +1816,50 @@ fn a_stable_block_height_is_at_least_one_row() {
     assert_eq!(stable_block_span(&(7..12)), 5);
 }
 
-/// Iteration 47, restated by iteration 81: a wheel gesture must never make the scrollbar thumb or the
-/// minimap marker alternate between the measured-row observation and the constant-metric estimate.
-/// GPUI applies the wheel during the paint phase, so the captured rows are stale on essentially every
-/// frame of a gesture; discarding the observation on exactly those frames made the position jump
-/// between two formulas. For a wheel the capture is one frame old at worst — one tick's worth of motion
-/// — so it wins, and this test pins that it still does.
+/// Iteration 121: the frame resolver is a pure statement about the document and the viewport, so a
+/// wheel gesture cannot move the extent and cannot reverse the position.
 ///
-/// The **extent** now comes from that same capture (ADR-0104): it used to be the estimate, scaled by a
-/// wrap factor the minimap computed at its own column count and delivered ~400 ms late. One authority
-/// per number is the invariant; which authority it is has changed, and that is why this assertion
-/// names the captured 44 rather than the estimated 30.
+/// The old resolver took three extra arguments — a measured capture, a flag saying whether the list
+/// had moved, and an authority enum choosing between them — and that is exactly what made the thumb
+/// alternate formulas mid-gesture. The unit is now one document-wide row model, and the position is
+/// a monotonic point in it.
 #[test]
-fn editor_scrollbar_frame_units_never_alternate_authorities_during_a_wheel_gesture() {
-    // A source-line estimate that drifts from the measured rows, as it does on any document
-    // whose rows are not all the same height (code fences, wrapped lines, images).
-    const STABLE_STEP: f32 = 6.0;
-    const MEASURED_STEP: f32 = 6.4;
-    let stable = |tick: u32| (1_000.0_f32, 30.0_f32, tick as f32 * STABLE_STEP);
-    // The measured capture trails the list by one wheel tick.
-    let observed = |tick: u32| {
-        Some((
-            (tick as f32 - 1.0) * MEASURED_STEP,
-            44.0_f32,
-            // The list moved since the capture on every one of these frames.
-            false,
-        ))
-    };
-
-    let mut previous: Option<f32> = None;
-    for tick in 1..=40 {
-        let (total, visible, top) = stable(tick);
-        let frame = editor_scrollbar_frame_units(
-            total,
-            visible,
-            top,
-            observed(tick),
-            EditorPositionAuthority::Measured,
-        );
-        // The extent keeps one authority for the whole gesture: the measured one.
-        assert_eq!(
-            frame.visible_units, 44.0,
-            "tick {tick} fell back to the estimate for the extent"
-        );
-        // ... and so does the position: the observation, never the estimate.
-        let expected = (tick as f32 - 1.0) * MEASURED_STEP;
+fn the_scrollbar_frame_cannot_change_its_extent_or_reverse_during_a_wheel_gesture() {
+    const TOTAL: f32 = 2_000.0;
+    const VISIBLE: f32 = 30.0;
+    const STEP: f32 = 12.0;
+    let mut previous = 0.0_f32;
+    for tick in 0..=40 {
+        let top = tick as f32 * STEP;
+        let frame = editor_scrollbar_frame_units(TOTAL, VISIBLE, top);
+        assert_eq!(frame.total_units, TOTAL);
+        assert_eq!(frame.visible_units, VISIBLE);
+        assert!(frame.top_units >= previous, "tick {tick} went backwards");
         assert!(
-            (frame.top_units - expected).abs() < 0.001,
-            "tick {tick} used the estimate instead of the measured capture"
+            (frame.top_units - top).abs() < 1e-6,
+            "tick {tick} did not report the position it was given"
         );
         assert!(!frame.at_real_bottom);
-        if let Some(previous) = previous {
-            // One wheel tick's worth of motion, not a jump between two formulas.
-            assert!(
-                (frame.top_units - previous).abs() <= MEASURED_STEP + 0.001,
-                "tick {tick} jumped from {previous} to {}",
-                frame.top_units
-            );
-        }
-        previous = Some(frame.top_units);
+        previous = frame.top_units;
     }
-}
-
-/// Iteration 47: the measured capture supplies the position, but only a capture taken at the
-/// current scroll position may claim that the document end is on screen.
-#[test]
-fn editor_scrollbar_frame_units_withhold_a_stale_document_end_claim() {
-    // The capture is current and the tail of the document is visible.
-    let frame = editor_scrollbar_frame_units(
-        100.0,
-        30.0,
-        70.0,
-        Some((82.0, 44.0, true)),
-        EditorPositionAuthority::Measured,
-    );
-    assert!(frame.at_real_bottom);
-    assert!((frame.top_units - 82.0).abs() < 0.001);
-
-    // Same capture, but the list has moved since it was taken: the end claim is withheld while
-    // the position still comes from the measurement rather than the estimate.
-    let frame = editor_scrollbar_frame_units(
-        100.0,
-        30.0,
-        70.0,
-        Some((82.0, 44.0, false)),
-        EditorPositionAuthority::Measured,
-    );
-    assert!(!frame.at_real_bottom);
-    assert!((frame.top_units - 82.0).abs() < 0.001);
-
-    // No usable capture at all: the stable estimate is the whole frame, and it can never claim
-    // the document end.
-    let frame =
-        editor_scrollbar_frame_units(100.0, 30.0, 70.0, None, EditorPositionAuthority::Measured);
-    assert!(!frame.at_real_bottom);
-    assert!((frame.top_units - 70.0).abs() < 0.001);
-    assert!((frame.visible_units - 30.0).abs() < 0.001);
-
-    // The measured extent is adopted whichever branch resolved the position — the extent is one
-    // number for the whole frame, and it is the one `(total - visible)` is built from (ADR-0104).
-    for position in [
-        EditorPositionAuthority::Measured,
-        EditorPositionAuthority::Stable,
-    ] {
-        let frame =
-            editor_scrollbar_frame_units(100.0, 30.0, 70.0, Some((82.0, 44.0, false)), position);
-        assert!((frame.visible_units - 44.0).abs() < 0.001);
-    }
-}
-
-/// Iteration 63 second correction: while a **hand** owns the editor's scroll, the position is the
-/// one the drag wrote, not the previous prepaint's measurement of a position the list has left.
-///
-/// A wheel and a drag are not the same gesture and must not share an authority. A wheel moves the
-/// list by a fixed small step, so a one-frame-old capture is a few pixels behind and is the more
-/// accurate answer besides. A drag maps the pointer's **absolute** position, so one frame can move
-/// the list a whole screenful: the capture then names where the viewport was, and the thumb and the
-/// minimap band are painted there and snap forward on the next frame — the "jerk-correction, then
-/// the other system catches up" the field reported. The stable units are the position the drag
-/// itself wrote, and `editor_scrollbar_target_offset` makes the round trip reproduce it exactly, so
-/// during a drag there is nothing to measure.
-///
-/// The **end-of-document claim is not subject to this**: only a measurement can know the tail is on
-/// screen, and dropping it while a hand drags would put the bottom of the track out of reach.
-#[test]
-fn a_hand_drag_names_its_own_position_and_keeps_the_end_claim() {
-    // The list has moved a long way since the capture: the measurement is a whole screenful behind.
-    let observed = Some((10.0_f32, 44.0_f32, false));
-    let dragged = editor_scrollbar_frame_units(
-        1_000.0,
-        30.0,
-        700.0,
-        observed,
-        EditorPositionAuthority::Stable,
-    );
-    assert!(
-        (dragged.top_units - 700.0).abs() < 0.001,
-        "a drag must be painted where it wrote, got {}",
-        dragged.top_units
-    );
-    // The same frame with the measurement in charge is the stale answer — the bug.
-    let wheeled = editor_scrollbar_frame_units(
-        1_000.0,
-        30.0,
-        700.0,
-        observed,
-        EditorPositionAuthority::Measured,
-    );
-    assert!((wheeled.top_units - 10.0).abs() < 0.001);
-
-    // A drag at the very bottom still learns that the end is on screen, so the thumb reaches the
-    // end of the track: the flag rides on the capture even though the position does not.
-    let at_end = editor_scrollbar_frame_units(
-        1_000.0,
-        30.0,
-        970.0,
-        Some((970.0, 44.0, true)),
-        EditorPositionAuthority::Stable,
-    );
+    // The very bottom of the document is the one frame that reports the end.
+    let at_end = editor_scrollbar_frame_units(TOTAL, VISIBLE, TOTAL - VISIBLE);
     assert!(at_end.at_real_bottom);
-    assert!((at_end.top_units - 970.0).abs() < 0.001);
+}
 
-    // With no capture at all the two authorities agree, so the choice can never be the reason a
-    // frame is empty.
-    for position in [
-        EditorPositionAuthority::Measured,
-        EditorPositionAuthority::Stable,
-    ] {
-        let frame = editor_scrollbar_frame_units(1_000.0, 30.0, 700.0, None, position);
-        assert!((frame.top_units - 700.0).abs() < 0.001);
-        assert!(!frame.at_real_bottom);
-    }
+/// The frame clamps into its own document rather than accepting a position from a different one.
+#[test]
+fn the_scrollbar_frame_clamps_a_position_from_a_stale_document() {
+    let frame = editor_scrollbar_frame_units(100.0, 30.0, 1_000.0);
+    assert_eq!(frame.total_units, 100.0);
+    assert_eq!(frame.visible_units, 30.0);
+    assert_eq!(frame.top_units, 100.0);
+    assert!(frame.at_real_bottom);
+
+    let empty = editor_scrollbar_frame_units(0.0, 90.0, -5.0);
+    assert_eq!(empty.total_units, 1.0);
+    assert_eq!(empty.visible_units, 1.0);
+    assert!(empty.at_real_bottom);
 }
 
 /// Iteration 63 second correction: a block is as tall as its lines **paint**, so a block whose
@@ -1966,6 +1908,96 @@ fn a_block_is_as_tall_as_its_wrapped_lines_paint() {
     let offset = stable_offset_within_block(1.0, 0, 87.0, span);
     assert!((f32::from(offset) - 87.0).abs() < 0.001);
     assert!((stable_fraction_within_block(offset, 87.0, span) - 0.5).abs() < 1e-6);
+}
+
+/// An unpainted block is as tall as **all** of its visual rows, not as one row.
+///
+/// The visual-row mapping divides a block's own pixel offset by this number and multiplies the
+/// quotient by the block's row span, so the denominator is the block's whole painted height. A
+/// one-row fallback therefore magnifies a position inside an unpainted paragraph by its span: the
+/// thumb jumped forward for the frame before the block was measured and snapped back afterwards (the
+/// field's occasional slow stutter under a fast wheel), and a click that named a row inside such a
+/// block landed at the block's top (the late settle when the app was still cold). The measured branch
+/// is still the authority; the estimate only has to be the right *kind* of number.
+#[test]
+fn an_unpainted_block_is_estimated_as_its_whole_span() {
+    let row_height = 29.0_f32;
+    let span = 10.0_f32;
+    assert_eq!(
+        block_height_or_estimate(Some(312.0), row_height, span),
+        312.0,
+        "a painted block answers with its own height"
+    );
+    assert_eq!(
+        block_height_or_estimate(None, row_height, span),
+        290.0,
+        "an unpainted block is ten rows tall, not one"
+    );
+    assert_eq!(
+        block_height_or_estimate(None, row_height, 0.0),
+        row_height,
+        "a degenerate span still leaves one row"
+    );
+
+    // One row into a ten-row unpainted block is one row of the document, not ten.
+    let height = block_height_or_estimate(None, row_height, span);
+    let position = visual_row_position(100.0, span, row_height, height);
+    assert!(
+        (position - 101.0).abs() < 0.01,
+        "one row of pixels must be one visual row, got {position}"
+    );
+    // The inverse names the same pixel offset, so the round trip stays the identity.
+    let offset = visual_row_offset(100.0, span, 101.0, height);
+    assert!(
+        (offset - row_height).abs() < 0.01,
+        "the inverse must return the same row of pixels, got {offset}"
+    );
+}
+
+/// The thumb capsule keeps the fraction the scrollbar progress produced.
+///
+/// The defect this pins (iteration 121, correction): the thumb was a laid-out box, and GPUI snaps
+/// layout and quads to device pixels, so its top moved in 0.5 logical px steps while `progress` moved
+/// continuously — at the slow tail of a trackpad gesture that reads as the thumb stepping a few times
+/// a second. The capsule is painted as a path, which is scaled to device pixels rather than snapped,
+/// so the fraction survives into the primitive.
+#[test]
+fn the_editor_scrollbar_thumb_capsule_keeps_its_fractional_position() {
+    let track = Bounds::from_corners(point(px(1165.0), px(36.0)), point(px(1180.0), px(673.0)));
+    let capsule = scrollbar_capsule_bounds(track, 184.25, 28.0, 4.0, 7.0);
+    assert!((f32::from(capsule.left()) - 1169.0).abs() < 1e-6);
+    assert!((f32::from(capsule.right()) - 1176.0).abs() < 1e-6);
+    assert!((f32::from(capsule.top()) - 224.25).abs() < 1e-6);
+    assert!((f32::from(capsule.bottom()) - 244.25).abs() < 1e-6);
+
+    let path = scrollbar_capsule_path(capsule).expect("a non-degenerate capsule builds");
+    assert!(
+        (f32::from(path.bounds.top()) - 224.25).abs() < 1e-3,
+        "the painted path must keep the fractional top, got {}",
+        path.bounds.top()
+    );
+    assert!(
+        (f32::from(path.bounds.bottom()) - 244.25).abs() < 1e-3,
+        "the painted path must keep the fractional bottom, got {}",
+        path.bounds.bottom()
+    );
+
+    // A quarter-pixel more progress is a different painted path: this is the motion the box could
+    // not express when its edge rounded back to the same device pixel.
+    let later = scrollbar_capsule_bounds(track, 184.5, 28.0, 4.0, 7.0);
+    let later_path = scrollbar_capsule_path(later).expect("a non-degenerate capsule builds");
+    assert!(
+        f32::from(later_path.bounds.top()) > f32::from(path.bounds.top()),
+        "a later scroll must paint lower"
+    );
+    assert!(
+        scrollbar_capsule_path(Bounds::from_corners(
+            point(px(0.0), px(0.0)),
+            point(px(0.0), px(0.0)),
+        ))
+        .is_none(),
+        "a collapsed capsule has nothing to paint"
+    );
 }
 
 /// A hit deep inside a single soft-wrapped source line is centred on its own row.
@@ -2585,26 +2617,20 @@ fn a_click_on_the_last_glyph_s_right_half_reaches_the_block_end() {
 /// Iteration 89, item 7: a document shorter than the viewport must not flash a scrollbar while an
 /// edit's new row is still unpainted.
 ///
-/// The defect is the age of the evidence, not the arithmetic. `visible_units` is summed over the
-/// rows the previous prepaint painted, `total_units` is this frame's line count, so pressing Enter
-/// on a short note reports "ten of eleven lines visible" for exactly one frame — a scrollable
-/// document by the unit arithmetic and a document that fits by every pixel on screen.
+/// The defect is the age of the evidence, not the arithmetic. The row model can briefly describe a
+/// document one row longer than the one that was painted, so pressing Enter on a short note reports
+/// "ten of eleven rows visible" for exactly one frame — a scrollable document by the unit
+/// arithmetic and a document that fits by every pixel on screen.
 ///
 /// The list's measured maximum offset settles it: zero means every measured row fits, which is a
 /// statement about the same prepaint seen from the other side. The fitting frame therefore answers
 /// `visible == total`, and the thumb is not drawn — not a shorter thumb, none at all.
 #[test]
 fn a_document_that_fits_its_viewport_never_flashes_a_scrollbar() {
-    let stale = editor_scrollbar_frame_units(
-        11.0,
-        10.0,
-        0.0,
-        Some((0.0, 10.0, false)),
-        EditorPositionAuthority::Measured,
-    );
+    let stale = editor_scrollbar_frame_units(11.0, 10.0, 0.0);
     assert!(
         stale.visible_units < stale.total_units,
-        "the capture is one row short of the projection — the one-frame flash"
+        "the model is one row short of the painted document — the one-frame flash"
     );
     let fits = editor_scrollbar_frame_content_fits(stale, 0.0);
     assert_eq!(fits.visible_units, fits.total_units);
@@ -2613,8 +2639,9 @@ fn a_document_that_fits_its_viewport_never_flashes_a_scrollbar() {
             .is_none(),
         "nothing to drag: the bar is absent, not short"
     );
-    // A document that really does scroll keeps the measurement it was given: the reconciliation is
-    // not a clamp on the estimate, and a stale visible count on a long note still describes a track.
+    // A document that really does scroll keeps the units it was given: the reconciliation is not a
+    // clamp on the extent, and a one-frame-short visible count on a long note still describes a
+    // track.
     let scrollable = editor_scrollbar_frame_content_fits(stale, 120.0);
     assert_eq!(scrollable.visible_units, 10.0);
     assert!(

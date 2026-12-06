@@ -451,6 +451,15 @@ const SEARCH_MIN_INDEXED_QUERY_CHARS: usize = 3;
 const GIT_HISTORY_POPUP_GAP: f32 = 4.0;
 const EDITOR_SCROLL_FALLBACK_ROW_HEIGHT: f32 = 29.0;
 
+/// How often the document-wide wrap model behind the thumb's extent may be rebuilt while typing.
+///
+/// A keystroke changes the revision, and a line that grows eventually wraps into another row, so the
+/// model must follow the text. Rebuilding it on **every** revision would scan the whole projection on
+/// every character, which is exactly the kind of work that would make typing on a large note stutter.
+/// Four refreshes a second are enough for an extent — a value the reader reads as a proportion, not
+/// as a cursor — and a shape change (a new line, a width or mode change) rebuilds immediately.
+const EDITOR_VISUAL_ROWS_REFRESH: Duration = Duration::from_millis(400);
+
 /// How much room a reveal leaves beyond the caret's own row, in rows.
 ///
 /// Two rows, not the minimum: a paste or an arrow key that lands the caret exactly on the viewport's
@@ -2690,6 +2699,19 @@ pub struct WorkspaceWindow {
     /// Exact painted hit surface. Minimap gestures must not borrow editor-list bounds because the
     /// status row, borders and minimap inset make those coordinate systems subtly different.
     minimap_interaction_bounds: Rc<RefCell<Option<Bounds<Pixels>>>>,
+    /// Exact painted bounds of the editor scrollbar's track, in window coordinates.
+    ///
+    /// The track sits at the editor body's right edge, to the right of the minimap, so neither the
+    /// list viewport nor the minimap rectangle can name it. Capturing it lets the development bridge
+    /// aim a synthesized click at the same target a reader presses, without guessing at a pixel from
+    /// the window size.
+    editor_scrollbar_bounds: Rc<RefCell<Option<Bounds<Pixels>>>>,
+    /// Exact painted bounds of the editor scrollbar's thumb, in window coordinates.
+    ///
+    /// The development snapshot reports this so a probe can tell whether a smooth scroll moves the
+    /// thumb continuously or in whole-pixel steps: the *computed* progress is always continuous, and
+    /// only the laid-out rectangle can answer what the renderer actually drew.
+    editor_scrollbar_thumb_bounds: Rc<RefCell<Option<Bounds<Pixels>>>>,
     /// Exact painted width of the virtual filename row. The inline title reuses the file-tree
     /// rename, but unlike the tree it has no persisted width of its own: the editor column is
     /// resizable, minimap-dependent and zoom-scaled. Capturing the last painted bounds is the same
@@ -2883,6 +2905,13 @@ pub struct WorkspaceWindow {
     /// change it means "there is no measurement yet", and treating it as the former made the bar
     /// vanish for exactly the frame the text reflowed (iteration 92, item 3).
     editor_list_remeasured_for_width: bool,
+    /// The document-wide wrapped-row model the editor thumb's extent is sized from (iteration 121).
+    ///
+    /// Kept beside `editor_list_wrap_columns` because both answer the same class of question: "what
+    /// shape do the rows have since the last measurement?". The model is rebuilt when the document,
+    /// its line cardinality, its block shape or the wrap width changes, and at a bounded refresh rate
+    /// while typing inside an unchanged shape.
+    editor_visual_rows: Option<EditorVisualRowsModel>,
     /// Intrinsic height of the Spotlight result rows, in CSS pixels, captured from the previous
     /// prepaint. Zero until the surface has been laid out once.
     spotlight_results_content_height: Rc<Cell<f32>>,
@@ -3081,6 +3110,13 @@ pub struct WorkspaceWindow {
     /// changed range instead of resetting the scroll position.
     outline_list_offsets: Vec<usize>,
     scrollbar_drag: Option<ScrollbarDrag>,
+    /// The hover answer of the last painted editor thumb, for the development snapshot.
+    ///
+    /// The thumb is painted as a filled path (see [`scrollbar_capsule_path`]), which has no hover
+    /// style of its own, so the paint decides its colour from the pointer's position against the
+    /// capsule. Recording that decision here keeps the snapshot honest without a second flag whose
+    /// value could outlive the element (a note closed under the pointer never delivers hover-out).
+    editor_scrollbar_hovered: Rc<RefCell<bool>>,
     scroll_to_top_generation: u64,
     /// Supersedes an in-flight editor scroll tween.
     ///
@@ -3359,6 +3395,89 @@ impl WorkspaceWindow {
                             let _ = this.update(cx, |_, cx| cx.quit());
                             serde_json::json!({ "ok": true })
                         }
+                        crate::debug_bridge::Command::Wheel { dx, dy } => {
+                            // A wheel event is dispatched at the editor list's own centre: the
+                            // command names a distance, not a window point, so a probe cannot
+                            // accidentally scroll the sidebar by aiming at stale coordinates.
+                            let center = this.update(cx, |workspace, _| {
+                                workspace.editor_list.viewport_bounds().center()
+                            });
+                            match center {
+                                Ok(position) => {
+                                    let dx = *dx;
+                                    let dy = *dy;
+                                    match cx.update_window(debug_window, move |_root, window, cx| {
+                                        window.dispatch_event(
+                                            gpui::PlatformInput::ScrollWheel(ScrollWheelEvent {
+                                                position,
+                                                delta: gpui::ScrollDelta::Pixels(point(
+                                                    px(dx), px(dy),
+                                                )),
+                                                modifiers: gpui::Modifiers::default(),
+                                                touch_phase: gpui::TouchPhase::Moved,
+                                            }),
+                                            cx,
+                                        );
+                                        serde_json::json!({ "ok": true })
+                                    }) {
+                                        Ok(answer) => answer,
+                                        Err(error) => {
+                                            serde_json::json!({ "ok": false, "error": error.to_string() })
+                                        }
+                                    }
+                                }
+                                Err(error) => {
+                                    serde_json::json!({ "ok": false, "error": error.to_string() })
+                                }
+                            }
+                        }
+                        crate::debug_bridge::Command::Click { x, y } => {
+                            // A pointer click through the window's own hit testing. The bridge sends
+                            // the move first because GPUI resolves a press against the element left
+                            // under the pointer, exactly as a real pointer move does; the window is
+                            // already focused, so `first_mouse` stays false and the press reaches the
+                            // element instead of being consumed for activation.
+                            let position = point(px(*x), px(*y));
+                            match cx.update_window(debug_window, move |_root, window, cx| {
+                                window.dispatch_event(
+                                    gpui::PlatformInput::MouseMove(MouseMoveEvent {
+                                        position,
+                                        pressed_button: None,
+                                        modifiers: gpui::Modifiers::default(),
+                                    }),
+                                    cx,
+                                );
+                                let press = window.dispatch_event(
+                                    gpui::PlatformInput::MouseDown(MouseDownEvent {
+                                        button: MouseButton::Left,
+                                        position,
+                                        modifiers: gpui::Modifiers::default(),
+                                        click_count: 1,
+                                        first_mouse: false,
+                                    }),
+                                    cx,
+                                );
+                                window.dispatch_event(
+                                    gpui::PlatformInput::MouseUp(MouseUpEvent {
+                                        button: MouseButton::Left,
+                                        position,
+                                        modifiers: gpui::Modifiers::default(),
+                                        click_count: 1,
+                                    }),
+                                    cx,
+                                );
+                                serde_json::json!({
+                                    "ok": true,
+                                    "propagate": press.propagate,
+                                    "default_prevented": press.default_prevented,
+                                })
+                            }) {
+                                Ok(answer) => answer,
+                                Err(error) => {
+                                    serde_json::json!({ "ok": false, "error": error.to_string() })
+                                }
+                            }
+                        }
                         command => match cx.update_window(debug_window, |_root, window, cx| {
                             super::window::debug::apply_window_command(command, window, cx)
                         }) {
@@ -3597,6 +3716,8 @@ impl WorkspaceWindow {
                 crate::ui::minimap::MinimapTextureCache::default(),
             )),
             minimap_interaction_bounds: Rc::new(RefCell::new(None)),
+            editor_scrollbar_bounds: Rc::new(RefCell::new(None)),
+            editor_scrollbar_thumb_bounds: Rc::new(RefCell::new(None)),
             inline_title_bounds: Rc::new(RefCell::new(None)),
             rename_lane_bounds: Rc::new(RefCell::new(None)),
             minimap_pointer_gesture: None,
@@ -3654,6 +3775,7 @@ impl WorkspaceWindow {
             editor_wrap_columns: Rc::new(Cell::new(0)),
             editor_list_wrap_columns: 0,
             editor_list_remeasured_for_width: false,
+            editor_visual_rows: None,
             spotlight_results_content_height: Rc::new(Cell::new(0.0)),
             ime_document: None,
             ime_marked_range: None,
@@ -3726,6 +3848,7 @@ impl WorkspaceWindow {
             outline_list: ListState::new(0, ListAlignment::Top, px(240.0)),
             outline_list_offsets: Vec::new(),
             scrollbar_drag: None,
+            editor_scrollbar_hovered: Rc::new(RefCell::new(false)),
             scroll_to_top_generation: 0,
             editor_scroll_tween_generation: 0,
             editor_scroll_tween_request: None,
@@ -12165,55 +12288,29 @@ impl WorkspaceWindow {
         if viewport_height <= 0.5 {
             return (0.0, 1.0);
         }
-        // A completed prepaint is the only place where wrapped/large editor rows have trustworthy
-        // physical heights, so both the marker's *position* and its *extent* come from the measured
-        // capture through the one resolver the scrollbar thumb also uses — the band and the thumb are
-        // then the same statement about the same viewport, in the same frame, by construction
-        // (ADR-0072, ADR-0104). Resolving them through one helper also keeps the marker from
-        // alternating between the measured and the estimated authority frame by frame, which is what
-        // produced the "breathing" marker while scrolling with the wheel.
+        // The scrollbar's one resolver supplies the position *and* the extent, both in the same
+        // document-wide visual rows. The snapshot is a different row model (a worker-built raster),
+        // so the position is carried across through the source lines both models agree on — the
+        // snapshot's own `source_visual_starts` table then places it exactly, including inside a
+        // source line that wraps. Scaling by row totals instead would inherit the raster's sampling
+        // error, which that table exists to avoid.
         let frame = self.editor_scrollbar_frame(viewport_height, map.blocks.len());
-        let total_source_units = frame.total_units;
-        let stable_visible_units = frame.visible_units;
-        // The editor's last block carries `EDITOR_BOTTOM_PADDING`, so the deepest scroll it has is
-        // `total - visible + padding`, not `total - visible`.
-        let padding_units = self.minimap_bottom_padding_units();
-        // The marker is drawn from the observed top, *bounded* by that deepest scroll. The old code
-        // snapped the top to `total - visible` whenever the document end had been observed on screen.
-        // That both threw the bottom padding away and flipped the marker by up to a whole screenful
-        // whenever the observation was withheld for a frame -- `rows_are_current` is false on most
-        // frames of a wheel or a drag -- which is the several-times-a-second jump the field reported.
-        // A bound cannot flip: it only ever pulls a saturated top back to the deepest position that
-        // actually exists.
-        let max_top_units = (total_source_units - stable_visible_units + padding_units).max(0.0);
-        let top_source_units = frame.top_units.clamp(0.0, max_top_units);
         let total_visual = snapshot.visual_row_count.max(1) as f32;
-        // The marker's *position* is the wrap-mapped row of the viewport's top source unit. It is the
-        // honest answer to "which row is the editor showing first", and the painter uses it to place
-        // the atlas so the band covers exactly that row -- including on a wrapped note, where this row
-        // runs ahead of the scrollbar's own progress.
+        let top_source_units = self.editor_source_units_for_visual_row(map, frame.top_units);
+        // The marker's *position* is the wrap-mapped row of the viewport's top source position. It is
+        // the honest answer to "which row is the editor showing first", and the painter uses it to
+        // place the atlas so the band covers exactly that row.
         let start = crate::ui::minimap::visual_row_for_source_units(
             snapshot,
-            total_source_units,
+            map.source_line_count.max(1) as f32,
             top_source_units,
         )
         .clamp(0.0, total_visual);
-        // The marker's *extent* is a count of the visual rows the reader can see, and that is a property
-        // of the viewport alone: one row of body text is `editor_page_metric_row_height()` px (the same
-        // settings-derived pitch `editor_scrollbar_units` uses), so the viewport covers
-        // `viewport_height / that` rows. This is the honest band the minimap draws, exactly as Sublime
-        // Text draws it, and it is what the field asked for when it said to work out how many lines fit
-        // and use that volume.
-        //
-        // The wrap-mapped span is deliberately not consulted any more. It answered the same question the
-        // long way round -- mapping the visible *source lines* through the snapshot's wrap map -- and on a
-        // note whose lines wrap that map turns the viewport's row count into a *larger* number of rows,
-        // which was the too-tall marker of the first report. The `min` that corrected it then undershot at
-        // the end of a note, because the visible source lines run past the document's end and the map
-        // clamps: the band shrank by the bottom padding exactly when the reader was at the bottom, which is
-        // the "does not reach the bottom" the second report names. The viewport's own row count has neither
-        // fault, so it is used directly.
-        let visible_visual_rows = (viewport_height / self.editor_page_metric_row_height())
+        // The marker's *extent* is the viewport's own share of the document. Both numbers come from
+        // `editor_scrollbar_frame`, so the band is exactly as long as the thumb, in picture rows.
+        // It is a count of rows, never an end row: that is what keeps the band from collapsing to a
+        // sliver when the reader reaches the bottom (ADR-0072).
+        let visible_visual_rows = (frame.visible_units / frame.total_units.max(1.0) * total_visual)
             .max(1.0)
             .min(total_visual);
         let span = visible_visual_rows;
@@ -12232,19 +12329,6 @@ impl WorkspaceWindow {
             .map_or(0.0, |(_origin_y, _viewport_height, _visible, progress)| {
                 progress
             })
-    }
-
-    /// The editor's own bottom padding, in editor body rows.
-    ///
-    /// The last block carries `EDITOR_BOTTOM_PADDING` logical px and one body row is
-    /// `editor_page_metric_row_height()` px, so this is how many rows of free space the editor can
-    /// scroll into past the last line. It is deliberately in **rows**, the unit every other quantity
-    /// here uses: iteration 61 first converted it into minimap *panel pixels*
-    /// (`* scale / pitch`), which made it about twenty-nine times too large -- one panel pixel is one
-    /// document row, while an editor row is `editor_page_metric_row_height()` of them -- so the number
-    /// meant nothing and the free space never appeared.
-    fn minimap_bottom_padding_units(&self) -> f32 {
-        EDITOR_BOTTOM_PADDING / self.editor_page_metric_row_height().max(1.0)
     }
 
     fn scroll_editor_to_source_line(&mut self, source_line: usize, cx: &mut Context<Self>) {
@@ -13190,10 +13274,12 @@ impl WorkspaceWindow {
         if direction > 0.0 {
             // The document end is the one place a page down has nothing to do: the list answers a
             // request past it by clamping rather than by moving, so the control must go dim instead of
-            // pushing a page that goes nowhere.
+            // pushing a page that goes nowhere. The frame's own end flag is derived from the same
+            // visual-row mapping the thumb uses, so it cannot disagree with what the reader sees.
+            let viewport_height = f32::from(self.editor_list.viewport_bounds().size.height);
             if self
-                .editor_scrollbar_observed_units(item_count)
-                .is_some_and(|(_, _, at_bottom)| at_bottom)
+                .editor_scrollbar_frame(viewport_height, item_count)
+                .at_real_bottom
             {
                 return None;
             }
@@ -13254,7 +13340,16 @@ impl WorkspaceWindow {
             .filter(|map| map.blocks.len() == item_count)?;
         let viewport_height = f32::from(self.editor_list.viewport_bounds().size.height);
         let (_, visible_units, _) = self.editor_scrollbar_units(viewport_height, item_count);
-        let lines = visible_units.round().max(1.0) as usize;
+        // `visible_units` is a count of visual rows. The metric step is named in **source lines**, so
+        // it is converted through the document's own wrap ratio: a viewport of 22 visual rows on a
+        // note that wraps 1.7 rows per line steps about 13 source lines, not 22.
+        let lines = self
+            .editor_visual_rows_for(item_count)
+            .map_or(visible_units, |model| {
+                visible_units * map.source_line_count.max(1) as f32 / model.total_rows.max(1.0)
+            })
+            .round()
+            .max(1.0) as usize;
         let last_line = map.source_line_count.saturating_sub(1);
         let base = self.editor_page_base_line(map);
         let line = if direction > 0.0 {
@@ -13429,29 +13524,86 @@ impl WorkspaceWindow {
         )
     }
 
-    /// The band's share of the panel, `H_slider / H_view`, from the one geometry the painter uses.
+    /// The band's own screen travel, as a fraction of the panel, from the one geometry the painter
+    /// uses.
     ///
     /// The band is the only thing a pointer gesture may name (ADR-0072): its height is fixed while the
     /// viewport, the scale and the document are, and its position is the scrollbar's progress over the
-    /// band's own free travel. `None` when there is no minimap to point at.
-    fn minimap_band_scale(&self) -> Option<f32> {
+    /// band's own free travel. On a **short** map the picture ends before the panel does, so the band
+    /// cannot travel through the blank space below it; this is
+    /// `(min(total_rows, panel_rows) - slider_rows) / panel_rows`. On a clipped map that is the same
+    /// `1 - slider/panel` the drag always used.
+    fn minimap_band_travel_scale(&self) -> Option<f32> {
         let (panel_rows, _progress, slider, _offset) = self.minimap_band_geometry()?;
-        Some((slider / panel_rows).clamp(0.0, 1.0))
+        let total = self.minimap_total_rows()?;
+        Some(crate::ui::minimap::minimap_band_travel_fraction(
+            total, panel_rows, slider,
+        ))
     }
 
-    /// The scroll progress a press at `click_fraction` of a scrollbar-height column asks for.
+    /// The scroll progress a press on the minimap asks for.
     ///
-    /// The clicked point becomes the **centre of the viewport**, which is what the scrollbar's own
-    /// thumb does when it is dragged: the thumb's centre lands under the pointer, so the place the
-    /// reader pointed at is the middle of the screen.
+    /// Two regimes, split where the map stops being a complete picture:
     ///
-    /// The fraction is a **scrollbar** fraction, not a place in the minimap's picture. On a long note
-    /// the map drifts, so the content under the cursor is not what lands -- the scrollbar is the source
-    /// of truth and a click names a scroll position (ADR-0072). That is the accepted consequence the
-    /// field asked for, and it is what lets the minimap click and the scrollbar track press be one
-    /// rule: the same screen height yields the same progress on either.
-    fn scrollbar_track_progress(&self, visible_fraction: f32, click_fraction: f32) -> f32 {
-        (click_fraction - visible_fraction / 2.0).clamp(0.0, 1.0)
+    /// * **The whole map fits the panel** (`total_rows <= panel_rows`). There is no drift, so the
+    ///   press names the **row under the pointer**. The panel fraction is converted to a document
+    ///   fraction, then to a source position through the snapshot's own visual-row table, and the
+    ///   viewport is centred on it. A press in the blank space below the picture is the note's end.
+    /// * **The map is clipped** (`total_rows > panel_rows`). The atlas drifts, so the row under the
+    ///   pointer is not the row that will land. The press names a **scrollbar position** instead,
+    ///   exactly as the empty scrollbar track does (ADR-0072).
+    ///
+    /// Both answers then travel through the same editor tween.
+    fn minimap_track_click_progress(&self, local_ratio: f32) -> Option<f32> {
+        let snapshot = self.minimap_snapshot.as_ref()?;
+        let panel_rows = self.minimap_texture_cache.borrow().panel_rows();
+        let total_rows = snapshot.visual_row_count.max(1) as f32;
+        if total_rows + 0.5 >= panel_rows {
+            let (_origin_y, _viewport_height, visible_fraction, _progress) =
+                self.scrollbar_metrics(ScrollbarKind::Editor)?;
+            return Some(scrollbar_track_progress(visible_fraction, local_ratio));
+        }
+
+        let viewport_height = f32::from(self.editor_list.viewport_bounds().size.height);
+        if viewport_height <= 0.5 {
+            return None;
+        }
+        let item_count = self.editor_list.item_count();
+        if item_count == 0 {
+            return None;
+        }
+        let map = self
+            .editor
+            .current_projection()
+            .filter(|map| map.blocks.len() == item_count)?;
+        let frame = self.editor_scrollbar_frame(viewport_height, item_count);
+        let max_top_units = (frame.total_units - frame.visible_units).max(0.0);
+        if max_top_units <= 0.5 {
+            return None;
+        }
+        let document_fraction = crate::ui::minimap::minimap_click_document_fraction(
+            total_rows,
+            panel_rows,
+            local_ratio,
+        );
+        if document_fraction >= 1.0 - f32::EPSILON {
+            return Some(1.0);
+        }
+        // Centre the clicked **visual row**, not a source unit: the picture is drawn in rows, and a
+        // wrapped line is several of them. The row is named through the snapshot's own table (the
+        // same one the band uses), then converted back into the editor's rows so the tween and the
+        // thumb agree on one document.
+        let viewport_rows = (viewport_height / self.editor_page_metric_row_height())
+            .max(1.0)
+            .min(total_rows);
+        let click_row = document_fraction * total_rows;
+        let top_row =
+            (click_row - viewport_rows / 2.0).clamp(0.0, (total_rows - viewport_rows).max(0.0));
+        let top_source_units = snapshot.source_units_for_visual_row(top_row);
+        let top_units = self
+            .editor_visual_row_for_source_units(map, top_source_units)
+            .clamp(0.0, max_top_units);
+        Some((top_units / max_top_units).clamp(0.0, 1.0))
     }
 
     /// `(panel rows, the scrollbar's progress, band rows, map offset rows)` -- the one geometry.
@@ -13515,14 +13667,14 @@ impl WorkspaceWindow {
             // plain click cannot be lost when the pointer-up lands on an overlay/root fallback.
             // Marker drags remain thresholded below, matching a normal scrollbar interaction.
             self.minimap_pointer_gesture = None;
-            // A click names a **scrollbar position**, exactly as a press on the scrollbar's empty track
-            // does: the clicked height becomes a progress, and the app then travels there through its
-            // own tween. It deliberately does *not* name the row the pointer was over -- on a drifting
-            // map the two are different places, and the scrollbar is the source of truth (ADR-0072).
-            if let Some((_origin_y, viewport_height, visible_fraction, _progress)) =
-                self.scrollbar_metrics(ScrollbarKind::Editor)
+            // A click on a **short** map names the row under the pointer; on a clipped map it names a
+            // **scrollbar position**, exactly as a press on the scrollbar's empty track does. Either
+            // way the clicked place becomes the centre of the viewport and the app travels there
+            // through its own tween (ADR-0288).
+            if let Some(target) = self.minimap_track_click_progress(local_ratio)
+                && let Some((_origin_y, viewport_height, _visible_fraction, _progress)) =
+                    self.scrollbar_metrics(ScrollbarKind::Editor)
             {
-                let target = self.scrollbar_track_progress(visible_fraction, local_ratio);
                 self.animate_editor_scroll_to_progress(target, viewport_height, cx);
             }
             return;
@@ -13561,13 +13713,14 @@ impl WorkspaceWindow {
             return;
         };
         // The band's new screen top keeps the grab point under the hand, and `p` is that top over the
-        // band's own travel: `p = sliderScreenTop / (H_view - H_slider)`, exactly as the specification
-        // has it. The scroll position is then the only thing set; the map's offset and the band's own
-        // position are recomputed from it on the next frame, so nothing can drift out of sync.
-        let Some(slider_fraction) = self.minimap_band_scale() else {
+        // band's own travel. On a short map the travel ends where the picture ends, not at the panel's
+        // bottom; on a clipped map the two are the same (ADR-0288).
+        let Some(travel) = self.minimap_band_travel_scale() else {
             return;
         };
-        let travel = (1.0 - slider_fraction).max(f32::EPSILON);
+        if travel <= f32::EPSILON {
+            return;
+        }
         let top = (pointer_ratio - gesture.grab_offset_fraction).clamp(0.0, travel);
         let target = (top / travel).clamp(0.0, 1.0);
         // The band drag and the editor thumb drag are one gesture on one surface (ADR-0072), so both
@@ -15229,13 +15382,90 @@ impl WorkspaceWindow {
         (EDITOR_SCROLL_FALLBACK_ROW_HEIGHT * scale * self.app.settings.ui_zoom).max(18.0)
     }
 
-    /// One source line of `block_index` as that block **really paints it**, in pixels.
+    /// Keep the document-wide wrap model the thumb's extent is sized from.
     ///
-    /// The pointer-row capture records one row per *line* of a block, and a line's painted height
-    /// already contains every wrapped row it occupies. The mean of a block's captured lines is
-    /// therefore that block's own per-line height *with the wrap factor in it* — the quantity a
-    /// source-line count cannot see, and the reason a block of wrapped prose was sized as if each of
-    /// its lines fitted on one row.
+    /// The key is deliberately made of **shape** facts rather than the revision alone. Editing a line
+    /// without adding or removing one rarely changes how much of the document is wrapped, so a
+    /// keystroke must not force a whole-projection scan; a newline, a block-count change, a wrap-width
+    /// change or a mode change does, and is answered immediately. A revision with unchanged shape is
+    /// refreshed on [`EDITOR_VISUAL_ROWS_REFRESH`], which keeps a growing paragraph honest without
+    /// making the typing path walk the whole note on every character.
+    fn sync_editor_visual_rows(
+        &mut self,
+        document_id: DocumentId,
+        revision: Revision,
+        map: &DisplayMap,
+        columns: usize,
+    ) {
+        // `0` is "no frame has published a width yet", not a wrap width. The projection in hand is
+        // already final, so build the model at the app's own fallback width instead of leaving the
+        // thumb on the one-row-per-block fallback for the first painted frame. A later real width
+        // differs from the recorded one and rebuilds the model in the normal way.
+        let columns = if columns == 0 {
+            self.minimap_effective_max_columns()
+        } else {
+            columns
+        };
+        let now = Instant::now();
+        let code_block_wrap = self.app.settings.code_block_wrap;
+        let reading_mode = self.app.settings.reading_mode;
+        let show_markdown_source = self.app.settings.show_markdown_source;
+        let shape_changed = self.editor_visual_rows.as_ref().is_none_or(|model| {
+            model.document_id != document_id
+                || model.columns != columns
+                || model.block_count != map.blocks.len()
+                || model.source_line_count != map.source_line_count
+                || model.code_block_wrap != code_block_wrap
+                || model.reading_mode != reading_mode
+                || model.show_markdown_source != show_markdown_source
+        });
+        let revision_changed = self
+            .editor_visual_rows
+            .as_ref()
+            .is_none_or(|model| model.revision != revision);
+        let refresh_due = self.editor_visual_rows.as_ref().is_none_or(|model| {
+            now.duration_since(model.measured_at) >= EDITOR_VISUAL_ROWS_REFRESH
+        });
+        if !shape_changed && !(revision_changed && refresh_due) {
+            return;
+        }
+        let mut block_rows = document_visual_row_spans(&map.blocks, columns, code_block_wrap);
+        // The document's scrollable height includes the padding the first and last blocks paint, and
+        // the capture reports those pixels as part of those blocks' heights. Adding the same padding
+        // here, in rows, keeps the two sides of the mapping proportional and makes the very bottom of
+        // the track reachable without a measured-row correction.
+        let row_height = self.editor_scrollbar_row_height().max(1.0);
+        let ui_zoom = self.app.settings.ui_zoom.max(UI_ZOOM_MIN);
+        if let Some(first) = block_rows.first_mut() {
+            *first += EDITOR_TOP_PADDING * ui_zoom / row_height;
+        }
+        if let Some(last) = block_rows.last_mut() {
+            *last += EDITOR_BOTTOM_PADDING * ui_zoom / row_height;
+        }
+        let (prefix_rows, total_rows) = visual_row_prefix(&block_rows);
+        self.editor_visual_rows = Some(EditorVisualRowsModel {
+            document_id,
+            columns,
+            block_count: map.blocks.len(),
+            source_line_count: map.source_line_count,
+            code_block_wrap,
+            reading_mode,
+            show_markdown_source,
+            revision,
+            measured_at: now,
+            block_rows,
+            prefix_rows,
+            total_rows,
+        });
+    }
+
+    /// The captured height of `block_index`, in pixels.
+    ///
+    /// The pointer-row capture pushes one `EditorPointerRowLayout` per list item, and an item is one
+    /// block; `measured_block_line_height` averages whatever rows were captured for it, which for the
+    /// editor's one-row-per-block list is the block's painted height (the first and last blocks
+    /// include the editor's top/bottom padding). The visual-row mapping divides by it, which is where
+    /// the wrap factor lives.
     ///
     /// `None` when the block has not been painted, which is the caller's cue to fall back to the
     /// settings estimate.
@@ -15243,8 +15473,8 @@ impl WorkspaceWindow {
         measured_block_line_height(&self.editor_pointer_rows.borrow(), block_index)
     }
 
-    /// The line height the scrollbar's two directions must agree on for `block_index`: the block's
-    /// own painted height when the last frame painted it, the settings estimate otherwise.
+    /// The painted height the scrollbar's two directions must agree on for `block_index`: the
+    /// block's own captured height when the last frame painted it, the settings estimate otherwise.
     ///
     /// Both directions call this, in the same frame, for the same block — so
     /// `progress -> offset -> progress` stays the identity whichever branch answers. The estimate is
@@ -15256,67 +15486,126 @@ impl WorkspaceWindow {
             .unwrap_or_else(|| self.editor_scrollbar_row_height())
     }
 
-    /// Whether a hand is dragging the editor's scroll right now — the editor's own thumb, or the
-    /// minimap's band. The two are one gesture on one surface (ADR-0072), and both write an absolute
-    /// position through `apply_scrollbar_progress`, so they share one answer.
-    fn editor_scroll_owned_by_hand(&self) -> bool {
-        self.scrollbar_drag
-            .is_some_and(|drag| drag.kind == ScrollbarKind::Editor)
-            || self
-                .minimap_pointer_gesture
-                .is_some_and(|gesture| gesture.dragging)
-    }
-
-    /// Which source should name the editor viewport's top in this frame's scrollbar geometry.
-    fn editor_position_authority(&self) -> EditorPositionAuthority {
-        if self.editor_scroll_owned_by_hand() {
-            EditorPositionAuthority::Stable
-        } else {
-            EditorPositionAuthority::Measured
-        }
-    }
-
-    /// The **stable** source-unit triple: `(total lines, visible lines, the top line)`, estimated from
-    /// the configured text metric and the logical scroll offset.
+    /// The height the **visual-row** scrollbar mapping divides `block_index` by, in pixels.
     ///
-    /// This is the answer for a frame that has painted nothing yet — the first frame after a
-    /// projection is invalidated, and any frame whose capture is empty. Every frame that has a capture
-    /// is answered by [`Self::editor_scrollbar_frame`] instead, which prefers the measurement.
-    fn editor_scrollbar_units(&self, viewport_height: f32, item_count: usize) -> (f32, f32, f32) {
-        let estimated_row = self.editor_scrollbar_row_height();
-        let map = self
-            .editor
-            .current_projection()
-            .filter(|map| map.blocks.len() == item_count);
-        let total_units = map.map_or(item_count.max(1), |map| map.source_line_count.max(1)) as f32;
-        // The viewport's own height in **rows**, treated as if a row were a source line. That is wrong
-        // on any note that wraps, which is why it is only the fallback: the measured capture in
-        // `editor_scrollbar_observed_units` counts the lines the reader can actually see, at the width
-        // the glyphs actually have, and it is the authority whenever it exists (iteration 81, item 1).
-        let viewport_visual_rows = (viewport_height / estimated_row).max(1.0);
-        let visible_units = viewport_visual_rows.min(total_units);
+    /// [`Self::editor_block_line_metric`] is a per-line estimate: the source-unit paths multiply it by
+    /// their span (`stable_block_height`). The visual-row mapping instead treats this number as the
+    /// block's whole painted height — the block's pixel offset is divided by it, then multiplied by
+    /// the model's row span — so an unpainted block must be estimated as `span * one row`, not one
+    /// row. Using the per-line metric here made a position inside an unpainted paragraph of ten rows
+    /// report about ten times too far through it, and a click target inside such a block land at its
+    /// top; the next frame, once the block was measured, the thumb snapped back. See
+    /// [`block_height_or_estimate`].
+    fn editor_block_height(&self, block_index: usize, span: f32) -> f32 {
+        block_height_or_estimate(
+            self.editor_block_line_height(block_index),
+            self.editor_scrollbar_row_height(),
+            span,
+        )
+    }
 
+    /// The document-wide visual-row model that matches `item_count`, if there is one.
+    ///
+    /// The list and the projection are refreshed in the same frame, but a resize or a wholesale
+    /// content replacement can leave one a frame ahead of the other. A model whose block count does
+    /// not match the list would address the wrong block, so it is ignored until the next sync.
+    fn editor_visual_rows_for(&self, item_count: usize) -> Option<&EditorVisualRowsModel> {
+        self.editor_visual_rows
+            .as_ref()
+            .filter(|model| model.block_count == item_count && !model.block_rows.is_empty())
+    }
+
+    /// A point in the editor's visual rows as a continuous **source-line** position.
+    ///
+    /// The minimap's snapshot carries its own exact source-line-to-row table, and the painter aligns
+    /// the atlas through it. Going through source lines is how this model and that raster are
+    /// reconciled: the fraction of the way through a block is the same fraction of the way through
+    /// its source lines, by construction.
+    fn editor_source_units_for_visual_row(&self, map: &DisplayMap, visual_row: f32) -> f32 {
+        let Some(model) = self.editor_visual_rows_for(map.blocks.len()) else {
+            return 0.0;
+        };
+        let item = visual_row_block_index(&model.prefix_rows, visual_row)
+            .min(model.block_rows.len().saturating_sub(1));
+        let Some(range) = map.source_line_range_for_block(item) else {
+            return item as f32;
+        };
+        let before = model.prefix_rows.get(item).copied().unwrap_or(0.0);
+        let span = model
+            .block_rows
+            .get(item)
+            .copied()
+            .unwrap_or(0.0)
+            .max(f32::EPSILON);
+        let fraction = ((visual_row - before) / span).clamp(0.0, 1.0);
+        range.start as f32 + fraction * stable_block_span(&range) as f32
+    }
+
+    /// A continuous source-line position as the editor's visual rows — the inverse of
+    /// [`Self::editor_source_units_for_visual_row`].
+    fn editor_visual_row_for_source_units(&self, map: &DisplayMap, source_units: f32) -> f32 {
+        let Some(model) = self.editor_visual_rows_for(map.blocks.len()) else {
+            return 0.0;
+        };
+        let Some(item) = map
+            .block_index_for_source_line(source_units.max(0.0).floor() as usize)
+            .map(|item| item.min(model.block_rows.len().saturating_sub(1)))
+        else {
+            return 0.0;
+        };
+        let before = model.prefix_rows.get(item).copied().unwrap_or(0.0);
+        let span = model.block_rows.get(item).copied().unwrap_or(0.0);
+        let fraction = map
+            .source_line_range_for_block(item)
+            .map(|range| {
+                ((source_units - range.start as f32) / stable_block_span(&range) as f32)
+                    .clamp(0.0, 1.0)
+            })
+            .unwrap_or(0.0);
+        before + fraction * span
+    }
+
+    /// One frame of editor scrollbar geometry, in **visual rows**: `(document, visible, top)`.
+    ///
+    /// The document total and its per-block prefix table come from the shape-keyed model built in
+    /// [`Self::sync_editor_visual_rows`]. The extent is the viewport's share of that total, exactly
+    /// as a browser computes `clientHeight / scrollHeight`; the position is the viewport top's row,
+    /// obtained by mapping the list's own offset inside the current block through that block's
+    /// painted height and its visual-row span.
+    ///
+    /// The position is synchronous: `logical_scroll_top` is the offset the list was last asked for,
+    /// recorded during the same paint that moved it, so a wheel tick is reflected on the very next
+    /// frame instead of one prepaint later. The earlier iteration read a captured row here and
+    /// alternated between that capture and an estimate; that alternation was the flicker.
+    ///
+    /// When no model matches the list — the first frame, or a projection invalidated this frame —
+    /// one visual row per block is the honest fallback: it cannot be wrong about the unit, only
+    /// about the wrapping, and it is replaced on the next frame.
+    fn editor_scrollbar_units(&self, viewport_height: f32, item_count: usize) -> (f32, f32, f32) {
+        if item_count == 0 {
+            return (1.0, 1.0, 0.0);
+        }
+        let row_height = self.editor_scrollbar_row_height();
+        let viewport_rows = (viewport_height / row_height).max(1.0);
         let logical_top = self.editor_list.logical_scroll_top();
         let item_ix = logical_top.item_ix.min(item_count.saturating_sub(1));
-        let top_units = if let Some(map) = map {
-            map.source_line_range_for_block(item_ix).map_or_else(
-                || item_ix as f32,
-                |range| {
-                    let span = stable_block_span(&range);
-                    let within_item = stable_fraction_within_block(
-                        logical_top.offset_in_item,
-                        self.editor_block_line_metric(item_ix),
-                        span,
-                    );
-                    range.start as f32 + within_item * span as f32
-                },
-            )
-        } else {
+
+        let Some(model) = self.editor_visual_rows_for(item_count) else {
+            let total_units = item_count as f32;
+            let visible_units = scrollbar_visible_rows(total_units, viewport_rows);
             let within_item =
-                (f32::from(logical_top.offset_in_item).abs() / estimated_row).clamp(0.0, 0.999);
-            item_ix as f32 + within_item
+                (f32::from(logical_top.offset_in_item).abs() / row_height).clamp(0.0, 0.999);
+            let top_units = (item_ix as f32 + within_item).clamp(0.0, total_units);
+            return (total_units, visible_units, top_units);
         };
 
+        let total_units = model.total_rows.max(1.0);
+        let visible_units = scrollbar_visible_rows(total_units, viewport_rows);
+        let before = model.prefix_rows.get(item_ix).copied().unwrap_or(0.0);
+        let span = model.block_rows.get(item_ix).copied().unwrap_or(0.0);
+        let height = self.editor_block_height(item_ix, span);
+        let top_units =
+            visual_row_position(before, span, f32::from(logical_top.offset_in_item), height);
         (
             total_units,
             visible_units,
@@ -15324,100 +15613,10 @@ impl WorkspaceWindow {
         )
     }
 
-    fn editor_scrollbar_observed_units(&self, item_count: usize) -> Option<(f32, f32, bool)> {
-        let map = self
-            .editor
-            .current_projection()
-            .filter(|map| map.blocks.len() == item_count)?;
-        let viewport = self.editor_list.viewport_bounds();
-        let viewport_top = f32::from(viewport.origin.y);
-        let viewport_bottom = viewport_top + f32::from(viewport.size.height);
-        if viewport_bottom <= viewport_top + 0.5 {
-            return None;
-        }
-
-        // These bounds are from the previous completed prepaint. Keeping them for one render is
-        // deliberate: GPUI only supplies the real shaped-row heights after the scrollbar element
-        // has already been built. That one frame is the *same* one frame the position has always
-        // been read at, so the two numbers below describe one moment.
-        //
-        // Both numbers are **measured**, not modelled (iteration 81, items 1 and 3). The extent used
-        // to be a settings estimate scaled by the minimap snapshot's wrap factor, which described a
-        // wrap the glyphs did not have and arrived ~400 ms late; the position used to be derived from
-        // a block's whole source-line span, which multiplied the hidden fraction of a ten-line
-        // paragraph by ten. A capture row is one source line of its block, so summing the visible
-        // fractions counts lines the reader can actually see, and the top is the topmost line plus the
-        // part of it hidden above the viewport.
-        //
-        // A wheel tick moves `logical_scroll_top` during the paint phase, after this frame's render
-        // already sampled the offset, so the capture is stale on essentially every frame of a wheel
-        // gesture. That staleness is harmless for the *position*: the observation is one frame old
-        // at worst, which is imperceptible, and it still tracks the real rows far better than the
-        // constant-metric estimate. It is not harmless for the "document end is visible"
-        // observation: a stale capture describes where the viewport *was*, so trusting it would
-        // snap the thumb to the track end while the document still has scrollable distance left.
-        //
-        // Gating the whole observation on `rows_are_current` (as this used to do) made the thumb
-        // and the minimap marker alternate between the observed position and the stable estimate
-        // frame by frame during a wheel gesture — the "jumping/collapsing" marker the user
-        // reported. So the position is reported unconditionally and only the end-of-document flag
-        // stays gated.
-        let rows_are_current = self.editor_pointer_rows_are_current();
-        let rows = self.editor_pointer_rows.borrow();
-        let mut visible_units = 0.0_f32;
-        let mut top_candidate: Option<(f32, f32)> = None;
-        let mut last_item_fully_visible = false;
-
-        for row in rows.iter() {
-            if row.block_index >= item_count {
-                continue;
-            }
-            let row_top = f32::from(row.bounds.origin.y);
-            let row_height = f32::from(row.bounds.size.height).max(1.0);
-            // `row.line_index` is the block's **first source line** (`VisualBlock::line_index`), and
-            // one captured row is the whole block, not one line of it. Adding the block's range
-            // start to it double-counts the offset — which is exactly what the first attempt at
-            // iteration 81's item 3 did, and why the thumb then sat too far down the track. The
-            // source position of the row is simply the line the block starts at.
-            let line_source = row.line_index;
-            let Some((visible_fraction, observed_top)) = observed_line_contribution(
-                row_top,
-                row_height,
-                viewport_top,
-                viewport_bottom,
-                line_source as f32,
-            ) else {
-                continue;
-            };
-            visible_units += visible_fraction;
-            match top_candidate {
-                Some((candidate_y, _)) if candidate_y <= row_top => {}
-                _ => top_candidate = Some((row_top, observed_top)),
-            }
-
-            if row.block_index + 1 == item_count && row_top + row_height <= viewport_bottom + 1.0 {
-                last_item_fully_visible = true;
-            }
-        }
-
-        let (_, top_units) = top_candidate?;
-        if visible_units <= f32::EPSILON {
-            return None;
-        }
-        let total_units = map.source_line_count.max(1) as f32;
-        Some((
-            top_units.clamp(0.0, total_units),
-            visible_units.clamp(1.0, total_units),
-            // Only a capture taken at the current scroll position may claim that the document end
-            // is on screen; see the comment above `rows_are_current`.
-            last_item_fully_visible && rows_are_current,
-        ))
-    }
-
     /// One frame of editor scrollbar units — total, visible, top, and whether the document's end is on
-    /// screen — with the measured capture preferred over the stable estimate.
+    /// screen — resolved from the document-wide visual-row model and the list's own offset.
     ///
-    /// The **single** place the two authorities are reconciled, so the two directions of the mapping
+    /// The **single** place the frame is resolved, so the two directions of the mapping
     /// (`progress -> offset -> progress`) cannot disagree about the extent: the render, the drag target
     /// and the minimap band all call this. Reconciling them at each call site instead is how the
     /// forward direction ended up dividing by an extent the backward direction never used.
@@ -15426,20 +15625,12 @@ impl WorkspaceWindow {
         viewport_height: f32,
         item_count: usize,
     ) -> EditorScrollbarFrameUnits {
-        let (total_units, stable_visible_units, stable_top_units) =
+        let (total_units, visible_units, top_units) =
             self.editor_scrollbar_units(viewport_height, item_count);
-        let frame = editor_scrollbar_frame_units(
-            total_units,
-            stable_visible_units,
-            stable_top_units,
-            self.editor_scrollbar_observed_units(item_count),
-            self.editor_position_authority(),
-        );
-        // The capture is one prepaint old, so a row an edit has just created is not in it yet and
-        // the units briefly describe a document one line longer than the one that was painted.
-        // The list's own measured extent answers the question the units cannot -- does anything
-        // scroll at all -- and `max_offset_for_scrollbar` is that answer from the same prepaint
-        // (iteration 89, item 7).
+        let frame = editor_scrollbar_frame_units(total_units, visible_units, top_units);
+        // The model is built from the projection in hand, but a one-frame-old capture still answers
+        // one question the units cannot: does anything scroll at all. The list's own measured extent
+        // is that answer from the same prepaint (iteration 89, item 7).
         if self.editor_list_remeasured_for_width {
             // `reset` discarded every measured row, so the list's zero maximum offset this frame is
             // the absence of a measurement, not a document that fits. Keep the bar the units
@@ -15453,11 +15644,11 @@ impl WorkspaceWindow {
     ///
     /// **This is not an extent and not a position**, and it is deliberately the only place the value
     /// is read (the source guard counts the occurrences): the scrollbar's extent and position are
-    /// whole-document source units, because GPUI measures only the rows it has laid out and a pixel
+    /// document-wide visual rows, because GPUI measures only the rows it has laid out and a pixel
     /// maximum describes the rendered band rather than the note (ADR-0074). What the number *does*
-    /// answer, from the same prepaint as the capture, is the one question units cannot: is there
-    /// scrollable distance at all? Zero means every measured row fits, so a bar built from a
-    /// one-frame-old capture — an edit's new row not yet painted — has nothing to describe.
+    /// answer, from the same prepaint as the capture, is the one question the units cannot: is there
+    /// scrollable distance at all? Zero means every measured row fits, so a bar built from a model
+    /// whose rows have not been painted yet has nothing to describe.
     fn editor_list_measured_scroll_px(&self) -> f32 {
         f32::from(self.editor_list.max_offset_for_scrollbar().y)
     }
@@ -15479,8 +15670,7 @@ impl WorkspaceWindow {
             // the list documents for "the end of the document" -- it lays out from there, finds
             // nothing below, and walks upward until the viewport is full -- so this reaches the note's
             // real bottom, which is past the last block's own height by the editor's bottom padding.
-            // `item_count - 1` stopped one screenful short of it. Source-unit estimates cannot know the
-            // cold row's final wrapped height, which is why the estimate is not used here at all.
+            // `item_count - 1` stopped one screenful short of it.
             return ListOffset {
                 item_ix: item_count,
                 offset_in_item: px(0.0),
@@ -15491,45 +15681,29 @@ impl WorkspaceWindow {
         let frame = self.editor_scrollbar_frame(viewport_height, item_count);
         let max_top_units = (frame.total_units - frame.visible_units).max(0.0);
         let target_units = max_top_units * target_progress.clamp(0.0, 1.0);
-        if let Some(map) = self
-            .editor
-            .current_projection()
-            .filter(|map| map.blocks.len() == item_count)
-        {
-            // The offset inside the block is named in the **stable** unit space — the same
-            // `stable_block_height` the forward direction divides by — and that height is the block's
-            // own painted one whenever a frame has painted it (`editor_block_line_metric`), so the two
-            // directions agree and the block is as tall as it really is.
-            //
-            // Asking GPUI *per target* was the jerk. `ListState::bounds_for_item` answers `None` for
-            // every row that has not been laid out, and during a drag the block the pointer aims at is
-            // routinely outside the rendered band — so the offset collapsed to `px(0.0)` and the
-            // position snapped to the *top of that block*. A drag then advanced in steps one block
-            // tall, and the sub-block part of the pointer's travel was discarded. That is the common
-            // path, not an edge case: the rendered band is the viewport plus
-            // `EDITOR_LIST_OVERDRAW_PX` either side, and a drag aims past it immediately.
-            // `bounds_for_item` is still never consulted here, and the offset still never collapses.
-            //
-            // What the height must *be* is a separate question, and iteration 63 answered it twice.
-            // ADR-0074 said "never in GPUI's measured row height" and used the settings metric alone;
-            // that made every **wrapped** block short, because a block of `span` source lines paints
-            // `span` wrapped rows, so a drag moved the note at a fraction of the pointer's rate inside
-            // the block and jumped at its end. ADR-0076 narrows that rule: the height is the block's own
-            // painted line height when the capture has it — which is where the wrap factor lives — and
-            // the settings estimate only for a block no frame has reached.
-            //
-            // Using the *same* height in both directions is what makes `progress -> offset -> progress`
-            // the identity and keeps the mapping continuous as the pointer crosses a block boundary.
-            //
-            // The two steps themselves live in [`editor_offset_for_units`], which the centred find
-            // reveal also calls: a source->offset mapping written twice is a mapping that disagrees
-            // with itself the first time one of the two is changed.
-            return editor_offset_for_units(map, target_units, item_count, |block| {
-                self.editor_block_line_metric(block)
-            });
+        if let Some(model) = self.editor_visual_rows_for(item_count) {
+            // The inverse of the forward mapping, block by block: find the block whose prefix span
+            // contains the target row, then map the remainder through that block's own span and its
+            // painted height. `before` is the same prefix the forward direction added, and `span` the
+            // same span it multiplied by, so the round trip is the identity inside every block and
+            // continuous across every boundary. Interpolating across the whole document instead is
+            // what made a wrapped paragraph crawl and the short lines after it leap.
+            let item_ix = visual_row_block_index(&model.prefix_rows, target_units)
+                .min(item_count.saturating_sub(1));
+            let before = model.prefix_rows.get(item_ix).copied().unwrap_or(0.0);
+            let span = model.block_rows.get(item_ix).copied().unwrap_or(0.0);
+            let height = self.editor_block_height(item_ix, span);
+            return ListOffset {
+                item_ix,
+                offset_in_item: px(visual_row_offset(before, span, target_units, height)),
+            };
         }
+        // No model yet: one row per block. The drag still lands somewhere sensible and the next
+        // frame's model takes over; `bounds_for_item` is never consulted, because a row outside the
+        // painted band has no answer and collapsing to zero is the jump this replaces.
+        let item_ix = (target_units.floor() as usize).min(item_count.saturating_sub(1));
         ListOffset {
-            item_ix: (target_units.round() as usize).min(item_count.saturating_sub(1)),
+            item_ix,
             offset_in_item: px(0.0),
         }
     }
@@ -15611,24 +15785,22 @@ impl WorkspaceWindow {
                 if frame.total_units - frame.visible_units <= f32::EPSILON {
                     return None;
                 }
-                // `at_real_bottom` is derived from the previous prepaint's painted rows, so during fast
-                // scrolling it can still describe the tail of an earlier frame. `editor_scrollbar_observed_units`
-                // only reports it while the list has not moved since that capture, which keeps the thumb from
-                // resting against the track end while the document still has scrollable distance left.
+                // `at_real_bottom` compares the viewport's mapped top and its own height with the
+                // document total, all in the same visual-row model, so it cannot describe a
+                // different document than the thumb it finishes.
                 //
-                // The progress stays in **source lines** even while a hand drags. A pixel-domain progress
-                // was tried and reverted (ADR-0074): GPUI measures only the rows it has laid out, so
-                // `max_offset_for_scrollbar` reports the overdraw band rather than the document, and a
-                // drag expressed in it moved the note by ~200 px whatever the pointer did. What a drag
-                // needs from this number is not a different unit — it is that the number round-trips,
-                // and `editor_scrollbar_target_offset` divides by the extent this one reports, so it does.
+                // The progress stays in **visual rows** even while a hand drags. A pixel-domain
+                // progress read from `max_offset_for_scrollbar` was tried and reverted (ADR-0074):
+                // GPUI measures only the rows it has laid out, so that maximum reports the overdraw
+                // band rather than the document, and a drag expressed in it moved the note by
+                // ~200 px whatever the pointer did. What a drag needs from this number is not a
+                // different unit — it is that the number round-trips, and
+                // `editor_scrollbar_target_offset` inverts this exact mapping, so it does.
                 //
-                // While a hand owns the scroll the *position* comes from the stable estimate rather
-                // than from the capture (ADR-0076): a drag moves the list by an arbitrary distance per
-                // frame, so the one-frame-old capture is a whole screenful out and the thumb snapped
-                // forward once per burst of mouse moves. The *extent* stays measured in both cases,
-                // because it is the number `(total - visible)` is built from and a thumb that changes
-                // length mid-drag cannot round-trip (ADR-0104).
+                // The position comes from `logical_scroll_top`, the offset the app itself last
+                // asked the list for. That makes a drag and a wheel share one authority, which is
+                // safe now that the mapping is continuous: the old measured-capture position was
+                // the source of both the one-frame lag and the authority alternation.
                 let progress = if frame.at_real_bottom {
                     1.0
                 } else {
@@ -15798,7 +15970,7 @@ impl WorkspaceWindow {
         // both span the full editor height and both represent the whole scroll range, so the same screen
         // height yields the same progress on either -- which is what makes the two gestures one rule.
         let click_fraction = ((pointer_y - origin_y) / viewport_height).clamp(0.0, 1.0);
-        let target = self.scrollbar_track_progress(visible_fraction, click_fraction);
+        let target = scrollbar_track_progress(visible_fraction, click_fraction);
         if kind == ScrollbarKind::Editor {
             self.animate_editor_scroll_to_progress(target, viewport_height, cx);
         } else {
@@ -23756,6 +23928,7 @@ impl WorkspaceWindow {
             && self.editor_list_wrap_columns != columns;
         self.editor_list_wrap_columns = columns;
         self.editor_list_remeasured_for_width = width_changed;
+        self.sync_editor_visual_rows(document_id, revision, map, columns);
 
         if document_changed || width_changed {
             self.editor_list.reset(block_count);
@@ -29252,42 +29425,55 @@ use ui_scale::*;
 mod read_aloud_helpers;
 use read_aloud_helpers::*;
 
-/// One frame of editor scrollbar and minimap-viewport geometry, resolved from a single authority
-/// per quantity so neither indicator can alternate formulas mid-gesture.
-#[derive(Clone, Copy, Debug)]
-struct EditorScrollbarFrameUnits {
-    /// Whole-document source-line units, from the stable source-unit estimate.
-    total_units: f32,
-    /// Visible source-line units, always from the stable estimate — see `editor_scrollbar_frame_units`.
-    visible_units: f32,
-    /// Source-line position of the viewport top, from the measured rows when a capture exists.
-    top_units: f32,
-    /// Whether the document end is genuinely on screen in this frame.
-    at_real_bottom: bool,
+/// The document-wide wrapped-row model behind the editor thumb's **extent** (iteration 121).
+///
+/// It is deliberately separate from the minimap's snapshot: the snapshot is a raster of a whole
+/// document, delivered by a worker, and a thumb whose length depended on it would resize when the
+/// worker answered. This model is computed from the projection already in hand, so the extent is
+/// ready on the first frame and changes only when the document's shape or the wrap width does.
+#[derive(Clone, Debug)]
+struct EditorVisualRowsModel {
+    document_id: DocumentId,
+    /// The width the rows were shaped at, from [`WorkspaceWindow::editor_wrap_columns`].
+    columns: usize,
+    block_count: usize,
+    source_line_count: usize,
+    /// Whether code blocks wrap in this frame's layout. A non-wrapping code line is one visual row
+    /// however long it is, so the setting is part of the model's shape, not a cosmetic.
+    code_block_wrap: bool,
+    /// The two projection modes that change visible text without necessarily changing the block or
+    /// source-line count. They are shape facts for the same reason.
+    reading_mode: bool,
+    show_markdown_source: bool,
+    revision: Revision,
+    measured_at: Instant,
+    /// The visual rows each block contributes, in block order. The first block carries the editor's
+    /// top padding and the last its bottom padding, in rows, because those pixels are part of the
+    /// document's scrollable height in this same model.
+    block_rows: Vec<f32>,
+    /// `prefix_rows[i]` is the number of visual rows before block `i`; the last entry is the total,
+    /// so the table has one more entry than `block_rows`.
+    prefix_rows: Vec<f32>,
+    /// The document's whole scrollable height in visual rows, padding included.
+    total_rows: f32,
 }
 
-/// Which source names the viewport's **top** this frame.
+/// One frame of editor scrollbar and minimap-viewport geometry, in **visual rows**.
 ///
-/// The extent has one authority (the stable estimate) and the end-of-document claim has one (the
-/// measurement). The position is the quantity that genuinely has two candidates, and which is right
-/// depends on who moved the list.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum EditorPositionAuthority {
-    /// The measured rows captured by the previous completed prepaint.
-    ///
-    /// The right answer when something *else* moved the viewport — a wheel, a trackpad, a key — because
-    /// nothing else knows the real row heights, and the capture trails the list by one frame's worth of
-    /// motion, which for a wheel tick is a few pixels.
-    Measured,
-    /// The stable source-unit estimate, i.e. the position the app itself last named.
-    ///
-    /// Required while a **hand** owns the scroll. A drag maps the pointer's absolute position, so one
-    /// frame can move the list a whole screenful; the capture then describes a position the list has
-    /// already left, and the thumb and the minimap band are painted a screenful behind the pointer
-    /// before snapping forward — the "jerk-correction" the field reported. A drag already knows the
-    /// position it wrote, and the round trip makes the stable units reproduce it exactly, so there is
-    /// nothing to measure.
-    Stable,
+/// One row is one body-text row at [`WorkspaceWindow::editor_scrollbar_row_height`]. Every number is
+/// read from the document-wide row model or from the reader's own scroll offset, so a wheel tick
+/// cannot make the three quantities disagree about which unit they are in.
+#[derive(Clone, Copy, Debug)]
+struct EditorScrollbarFrameUnits {
+    /// The document's scrollable height in visual rows, padding included.
+    total_units: f32,
+    /// The viewport's own height in visual rows — see [`scrollbar_visible_rows`]. A property of the
+    /// viewport, never of which rows are on screen.
+    visible_units: f32,
+    /// The viewport top's position in the document's visual rows.
+    top_units: f32,
+    /// Whether the document end is on screen in this frame.
+    at_real_bottom: bool,
 }
 
 mod lifecycle_helpers;

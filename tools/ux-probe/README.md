@@ -24,6 +24,7 @@ cargo run -p inkvault-app -- --debug-bridge 7420 <vault>
 python tools/ux-probe/ux_probe.py state
 python tools/ux-probe/ux_probe.py type "потмо "
 python tools/ux-probe/ux_probe.py key cmd-z
+python tools/ux-probe/ux_probe.py wheel --dy -120
 python tools/ux-probe/ux_probe.py resize 1180 820
 python tools/ux-probe/ux_probe.py click 640 400
 python tools/ux-probe/ux_probe.py shot target/ux/after-resize.png
@@ -33,12 +34,16 @@ python tools/ux-probe/ux_probe.py quit
 ```
 
 - `state` prints the snapshot as readable JSON. `--json state` prints it on one line.
-- `type` and `key` go through the window's input handlers; they are not model writes.
-- `click` uses physical client pixels, the same coordinate space as `shot`.
+- `type`, `key` and `wheel` go through the window's input handlers; they are not model writes.
+  `wheel` dispatches a pixel scroll event at the editor list's centre (positive `dy` moves toward
+  the top of the document).
+- `click` dispatches a mouse move, press and release at a **logical window position** through
+  `Window::dispatch_event`, so it works on every host, including macOS. Aim it at
+  `minimap.bounds` or `editor.scrollbar_track` from the state snapshot rather than guessing a pixel.
 - `resize` sets the window size in logical pixels.
 - `shot` captures the window through Win32 GDI (`PrintWindow`, with a screen `BitBlt` fallback). It is
-  implemented for Windows; other hosts explain that the image path is unavailable. The state channel
-  is portable.
+  implemented for Windows; other hosts explain that the image path is unavailable. The state and
+  input channels are portable.
 - `watch SECONDS` samples `state` roughly every 16 ms and prints one line per sample; use it for
   reflow latency, a disappearing scrollbar or a minimap row-count blink.
 - `script PATH` runs a step file. Blank lines and `#` comments are skipped; the syntax is
@@ -54,7 +59,8 @@ The snapshot is deliberately about the painted result, not about the model alone
 - the viewport width of the last painted frame, the editor viewport width and the width the rows were
   wrapped at;
 - the editor scrollbar's visibility, content height, viewport and maximum offset;
-- the minimap snapshot's row count;
+- the minimap snapshot's row count and the painted rectangle of its hit surface;
+- the editor scrollbar track's painted rectangle, for aiming a synthetic click;
 - the Git binary/state and the missing-notice flag;
 - the spelling subsystem's dictionary state, pass revision, ranges, applied/departed records and
   suppression count.
@@ -71,6 +77,7 @@ One UTF-8 JSON object per line, one JSON reply per request:
 {"cmd": "key", "stroke": "cmd-z"}
 {"cmd": "resize", "width": 1180, "height": 820}
 {"cmd": "click", "x": 640, "y": 400}
+{"cmd": "wheel", "dx": 0, "dy": -120}
 {"cmd": "state"}
 {"cmd": "quit"}
 ```

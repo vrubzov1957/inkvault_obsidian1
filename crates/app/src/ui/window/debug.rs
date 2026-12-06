@@ -70,21 +70,8 @@ pub(super) fn apply_window_command(
             window.resize(gpui::size(gpui::px(*width), gpui::px(*height)));
             serde_json::json!({"ok": true})
         }
-        Command::State | Command::Quit => {
+        Command::State | Command::Wheel { .. } | Command::Click { .. } | Command::Quit => {
             serde_json::json!({"ok": false, "error": "this command is executed on the entity"})
-        }
-        // Clicks are the driver's job: GPUI answers `dispatch_event` with a private result
-        // type (`gpui::window::DispatchEventResult` is not exported), so a click cannot be
-        // synthesized from this crate — the call does not even compile with the result dropped,
-        // which iteration 93 measured directly rather than assumed. The driver sends a real pointer
-        // event through the OS instead (`ux_probe.py click`), which is one step *closer* to the
-        // reader than a synthetic event would have been.
-        //
-        // What works without a pointer on a non-Windows host is every keyboard route: `key` and
-        // `type` are dispatched through the window's own keystroke path, so `cmd-n`, `cmd-p` and
-        // `cmd-\\` open a note, the spotlight and the sidebar exactly as they do for a reader.
-        Command::Click { .. } => {
-            serde_json::json!({"ok": false, "error": "clicks are delivered by the driver"})
         }
     }
 }
@@ -100,6 +87,25 @@ fn dispatch_stroke(stroke: &str, window: &mut Window, cx: &mut App) -> bool {
         return false;
     };
     window.dispatch_keystroke(keystroke, cx)
+}
+
+/// A painted rectangle as JSON, or `null` before the first frame captures it.
+///
+/// The probe needs a **window-coordinate** target to click. Reporting the painted bounds is the only
+/// honest answer: computing one from the viewport or the window size would guess at the inset the
+/// renderer applied (minimap margin, scrollbar width, zoom), which is exactly the sort of guess a
+/// synthetic click must not make.
+fn bounds_json(bounds: Option<Bounds<Pixels>>) -> serde_json::Value {
+    bounds.map_or(serde_json::Value::Null, |bounds| {
+        serde_json::json!({
+            "left": f32::from(bounds.left()),
+            "top": f32::from(bounds.top()),
+            "right": f32::from(bounds.right()),
+            "bottom": f32::from(bounds.bottom()),
+            "width": f32::from(bounds.size.width),
+            "height": f32::from(bounds.size.height),
+        })
+    })
 }
 
 impl WorkspaceWindow {
@@ -292,6 +298,15 @@ impl WorkspaceWindow {
                     "top": f32::from(viewport.origin.y),
                     "bottom": f32::from(viewport.bottom()),
                 },
+                // The scrollbar track's own painted rectangle. A probe clicks its centre to exercise
+                // the track jump; the bar sits outside the list viewport, so this cannot be derived
+                // from the numbers above.
+                "scrollbar_track": bounds_json(*self.editor_scrollbar_bounds.borrow()),
+                // The thumb's painted capsule rectangle. The computed progress is continuous; this is
+                // the exact rect the path was tessellated at, so a probe can see whether a smooth
+                // scroll draws in whole-pixel steps or in fractions.
+                "scrollbar_thumb": bounds_json(*self.editor_scrollbar_thumb_bounds.borrow()),
+                "scrollbar_hovered": *self.editor_scrollbar_hovered.borrow(),
                 "scrollbar": scrollbar,
                 // The list's own idea of where it is, and what it thinks the single block measures.
                 // A find request that names a row can only land if the list accepts the offset.
@@ -454,6 +469,9 @@ impl WorkspaceWindow {
                 "rows": self.minimap_snapshot.as_ref().map(|snapshot| snapshot.visual_row_count),
                 "panel_width": self.app.settings.minimap_width,
                 "mode": format!("{:?}", self.effective_minimap_mode()),
+                // The minimap panel's painted hit surface, so a probe can click a fraction of the
+                // picture instead of aiming at a stale window coordinate.
+                "bounds": bounds_json(*self.minimap_interaction_bounds.borrow()),
             },
             "git": {
                 "state": format!("{:?}", self.git.repo_state),

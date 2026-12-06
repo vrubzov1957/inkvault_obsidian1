@@ -3429,7 +3429,7 @@ dependencies = [
 
 [[package]]
 name = "inkvault-app"
-version = "0.1.120"
+version = "0.1.121"
 dependencies = [
  "async-channel",
  "blake3",
@@ -3462,7 +3462,7 @@ dependencies = [
 
 [[package]]
 name = "inkvault-core"
-version = "0.1.120"
+version = "0.1.121"
 dependencies = [
  "async-channel",
  "atomic-write-file",
@@ -3497,14 +3497,14 @@ dependencies = [
 
 [[package]]
 name = "inkvault-markdown-cleanup"
-version = "0.1.120"
+version = "0.1.121"
 dependencies = [
  "pulldown-cmark",
 ]
 
 [[package]]
 name = "inkvault-plugin-runtime"
-version = "0.1.120"
+version = "0.1.121"
 dependencies = [
  "thiserror 2.0.21",
  "wasmtime",
@@ -3513,7 +3513,7 @@ dependencies = [
 
 [[package]]
 name = "inkvault-search-index"
-version = "0.1.120"
+version = "0.1.121"
 dependencies = [
  "async-channel",
  "inkvault-core",
