@@ -1,301 +1,133 @@
-# InkVault
-
-**Нативный заметочник на Rust: скорость Zed, приватность шифрованного хранилища, совместимость с Obsidian.**
-Live Preview с сохранением исходника, Git-версионирование без усилий, зашифрованные vault'ы, WASM-плагины в песочнице. Без Electron. Без JavaScript в рантайме.
-
-<br/>
-
-[![Rust 2024](https://img.shields.io/badge/Rust-1.99%2B_(2024)-E43716?style=for-the-badge&logo=rust&logoColor=white)](https://www.rust-lang.org)
-[![GPU UI](https://img.shields.io/badge/UI-GPUI_0.3.9-000000?style=for-the-badge&logo=zed&logoColor=white)](https://zed.dev)
-[![WASM Sandbox](https://img.shields.io/badge/Plugins-Wasmtime_48-654FF0?style=for-the-badge&logo=webassembly&logoColor=white)](https://wasmtime.dev)
-[![Encryption](https://img.shields.io/badge/Vaults-Cryptomator_Fmt_8-6366F1?style=for-the-badge&logo=keepassxc&logoColor=white)](#-приватность-без-облака)
-[![Platform](https://img.shields.io/badge/macOS_%7C_Windows_%7C_Linux-10B981?style=for-the-badge)](#-быстрый-старт)
-[![License](https://img.shields.io/badge/License-Proprietary-blue?style=for-the-badge)](#)
-
-[Почему](#-почему-это-существует) · [Пять причин](#-пять-причин-почему-это-не-очередной-markdown-редактор) · [Пресеты](#-три-пресета-оболочки) · [Что ещё](#-что-ещё-внутри) · [Плагины](#-безопасные-wasm-плагины) · [Темы](#-темы) · [Стек](#-технический-профиль) · [Старт](#-быстрый-старт)
-
-<br/>
-
-<img src="assets/screenshot.webp" alt="Интерфейс InkVault" width="940">
-
----
-
-## 🧭 Почему это существует
-
-Markdown сегодня стал lingua franca для ИИ-агентов, технической документации и вообще всего текстового мира. Но инструменты для работы с ним застряли между двумя крайностями — и обе плохи:
-
-1. **Тяжёлые веб-приложения** (Obsidian, Notion, Logseq) — Electron, Node.js, веб-технологии. Функционально, но сотни мегабайт RAM, просадки кадров на длинных текстах, непроверенный JavaScript прямо в процессе приложения.
-2. **Аскетичные редакторы кода** (Sublime, Zed, Neovim) — молниеносны, но без «второго мозга» из коробки: ни связных заметок, ни ленты недавних, ни Live Preview (включая картинки и формулы), ни механизма автокоррекции орфографии.
-
-**InkVault закрывает этот разрыв.** Нативный заметочник, который ведёт себя как профессиональный редактор кода, но думает как личная записная книжка. И в отличие от обеих крайностей — умеет и быстро работать, и запоминать историю версии и даже на лету шифровать ваши заметки.
-
-```
-Obsidian ──────► Vault-папки · Live Preview · byte-паритет пасты
-Zed ───────────► GPU-рендер (GPUI, 60+ FPS) · WASM-песочница
-Cryptomator ───► Зашифрованные vault'ы · Format 8 · SQLCipher
-Simplenote ────► Пресет «Заметки» · плоский хронологический список
-Sublime Text ──► Пресет «Код» · Regex-замена · зеркалирование внешних файлов
-Apple Notes ───► Нативная орфография ОС · типографика · автокапитал
-```
-
----
-
-## ⚡ Пять причин, почему это не очередной markdown-редактор
-
-### 1. Скорость, которую не даёт Electron
-Рендер напрямую на GPU через **GPUI** (фреймворк Zed) — 120 FPS и отклик < 10 мс. Текстовый движок InkVault написан с нуля: свои каретки, множественные курсоры, виртуализированный скролл, Rope-структуры. Инкрементальный парсер **Tree-sitter Markdown** даёт IDE-точность на длинных текстах. **0 байт веб-технологий** в рантайме — только скомпилированный машинный код. Декорации (подсветка, поиск, орфография, курсор) — раскраски поверх надежного каркаса рендера текста.
-
-### 2. Приватность без облака
-Заметки могут быть **по-настоящему зашифрованы на диске** — без необходимсти доверия к серверу, аккаунту и синхронизации,  
-и даже без доверия локальной машине. InkVault реализует **Cryptomator Format 8**: контейнер `.inkvault` с паролем, scrypt-деривацией ключа и SQLCipher для приватного состояния сессии. Зашифрованный vault — не второй сорт: поиск, картинки, история, Read Aloud, перемещение файлов работают внутри него так же, как в обычной папке. Расшифрованные пути никогда не попадают в диагностику, кэш поиска fail-closed, а обычный vault невозможно случайно инициализировать поверх зашифрованного. Пароль спрашивается один раз при открытии; дальнейшие переключения — через уже разблокированную сессию.
-
-### 3. Obsidian-совместимость на уровне байтов
-Live Preview прячет форматирование при чтении (`**жирный**` → **жирный**), но **файл на диске остаётся байт-в-байт оригинальным Markdown**. Ту же папку можно параллельно открыть в Obsidian — и увидеть то же самое. Вставка из Google Docs, Word, браузера и VS Code конвертируется с **побайтовым паритетом относительно Obsidian**: в регрессионном тесте один и тот же 62 480-байтовый HTML-буфер превращается в diff-идентичные 46 строк Markdown — списки, цитаты, таблицы, citations, fenced-блоки, жирные ссылки `**[label](url)**` (а не `[******label](url)******`), экранирование скобок в URL.
-
-### 4. Git как машина времени, о которой не надо думать
-Фоновые автокоммиты по расписанию (от 5 минут до раза в день). **Удаление — это коммит** в `.inkvault/trash/` через `git mv`: `git log --follow` продолжает работать, а сама корзина ограничена 250 MB. Trash ловит **даже удаления из Finder или другого редактора** — извлекает последнюю закоммиченную версию и сохраняет. Переименование сохраняет историю, включая переименования с незакоммиченными правками и переименования внешними средствами. Медиа — опционально через **Git LFS**: тяжёлые `png/jpg/mp4/pdf` уходят в LFS с маркерным `.gitattributes`, первый media-коммит настраивает всё сам. **Защита от случайных правок — без синхронизации, аккаунта и облака.**
-
-### 5. Умный поиск, который понимает опечатки и раскладку
-**Smart Search v2** работает поверх FTS5 + Nucleo: навигационная пачка файлов отдаётся мгновенно, контентные хиты подливаются асинхронно. Понимает **wrong-layout** (`ghbdtn` → `привет`) и умеренные опечатки, не ломая технические идентификаторы. Полнотекстовый поиск по BM25 за доли миллисекунды. Ведущий `/` включает **exact phrase**-режим. Regex Find & Replace — с именованными группами, живым предпросмотром и панелью внизу окна, которая двигает редактор, а не перекрывает его.
-
----
-
-## 🎛️ Три пресета оболочки
-
-Non-destructive overlay: переключение не перезаписывает ваши настройки, выход возвращает всё назад. Хранится per-vault в `.inkvault/vault.json`. Хоткеи: `⌃⌥⌘ + S/C/N` (macOS) · `Ctrl+Alt+Win + S/C/N` (Win/Linux).
-
-<table>
-<tr>
-<th width="33%">🟢 Стандарт</th>
-<th width="33%">💻 Код · Sublime Text</th>
-<th width="33%">🌿 Заметки · Simplenote</th>
-</tr>
-<tr>
-<td>
-
-**Симфония всего сразу.** Боковая панель, дерево файлов, вкладки, статус-бар, миникарта, правая панель — всё включено. Дефолт.
-
-Для повседневной работы: пишете статью, таскаете файлы, смотрите Git-историю — всё в одном окне.
-
-</td>
-<td>
-
-**Минимум для редактирования.** Без vault-селектора, action-strip и правой панели. Плоский список, миникарта Auto, нумерация строк, Git — временной панелью.
-
-Для техдокументации, сниппетов и глубокого погружения в структуру проекта.
-
-</td>
-<td>
-
-**Чистый холст.** Плоский двухстрочный список, follow-active. Вкладки, правая панель, миникарта, gutter, статус-бар — спрятаны.
-
-Для дневника, быстрых идей, статей — всего, где фокус остаётся на тексте.
-
-</td>
-</tr>
-</table>
-
-> [!TIP]
-> **Плавающие сайдбары** (Settings → Interface → Floating sidebars) — панели покидают layout и появляются как inset-оверлеи, когда курсор доходит до края окна. Редактор получает всю ширину, а панели остаются под рукой.
-
-> [!TIP]
-> **Свой вид списка файлов для каждого vault'а** (Settings → Interface → Remember the file view per vault) — дерево или плоский список запоминается отдельно для каждого хранилища. Выключено — действует общий выбор приложения, как раньше.
-
----
-
-## 🛠️ Что ещё внутри
-
-| | Фича | Что даёт |
-| :--- | :--- | :--- |
-| 🔐 | **Зашифрованные vault'ы** | Cryptomator Format 8, пароль при открытии, SQLCipher для сессии, полный feature-parity: поиск, картинки, Read Aloud, move — всё работает внутри контейнера. Логические пути в UI, расшифровка — только в памяти |
-| 📂 | **Внешние файлы ОС** | Редактирование `README.md` чужого проекта без импорта: файл зеркалируется в изолированное пространство, изменения уходят в исходник только при явном сохранении — с BLAKE3-защитой от тихой перезаписи |
-| 🔍 | **Spotlight-навигация** `Cmd+P` | Fuzzy-поиск по именам и заголовкам через Nucleo, секционные результаты (команды · файлы · содержимое), persisted frecency, numeric shortcuts, `Tab` — сузить до FTS |
-| ✍️ | **Спеллчекер** | `spellbook` (Hunspell ru/en в бинарнике) + нативный macOS `NSSpellChecker` через `objc2-app-kit`: ~0.10 s фикс. затрат, 14 KB смешанной заметки за ~0.27 s — без JXA-моста. Правый клик → Add to Dictionary, слова редактируются в Settings одним кликом |
-| «» | **Типографика** | Настоящие кавычки-ёлочки, длинное тире, автокапитал — включая строки после списков, цитат и одиночного `\n`. Расширения аббревиатур (`тп` → `т.п.`) из редактируемого `.tsv` |
-| 🖼️ | **Картинки** | Локальные, сетевые и base64 `data:` в одном декодере с одним правилом идентичности. Сетевая спрашивает один раз: ignore / load / download в `media/` с переписыванием ссылок, привязанным к revision. Image preview tab по клику, `Escape` закрывает fullscreen |
-| 💾 | **Бесшовная сессия** | Вкладки, активная заметка, порядок, курсор, выделение, скролл — восстанавливаются после перезапуска, включая аварийное завершение. Теряется не больше последней секунды навигации |
-| 📢 | **Read Aloud** | TTS-плеер: системные голоса ОС, Edge TTS (gen-2 `Sec-MS-GEC`), Gemini, OpenAI, локальные VoxCPM2 / OmniVoice через loopback-сервер. Reading Style: Narrator / Neutral / Calm / Expressive + кастомные instructions. SOCKS5/HTTP-прокси для всех сетевых запросов, 120-сегментный seek-таймлайн |
-| 🌍 | **Полная локализация** | Русский интерфейс на 690 message-ID, английский — fallback без каталога. `--coverage` в аудите отказывает каталогу, который не переводит все строки, которые рисует исходник |
-
----
-
-## 🔌 Безопасные WASM-плагины
-
-Мы отказались от JavaScript-плагинов с неограниченным доступом. InkVault реализует архитектуру изолированных плагинов по стандарту **Zed**:
-
-```mermaid
-flowchart LR
-    Host["🖥️ InkVault Host (Rust / GPUI)"]
-    Wasm["📦 WASM Component (Sandboxed)"]
-    Policy{"🛡️ Capability Policy"}
-
-    Wasm -- "Декларативный план" --> Host
-    Host -- "Проверка прав" --> Policy
-    Policy -- "Выполнение в UI/FS" --> Host
-```
-
-- **Песочница Wasmtime 48 (WASI P2)** — никакого прямого доступа к сокетам, процессам, файлам пользователя или графическому контексту.
-- **Host-Owned UI** — плагин описывает намерение декларативно, отрисовкой управляет хост. Консистентный дизайн, никаких зависаний интерфейса.
-- **Bounded serial lanes per plugin** — один плагин не блокирует другой. Типизированный busy result вместо тишины.
-
-**Bundled-плагины в репозитории:**
-- **`markdown-cleanup`** — reference-плагин трансформации: нормализует списки, убирает паразитные пробелы, схлопывает серии точек, приводит документ к эталонному виду. Два режима: Partial и Full.
-- **`read-aloud`** — адаптер TTS: системные голоса, Edge, Gemini, OpenAI или любой внешний сервер, совместимый с OpenAI TTS API.
-
----
-
-## 🎨 Темы
-
-Пять семейств палитр — каждое в светлой и тёмной версии:
-
-| Семейство | Характер |
-| :--- | :--- |
-| **Horizon Dark / Bright** | Насыщенный тёплый хай-контраст — рабочая лошадка по умолчанию |
-| **Simplenote Light / Dark** | Монохром: статусы различаются весом, а не цветом — никакого визуального шума |
-| **Catppuccin Mocha / Latte** | Мягкая пастель для долгих ночных сессий |
-| **Rosé Pine Moon / Dawn** | Спокойный сумрак для приглушённых тонов |
-| **InkVault Classic Aurora** | Изначальная палитра — emergency-fallback и portable JSON |
-
-Каждый вариант держит **≥ 4.5:1 контраст текста к фону** — проверяется в тестах по каждому варианту, а не в агрегате. Режим System/Light/Dark, локальная установка JSON-тем с живым preview, Apply/Cancel, Reset defaults в один клик. Read Aloud-подсветка, активный match и correction-волна — отдельные theme roles.
-
----
-
-## 🧱 Технический профиль
-
-| Область | Решение | Преимущество |
-| :--- | :--- | :--- |
-| **Язык** | Rust 2024 (1.99 pinned) | Безопасность памяти, `unsafe_code = "deny"` (3 audited исключения, bounded по пути) |
-| **Графический стек** | GPUI 0.3.9 (`gpui-pre`) | Аппаратный GPU-рендеринг окон, шейдеры на лету, 120 FPS |
-| **Парсер разметки** | Tree-sitter Markdown | Честное AST без потерь оригинального форматирования |
-| **Текстовый движок** | `floem-editor-core` + Rope | Виртуализированный рендеринг, мгновенная обработка больших текстов |
-| **Поисковое ядро** | SQLite FTS5 (bundled) + Nucleo | BM25 полнотекстовый поиск + мгновенный fuzzy-фильтр, lexical фазы S0–S4 |
-| **Шифрование** | Cryptomator Format 8 + SQLCipher | Зашифрованные vault'ы, приватное состояние сессии, fail-closed кэш |
-| **Спеллчекер** | `spellbook` (Hunspell) + macOS `NSSpellChecker` | Чистый Rust-порт + нативная системная проверка без JXA |
-| **Плагины** | Wasmtime 48 (Component Model) | Быстрая компиляция Cranelift/Pulley, нулевой доступ к памяти хоста |
-| **Контроль диска** | `notify-debouncer-full` + BLAKE3 | Детектирование внешних правок и криптографическая защита от конфликтов |
-| **Медиа в истории** | Git LFS (опционально) | Тяжёлые png/jpg/mp4/pdf не разбухают в репозитории |
-
-**Зрелость:** 101 итерация, 1020 тестов, 904 аудит-гарда (898 PASS / 14 известных pre-existing), контраст-тесты по каждому варианту темы, mutation-пробы на каждом новом гарде.
-
----
-
-## 🚀 Быстрый старт
-
-### Установка из готового релиза
-
-Скачайте архив для своей платформы со страницы
-[Releases](https://github.com/vrubzov1957/inkvault_obsidian1/releases/latest):
-
-| Платформа | Файл | Что делать |
-|---|---|---|
-| macOS (Apple Silicon) | `InkVault-<версия>-macos-arm64.dmg` | Открыть dmg, перетащить `InkVault.app` в `Applications` |
-| Windows x86_64 | `InkVault-<версия>-windows-x86_64.zip` | Распаковать в любую папку, запустить `InkVault.exe` |
-| Linux x86_64 | `InkVault-<версия>-linux-x86_64.tar.gz` | `tar -xzf …`, затем `./InkVault/inkvault` |
-
-**macOS: первый запуск.** Пакет ad-hoc подписан (без Developer ID и нотаризации), поэтому
-Gatekeeper не пустит его с первого двойного клика. В Finder нажмите правой кнопкой на
-`InkVault` → **Открыть** → **Открыть**. Если macOS пишет, что приложение повреждено,
-снимите карантин у уже перемещённого в `Applications` приложения:
-
-```bash
-xattr -dr com.apple.quarantine /Applications/InkVault.app
-```
-
-После этого запускайте `InkVault` обычным способом. Портативный `.zip` содержит тот же
-`InkVault.app` и работает из любой папки.
-
-**Windows: SmartScreen.** При первом запуске выберите **Подробнее** → **Выполнить в любом
-случае**: сборка не подписана платным сертификатом.
-
-**Проверка контрольной суммы.** Рядом с каждым архивом лежит `.sha256`:
-
-```bash
-shasum -a 256 -c InkVault-<версия>-macos-arm64.dmg.sha256   # macOS/Linux
-certutil -hashfile InkVault-<версия>-windows-x86_64.zip SHA256  # Windows
-```
-
-### Требования
-- **Rust 1.99** — управляется через `rust-toolchain.toml`
-- **`just`** — `cargo install just`
-- **Windows:** Visual Studio Build Tools (C++ и Windows SDK для `fxc.exe`)
-- **Windows:** полный Perl (Strawberry Perl) — `winget install StrawberryPerl.StrawberryPerl`.
-  Вендоренный OpenSSL из `rusqlite`/SQLCipher конфигурируется Perl-скриптом; Perl из Git for Windows
-  не подходит (ему не хватает `Locale::Maketext::Simple`). `scripts/cargo_toolchain.sh --run`
-  проверяет это до вызова cargo, сам подхватывает `C:\Strawberry\perl\bin`, а при отсутствии
-  печатает команду установки.
-
-### Сборка и запуск
-
-```bash
-git clone https://github.com/OWNER/inkvault.git
-cd inkvault
-just bootstrap
-
-just dev                # dev-режим
-just dev -- ~/Notes     # сразу открыть конкретный vault
-```
-
-### Релизные пакеты
-
-```bash
-just package-macos      # .app + .dmg + portable .zip
-just package-windows    # портативная папка + .zip
-just package-current    # под текущую ОС
-```
-
-### Расследования
-
-```bash
-just run-backtrace          # dev + RUST_BACKTRACE=full, лог в tmp/
-just run-package-backtrace  # то же для упакованного артефакта
-```
-
-> [!TIP]
-> **Полная портативность на Windows:** распакуйте архив в любую папку — `InkVault.exe` готов. Настройки, сессии и поисковые индексы — в `%APPDATA%`, папка с программой остаётся чистой.
-
----
-
-## ⌨️ Пульт управления
-
-| macOS | Win/Linux | Действие |
-| :---: | :---: | :--- |
-| <kbd>⌃⌥⌘S</kbd> | <kbd>Ctrl+Alt+Win+S</kbd> | Профиль **Standard** |
-| <kbd>⌃⌥⌘C</kbd> | <kbd>Ctrl+Alt+Win+C</kbd> | Профиль **Code** |
-| <kbd>⌃⌥⌘N</kbd> | <kbd>Ctrl+Alt+Win+N</kbd> | Профиль **Notes** |
-| <kbd>Cmd</kbd>+<kbd>P</kbd> | <kbd>Ctrl</kbd>+<kbd>P</kbd> | Spotlight-навигация |
-| <kbd>Cmd</kbd>+<kbd>Shift</kbd>+<kbd>F</kbd> | <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>F</kbd> | Полнотекстовый поиск (FTS5) |
-| <kbd>Cmd</kbd>+<kbd>H</kbd> | <kbd>Ctrl</kbd>+<kbd>H</kbd> | Find & Replace (Regex) |
-| <kbd>Cmd</kbd>+<kbd>Shift</kbd>+<kbd>G</kbd> | <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>G</kbd> | Git Time Machine |
-| <kbd>Cmd</kbd>+<kbd>Alt</kbd>+<kbd>P</kbd> | <kbd>Ctrl</kbd>+<kbd>Alt</kbd>+<kbd>P</kbd> | Read Aloud |
-| <kbd>Cmd</kbd>+<kbd>S</kbd> | <kbd>Ctrl</kbd>+<kbd>S</kbd> | Атомарное сохранение с BLAKE3 |
-| <kbd>Cmd</kbd>+<kbd>Shift</kbd>+<kbd>T</kbd> | <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>T</kbd> | Дерево ⟷ плоский список |
-| <kbd>Cmd</kbd>+<kbd>Shift</kbd>+<kbd>ё</kbd>/<kbd>`</kbd> | <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>`</kbd> | Inline-код: обернуть выделение в `` `…` ``; без выделения вставить `` `` `` в каретку |
-| <kbd>Fn</kbd>+<kbd>↑</kbd>/<kbd>↓</kbd> | <kbd>PgUp</kbd>/<kbd>PgDn</kbd> | Страница вверх/вниз: двигается вьюпорт, каретка стоит на месте |
-| <kbd>Fn</kbd>+<kbd>←</kbd>/<kbd>→</kbd> | <kbd>Home</kbd>/<kbd>End</kbd> | Каретка в начало/конец строки (<kbd>Shift</kbd> — с выделением) |
-
----
-
-## 📁 Архитектура репозитория
+<p align="center">
+  <img src="assets/icon.png" alt="InkVault" width="96">
+</p>
+
+<h1 align="center">InkVault</h1>
+
+<p align="center">
+  <strong>A native Markdown vault editor for people who want Obsidian compatibility without Electron.</strong><br>
+  Live Preview, local Git history, encrypted vaults and an editor whose caret, wrapping and key handling are built in-house.
+</p>
+
+<p align="center">
+  <a href="https://www.rust-lang.org"><img src="https://img.shields.io/badge/rust-1.99-000.svg?logo=rust" alt="Rust 1.99"></a>
+  <img src="https://img.shields.io/badge/UI-GPUI%200.3.9-000000.svg" alt="GPUI 0.3.9">
+  <img src="https://img.shields.io/badge/platform-macOS%20%7C%20Windows%20%7C%20Linux-lightgrey.svg" alt="Platforms">
+  <img src="https://img.shields.io/badge/license-Proprietary-blue.svg" alt="Proprietary">
+</p>
+
+<p align="center">
+  <img src="assets/screenshot.webp" alt="InkVault" width="940">
+</p>
+
+InkVault is a native desktop Markdown editor built in Rust on GPUI, the UI framework behind Zed. It opens an ordinary folder of Markdown and images, keeps the source byte-identical, and adds the parts usually split across Obsidian, Simplenote, Zed and Sublime Text: a vault tree, a flat note list, a command palette, Live Preview, local Git history, encrypted vaults and an in-process spell checker.
+
+There is no Electron, no Node.js and no JavaScript runtime. The UI is GPU-rendered, the editor is Rust, and the vault remains a folder you own.
+
+## Why InkVault
+
+- **The editor is the product.** Caret movement, selection, soft wrapping, hit-testing, IME composition, key handling and virtualized scrolling are implemented in-house instead of delegated to a framework text field. That is the hard part — and the reason the typing feel is controlled down to the pixel.
+- **Obsidian-compatible, byte-preserving.** Live Preview hides Markdown syntax while reading, but the file on disk stays the original bytes. The same vault opens in Obsidian and shows the same source. Paste from Google Docs, Word, the browser or VS Code is converted with byte-level parity against Obsidian.
+- **Git as a time machine, not a workflow.** Background auto-commits, rename-aware history, external deletions rescued into `.inkvault/trash/`, and optional Git LFS for media. No account, no sync server, no “commit” ceremony.
+- **Own the data, not the server.** A vault is plain Markdown on disk. Git is the local safety net, not a sync service; the same files stay readable and editable in any other tool, and nothing fragile sits in the critical path between a keystroke and a saved note.
+- **Encryption is first-class.** A `.inkvault` container uses Cryptomator Format 8 with scrypt key derivation and SQLCipher for session state. Search, images, history, Read Aloud and file moves work inside an encrypted vault; decrypted paths never reach diagnostics, and the search cache fails closed.
+- **Three shells, one app.** Standard, Code (Sublime-like) and Notes (Simplenote-like) profiles change chrome, list density, minimap, line numbers and status readouts without rewriting your settings.
+
+Most desktop frameworks give you a text field and call it an editor. InkVault implements the caret, soft wrapping, hit-testing, IME composition and key handling itself; `floem-editor-core` supplies only cursor and rope primitives. That is where the non-obvious bugs live — and where the typing feel comes from.
+
+The architecture follows from those constraints: changes must land on the fly and feel reliable, while the vault stays local and portable. The correction path is custom and guarded, autosaves are fingerprinted, and history is local. Git removes most data-loss cases without a server; Markdown keeps the vault portable if you ever want to leave.
+
+## What it does
+
+| Area | Details |
+|---|---|
+| Editor | Custom caret and selection, multiple cursors, soft wrapping, IME composition, UTF-16-safe offsets, virtualized scroll, minimap, pointer hit-testing and a project keymap |
+| Markdown | Tree-sitter Markdown, source-preserving Live Preview, tables, formulas, images, links, footnotes and Obsidian-compatible paste |
+| Shell | Vault tree or flat two-line note list, tabs, command palette, bottom status bar, floating sidebars and per-vault file view |
+| Git | Timed auto-commits, manual commits, rename history, trash as `git mv`, external-delete rescue and optional Git LFS |
+| Encryption | Cryptomator Format 8 containers, scrypt, SQLCipher session state, fail-closed search cache, full feature parity inside the vault |
+| Search | SQLite FTS5 + BM25, Nucleo fuzzy navigation, wrong-layout and typo tolerance, `/` exact phrase, regex find and replace |
+| Spelling | In-process platform checker (`NSSpellChecker` on macOS), bundled Hunspell dictionaries, ~0.1 s fixed cost and ~0.27 s for a 14 KB mixed note, one-gesture correction with a fast guarded replacement and a single undo |
+| Plugins | Wasmtime 48 + WASI P2, host-owned UI, declarative capability policy; bundled `markdown-cleanup` and `read-aloud` |
+| Read Aloud | System voices, Edge/Gemini/OpenAI, local VoxCPM2/OmniVoice over a loopback server, seek timeline and media-key integration |
+| Themes / i18n | Five theme families in light and dark, contrast-tested per variant; Russian UI with English fallback |
+
+## Three shell profiles
+
+| Profile | What changes |
+|---|---|
+| **Standard** | Everything on: sidebar tree, tabs, status bar, minimap and right pane |
+| **Code** | Sublime-like: flat list, line numbers, minimap auto, Git as a time panel, no vault selector or right pane |
+| **Notes** | Simplenote-like: flat two-line list, follow-active, no tabs or gutter, focus on the text |
+
+Profiles are a non-destructive overlay stored per vault in `.inkvault/vault.json`; leaving a profile restores your own settings.
+
+## Architecture
 
 ```text
-crates/
- ├── app/               # GPUI-оболочка, кастомный редактор, Git, темы, платформа
- ├── core/              # Доменная модель vault, сессии, BLAKE3, шифрование
- ├── search-index/      # SQLite FTS5, BM25-ранжирование, Smart Search v2
- ├── plugin-runtime/    # Wasmtime компонент-хост, лимиты ресурсов, песочница
- └── markdown-cleanup/  # Reference-движок нормализации разметки
-plugins/                # Standalone WASM-плагины (markdown-cleanup, read-aloud)
-sdk/                    # Authoring SDK и WIT-спецификации контрактов
-docs/architecture/      # Архитектурный регламент, исследования, ADR
+crates/app              GPUI shell, editor, keymap, themes, platform integration
+  ├─ crates/core        vault model, document, BLAKE3, encryption adapter
+  ├─ crates/search-index SQLite FTS5 + BM25, Nucleo, Smart Search v2
+  ├─ crates/plugin-runtime Wasmtime component host, WIT, capability policy
+  └─ crates/markdown-cleanup Reference transform plugin
+
+Editor: floem-editor-core cursor/rope primitives + InkVault caret, wrapping,
+        hit-testing, key handling, IME, shaping, paint and scroll.
+Storage: Markdown on disk; SQLite/SQLCipher for derived state.
 ```
 
----
+The app is five crates, not one `main.rs`. Domain and document logic do not depend on GPUI; the UI composes them.
 
-<div align="center">
+## Platforms and status
 
-**InkVault возвращает контроль над вашим текстом.**<br/>
-Чистый нативный код. Локальные файлы. Зашифрованные vault'ы. Бесконечная скорость.
+| Platform | Package |
+|---|---|
+| **macOS** (Apple Silicon) | `.dmg` / portable `.zip`; ad-hoc signed, Gatekeeper needs **Open** on first launch |
+| **Windows** x86_64 | Portable `.zip`; unsigned, SmartScreen needs **Run anyway** |
+| **Linux** x86_64 | `.tar.gz`; built from the same tree |
 
-**Понравился проект? Поддержите репозиторий звёздочкой: ⭐**
+Current build: **0.1.121**, iteration 121. The build is shaped by almost-daily use on a real vault: 290 ADRs and 1,467 tests so far. The project is proprietary and under active development; expect rough edges outside the reference macOS build.
 
-</div>
+## Build and run
+
+Requirements: Rust 1.99 (pinned by `rust-toolchain.toml`), `just`, and the platform toolchain.
+
+```bash
+git clone https://github.com/vrubzov1957/inkvault_obsidian1.git
+cd inkvault_obsidian1
+just bootstrap
+just dev                 # dev build
+just dev -- ~/Notes      # open a vault directly
+```
+
+Windows additionally needs Visual Studio Build Tools (C++ and Windows SDK) and Strawberry Perl; `scripts/cargo_toolchain.sh` checks both before Cargo runs.
+
+```bash
+just test                # workspace tests
+just check               # compile + lint gates
+just package-macos       # .app + .dmg + portable .zip
+just package-windows     # portable folder + .zip
+just package-linux       # .tar.gz
+just package-current     # package for the host OS
+```
+
+Packaging details: [`docs/release/cross-platform-packaging.md`](docs/release/cross-platform-packaging.md).
+
+## Documentation
+
+- [Project history](docs/HISTORY.md)
+- [Foundation handbook](docs/architecture/inkvault-implementation-foundation-handbook-v1.md)
+- [Obsidian compatibility research](docs/architecture/inkvault-obsidian-api-compatibility-research-v2.md)
+- [Shell profiles handbook](docs/architecture/inkvault-ui-shell-profiles-implementation-handbook-v1.md)
+- [Architecture decisions](docs/adr/)
+- [Iteration reports](docs/iteration_reports/)
+- [Build verification](docs/build/verification.md)
+
+## License
+
+Proprietary. All rights reserved.
+
+<p align="center">
+  <strong>InkVault</strong><br>
+  Your text, your files, your machine.
+</p>
