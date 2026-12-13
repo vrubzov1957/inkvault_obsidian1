@@ -52,16 +52,6 @@ The architecture follows from those constraints: changes must land on the fly an
 | Read Aloud | System voices, Edge/Gemini/OpenAI, local VoxCPM2/OmniVoice over a loopback server, seek timeline and media-key integration |
 | Themes / i18n | Five theme families in light and dark, contrast-tested per variant; Russian UI with English fallback |
 
-## Three shell profiles
-
-| Profile | What changes |
-|---|---|
-| **Standard** | Everything on: sidebar tree, tabs, status bar, minimap and right pane |
-| **Code** | Sublime-like: flat list, line numbers, minimap auto, Git as a time panel, no vault selector or right pane |
-| **Notes** | Simplenote-like: flat two-line list, follow-active, no tabs or gutter, focus on the text |
-
-Profiles are a non-destructive overlay stored per vault in `.inkvault/vault.json`; leaving a profile restores your own settings.
-
 ## Architecture
 
 ```text
@@ -86,7 +76,7 @@ The app is five crates, not one `main.rs`. Domain and document logic do not depe
 | **Windows** x86_64 | Portable `.zip`; unsigned, SmartScreen needs **Run anyway** |
 | **Linux** x86_64 | `.tar.gz`; built from the same tree |
 
-Current build: **0.1.121**, iteration 121. The build is shaped by almost-daily use on a real vault: 290 ADRs and 1,467 tests so far. The project is proprietary and under active development; expect rough edges outside the reference macOS build.
+The build is shaped by almost-daily use on a real vault: hundreds ADRs and more than thousand tests so far. The project is proprietary and under active development; expect rough edges outside the reference macOS build.
 
 ## Build and run
 
