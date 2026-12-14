@@ -13,7 +13,7 @@
   <a href="https://www.rust-lang.org"><img src="https://img.shields.io/badge/rust-1.99-000.svg?logo=rust" alt="Rust 1.99"></a>
   <img src="https://img.shields.io/badge/UI-GPUI%200.3.9-000000.svg" alt="GPUI 0.3.9">
   <img src="https://img.shields.io/badge/platform-macOS%20%7C%20Windows%20%7C%20Linux-lightgrey.svg" alt="Platforms">
-  <img src="https://img.shields.io/badge/license-Proprietary-blue.svg" alt="Proprietary">
+  <img src="https://img.shields.io/badge/license-BUSL--1.1-blue.svg" alt="License: BUSL-1.1">
 </p>
 
 <p align="center">
@@ -76,7 +76,7 @@ The app is five crates, not one `main.rs`. Domain and document logic do not depe
 | **Windows** x86_64 | Portable `.zip`; unsigned, SmartScreen needs **Run anyway** |
 | **Linux** x86_64 | `.tar.gz`; built from the same tree |
 
-The build is shaped by almost-daily use on a real vault: hundreds ADRs and more than thousand tests so far. The project is proprietary and under active development; expect rough edges outside the reference macOS build.
+The build is shaped by almost-daily use on a real vault: hundreds ADRs and more than thousand tests so far. The project is source-available under the Business Source License 1.1 and under active development; expect rough edges outside the reference macOS build.
 
 ## Build and run
 
@@ -115,7 +115,21 @@ Packaging details: [`docs/release/cross-platform-packaging.md`](docs/release/cro
 
 ## License
 
-Proprietary. All rights reserved.
+InkVault is **source-available**, not Open Source, under the
+**Business Source License 1.1** (SPDX: `BUSL-1.1`). The complete terms are in
+[`LICENSE`](LICENSE).
+
+- Free for personal, educational, research and non-commercial use.
+- Free for internal business use by one organisation with up to three (3) users.
+- No use to offer a competing commercial product or hosted service.
+- On **2030-10-19** this version converts to the **GNU GPL v3.0 or later**
+  (`GPL-3.0-or-later`).
+
+Third-party crates, the GPUI framework and the vendored `oxcrypt-core` provider keep their
+own licences; the release build ships the generated third-party notices alongside the
+application (`just licenses`).
+
+Source code: <https://github.com/vrubzov1957/inkvault_obsidian1>.
 
 <p align="center">
   <strong>InkVault</strong><br>

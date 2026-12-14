@@ -37,8 +37,8 @@ allow = [
   # Transitive, all permissive: hexf-parse and notify carry CC0-1.0; the vendored SQLCipher build
   # carries SQLite's blessing and the WTFPL.
   "CC0-1.0", "blessing", "WTFPL",
-  # The five workspace crates are proprietary by `[workspace.package] license`.
-  "LicenseRef-Proprietary",
+  # The five workspace crates carry the source-available BUSL-1.1 licence.
+  "BUSL-1.1",
 ]
 
 [bans]

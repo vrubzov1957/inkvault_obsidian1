@@ -221,6 +221,7 @@ jobs:
             dist/InkVault-*.zip.sha256
             dist/INSTALL.txt
             dist/THIRD_PARTY_NOTICES.html
+            dist/LICENSE
 
   windows:
     name: Windows
@@ -322,11 +323,11 @@ jobs:
           # downloads.
           mkdir -p release
           find artifacts -type f \( -name 'InkVault-*' -o -name 'INSTALL.txt' \
-            -o -name 'THIRD_PARTY_NOTICES.html' \) -print0 |
+            -o -name 'THIRD_PARTY_NOTICES.html' -o -name 'LICENSE' \) -print0 |
             while IFS= read -r -d '' file; do
               base="$(basename "$file")"
               case "$base" in
-                InkVault-${VERSION}-*|INSTALL.txt|THIRD_PARTY_NOTICES.html)
+                InkVault-${VERSION}-*|INSTALL.txt|THIRD_PARTY_NOTICES.html|LICENSE)
                   cp "$file" "release/$base" ;;
                 InkVault-macos-*.zip|InkVault-macos-*.zip.sha256)
                   extension="${base#InkVault-macos-}"

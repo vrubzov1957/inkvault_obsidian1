@@ -116,7 +116,7 @@ def write_checksum(path: Path) -> Path:
 
 
 def copy_optional_docs(stage: Path) -> None:
-    for name in ("README.md", "THIRD_PARTY_NOTICES.html"):
+    for name in ("LICENSE", "README.md", "THIRD_PARTY_NOTICES.html"):
         source = ROOT / name
         if source.is_file():
             shutil.copy2(source, stage / name)

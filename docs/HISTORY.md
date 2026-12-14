@@ -11,7 +11,7 @@ not what is planned next.
 - **Stack:** Rust 2024 (1.99), GPUI 0.3.9, Tree-sitter Markdown, SQLite FTS5, SQLCipher,
   Wasmtime 48; Git history is local.
 - **Scale:** 5 crates, ~158k lines of Rust, 290 ADRs, 1,467 tests.
-- **License:** proprietary.
+- **License:** source-available under BUSL-1.1, converting to GPL-3.0-or-later on 2030-10-19.
 - **Platforms:** macOS, Windows and Linux packages are produced from one tree; macOS is
   the reference build.
 
@@ -204,7 +204,7 @@ profiles were not a plan from day one; they were answers to real use.
 - **Packages:** macOS `.dmg`/`.zip`, Windows portable `.zip`, Linux `.tar.gz`.
 - **Signing:** macOS is ad-hoc signed (Gatekeeper needs **Open** on first launch); Windows
   is unsigned (SmartScreen needs **Run anyway**).
-- **License:** proprietary.
+- **License:** source-available under BUSL-1.1, converting to GPL-3.0-or-later on 2030-10-19.
 
 ## Lessons
 

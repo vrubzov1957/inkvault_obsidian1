@@ -485,6 +485,8 @@ if [ "$handoff" -eq 1 ]; then
     if [ -f "$root/THIRD_PARTY_NOTICES.html" ]; then
         cp -p "$root/THIRD_PARTY_NOTICES.html" "$out_dir/"
     fi
+    # BUSL-1.1 requires the licence to be displayed on every copy of the Licensed Work.
+    cp -p "$root/LICENSE" "$out_dir/LICENSE"
 
     inspected="$app_path"
     if [ -z "$inspected" ]; then
@@ -540,6 +542,11 @@ Verify the download before opening it
 
 The .zip is a portable archive: it contains $product_name.app and runs from any folder
 without an installer. The .dmg is the recommended way to hand the app over.
+
+Licence
+  $product_name is source-available under the Business Source License 1.1, converting to
+  GPL-3.0-or-later on 2030-10-19. The complete terms are in LICENSE; third-party notices
+  are in THIRD_PARTY_NOTICES.html.
 TXT
 fi
 

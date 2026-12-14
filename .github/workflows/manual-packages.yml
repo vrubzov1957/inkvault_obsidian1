@@ -94,3 +94,4 @@ jobs:
             dist/InkVault-*.dmg.sha256
             dist/INSTALL.txt
             dist/THIRD_PARTY_NOTICES.html
+            dist/LICENSE
