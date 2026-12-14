@@ -5,6 +5,7 @@ use serde::{Deserialize, Serialize};
 use std::{
     fs::{self, File, OpenOptions},
     path::{Path, PathBuf},
+    sync::atomic::{AtomicU64, Ordering},
 };
 
 /// Who holds a vault's instance lock, as published by the holder (iteration 95, item 1).
@@ -165,6 +166,128 @@ pub fn encrypted_cache_dir_for_vault(path: &Path, jti: &str) -> CoreResult<PathB
     Ok(lock_namespace.join("encrypted").join(&identity[..24]))
 }
 
+/// Outcome of removing a vault's derived cache directory.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum VaultCacheCleanup {
+    /// The derived cache directory was removed; `bytes` is the size measured before deletion.
+    Removed { path: PathBuf, bytes: u64 },
+    /// There was no cache directory for this vault path.
+    Missing { path: PathBuf },
+    /// Another live instance holds the vault lock; the cache was left untouched.
+    Busy {
+        path: PathBuf,
+        owner: Option<VaultOwner>,
+    },
+}
+
+/// Remove the derived cache (index, WAL/SHM, session, owner record and encrypted derived cache) of
+/// a vault that is no longer in the reader's list.
+///
+/// Safety rules:
+/// - the key is derived from the canonical vault path when it still exists, else the remembered
+///   path, and the target must be the exact `vaults/<key>` directory under InkVault's cache root;
+/// - a symlinked or non-directory cache path is refused rather than followed;
+/// - the source vault directory is never opened for writing; only the derived cache is removed;
+/// - the vault's own `vault.lock` is acquired exclusively first. If any live window (another
+///   process or another open description in this one) holds it, the answer is [`Busy`] and nothing
+///   is deleted. The directory is renamed aside while the lock is held so a concurrent opener
+///   creates a fresh cache instead of racing a half-deleted one.
+pub fn remove_vault_cache(root: &Path) -> CoreResult<VaultCacheCleanup> {
+    let canonical = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
+    let dirs = ProjectDirs::from("io", "inkvault", "InkVault")
+        .ok_or_else(|| CoreError::Metadata("platform cache directory unavailable".into()))?;
+    let cache_root = dirs.cache_dir().join("vaults");
+    let key = vault_key(&canonical);
+    let cache_dir = cache_root.join(&key);
+    match fs::symlink_metadata(&cache_dir) {
+        Ok(metadata) if metadata.file_type().is_symlink() || !metadata.is_dir() => {
+            return Err(CoreError::Metadata(format!(
+                "refusing to remove non-directory or symlinked vault cache {}",
+                cache_dir.display()
+            )));
+        }
+        Ok(_) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(VaultCacheCleanup::Missing { path: cache_dir });
+        }
+        Err(error) => return Err(crate::errors::io_error(&cache_dir, error)),
+    }
+    let bytes = derived_cache_size(&cache_dir);
+
+    let lock_path = cache_dir.join("vault.lock");
+    let lock_file = match OpenOptions::new().read(true).write(true).open(&lock_path) {
+        Ok(file) => Some(file),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(error) => return Err(crate::errors::io_error(&lock_path, error)),
+    };
+    if let Some(file) = lock_file.as_ref()
+        && fs2::FileExt::try_lock_exclusive(file).is_err()
+    {
+        return Ok(VaultCacheCleanup::Busy {
+            owner: read_owner_in(&cache_dir),
+            path: cache_dir,
+        });
+    }
+
+    static CLEANUP_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+    let tombstone = cache_root.join(format!(
+        ".{}.cleanup-{}-{}",
+        key,
+        std::process::id(),
+        CLEANUP_SEQUENCE.fetch_add(1, Ordering::Relaxed)
+    ));
+    // Renaming works while the lock file is open on Unix; Windows may refuse the rename while the
+    // handle is held, in which case direct removal with the lock still held is the fallback.
+    let renamed = fs::rename(&cache_dir, &tombstone).is_ok();
+    let target = if renamed { &tombstone } else { &cache_dir };
+    let removal = fs::remove_dir_all(target);
+    drop(lock_file);
+    if !renamed && removal.is_err() && cache_dir.exists() {
+        // Last resort after the handle closed (some Windows configurations refuse deleting an open
+        // file). Re-checking that the old lock file is free is already the state we just dropped.
+        let _ = fs::remove_dir_all(&cache_dir);
+    }
+    if !renamed && cache_dir.exists() {
+        return Err(removal.err().map_or_else(
+            || {
+                CoreError::Metadata(format!(
+                    "could not remove vault cache {}",
+                    cache_dir.display()
+                ))
+            },
+            |error| crate::errors::io_error(&cache_dir, error),
+        ));
+    }
+    if renamed && tombstone.exists() {
+        return Err(CoreError::Metadata(format!(
+            "vault cache was detached but its cleanup directory remains at {}",
+            tombstone.display()
+        )));
+    }
+    Ok(VaultCacheCleanup::Removed {
+        path: cache_dir,
+        bytes,
+    })
+}
+
+fn derived_cache_size(dir: &Path) -> u64 {
+    let mut total = 0u64;
+    let Ok(entries) = fs::read_dir(dir) else {
+        return 0;
+    };
+    for entry in entries.flatten() {
+        let Ok(metadata) = entry.metadata() else {
+            continue;
+        };
+        if metadata.is_dir() {
+            total = total.saturating_add(derived_cache_size(&entry.path()));
+        } else if metadata.is_file() {
+            total = total.saturating_add(metadata.len());
+        }
+    }
+    total
+}
+
 #[must_use]
 pub fn vault_key(root: &Path) -> String {
     let bytes = native_path_bytes(root);
@@ -278,5 +401,84 @@ mod tests {
             "record outlived its lock"
         );
         assert!(vault_owner_if_busy(&vault.native).is_none());
+    }
+
+    fn write_cache_fixture(vault: &VaultRoot) -> PathBuf {
+        let cache_dir = cache_dir_for_vault(&vault.native).expect("cache dir");
+        fs::create_dir_all(cache_dir.join("encrypted").join("identity")).expect("cache dirs");
+        fs::write(cache_dir.join("index.sqlite"), vec![7u8; 4096]).expect("index fixture");
+        fs::write(cache_dir.join("index.sqlite-wal"), b"wal").expect("wal fixture");
+        fs::write(cache_dir.join("session.json"), b"{}").expect("session fixture");
+        fs::write(cache_dir.join("owner.json"), b"{}").expect("owner fixture");
+        fs::write(cache_dir.join("vault.lock"), b"").expect("lock fixture");
+        fs::write(
+            cache_dir
+                .join("encrypted")
+                .join("identity")
+                .join("index.sqlite"),
+            b"enc",
+        )
+        .expect("encrypted cache fixture");
+        cache_dir
+    }
+
+    #[test]
+    fn removing_a_forgotten_vault_cache_deletes_only_derived_data() {
+        let dir = tempdir().expect("tempdir");
+        let vault = root(&dir);
+        fs::write(vault.native.join("note.md"), b"source note").expect("source note");
+        let cache_dir = write_cache_fixture(&vault);
+
+        let outcome = remove_vault_cache(&vault.native).expect("cleanup");
+        assert!(matches!(outcome, VaultCacheCleanup::Removed { bytes, .. } if bytes >= 4096));
+        assert!(!cache_dir.exists(), "derived cache directory stays on disk");
+        assert_eq!(
+            fs::read(vault.native.join("note.md")).expect("source note survived"),
+            b"source note"
+        );
+        // A second cleanup is an idempotent miss.
+        assert!(matches!(
+            remove_vault_cache(&vault.native).expect("second cleanup"),
+            VaultCacheCleanup::Missing { .. }
+        ));
+    }
+
+    #[test]
+    fn removing_a_live_vault_cache_is_refused_while_the_instance_lock_is_held() {
+        let dir = tempdir().expect("tempdir");
+        let vault = root(&dir);
+        let cache_dir = write_cache_fixture(&vault);
+        let _lock = VaultInstanceLock::acquire(&vault).expect("instance lock");
+        assert!(matches!(
+            remove_vault_cache(&vault.native).expect("cleanup"),
+            VaultCacheCleanup::Busy { .. }
+        ));
+        assert!(cache_dir.join("index.sqlite").exists());
+        drop(_lock);
+        assert!(matches!(
+            remove_vault_cache(&vault.native).expect("cleanup after unlock"),
+            VaultCacheCleanup::Removed { .. }
+        ));
+        assert!(!cache_dir.exists());
+    }
+
+    #[test]
+    fn removing_a_symlinked_cache_is_refused_and_leaves_its_target() {
+        let dir = tempdir().expect("tempdir");
+        let vault = root(&dir);
+        let cache_dir = cache_dir_for_vault(&vault.native).expect("cache dir");
+        let target = dir.path().join("precious");
+        fs::create_dir_all(&target).expect("target dir");
+        fs::write(target.join("keep.txt"), b"keep").expect("target file");
+        if let Some(parent) = cache_dir.parent() {
+            fs::create_dir_all(parent).expect("cache parent");
+        }
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&target, &cache_dir).expect("symlink cache");
+        #[cfg(unix)]
+        {
+            assert!(remove_vault_cache(&vault.native).is_err());
+            assert!(target.join("keep.txt").exists());
+        }
     }
 }

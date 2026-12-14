@@ -5801,3 +5801,22 @@ that record's `Supersedes:` header. Nothing above this section changes.
   command card is never the child that gives way; a find outline is drawn in the layout that holds the range.
   The Iteration 54 wrapped-outline guard was repointed at the same time — it no longer asserts a rebase,
   because there is no line start to rebase on.
+
+## 35.43. Iteration 122 amendment — live indexing progress and derived cache lifecycle
+
+- **The save/indexing readout shows live indexing progress again (ADR-0289, supersedes the
+  Iteration 55 no-index-readout clause).** While `search.indexing` is `Some((indexed, total))` the
+  bottom bar renders `Indexing files {indexed}/{total}` in the slot that normally reads `Saved`,
+  translated in the Russian catalog. An urgent save state (`Unsaved`, `Saving…`, `Conflict`,
+  `Save failed`, `Missing on disk`) still outranks indexing; `IndexFinished` clears the readout and
+  keeps the completion notice on the notice channel. The readouts remain right-aligned as one group.
+- **A vault's SQLite cache is derived data and is freed when the vault is forgotten (ADR-0289).** The
+  cache contains metadata rows and FTS body copies plus session/owner/lock files, never the source
+  Markdown. Removing a vault from the manager forgets it in settings and starts
+  `remove_vault_cache` on a background thread; the helper validates the cache path, refuses symlinks
+  and live instance locks (`Busy`), detaches/removes only the derived cache directory and never
+  touches the source vault.
+- **Large vaults obey linear lookup and cached projection rules (ADR-0289).** `VaultTreeSnapshot`
+  owns indexed `FileId`/path maps; `VaultModel::replace_tree` is linear; tree/flat sidebar projections
+  and folder counts are cached by snapshot and epoch; initial indexing audits `(mtime, size)` before
+  reading a body; SQLite writes are batched and read connections do not take schema write locks.

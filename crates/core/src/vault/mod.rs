@@ -13,8 +13,9 @@ pub use decorations::{
     save_vault_decorations,
 };
 pub use lock::{
-    VaultInstanceLock, VaultOwner, cache_dir_for_vault, encrypted_cache_dir_for_vault,
-    read_owner_in, vault_key, vault_owner_if_busy,
+    VaultCacheCleanup, VaultInstanceLock, VaultOwner, cache_dir_for_vault,
+    encrypted_cache_dir_for_vault, read_owner_in, remove_vault_cache, vault_key,
+    vault_owner_if_busy,
 };
 pub use metadata::{
     NetworkImagePolicy, VaultDocumentMetadata, VaultMetadata, VaultPresentationSettings,

@@ -1,5 +1,34 @@
 # Changelog
 
+## Iteration 122 — huge vaults open without freezing, indexing reports live, forgotten caches are freed — 2026-12-14
+
+- **Opening a large vault no longer freezes the interface.** File-tree reconciliation was quadratic:
+  every old node looked up its replacement with a linear path scan (about 2.9 billion comparisons for
+  54k nodes). `VaultTreeSnapshot` now keeps indexed `FileId`/path lookups and reconciliation is one
+  linear pass; Quick Open is not re-injected when a reconcile leaves its items unchanged. Sidebar tree
+  and flat-file projections plus folder-child counts are cached per snapshot/sort/expansion epoch
+  instead of cloning, sorting or recounting all 54k nodes on every frame, and the collapse-all button
+  no longer scans the whole tree per frame. ADR-0289.
+- **Reopening an already-indexed large vault skips unchanged notes.** Initial indexing now audits
+  committed `(mtime, size)` metadata first and reads/upserts only missing or outdated notes; progress
+  still advances across every note on a worker thread. Missing notes still take the full read path.
+  ADR-0289.
+- **Index writes are batched and no longer fail with `database is locked`.** The writer applies its
+  drained queue in one transaction (`upsert_many`) with per-document fallback logging, every SQLite
+  connection has a 5 s busy timeout, and opening a healthy index/reader applies only connection-local
+  pragmas instead of running schema DDL/pragma writes on every open. The 2026-12-14 log had 8,384
+  locked upsert failures from the old behavior. ADR-0289.
+- **The status bar shows live `Indexing files {indexed}/{total}` in the slot where `Saved` appears.**
+  It is translated in Russian (`Индексация файлов …`), updates from `IndexProgress`, and yields to an
+  urgent save state so unsaved/conflict feedback is never hidden; `IndexFinished` returns the slot to
+  the save label and keeps the completion notice. Supersedes ADR-0055's no-index-readout clause.
+  ADR-0289.
+- **Forgotten vaults free their derived cache in the background.** Removing a vault from the vault
+  manager now spawns `remove_vault_cache`, which validates the cache directory, refuses symlinks and a
+  vault still held by a live instance lock (`Busy`), and removes only the derived cache directory
+  (SQLite index + WAL/SHM with its FTS body copy, session file, owner record, encrypted derived cache).
+  The source vault is untouched, and the cleanup never blocks the UI. ADR-0289.
+
 ## Iteration 121 — the scrollbar stops breathing and a short minimap lands where it is clicked — 2026-12-06
 
 - **The editor scrollbar is now a document-wide visual-row scrollbar.** Its length is the viewport's

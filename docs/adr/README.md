@@ -576,3 +576,8 @@ Changes to the architectural rules in the implementation handbook require an ADR
   — the thumb and every position are document-wide **visual rows**: per-block spans and a prefix
   table make the mapping continuous at block edges, the extent no longer depends on the screen, a
   track press centres the thumb, and a short minimap click names the row under the pointer.
+- [ADR-0289](0289-iteration-122-huge-vaults-reconcile-linearly-index-in-batches-show-live-progress-and-free-forgotten-caches.md)
+  — large vaults reconcile through O(1) snapshot lookups and cached sidebar projections, initial
+  indexing audits metadata before reading bodies and batches SQLite upserts with busy timeouts, the
+  save slot shows live `Indexing files {indexed}/{total}` progress while indexing, and forgetting a
+  vault safely removes its derived cache directory in the background under the instance lock.

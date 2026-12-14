@@ -961,12 +961,12 @@ impl CryptomatorEngine for OxcryptFormat8Engine {
                 .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
                 .then_with(|| a.name.cmp(&b.name))
         });
-        Ok(VaultTreeSnapshot {
-            version: previous.map_or(1, |snapshot| snapshot.version.wrapping_add(1)),
-            nodes: nodes.into(),
-            root_children: children.remove(&None).unwrap_or_default().into(),
-            unsupported: unsupported.into(),
-        })
+        Ok(VaultTreeSnapshot::from_parts(
+            previous.map_or(1, |snapshot| snapshot.version.wrapping_add(1)),
+            nodes,
+            children.remove(&None).unwrap_or_default(),
+            unsupported,
+        ))
     }
 
     fn exists(&self, path: &VaultRelativePath) -> Result<bool, StorageError> {

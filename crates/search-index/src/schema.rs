@@ -25,6 +25,20 @@ pub fn initialize(connection: &Connection) -> SearchResult<()> {
     Ok(())
 }
 
+/// Per-connection pragmas for an already-initialized database.
+///
+/// Read connections must not run `CREATE TABLE`/`PRAGMA journal_mode` on every open: those are
+/// writes, and a reader opened during background indexing would contend with the writer for the
+/// database lock. `synchronous` and `foreign_keys` are connection-scoped and safe without a write
+/// transaction.
+pub fn prepare_connection(connection: &Connection) -> SearchResult<()> {
+    connection.execute_batch(
+        "PRAGMA synchronous=NORMAL;\n\
+         PRAGMA foreign_keys=ON;",
+    )?;
+    Ok(())
+}
+
 pub fn version(connection: &Connection) -> SearchResult<i32> {
     connection
         .query_row("PRAGMA user_version", [], |row| row.get(0))

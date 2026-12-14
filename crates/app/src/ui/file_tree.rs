@@ -410,17 +410,17 @@ mod tests {
 
     #[test]
     fn folders_stay_first_and_default_name_sort_has_deterministic_tie_breaker() {
-        let tree = VaultTreeSnapshot {
-            version: 1,
-            nodes: Arc::from([
+        let tree = VaultTreeSnapshot::from_parts(
+            1,
+            Arc::from([
                 node(1, "beta.md", false, None),
                 node(2, "A", true, None),
                 node(3, "alpha.md", false, None),
                 node(4, "Alpha.md", false, None),
             ]),
-            root_children: Arc::from([]),
-            unsupported: Arc::from([]),
-        };
+            Arc::from([]),
+            Arc::from([]),
+        );
         let rows = visible_rows(&tree, &HashSet::new(), TreeSortMode::NameAscending);
         let names = rows
             .iter()
@@ -443,12 +443,12 @@ mod tests {
         alpha.parent = Some(FileId(12));
         alpha.relative_path = VaultRelativePath("folder/inner/alpha.md".into());
 
-        let tree = VaultTreeSnapshot {
-            version: 1,
-            nodes: Arc::from([folder, zeta, inner, alpha]),
-            root_children: Arc::from([]),
-            unsupported: Arc::from([]),
-        };
+        let tree = VaultTreeSnapshot::from_parts(
+            1,
+            Arc::from([folder, zeta, inner, alpha]),
+            Arc::from([]),
+            Arc::from([]),
+        );
         let expanded = HashSet::from(["folder".to_owned(), "folder/inner".to_owned()]);
         let rows = visible_rows(&tree, &expanded, TreeSortMode::NameAscending);
         let projected = rows
@@ -468,16 +468,16 @@ mod tests {
 
     #[test]
     fn manual_order_can_put_files_before_folders_without_changing_hierarchy() {
-        let tree = VaultTreeSnapshot {
-            version: 1,
-            nodes: Arc::from([
+        let tree = VaultTreeSnapshot::from_parts(
+            1,
+            Arc::from([
                 node(1, "a-folder", true, None),
                 node(2, "a.md", false, None),
                 node(3, "b.md", false, None),
             ]),
-            root_children: Arc::from([]),
-            unsupported: Arc::from([]),
-        };
+            Arc::from([]),
+            Arc::from([]),
+        );
         let manual = [
             VaultRelativePath("b.md".into()),
             VaultRelativePath("a-folder".into()),
@@ -503,12 +503,12 @@ mod tests {
         older.created = Some(std::time::UNIX_EPOCH + std::time::Duration::from_secs(10));
         let mut newer = node(2, "newer.md", false, None);
         newer.created = Some(std::time::UNIX_EPOCH + std::time::Duration::from_secs(20));
-        let tree = VaultTreeSnapshot {
-            version: 1,
-            nodes: Arc::from([older, newer]),
-            root_children: Arc::from([]),
-            unsupported: Arc::from([]),
-        };
+        let tree = VaultTreeSnapshot::from_parts(
+            1,
+            Arc::from([older, newer]),
+            Arc::from([]),
+            Arc::from([]),
+        );
 
         let tree_rows = visible_rows(&tree, &HashSet::new(), TreeSortMode::CreatedNewest);
         assert_eq!(
@@ -529,16 +529,16 @@ mod tests {
 
     #[test]
     fn flat_files_ignore_folders_and_have_independent_manual_order() {
-        let tree = VaultTreeSnapshot {
-            version: 1,
-            nodes: Arc::from([
+        let tree = VaultTreeSnapshot::from_parts(
+            1,
+            Arc::from([
                 node(1, "folder", true, None),
                 node(2, "a.md", false, None),
                 node(3, "b.md", false, None),
             ]),
-            root_children: Arc::from([]),
-            unsupported: Arc::from([]),
-        };
+            Arc::from([]),
+            Arc::from([]),
+        );
         let manual = [
             VaultRelativePath("b.md".into()),
             VaultRelativePath("a.md".into()),
@@ -555,12 +555,12 @@ mod tests {
         // row could say. The tree is the surface that shows (and previews) it.
         let mut picture = node(4, "picture.png", false, None);
         picture.kind = VaultNodeKind::Image(inkvault_core::vault::ImageKind::Png);
-        let tree = VaultTreeSnapshot {
-            version: 1,
-            nodes: Arc::from([node(1, "a.md", false, None), picture]),
-            root_children: Arc::from([]),
-            unsupported: Arc::from([]),
-        };
+        let tree = VaultTreeSnapshot::from_parts(
+            1,
+            Arc::from([node(1, "a.md", false, None), picture]),
+            Arc::from([]),
+            Arc::from([]),
+        );
         let names = flat_files_with_manual_order(&tree, TreeSortMode::NameAscending, &[])
             .into_iter()
             .map(|node| node.name)
@@ -588,12 +588,12 @@ mod tests {
         other.parent = Some(FileId(12));
         other.relative_path = VaultRelativePath("folder/inner/other.md".into());
 
-        let tree = VaultTreeSnapshot {
-            version: 1,
-            nodes: Arc::from([folder, inner, target, other]),
-            root_children: Arc::from([]),
-            unsupported: Arc::from([]),
-        };
+        let tree = VaultTreeSnapshot::from_parts(
+            1,
+            Arc::from([folder, inner, target, other]),
+            Arc::from([]),
+            Arc::from([]),
+        );
         // Nothing is expanded: the filter has to reach a match the tree is not currently showing.
         let rows = matching_rows_with_manual_order(
             &tree,
@@ -622,12 +622,12 @@ mod tests {
         child.parent = Some(FileId(10));
         child.relative_path = VaultRelativePath("notes/unrelated.md".into());
 
-        let tree = VaultTreeSnapshot {
-            version: 1,
-            nodes: Arc::from([folder, child]),
-            root_children: Arc::from([]),
-            unsupported: Arc::from([]),
-        };
+        let tree = VaultTreeSnapshot::from_parts(
+            1,
+            Arc::from([folder, child]),
+            Arc::from([]),
+            Arc::from([]),
+        );
         let rows = matching_rows_with_manual_order(
             &tree,
             &HashSet::new(),
@@ -651,12 +651,12 @@ mod tests {
         child.parent = Some(FileId(10));
         child.relative_path = VaultRelativePath("folder/note.md".into());
 
-        let tree = VaultTreeSnapshot {
-            version: 1,
-            nodes: Arc::from([folder, child]),
-            root_children: Arc::from([]),
-            unsupported: Arc::from([]),
-        };
+        let tree = VaultTreeSnapshot::from_parts(
+            1,
+            Arc::from([folder, child]),
+            Arc::from([]),
+            Arc::from([]),
+        );
         let plain = visible_rows_with_manual_order(
             &tree,
             &HashSet::new(),

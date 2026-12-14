@@ -34,6 +34,7 @@ impl TermFrequencyReader {
             db_path,
             OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
         )?;
+        connection.busy_timeout(crate::CONNECTION_BUSY_TIMEOUT)?;
         match prepare_vocabulary(&connection) {
             Ok(()) => Ok(Self {
                 connection,

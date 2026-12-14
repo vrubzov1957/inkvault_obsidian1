@@ -415,7 +415,6 @@ fn relative_markdown_path(
 mod tests {
     use super::*;
     use crate::vault::{VaultNode, VaultNodeFlags};
-    use std::sync::Arc;
 
     fn node(id: u64, path: &str) -> VaultNode {
         VaultNode {
@@ -432,17 +431,16 @@ mod tests {
     }
 
     fn tree(paths: &[&str]) -> VaultTreeSnapshot {
-        VaultTreeSnapshot {
-            version: 0,
-            nodes: paths
+        VaultTreeSnapshot::from_parts(
+            0,
+            paths
                 .iter()
                 .enumerate()
                 .map(|(index, path)| node(index as u64 + 1, path))
-                .collect::<Vec<_>>()
-                .into(),
-            root_children: Arc::from(Vec::<FileId>::new()),
-            unsupported: Arc::from(Vec::new()),
-        }
+                .collect::<Vec<_>>(),
+            Vec::<FileId>::new(),
+            Vec::new(),
+        )
     }
 
     /// The reader's own pair, verbatim (iteration 103, item 2): the note links to

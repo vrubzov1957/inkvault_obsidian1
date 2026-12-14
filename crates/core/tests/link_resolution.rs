@@ -3,7 +3,6 @@ use inkvault_core::{
     links::{LinkResolution, external_link_at, internal_link_at, resolve_wikilink},
     vault::{VaultNode, VaultNodeFlags, VaultNodeKind, VaultTreeSnapshot},
 };
-use std::sync::Arc;
 
 fn note(id: u64, path: &str) -> VaultNode {
     VaultNode {
@@ -20,12 +19,7 @@ fn note(id: u64, path: &str) -> VaultNode {
 }
 
 fn tree(nodes: Vec<VaultNode>) -> VaultTreeSnapshot {
-    VaultTreeSnapshot {
-        version: 1,
-        nodes: Arc::from(nodes),
-        root_children: Arc::from([]),
-        unsupported: Arc::from([]),
-    }
+    VaultTreeSnapshot::from_parts(1, nodes, Vec::new(), Vec::new())
 }
 
 #[test]

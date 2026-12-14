@@ -2832,3 +2832,92 @@ fn a_reveal_travel_applies_a_fraction_of_its_remainder_each_frame() {
     assert_eq!(reveal_travel_step(f32::NAN), 0.0);
     assert_eq!(reveal_travel_step(0.0), 0.0);
 }
+
+/// Initial indexing trusts committed metadata that already matches the tree node's `(mtime, size)`
+/// pair instead of re-reading and re-upserting every note on each open. This is the startup path
+/// that used to rewrite 54k notes (741 MB) on a large vault even when nothing had changed.
+#[test]
+fn initial_index_skips_unchanged_metadata_and_preserves_existing_body() {
+    use inkvault_core::{
+        QueryGeneration, VaultRoot,
+        vault::{
+            scan_vault,
+            storage::{PlainFolderStorage, VaultStorage},
+        },
+    };
+    use inkvault_search_index::{IndexDocument, IndexWriter, SearchDatabase};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static SEQUENCE: AtomicU64 = AtomicU64::new(0);
+    let temp = std::env::temp_dir().join(format!(
+        "inkvault-iter122-initial-index-{}-{}",
+        std::process::id(),
+        SEQUENCE.fetch_add(1, Ordering::Relaxed)
+    ));
+    std::fs::create_dir_all(&temp).expect("temp vault");
+    std::fs::write(temp.join("note.md"), "noteactualbody").expect("note");
+    std::fs::write(temp.join("fresh.md"), "freshbodyword").expect("fresh note");
+    let root = VaultRoot::open(&temp).expect("vault root");
+    let tree = scan_vault(&root, 1).expect("tree scan");
+    let storage: Arc<dyn VaultStorage> = Arc::new(PlainFolderStorage::open(root.clone()));
+    let index_path = temp.join("cache").join("index.sqlite");
+    let writer = IndexWriter::spawn(index_path.clone(), 64).expect("writer");
+    let note_node = tree
+        .by_path(&inkvault_core::VaultRelativePath("note.md".into()))
+        .expect("note node");
+    let stored = StoredFileMeta::from_node(note_node);
+    writer
+        .upsert_latest(IndexDocument {
+            relative_path: "note.md".into(),
+            file_name: "note.md".into(),
+            title: None,
+            body: "sentinelmarker".into(),
+            mtime_ns: stored.mtime_ns,
+            size_bytes: stored.size_bytes,
+            content_hash: None,
+        })
+        .expect("seed index");
+    writer.flush().expect("flush seed");
+
+    let (tx, rx) = async_channel::bounded(64);
+    start_initial_index(storage, tree, None, writer.clone(), tx, false);
+    let finished = loop {
+        if let AppEvent::IndexFinished {
+            indexed,
+            total,
+            failed,
+        } = rx.recv_blocking().expect("event channel")
+        {
+            break (indexed, total, failed);
+        }
+    };
+    assert_eq!(finished, (2, 2, 0));
+    writer.flush().expect("flush initial index");
+    let database = SearchDatabase::open(&index_path).expect("read index");
+    assert_eq!(
+        database
+            .search(QueryGeneration(1), "sentinelmarker")
+            .expect("search skipped body")
+            .len(),
+        1,
+        "an unchanged note must not be re-read and overwritten"
+    );
+    assert!(
+        database
+            .search(QueryGeneration(2), "noteactualbody")
+            .expect("search source body")
+            .is_empty()
+    );
+    assert_eq!(
+        database
+            .search(QueryGeneration(3), "freshbodyword")
+            .expect("search fresh body")
+            .len(),
+        1,
+        "a missing note is still read and indexed"
+    );
+    writer.shutdown();
+    drop(database);
+    let _ = std::fs::remove_dir_all(&temp);
+}

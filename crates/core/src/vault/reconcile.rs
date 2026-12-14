@@ -2,7 +2,6 @@ use super::scan::scan_vault_preserving_ids;
 use super::{VaultDelta, VaultTreeSnapshot};
 use crate::{CoreResult, FileId, VaultRelativePath, VaultRoot};
 use std::collections::{HashMap, HashSet};
-use std::sync::Arc;
 
 pub fn full_reconcile(
     root: &VaultRoot,
@@ -96,12 +95,7 @@ fn preserve_known_rename(
 
     renames.sort_by(|a, b| a.1.0.cmp(&b.1.0));
     (
-        VaultTreeSnapshot {
-            version: scanned.version,
-            nodes: Arc::from(nodes),
-            root_children: Arc::from(root_children),
-            unsupported: scanned.unsupported,
-        },
+        VaultTreeSnapshot::from_parts(scanned.version, nodes, root_children, scanned.unsupported),
         renames,
     )
 }
@@ -204,7 +198,6 @@ fn diff_snapshots(
 mod known_rename_tests {
     use super::*;
     use crate::vault::{VaultNode, VaultNodeFlags, VaultNodeKind};
-    use std::sync::Arc;
 
     fn node(id: u64, path: &str) -> VaultNode {
         VaultNode {
@@ -222,18 +215,14 @@ mod known_rename_tests {
 
     #[test]
     fn watcher_delete_create_echo_becomes_stable_rename() {
-        let previous = VaultTreeSnapshot {
-            version: 1,
-            nodes: Arc::from(vec![node(7, "old.md")]),
-            root_children: Arc::from(vec![FileId(7)]),
-            unsupported: Arc::from([]),
-        };
-        let scanned = VaultTreeSnapshot {
-            version: 2,
-            nodes: Arc::from(vec![node(99, "new.md")]),
-            root_children: Arc::from(vec![FileId(99)]),
-            unsupported: Arc::from([]),
-        };
+        let previous =
+            VaultTreeSnapshot::from_parts(1, vec![node(7, "old.md")], vec![FileId(7)], Vec::new());
+        let scanned = VaultTreeSnapshot::from_parts(
+            2,
+            vec![node(99, "new.md")],
+            vec![FileId(99)],
+            Vec::new(),
+        );
         let from = VaultRelativePath("old.md".into());
         let to = VaultRelativePath("new.md".into());
         let (next, deltas) = reconcile_snapshot_after_known_rename(&previous, scanned, &from, &to);

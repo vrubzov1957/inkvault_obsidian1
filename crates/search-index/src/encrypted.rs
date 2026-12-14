@@ -14,6 +14,9 @@ pub(crate) fn open_connection(path: &Path, key: &[u8; 32]) -> IndexResult<Connec
     reject_symlinked_database_files(path)?;
     let existed_before = path.exists();
     let connection = Connection::open(path).map_err(|_| SearchError::EncryptedCacheUnavailable)?;
+    connection
+        .busy_timeout(crate::CONNECTION_BUSY_TIMEOUT)
+        .map_err(|_| SearchError::EncryptedCacheUnavailable)?;
     let mut key_hex = key
         .iter()
         .map(|byte| format!("{byte:02x}"))
@@ -48,8 +51,11 @@ pub(crate) fn open_connection(path: &Path, key: &[u8; 32]) -> IndexResult<Connec
         drop(connection);
         return Err(SearchError::EncryptedCacheUnavailable);
     }
+    // Journal mode is persisted in the database header and set by `schema::initialize` on first
+    // creation; only connection-local storage is configured on every open so a reader does not
+    // contend with the writer over the header lock.
     connection
-        .execute_batch("PRAGMA journal_mode = WAL; PRAGMA temp_store = MEMORY;")
+        .execute_batch("PRAGMA temp_store = MEMORY;")
         .map_err(|_| SearchError::EncryptedCacheUnavailable)?;
     Ok(connection)
 }

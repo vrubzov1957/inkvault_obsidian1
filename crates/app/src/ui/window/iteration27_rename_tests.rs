@@ -347,12 +347,7 @@ fn same_numeric_tree_version_does_not_reuse_projection_for_a_new_snapshot() {
         manual_epoch: 0,
         rows: Arc::from([]),
     };
-    let tree = VaultTreeSnapshot {
-        version: 42,
-        nodes: new_nodes,
-        root_children: Arc::from([FileId(8)]),
-        unsupported: Arc::from([]),
-    };
+    let tree = VaultTreeSnapshot::from_parts(42, new_nodes, Arc::from([FileId(8)]), Arc::from([]));
     assert!(!tree_projection_cache_matches(
         &cache,
         &tree,

@@ -81,7 +81,7 @@ use crate::{
             TEXT_MUTED, UI_FONT_FAMILY, WARNING,
         },
         sidebar::{FLAT_TWO_LINE_ROW_HEIGHT, SIDEBAR_TOOLBAR_HEIGHT, TREE_ROW_HEIGHT},
-        status_bar::save_label,
+        status_bar::status_bar_readout_label,
         tab_bar::{
             TabMarker, TabRowBounds, tab_drop_target_index, tab_gap_for_point, tab_gap_marker,
             tab_label, tab_row_bounds_capture,
@@ -2328,6 +2328,50 @@ struct TreeProjectionCache {
     rows: Arc<[VisibleTreeRow]>,
 }
 
+/// Filtered tree rows cached against the same snapshot/epoch key plus the folded query. A 54k-node
+/// filter can still project most of the tree; recomputing and re-syncing the list on every repaint
+/// while the query is unchanged is wasted work.
+struct TreeFilteredCache {
+    tree_version: u64,
+    tree_nodes: Arc<[inkvault_core::vault::VaultNode]>,
+    sort_mode: TreeSortMode,
+    expanded_epoch: u64,
+    manual_epoch: u64,
+    filter: String,
+    rows: Arc<[VisibleTreeRow]>,
+}
+
+/// Ring counts for folder tooltips, computed once per tree snapshot rather than counting all
+/// 54k nodes on every painted frame.
+struct TreeChildCountsCache {
+    tree_version: u64,
+    tree_nodes: Arc<[inkvault_core::vault::VaultNode]>,
+    counts: Arc<HashMap<FileId, (usize, usize)>>,
+}
+
+/// The sorted flat-file projection, cached by snapshot, sort mode and manual-order epoch. The old
+/// flat renderer cloned and sorted all 54k notes on every frame.
+struct FlatProjectionCache {
+    tree_version: u64,
+    tree_nodes: Arc<[inkvault_core::vault::VaultNode]>,
+    sort_mode: TreeSortMode,
+    manual_epoch: u64,
+    rows: Arc<[VaultNode]>,
+}
+
+/// The filtered flat-file projection, cached by projection key, query, external display-name epoch
+/// and preview cache epoch (previews can keep a row for a match in its body).
+struct FlatFilteredCache {
+    tree_version: u64,
+    tree_nodes: Arc<[inkvault_core::vault::VaultNode]>,
+    sort_mode: TreeSortMode,
+    manual_epoch: u64,
+    filter: String,
+    display_epoch: u64,
+    preview_epoch: u64,
+    rows: Arc<[VaultNode]>,
+}
+
 #[derive(Clone, Debug)]
 struct QueuedTtsRender {
     file_name: String,
@@ -2735,11 +2779,19 @@ pub struct WorkspaceWindow {
     tree_list: ListState,
     tree_list_ids: Vec<FileId>,
     tree_projection_cache: Option<TreeProjectionCache>,
+    tree_filtered_cache: Option<TreeFilteredCache>,
+    tree_child_counts_cache: Option<TreeChildCountsCache>,
     tree_expanded_epoch: u64,
     tree_manual_epoch: u64,
     flat_manual_epoch: u64,
+    flat_projection_cache: Option<FlatProjectionCache>,
+    flat_filtered_cache: Option<FlatFilteredCache>,
+    flat_preview_epoch: u64,
     flat_list: ListState,
     flat_list_ids: Vec<FileId>,
+    /// The row set last spliced into `flat_list`, so an unchanged cached projection can skip the
+    /// O(rows) id comparison on every repaint.
+    flat_list_synced_rows: Option<Arc<[VaultNode]>>,
     /// Every flat row in the reader's sort order, **before** the name filter (iteration 79, item 12).
     ///
     /// The filter can keep a row for its preview, so a row that the name alone would hide still has
@@ -3728,11 +3780,17 @@ impl WorkspaceWindow {
             tree_list: ListState::new(0, ListAlignment::Top, px(240.0)),
             tree_list_ids: Vec::new(),
             tree_projection_cache: None,
+            tree_filtered_cache: None,
+            tree_child_counts_cache: None,
             tree_expanded_epoch: 0,
             tree_manual_epoch: 0,
             flat_manual_epoch: 0,
+            flat_projection_cache: None,
+            flat_filtered_cache: None,
+            flat_preview_epoch: 0,
             flat_list: ListState::new(0, ListAlignment::Top, px(240.0)),
             flat_list_ids: Vec::new(),
+            flat_list_synced_rows: None,
             flat_unfiltered_ids: Vec::new(),
             flat_preview_cache: Rc::new(RefCell::new(HashMap::new())),
             flat_preview_in_flight: HashSet::new(),
@@ -18520,6 +18578,7 @@ impl WorkspaceWindow {
                         .borrow_mut()
                         .insert(path, FlatPreviewEntry { modified, preview });
                 }
+                workspace.flat_preview_epoch = workspace.flat_preview_epoch.wrapping_add(1);
                 // One repaint for the batch. The rows that asked for these previews are already on
                 // screen and read the cache during paint, so nothing else has to be told.
                 cx.notify();
@@ -18899,15 +18958,6 @@ impl WorkspaceWindow {
         // projection is by definition a transient view of it: keying the cache on the query would
         // throw the cached tree away on the first keystroke and rebuild it on the way back.
         let filter = self.sidebar_filter_folded();
-        let filtered: Option<Arc<[VisibleTreeRow]>> = (!filter.is_empty()).then(|| {
-            Arc::from(matching_rows_with_manual_order(
-                &self.vault.tree,
-                &self.vault.expanded,
-                sort_mode,
-                &self.vault_metadata.manual_tree_order,
-                &filter,
-            ))
-        });
         let cache_matches = self.tree_projection_cache.as_ref().is_some_and(|cache| {
             tree_projection_cache_matches(
                 cache,
@@ -18917,7 +18967,7 @@ impl WorkspaceWindow {
                 manual_epoch,
             )
         });
-        if filtered.is_none() && !cache_matches {
+        if filter.is_empty() && !cache_matches {
             let rows: Arc<[VisibleTreeRow]> = visible_rows_with_manual_order(
                 &self.vault.tree,
                 &self.vault.expanded,
@@ -18935,13 +18985,43 @@ impl WorkspaceWindow {
                 rows,
             });
         }
-        let rows = filtered
-            .or_else(|| {
-                self.tree_projection_cache
-                    .as_ref()
-                    .map(|cache| cache.rows.clone())
-            })
-            .unwrap_or_else(|| Arc::from([]));
+        let filtered_cache_matches = self.tree_filtered_cache.as_ref().is_some_and(|cache| {
+            cache.tree_version == tree_version
+                && Arc::ptr_eq(&cache.tree_nodes, &self.vault.tree.nodes)
+                && cache.sort_mode == sort_mode
+                && cache.expanded_epoch == expanded_epoch
+                && cache.manual_epoch == manual_epoch
+                && cache.filter == filter
+        });
+        if !filter.is_empty() && !filtered_cache_matches {
+            let filtered_rows: Arc<[VisibleTreeRow]> = Arc::from(matching_rows_with_manual_order(
+                &self.vault.tree,
+                &self.vault.expanded,
+                sort_mode,
+                &self.vault_metadata.manual_tree_order,
+                &filter,
+            ));
+            self.sync_tree_list_rows(&filtered_rows);
+            self.tree_filtered_cache = Some(TreeFilteredCache {
+                tree_version,
+                tree_nodes: self.vault.tree.nodes.clone(),
+                sort_mode,
+                expanded_epoch,
+                manual_epoch,
+                filter: filter.clone(),
+                rows: filtered_rows,
+            });
+        }
+        let rows = if filter.is_empty() {
+            self.tree_projection_cache
+                .as_ref()
+                .map(|cache| cache.rows.clone())
+        } else {
+            self.tree_filtered_cache
+                .as_ref()
+                .map(|cache| cache.rows.clone())
+        }
+        .unwrap_or_else(|| Arc::from([]));
         if self.tree_list.item_count() != rows.len() {
             self.sync_tree_list_rows(&rows);
         }
@@ -18950,16 +19030,32 @@ impl WorkspaceWindow {
 
         let weak = cx.weak_entity();
         let active_file = self.vault.active_file();
-        let mut folder_child_counts = HashMap::<FileId, (usize, usize)>::new();
-        for node in self.vault.tree.nodes.iter() {
-            if let Some(parent) = node.parent {
-                let entry = folder_child_counts.entry(parent).or_default();
-                match &node.kind {
-                    VaultNodeKind::Folder => entry.1 += 1,
-                    VaultNodeKind::Markdown | VaultNodeKind::Image(_) => entry.0 += 1,
+        let counts_match = self.tree_child_counts_cache.as_ref().is_some_and(|cache| {
+            cache.tree_version == tree_version
+                && Arc::ptr_eq(&cache.tree_nodes, &self.vault.tree.nodes)
+        });
+        if !counts_match {
+            let mut counts = HashMap::<FileId, (usize, usize)>::new();
+            for node in self.vault.tree.nodes.iter() {
+                if let Some(parent) = node.parent {
+                    let entry = counts.entry(parent).or_default();
+                    match &node.kind {
+                        VaultNodeKind::Folder => entry.1 += 1,
+                        VaultNodeKind::Markdown | VaultNodeKind::Image(_) => entry.0 += 1,
+                    }
                 }
             }
+            self.tree_child_counts_cache = Some(TreeChildCountsCache {
+                tree_version,
+                tree_nodes: self.vault.tree.nodes.clone(),
+                counts: Arc::new(counts),
+            });
         }
+        let folder_child_counts = self
+            .tree_child_counts_cache
+            .as_ref()
+            .map(|cache| cache.counts.clone())
+            .unwrap_or_default();
         let rename_edit = self.rename_edit.clone();
         let pending_rename = self.pending_rename_preview.clone();
         let rename_lane_bounds = self.rename_lane_bounds.clone();
@@ -19463,48 +19559,108 @@ impl WorkspaceWindow {
         // is nothing to walk and no ancestors to preserve.
         let external_entries = self.external_entry_statuses();
         let filter = self.sidebar_filter_folded();
-        let ordered = flat_files_with_manual_order(
-            &self.vault.tree,
-            self.vault.flat_file_sort,
-            &self.vault_metadata.manual_flat_file_order,
-        );
-        // Kept before the filter runs, because the preview half of the filter needs to read bodies
-        // for rows the name alone would hide (iteration 79, item 12).
-        self.flat_unfiltered_ids = ordered.iter().map(|node| node.id).collect();
-        // The preview cache is an `Rc<RefCell<..>>` the paint phase also reads; borrowing it here is
-        // a short read that ends before any row closure is built.
-        let previews_for_filter = self.flat_preview_cache.clone();
-        let match_preview = FLAT_FILTER_MATCHES_PREVIEW && !filter.is_empty();
-        let rows: Arc<[VaultNode]> = ordered
-            .into_iter()
-            // The filter matches the *painted* name -- the virtual mirror name for a managed entry
-            // -- exactly as the tree's own filter does, so a query cannot select a row that then
-            // shows no mark, and a Temporary file is found by the name the reader knows it by.
-            //
-            // It also matches the preview line when one has been read (iteration 79, item 12): the
-            // second line is painted text, so a row kept for it marks the text that kept it. A row
-            // whose preview has not been read yet matches on its name only and is re-examined when
-            // the read lands, which is why the sweep asks for those bodies while a query is active.
-            .filter(|node| {
-                if filter.is_empty() {
-                    return true;
-                }
-                if flat_node_display_name(&external_entries, node)
-                    .to_lowercase()
-                    .contains(&filter)
-                {
-                    return true;
-                }
-                match_preview
-                    && previews_for_filter
-                        .borrow()
-                        .get(&node.relative_path)
-                        .and_then(|entry| entry.preview.as_ref())
-                        .is_some_and(|preview| preview.to_lowercase().contains(&filter))
-            })
-            .collect::<Vec<_>>()
-            .into();
-        self.sync_flat_list_rows(&rows);
+        let tree_version = self.vault.tree.version;
+        let sort_mode = self.vault.flat_file_sort;
+        let manual_epoch = self.flat_manual_epoch;
+        let projection_matches = self.flat_projection_cache.as_ref().is_some_and(|cache| {
+            cache.tree_version == tree_version
+                && Arc::ptr_eq(&cache.tree_nodes, &self.vault.tree.nodes)
+                && cache.sort_mode == sort_mode
+                && cache.manual_epoch == manual_epoch
+        });
+        if !projection_matches {
+            let ordered = flat_files_with_manual_order(
+                &self.vault.tree,
+                sort_mode,
+                &self.vault_metadata.manual_flat_file_order,
+            );
+            self.flat_unfiltered_ids = ordered.iter().map(|node| node.id).collect();
+            self.flat_projection_cache = Some(FlatProjectionCache {
+                tree_version,
+                tree_nodes: self.vault.tree.nodes.clone(),
+                sort_mode,
+                manual_epoch,
+                rows: Arc::from(ordered),
+            });
+        }
+        let rows: Arc<[VaultNode]> = if filter.is_empty() {
+            self.flat_projection_cache
+                .as_ref()
+                .map(|cache| cache.rows.clone())
+                .unwrap_or_else(|| Arc::from([]))
+        } else {
+            let display_epoch = self.search.display_epoch;
+            let preview_epoch = self.flat_preview_epoch;
+            let filtered_cache_matches = self.flat_filtered_cache.as_ref().is_some_and(|cache| {
+                cache.tree_version == tree_version
+                    && Arc::ptr_eq(&cache.tree_nodes, &self.vault.tree.nodes)
+                    && cache.sort_mode == sort_mode
+                    && cache.manual_epoch == manual_epoch
+                    && cache.filter == filter
+                    && cache.display_epoch == display_epoch
+                    && cache.preview_epoch == preview_epoch
+            });
+            if filtered_cache_matches {
+                self.flat_filtered_cache
+                    .as_ref()
+                    .map(|cache| cache.rows.clone())
+                    .unwrap_or_else(|| Arc::from([]))
+            } else {
+                // The preview cache is an `Rc<RefCell<..>>` the paint phase also reads; borrowing it
+                // here is a short read that ends before any row closure is built.
+                let previews_for_filter = self.flat_preview_cache.clone();
+                let match_preview = FLAT_FILTER_MATCHES_PREVIEW && !filter.is_empty();
+                let ordered = self
+                    .flat_projection_cache
+                    .as_ref()
+                    .map(|cache| cache.rows.clone())
+                    .unwrap_or_else(|| Arc::from([]));
+                // The filter matches the *painted* name -- the virtual mirror name for a managed
+                // entry -- exactly as the tree's own filter does, so a query cannot select a row
+                // that then shows no mark, and a Temporary file is found by the name the reader
+                // knows it by. It also matches the preview line when one has been read: a row kept
+                // for it marks the text that kept it.
+                let filtered_rows: Arc<[VaultNode]> = Arc::from(
+                    ordered
+                        .iter()
+                        .filter(|node| {
+                            if flat_node_display_name(&external_entries, node)
+                                .to_lowercase()
+                                .contains(&filter)
+                            {
+                                return true;
+                            }
+                            match_preview
+                                && previews_for_filter
+                                    .borrow()
+                                    .get(&node.relative_path)
+                                    .and_then(|entry| entry.preview.as_ref())
+                                    .is_some_and(|preview| preview.to_lowercase().contains(&filter))
+                        })
+                        .cloned()
+                        .collect::<Vec<_>>(),
+                );
+                self.flat_filtered_cache = Some(FlatFilteredCache {
+                    tree_version,
+                    tree_nodes: self.vault.tree.nodes.clone(),
+                    sort_mode,
+                    manual_epoch,
+                    filter: filter.clone(),
+                    display_epoch,
+                    preview_epoch,
+                    rows: filtered_rows.clone(),
+                });
+                filtered_rows
+            }
+        };
+        let rows_unchanged = self
+            .flat_list_synced_rows
+            .as_ref()
+            .is_some_and(|synced| Arc::ptr_eq(synced, &rows));
+        if !rows_unchanged {
+            self.sync_flat_list_rows(&rows);
+            self.flat_list_synced_rows = Some(rows.clone());
+        }
         self.restore_pending_flat_scroll(&rows);
         self.reveal_pending_flat_file(&rows);
 
@@ -21735,9 +21891,13 @@ impl WorkspaceWindow {
     /// is the one place a user has to go looking for it. Outward chevrons mean "there are collapsed
     /// folders, push them all open"; inward chevrons mean "there are open folders, pull them shut".
     fn collapse_tree_button(&self, cx: &mut Context<Self>) -> gpui::Stateful<gpui::Div> {
-        let any_expanded = self.vault.tree.nodes.iter().any(|node| {
-            matches!(&node.kind, VaultNodeKind::Folder)
-                && self.vault.expanded.contains(node.relative_path.0.as_str())
+        // Check the small expanded set against the indexed snapshot instead of scanning all 54k
+        // tree nodes on every painted frame.
+        let any_expanded = self.vault.expanded.iter().any(|path| {
+            self.vault
+                .tree
+                .by_path(&VaultRelativePath(path.clone().into()))
+                .is_some_and(|node| matches!(&node.kind, VaultNodeKind::Folder))
         });
         let tooltip = if any_expanded {
             tr("Collapse all folders")
@@ -24709,11 +24869,13 @@ impl WorkspaceWindow {
         // Built before the chain, like the speaker: one value, read once, so the bar cannot paint a
         // counter from one frame and a message from another.
         let find_readout = self.find_status_readout();
-        let save = self
-            .vault
-            .active_document
-            .and_then(|id| self.vault.documents.get(&id))
-            .map_or(tr("Ready"), |doc| save_label(&doc.disk.save_state));
+        let save = status_bar_readout_label(
+            self.vault
+                .active_document
+                .and_then(|id| self.vault.documents.get(&id))
+                .map(|doc| &doc.disk.save_state),
+            self.search.indexing,
+        );
         let (document_stats, selection_stats) = if readouts
             && let Some(document_id) = self.vault.active_document
             && let Some(document) = self.vault.documents.get(&document_id)

@@ -5,6 +5,9 @@ use std::{collections::HashMap, path::Path};
 
 pub fn build_correction_snapshot(path: &Path) -> Result<CorrectionSnapshot, String> {
     let connection = Connection::open(path).map_err(|error| error.to_string())?;
+    connection
+        .busy_timeout(crate::CONNECTION_BUSY_TIMEOUT)
+        .map_err(|error| error.to_string())?;
     build_correction_snapshot_from_connection(&connection)
 }
 

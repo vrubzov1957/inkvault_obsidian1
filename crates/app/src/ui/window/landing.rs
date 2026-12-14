@@ -967,6 +967,43 @@ impl LandingWindow {
                 &[("error", &error.to_string())],
             ));
         }
+        self.busy_recent.remove(path);
+        // Removing a vault from the list is a privacy/space decision as much as a history edit: its
+        // derived SQLite index (which holds the full text), session and owner record should not stay
+        // on disk. The cleanup runs off the UI thread and refuses to touch a cache whose instance
+        // lock is still held by an open window; the source vault is never touched.
+        let cleanup_path = path.to_path_buf();
+        let cleanup_label = path.to_string_lossy().to_string();
+        if let Err(error) = std::thread::Builder::new()
+            .name("inkvault-vault-cache-cleanup".into())
+            .spawn(move || {
+                use inkvault_core::vault::VaultCacheCleanup;
+                match inkvault_core::vault::remove_vault_cache(&cleanup_path) {
+                    Ok(VaultCacheCleanup::Removed { path, bytes }) => tracing::info!(
+                        path = %path.display(),
+                        bytes,
+                        vault = %cleanup_label,
+                        "removed derived cache for forgotten vault"
+                    ),
+                    Ok(VaultCacheCleanup::Missing { .. }) => tracing::debug!(
+                        vault = %cleanup_label,
+                        "forgotten vault had no derived cache"
+                    ),
+                    Ok(VaultCacheCleanup::Busy { owner, .. }) => tracing::info!(
+                        vault = %cleanup_label,
+                        owner = ?owner,
+                        "kept derived cache for forgotten vault because it is still open"
+                    ),
+                    Err(error) => tracing::warn!(
+                        vault = %cleanup_label,
+                        %error,
+                        "could not remove derived cache for forgotten vault"
+                    ),
+                }
+            })
+        {
+            tracing::warn!(%error, "could not start derived vault cache cleanup thread");
+        }
         self.vault_manager_menu = None;
         cx.notify();
     }

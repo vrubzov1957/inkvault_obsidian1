@@ -8,7 +8,6 @@ use std::{
     collections::HashMap,
     fs,
     path::{Path, PathBuf},
-    sync::Arc,
 };
 
 const IGNORED_DIRS: &[&str] = &[".git", ".obsidian", ".inkvault"];
@@ -168,12 +167,12 @@ pub(crate) fn scan_vault_preserving_ids(
             .then_with(|| a.name.cmp(&b.name))
     });
     let root_children = children.remove(&None).unwrap_or_default();
-    Ok(VaultTreeSnapshot {
+    Ok(VaultTreeSnapshot::from_parts(
         version,
-        nodes: Arc::from(nodes),
-        root_children: Arc::from(root_children),
-        unsupported: Arc::from(unsupported),
-    })
+        nodes,
+        root_children,
+        unsupported,
+    ))
 }
 
 fn stable_id(

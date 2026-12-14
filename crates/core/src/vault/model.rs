@@ -3,7 +3,7 @@ use crate::{
     vault::storage::{StorageLocation, UnsupportedReason},
 };
 use serde::{Deserialize, Serialize};
-use std::{sync::Arc, time::SystemTime};
+use std::{collections::HashMap, sync::Arc, time::SystemTime};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ImageKind {
@@ -52,31 +52,78 @@ pub struct UnsupportedEntry {
     pub reason: UnsupportedReason,
 }
 
+/// O(1) lookup tables over one immutable snapshot.
+///
+/// A large vault has tens of thousands of nodes and the window asks `node(id)` / `by_path(path)` on
+/// every frame, every reconcile and every preview sweep. Linear scans turned those paths into
+/// O(nodes) work per row; the maps are built once when the snapshot is assembled and cloned through
+/// the same `Arc` as the node list.
+#[derive(Clone, Debug, Default)]
+struct VaultTreeIndex {
+    by_id: HashMap<FileId, usize>,
+    by_path: HashMap<VaultRelativePath, usize>,
+}
+
+impl VaultTreeIndex {
+    fn build(nodes: &[VaultNode]) -> Self {
+        let mut index = Self {
+            by_id: HashMap::with_capacity(nodes.len()),
+            by_path: HashMap::with_capacity(nodes.len()),
+        };
+        for (position, node) in nodes.iter().enumerate() {
+            index.by_id.insert(node.id, position);
+            index.by_path.insert(node.relative_path.clone(), position);
+        }
+        index
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct VaultTreeSnapshot {
     pub version: u64,
     pub nodes: Arc<[VaultNode]>,
     pub root_children: Arc<[FileId]>,
     pub unsupported: Arc<[UnsupportedEntry]>,
+    index: Arc<VaultTreeIndex>,
 }
 
 impl VaultTreeSnapshot {
+    /// Assemble a snapshot and its O(1) lookup tables in one pass over the nodes.
+    #[must_use]
+    pub fn from_parts(
+        version: u64,
+        nodes: impl Into<Arc<[VaultNode]>>,
+        root_children: impl Into<Arc<[FileId]>>,
+        unsupported: impl Into<Arc<[UnsupportedEntry]>>,
+    ) -> Self {
+        let nodes = nodes.into();
+        let index = Arc::new(VaultTreeIndex::build(&nodes));
+        Self {
+            version,
+            nodes,
+            root_children: root_children.into(),
+            unsupported: unsupported.into(),
+            index,
+        }
+    }
+
     #[must_use]
     pub fn empty() -> Self {
-        Self {
-            version: 0,
-            nodes: Arc::from([]),
-            root_children: Arc::from([]),
-            unsupported: Arc::from([]),
-        }
+        Self::from_parts(0, Arc::from([]), Arc::from([]), Arc::from([]))
     }
     #[must_use]
     pub fn node(&self, id: FileId) -> Option<&VaultNode> {
-        self.nodes.iter().find(|n| n.id == id)
+        self.index
+            .by_id
+            .get(&id)
+            .and_then(|position| self.nodes.get(*position))
     }
     #[must_use]
     pub fn by_path(&self, path: &VaultRelativePath) -> Option<&VaultNode> {
-        self.nodes.iter().find(|n| &n.relative_path == path)
+        self.index
+            .by_path
+            .get(path)
+            .and_then(|position| self.nodes.get(*position))
     }
 }
 

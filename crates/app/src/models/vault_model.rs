@@ -114,6 +114,9 @@ impl VaultModel {
         // stale id in a tab/document makes the freshly renamed note look impossible to reopen.
         // Remap every navigation/document identity by the old authoritative path before swapping
         // snapshots. Relative paths remain the durable cross-reconcile identity.
+        //
+        // Snapshot lookups are O(1) now, so the whole remap is one linear pass over the old nodes
+        // instead of the quadratic path scan that froze a 54k-node vault on the first reconcile.
         let mut id_remap = self
             .tree
             .nodes
@@ -165,7 +168,9 @@ impl VaultModel {
                 .collect();
         }
 
-        self.quick_open.replace_items(path_items(&tree));
+        if !quick_open_projection_unchanged(&self.tree, &tree) {
+            self.quick_open.replace_items(path_items(&tree));
+        }
         self.tree = tree;
         self.sync_active_document();
     }
@@ -777,6 +782,44 @@ fn path_items(tree: &VaultTreeSnapshot) -> Vec<PathItem> {
         .collect()
 }
 
+/// Whether two snapshots project to the same Quick Open items for plain vaults.
+///
+/// A watcher full reconcile rebuilds the snapshot even when no path, name, kind or identity that
+/// Quick Open reads has changed. Re-injecting 54k items into Nucleo on the UI thread for an
+/// unchanged projection was pure latency; image-only changes do not affect Quick Open because
+/// images are intentionally absent from `path_items`.
+fn quick_open_projection_unchanged(old: &VaultTreeSnapshot, new: &VaultTreeSnapshot) -> bool {
+    fn path_kind(kind: &VaultNodeKind) -> Option<PathItemKind> {
+        match kind {
+            VaultNodeKind::Markdown => Some(PathItemKind::Markdown),
+            VaultNodeKind::Folder => Some(PathItemKind::Folder),
+            VaultNodeKind::Image(_) => None,
+        }
+    }
+    let mut old_quick = 0usize;
+    for node in old.nodes.iter() {
+        let Some(kind) = path_kind(&node.kind) else {
+            continue;
+        };
+        old_quick += 1;
+        let Some(candidate) = new.by_path(&node.relative_path) else {
+            return false;
+        };
+        if candidate.id != node.id
+            || candidate.name != node.name
+            || path_kind(&candidate.kind) != Some(kind)
+        {
+            return false;
+        }
+    }
+    let new_quick = new
+        .nodes
+        .iter()
+        .filter(|node| path_kind(&node.kind).is_some())
+        .count();
+    old_quick == new_quick
+}
+
 /// Which tabs a bulk close is aimed at, relative to the tab the gesture started from.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum TabCloseScope {
@@ -1234,5 +1277,93 @@ mod tests {
     fn removing_every_open_file_leaves_no_tabs() {
         let tabs = vec![tab(1, Some(7), true), tab(2, Some(7), false)];
         assert!(tabs_after_file_removal(tabs, &removal(7)).is_empty());
+    }
+
+    fn projection_node(
+        id: u64,
+        path: &str,
+        kind: VaultNodeKind,
+    ) -> inkvault_core::vault::VaultNode {
+        inkvault_core::vault::VaultNode {
+            id: FileId(id),
+            parent: None,
+            name: path.rsplit('/').next().unwrap_or(path).to_owned(),
+            relative_path: VaultRelativePath(path.into()),
+            kind,
+            flags: inkvault_core::vault::VaultNodeFlags::None,
+            created: None,
+            modified: None,
+            size: 0,
+        }
+    }
+
+    #[test]
+    fn quick_open_projection_reuses_only_when_every_relevant_item_is_identical() {
+        let old = VaultTreeSnapshot::from_parts(
+            1,
+            vec![
+                projection_node(1, "folder", VaultNodeKind::Folder),
+                projection_node(2, "folder/note.md", VaultNodeKind::Markdown),
+                projection_node(
+                    3,
+                    "folder/picture.png",
+                    VaultNodeKind::Image(inkvault_core::vault::ImageKind::Png),
+                ),
+            ],
+            Vec::new(),
+            Vec::new(),
+        );
+        let same_projection = VaultTreeSnapshot::from_parts(
+            2,
+            vec![
+                projection_node(1, "folder", VaultNodeKind::Folder),
+                projection_node(2, "folder/note.md", VaultNodeKind::Markdown),
+                projection_node(
+                    3,
+                    "folder/picture.png",
+                    VaultNodeKind::Image(inkvault_core::vault::ImageKind::Png),
+                ),
+            ],
+            Vec::new(),
+            Vec::new(),
+        );
+        assert!(quick_open_projection_unchanged(&old, &same_projection));
+
+        let renamed = VaultTreeSnapshot::from_parts(
+            3,
+            vec![
+                projection_node(1, "folder", VaultNodeKind::Folder),
+                projection_node(2, "folder/renamed.md", VaultNodeKind::Markdown),
+                projection_node(
+                    3,
+                    "folder/picture.png",
+                    VaultNodeKind::Image(inkvault_core::vault::ImageKind::Png),
+                ),
+            ],
+            Vec::new(),
+            Vec::new(),
+        );
+        assert!(!quick_open_projection_unchanged(&old, &renamed));
+
+        let mut added_image = same_projection.nodes.to_vec();
+        added_image.push(projection_node(
+            4,
+            "folder/second.png",
+            VaultNodeKind::Image(inkvault_core::vault::ImageKind::Png),
+        ));
+        let added_image = VaultTreeSnapshot::from_parts(4, added_image, Vec::new(), Vec::new());
+        assert!(
+            quick_open_projection_unchanged(&old, &added_image),
+            "image-only changes do not alter Quick Open items"
+        );
+
+        let mut added_note = same_projection.nodes.to_vec();
+        added_note.push(projection_node(
+            5,
+            "folder/another.md",
+            VaultNodeKind::Markdown,
+        ));
+        let added_note = VaultTreeSnapshot::from_parts(5, added_note, Vec::new(), Vec::new());
+        assert!(!quick_open_projection_unchanged(&old, &added_note));
     }
 }

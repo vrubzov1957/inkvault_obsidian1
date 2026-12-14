@@ -1,6 +1,8 @@
 # ADR-0055: Iteration 55 corrections — the rail shares the bar's ground and is bounded, indexing reports itself, the sidebar grows a name filter, the find bar centres its hit and hangs its counter off the bar, and a find outline is drawn in the layout that holds it
 
-- Status: Accepted. Extended twice in the same uncommitted iteration-55 change set. A second review
+- Status: Accepted. The indexing-readout clause (§2) is superseded by ADR-0289 (iteration 122): the
+  save/indexing slot again shows live `Indexing files {indexed}/{total}` progress while indexing.
+  Extended twice in the same uncommitted iteration-55 change set. A second review
   round added the four decisions §12–§15, which correct the sidebar filter's row geometry, the plugin
   chooser's bound and fill, and the find bar's scroll target and counter. A third round added §16–§19,
   which make the chooser's command cards non-shrinkable, put the match outline in the layout that owns

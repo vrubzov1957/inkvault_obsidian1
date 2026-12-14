@@ -2677,7 +2677,7 @@ check "Iteration 39 caret reveal is revision-bound cancellable and list-prefix a
 check "Iteration 39 editor pointer and bottom viewport geometry are explicitly owned by the editor surface" bash -c 'gq -q "cursor(CursorStyle::IBeam)" crates/app/src/ui/window && gq -q "ListState viewport stop above the status bar" crates/app/src/ui/window && gq -q "viewport_bottom - 4.0 \* self.app.settings.ui_zoom" crates/app/src/ui/window'
 check "Iteration 39 minimap uses its painted bounds and same-surface mouse lifecycle" bash -c 'gq -q "minimap_interaction_bounds" crates/app/src/ui/window && gq -q "fn minimap_pointer_ratio" crates/app/src/ui/window && gq -A100 "editor-minimap-interaction" crates/app/src/ui/window | grep -q "on_mouse_move" && gq -A100 "editor-minimap-interaction" crates/app/src/ui/window | grep -q "on_mouse_up" && gq -A35 "fn begin_minimap_gesture" crates/app/src/ui/window | grep -q "cancel_pending_caret_reveal"'
 check "Iteration 39 spell checking uses documented macOS and Windows system services with GPUI wavy decoration" bash -c 'gq -q "checkSpellingOfStringStartingAt" crates/app/src/platform/macos.rs && gq -q "automaticallyIdentifiesLanguages" crates/app/src/platform/macos.rs && gq -q "ISpellCheckerFactory" crates/app/src/platform/windows.rs && gq -q "checker.Check" crates/app/src/platform/windows.rs && gq -q "target_os = \"windows\"" crates/app/src/spellcheck.rs && gq -q "System spell checking" crates/app/src/ui/window && gq -q "wavy: true" crates/app/src/ui/editor_block.rs'
-check "Iteration 39 search startup and delta indexing publish only committed reader-visible state" bash -c 'gq -A130 "fn start_initial_index" crates/app/src/ui/window | grep -q "match index_writer.flush()" && gq -A280 "fn reindex_vault_deltas" crates/app/src/ui/window | grep -q "match index_writer.flush()" && gq -A280 "fn reindex_vault_deltas" crates/app/src/ui/window | grep -q "attempt >= 4" && gq -q "ExternalWorkspaceEntryCreated" crates/app/src/ui/window && gq -q "flush_exposes_committed_document_cardinality_for_diagnostics" crates/search-index/src/writer.rs'
+check "Iteration 39 search startup and delta indexing publish only committed reader-visible state" bash -c 'gq -A180 "fn start_initial_index" crates/app/src/ui/window | grep -q "match index_writer.flush()" && gq -A280 "fn reindex_vault_deltas" crates/app/src/ui/window | grep -q "match index_writer.flush()" && gq -A280 "fn reindex_vault_deltas" crates/app/src/ui/window | grep -q "attempt >= 4" && gq -q "ExternalWorkspaceEntryCreated" crates/app/src/ui/window && gq -q "flush_exposes_committed_document_cardinality_for_diagnostics" crates/search-index/src/writer.rs'
 check "Iteration 39 diagnostic search logs expose vault/index cardinality and query lifecycle" bash -c 'gq -q "pub diagnostics: bool" crates/search-index/src/model.rs && gq -q "indexed_documents: usize" crates/search-index/src/model.rs && gq -q "pub fn document_count" crates/search-index/src/lib.rs && gq -q "search worker dispatch" crates/search-index/src/reader.rs && gq -q "search UI dispatch" crates/app/src/ui/window && gq -q "search UI result" crates/app/src/ui/window'
 check "Iteration 39 architecture decision and report are bundled" bash -c 'test -f docs/adr/0030-iteration-39-editor-scroll-minimap-spellcheck-search-consistency.md && gq -q "ADR-0030" docs/adr/README.md && gq -q "35.17. Iteration 39" docs/architecture/inkvault-implementation-foundation-handbook-v1.md && test -f docs/iteration_reports/inkvault-iteration-39-report.md'
 
@@ -4785,7 +4785,7 @@ assert "estimated_height" not in source[menu_start:menu_end], (
 # A rebase moves the ranges and cannot invalidate a cache keyed by the word.
 assert "spellcheck_suggestions" not in body("rebase_spellcheck_cache_after_edit")
 PY55K'
-check "Iteration 55 the bottom bar carries no index readout and its readouts are right-aligned" bash -c 'python3 -S - <<"PY55L"
+check "Iteration 122 the bottom bar carries live indexing progress in the save slot and its readouts are right-aligned" bash -c 'python3 -S - <<"PY55L"
 from pathlib import Path
 source = __import__("window_source").text()
 def body(name):
@@ -4805,13 +4805,20 @@ status = body("render_status")
 # style.
 assert ".justify_end()" in status, "the readouts sit together at the right"
 assert ".justify_between()" not in status, "nothing is pinned against the rail"
-# No indexing readout in the bar at all. The tokens are the ones the removed `let index = ...` block
-# used, and the `indexing` one is the flag itself: mentioning it here is the readout coming back.
-assert "self.search.indexing" not in status, "indexing is not a permanent readout"
-assert "Indexing " not in status
-assert ".child(index)" not in status
-# The event reports itself once, through the notice channel, instead of parking a permanent message
-# on the message line of the bar -- which is a readout, not an event log.
+# Iteration 122 supersedes the ADR-0055 no-index-readout clause: while indexing runs the same
+# save/indexing readout shows live progress (`Indexing files {indexed}/{total}`), with urgent save
+# states still winning. The label helper owns the translated wording and the priority rule.
+assert "status_bar_readout_label(" in status, "the save slot asks the shared indexing/save helper"
+assert "self.search.indexing" in status, "indexing progress reaches the save slot"
+assert ".child(save.to_owned())" in status or "bar.child(save.to_owned())" in status
+bar = Path("crates/app/src/ui/status_bar.rs").read_text()
+assert "pub fn status_bar_readout_label(" in bar
+assert "\"Indexing files {indexed}/{total}\"" in bar
+assert "SaveState::Clean" in bar, "urgent save states must still outrank indexing"
+ru = Path("crates/app/assets/locales/ru.json").read_text()
+assert "\"Indexing files {indexed}/{total}\"" in ru
+# The completion still reports itself once through the notice channel, not as a permanent message on
+# the bar.
 events = body("apply_event")
 assert "\"Indexed {indexed}/{total} notes\"" in events
 assert "tr_args(" in events, "the completion is translated, not an English literal"
@@ -14144,7 +14151,7 @@ assert "stored_len: object.stored_len," in file_io, "load_note_from_storage answ
 assert "modified: None," not in file_io, "load_note_from_storage hard-codes None again"
 
 helpers = text("crates/app/src/ui/window/lifecycle_helpers.rs")
-assert "StoredFileMeta::from_node(&node)" in helpers, "the initial index does not copy the tree node"
+assert "StoredFileMeta::from_node(node)" in helpers, "the initial index does not copy the tree node"
 assert "fn index_document(" not in helpers, "index_document is back, and it invents a timestamp"
 assert helpers.count("mtime_ns: stored.mtime_ns,") == 1, "the initial index does not write the stored pair"
 assert helpers.count("size_bytes: stored.size_bytes,") == 1, "the initial index does not write the stored length"
@@ -15270,6 +15277,35 @@ for invariant in ("**I1**", "**I8**", "**I10**"):
     assert invariant in doc, "the invariant %s is not stated" % invariant
 PY110C'
 
+
+
+check "Iteration 122 large-vault reconcile is linear and snapshot lookups are indexed" bash -c 'python3 -S - <<"PY122A"
+from pathlib import Path
+model = Path("crates/core/src/vault/model.rs").read_text()
+assert "struct VaultTreeIndex" in model
+assert "by_id: HashMap<FileId, usize>" in model
+assert "by_path: HashMap<VaultRelativePath, usize>" in model
+assert "self.nodes.iter().find" not in model, "snapshot lookups must not scan linearly"
+vault_model = Path("crates/app/src/models/vault_model.rs").read_text()
+assert "quick_open_projection_unchanged(" in vault_model
+assert vault_model.count("tree.by_path(&old.relative_path)") == 1
+PY122A'
+check "Iteration 122 sidebar tree and flat projections are cached per snapshot/epoch" bash -c 'gq -q "struct FlatProjectionCache" crates/app/src/ui/window && gq -q "struct FlatFilteredCache" crates/app/src/ui/window && gq -q "struct TreeChildCountsCache" crates/app/src/ui/window && gq -q "flat_list_synced_rows" crates/app/src/ui/window && gq -q "flat_projection_cache" crates/app/src/ui/window'
+check "Iteration 122 initial indexing audits metadata first and the writer batches upserts" bash -c 'gq -q "audit_documents(expected_documents)" crates/app/src/ui/window/lifecycle_helpers.rs && gq -q "unchanged" crates/app/src/ui/window/lifecycle_helpers.rs && gq -q "upsert_many" crates/search-index/src/lib.rs crates/search-index/src/writer.rs && gq -q "CONNECTION_BUSY_TIMEOUT" crates/search-index/src/lib.rs && gq -q "prepare_connection" crates/search-index/src/schema.rs'
+check "Iteration 122 forgetting a vault launches a locked background derived-cache cleanup" bash -c 'gq -q "pub fn remove_vault_cache" crates/core/src/vault/lock.rs && gq -q "pub enum VaultCacheCleanup" crates/core/src/vault/lock.rs && gq -q "remove_vault_cache(&cleanup_path)" crates/app/src/ui/window/landing.rs && gq -q "inkvault-vault-cache-cleanup" crates/app/src/ui/window/landing.rs && gq -q "VaultCacheCleanup::Busy" crates/app/src/ui/window/landing.rs'
+
+
+check "Iteration 122 the decision records, worklog and report are bundled" bash -c 'python3 -S - <<"PY122E"
+from pathlib import Path
+import re
+adr = "0289-iteration-122-huge-vaults-reconcile-linearly-index-in-batches-show-live-progress-and-free-forgotten-caches.md"
+assert ("docs/adr/" + adr) and Path("docs/adr/" + adr).is_file()
+assert adr in Path("docs/adr/README.md").read_text()
+assert "## Iteration 122 " in Path("CHANGELOG.md").read_text()
+assert Path("docs/working/inkvault-iteration-122-worklog.md").is_file()
+report = Path("docs/iteration_reports/inkvault-iteration-122-report.md").read_text()
+assert "## Status" in report and re.search(r"\*\*(SUCCESS|PARTIAL|BLOCKED)\*\*", report)
+PY122E'
 
 
 # --- Worker: report and stop -------------------------------------------------

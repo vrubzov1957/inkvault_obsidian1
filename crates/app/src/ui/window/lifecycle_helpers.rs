@@ -190,30 +190,70 @@ pub(super) fn start_initial_index(
 ) {
     thread::Builder::new().name("inkvault-initial-index".into()).spawn(move || {
         let redact_sensitive = storage.kind() == inkvault_core::vault::storage::VaultStorageKind::CryptomatorV8;
-        let notes = tree
-            .nodes
-            .iter()
-            .filter(|node| matches!(&node.kind, VaultNodeKind::Markdown))
-            .filter(|node| {
-                external_display_names
+        let is_indexed_note = |node: &inkvault_core::vault::VaultNode| {
+            matches!(&node.kind, VaultNodeKind::Markdown)
+                && external_display_names
                     .as_ref()
                     .is_none_or(|names| names.contains_key(&node.relative_path))
+        };
+        let total = tree.nodes.iter().filter(|node| is_indexed_note(node)).count();
+        // Consult committed metadata before reading any body. A large vault that was already
+        // indexed with matching (mtime, size) pairs then opens without re-reading ~741 MB and
+        // re-upserting 54k FTS rows. Missing/outdated rows still take the full read-and-upsert
+        // path below, and an audit failure falls back to indexing everything.
+        let expected_documents = tree
+            .nodes
+            .iter()
+            .filter(|node| is_indexed_note(node))
+            .map(|node| {
+                let stored = StoredFileMeta::from_node(node);
+                let mtime_ns = stored.mtime_ns;
+                let size_bytes = stored.size_bytes;
+                inkvault_search_index::IndexExpectedDocument {
+                    relative_path: node.relative_path.0.to_string(),
+                    mtime_ns,
+                    size_bytes,
+                }
             })
-            .cloned()
             .collect::<Vec<_>>();
-        let total = notes.len();
+        let pending = index_writer.audit_documents(expected_documents).ok().map(|audit| {
+            audit
+                .missing_paths
+                .into_iter()
+                .chain(audit.outdated_paths)
+                .collect::<HashSet<_>>()
+        });
         let mut indexed = 0usize;
         let mut failed = 0usize;
+        let mut processed = 0usize;
+        let mut unchanged = 0usize;
         if diagnostics {
             tracing::debug!(
                 target: "inkvault::search",
                 total,
+                pending = pending.as_ref().map_or(total, HashSet::len),
                 backend = ?storage.kind(),
                 "initial search indexing started"
             );
-            eprintln!("[search-telemetry] initial-index start total_files={}", total);
+            eprintln!(
+                "[search-telemetry] initial-index start total_files={} pending={}",
+                total,
+                pending.as_ref().map_or(total, HashSet::len)
+            );
         }
-        for (position, node) in notes.into_iter().enumerate() {
+        for node in tree.nodes.iter().filter(|node| is_indexed_note(node)) {
+            processed += 1;
+            if pending
+                .as_ref()
+                .is_some_and(|paths| !paths.contains(node.relative_path.0.as_str()))
+            {
+                indexed += 1;
+                unchanged += 1;
+                if processed.is_multiple_of(32) || processed == total {
+                    let _ = tx.try_send(AppEvent::IndexProgress { indexed: processed, total });
+                }
+                continue;
+            }
             let loaded = match load_note_from_storage(storage.as_ref(), &node.relative_path) {
                 Ok(loaded) => loaded,
                 Err(error) => {
@@ -223,8 +263,7 @@ pub(super) fn start_initial_index(
                     } else {
                         tracing::warn!(relative_path = %node.relative_path.0, %error, "initial search indexing skipped unreadable note");
                     }
-                    let processed = position + 1;
-                    if processed % 32 == 0 || processed == total {
+                    if processed.is_multiple_of(32) || processed == total {
                         let _ = tx.try_send(AppEvent::IndexProgress { indexed: processed, total });
                     }
                     continue;
@@ -245,7 +284,7 @@ pub(super) fn start_initial_index(
             // first health audit a no-op instead of a full reindex of every note (ADR-0234). The
             // storage's answer would be the same two numbers for a plain vault; taking them from the
             // node keeps a scan and an index write in step even when a file changes between the two.
-            let stored = StoredFileMeta::from_node(&node);
+            let stored = StoredFileMeta::from_node(node);
             let document = IndexDocument {
                 relative_path: node.relative_path.0.to_string(),
                 file_name,
@@ -271,8 +310,7 @@ pub(super) fn start_initial_index(
                     }
                 }
             }
-            let processed = position + 1;
-            if processed % 32 == 0 || processed == total {
+            if processed.is_multiple_of(32) || processed == total {
                 let _ = tx.try_send(AppEvent::IndexProgress { indexed: processed, total });
             }
         }
@@ -287,11 +325,12 @@ pub(super) fn start_initial_index(
                         indexed,
                         total,
                         failed,
+                        unchanged,
                         "initial search indexing committed"
                     );
                     eprintln!(
-                        "[search-telemetry] initial-index committed indexed={} total={} failed={}",
-                        indexed, total, failed
+                        "[search-telemetry] initial-index committed indexed={} total={} failed={} unchanged={}",
+                        indexed, total, failed, unchanged
                     );
                 }
                 let _ = tx.send_blocking(AppEvent::IndexChanged);

@@ -167,12 +167,25 @@ fn writer_loop(
                 IndexCommand::Shutdown => return,
             }
         }
-        for (_, doc) in latest_upserts {
-            if let Err(error) = database.upsert(&doc) {
-                if redact_sensitive {
-                    tracing::error!(backend = "encrypted", "search index upsert failed");
-                } else {
-                    tracing::error!(%error, path = %doc.relative_path, "search index upsert failed");
+        let documents = latest_upserts.into_values().collect::<Vec<_>>();
+        if !documents.is_empty()
+            && let Err(batch_error) = database.upsert_many(&documents)
+        {
+            if redact_sensitive {
+                tracing::warn!(
+                    backend = "encrypted",
+                    "batched search index upsert failed; retrying per document"
+                );
+            } else {
+                tracing::warn!(%batch_error, count = documents.len(), "batched search index upsert failed; retrying per document");
+            }
+            for doc in documents {
+                if let Err(error) = database.upsert(&doc) {
+                    if redact_sensitive {
+                        tracing::error!(backend = "encrypted", "search index upsert failed");
+                    } else {
+                        tracing::error!(%error, path = %doc.relative_path, "search index upsert failed");
+                    }
                 }
             }
         }
@@ -415,6 +428,32 @@ mod tests {
         assert_eq!(second.outdated_paths, Vec::<String>::new());
         assert_eq!(second.missing_paths, Vec::<String>::new());
         assert_eq!(second.stale_paths, Vec::<String>::new());
+        writer.shutdown();
+    }
+
+    #[test]
+    fn a_large_queue_is_drained_through_batched_upserts() {
+        let temp = tempdir().expect("temporary index directory");
+        let path = temp.path().join("search.sqlite3");
+        let writer = IndexWriter::spawn(path.clone(), 512).expect("index writer");
+        for index in 0..320 {
+            writer
+                .upsert_latest(document(
+                    &format!("note-{index}.md"),
+                    &format!("queuedbody{index}token"),
+                ))
+                .expect("queue upsert");
+        }
+        writer.flush().expect("flush index writer");
+        let reader = SearchDatabase::open(&path).expect("fresh reader");
+        assert_eq!(reader.document_count().expect("document count"), 320);
+        assert_eq!(
+            reader
+                .search(QueryGeneration(1), "queuedbody319token")
+                .expect("search")
+                .len(),
+            1
+        );
         writer.shutdown();
     }
 }

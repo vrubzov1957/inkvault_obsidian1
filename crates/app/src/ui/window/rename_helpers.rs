@@ -274,16 +274,16 @@ mod tests {
             modified: None,
             size: 0,
         };
-        let tree = VaultTreeSnapshot {
-            version: 1,
-            nodes: Arc::from(vec![
+        let tree = VaultTreeSnapshot::from_parts(
+            1,
+            Arc::from(vec![
                 node(1, "notes/Obsidian.md"),
                 node(2, "notes/Other.md"),
                 node(3, "archive/Obsidian.md"),
             ]),
-            root_children: Arc::from([]),
-            unsupported: Arc::from([]),
-        };
+            Arc::from([]),
+            Arc::from([]),
+        );
         let source = VaultRelativePath("notes/Other.md".into());
         assert!(
             rename_target_conflicts(&tree, &source, "Obsidian", true),

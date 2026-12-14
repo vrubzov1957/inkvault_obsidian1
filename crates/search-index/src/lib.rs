@@ -30,7 +30,12 @@ use rusqlite::{Connection, Row, params};
 use std::{
     path::{Path, PathBuf},
     sync::Arc,
+    time::Duration,
 };
+
+/// How long a connection waits for the other SQLite connection (writer, reader, spelling vocab or
+/// the temporary correction snapshot) before reporting `database is locked`.
+pub(crate) const CONNECTION_BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 
 fn remove_database_files(path: &Path) -> IndexResult<()> {
     let wal = PathBuf::from(format!("{}-wal", path.display()));
@@ -200,15 +205,28 @@ impl SearchDatabase {
     pub fn open_encrypted(path: impl AsRef<Path>, key: &[u8; 32]) -> IndexResult<Self> {
         let path = path.as_ref();
         let mut connection = encrypted::open_connection(path, key)?;
-        let initialized = schema::initialize(&connection).is_ok()
-            && schema::validate(&connection).unwrap_or(false);
-        if !initialized {
-            drop(connection);
-            remove_database_files(path).map_err(|_| SearchError::EncryptedCacheUnavailable)?;
-            connection = encrypted::open_connection(path, key)?;
-            schema::initialize(&connection).map_err(|_| SearchError::EncryptedCacheUnavailable)?;
-            if !schema::validate(&connection).map_err(|_| SearchError::EncryptedCacheUnavailable)? {
-                return Err(SearchError::EncryptedCacheUnavailable);
+        connection
+            .busy_timeout(CONNECTION_BUSY_TIMEOUT)
+            .map_err(|_| SearchError::EncryptedCacheUnavailable)?;
+        let already_valid = schema::validate(&connection).unwrap_or(false)
+            && schema::prepare_connection(&connection).is_ok();
+        if !already_valid {
+            let initialized = schema::initialize(&connection).is_ok()
+                && schema::validate(&connection).unwrap_or(false);
+            if !initialized {
+                drop(connection);
+                remove_database_files(path).map_err(|_| SearchError::EncryptedCacheUnavailable)?;
+                connection = encrypted::open_connection(path, key)?;
+                connection
+                    .busy_timeout(CONNECTION_BUSY_TIMEOUT)
+                    .map_err(|_| SearchError::EncryptedCacheUnavailable)?;
+                schema::initialize(&connection)
+                    .map_err(|_| SearchError::EncryptedCacheUnavailable)?;
+                if !schema::validate(&connection)
+                    .map_err(|_| SearchError::EncryptedCacheUnavailable)?
+                {
+                    return Err(SearchError::EncryptedCacheUnavailable);
+                }
             }
         }
         Ok(Self { connection })
@@ -228,28 +246,46 @@ impl SearchDatabase {
         }
 
         let mut connection = Connection::open(path)?;
+        connection.busy_timeout(CONNECTION_BUSY_TIMEOUT)?;
         let version = schema::version(&connection)?;
         let incompatible = version != 0 && version != schema::SCHEMA_VERSION;
         let unversioned_existing = version == 0 && schema::contains_index_objects(&connection)?;
-        if incompatible || unversioned_existing {
+        let rebuild = incompatible || unversioned_existing;
+        if rebuild {
             tracing::warn!(path = %path.display(), version, "rebuilding disposable search index with incompatible schema");
             drop(connection);
             remove_database_files(path)?;
             connection = Connection::open(path)?;
+            connection.busy_timeout(CONNECTION_BUSY_TIMEOUT)?;
         }
 
-        if let Err(error) = schema::initialize(&connection) {
-            tracing::warn!(path = %path.display(), %error, "search index initialization failed; rebuilding disposable cache once");
+        if rebuild || version == 0 {
+            if let Err(error) = schema::initialize(&connection) {
+                tracing::warn!(path = %path.display(), %error, "search index initialization failed; rebuilding disposable cache once");
+                drop(connection);
+                remove_database_files(path)?;
+                connection = Connection::open(path)?;
+                connection.busy_timeout(CONNECTION_BUSY_TIMEOUT)?;
+                schema::initialize(&connection)?;
+            }
+        } else {
+            // A healthy database already carries its schema and WAL mode. Only the connection-local
+            // pragmas are applied here; a write lock is never taken just to open a reader.
+            schema::prepare_connection(&connection)?;
+        }
+        if !schema::validate(&connection)? {
+            tracing::warn!(path = %path.display(), "search schema failed validation; rebuilding disposable cache once");
             drop(connection);
             remove_database_files(path)?;
             connection = Connection::open(path)?;
+            connection.busy_timeout(CONNECTION_BUSY_TIMEOUT)?;
             schema::initialize(&connection)?;
-        }
-        if !schema::validate(&connection)? {
-            return Err(SearchError::WorkerInit(format!(
-                "search schema failed validation at {}",
-                path.display()
-            )));
+            if !schema::validate(&connection)? {
+                return Err(SearchError::WorkerInit(format!(
+                    "search schema failed validation at {}",
+                    path.display()
+                )));
+            }
         }
         Ok(Self { connection })
     }
@@ -297,6 +333,68 @@ impl SearchDatabase {
         )?;
         tx.commit()?;
         Ok(id)
+    }
+
+    /// Apply a batch of note upserts inside one transaction with cached statements.
+    ///
+    /// Initial indexing used to commit one transaction per note (54k commits for the measurement
+    /// vault). Batching the writer's drained queue amortises the commit and lets SQLite consume the
+    /// FTS inserts in pages. Any error rolls the whole batch back; the writer falls back to
+    /// per-document upserts so one bad row still names itself in the log.
+    pub fn upsert_many(&self, documents: &[IndexDocument]) -> IndexResult<()> {
+        if documents.is_empty() {
+            return Ok(());
+        }
+        let tx = self.connection.unchecked_transaction()?;
+        {
+            let mut find = tx.prepare_cached("SELECT id FROM files WHERE rel_path=?1")?;
+            let mut update = tx.prepare_cached(
+                "UPDATE files SET file_name=?2,title=?3,mtime_ns=?4,size_bytes=?5,content_hash=?6 WHERE id=?1",
+            )?;
+            let mut delete_fts = tx.prepare_cached("DELETE FROM notes_fts WHERE rowid=?1")?;
+            let mut insert_file = tx.prepare_cached(
+                "INSERT INTO files(rel_path,file_name,title,mtime_ns,size_bytes,content_hash) VALUES(?1,?2,?3,?4,?5,?6)",
+            )?;
+            let mut insert_fts = tx.prepare_cached(
+                "INSERT INTO notes_fts(rowid,file_name,title,rel_path,body) VALUES(?1,?2,?3,?4,?5)",
+            )?;
+            for doc in documents {
+                let existing = find
+                    .query_row([&doc.relative_path], |row| row.get::<_, i64>(0))
+                    .ok();
+                let id = if let Some(id) = existing {
+                    update.execute(params![
+                        id,
+                        doc.file_name,
+                        doc.title,
+                        doc.mtime_ns,
+                        doc.size_bytes,
+                        doc.content_hash
+                    ])?;
+                    delete_fts.execute([id])?;
+                    id
+                } else {
+                    insert_file.execute(params![
+                        doc.relative_path,
+                        doc.file_name,
+                        doc.title,
+                        doc.mtime_ns,
+                        doc.size_bytes,
+                        doc.content_hash
+                    ])?;
+                    tx.last_insert_rowid()
+                };
+                insert_fts.execute(params![
+                    id,
+                    doc.file_name,
+                    doc.title,
+                    doc.relative_path,
+                    doc.body
+                ])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
     }
 
     pub(crate) fn id_for_path(&self, path: &str) -> IndexResult<i64> {
@@ -999,5 +1097,70 @@ mod tests {
         assert_eq!(stats.matched_files, 1);
         assert_eq!(hits.len(), 3);
         assert!(hits.iter().all(|hit| hit.match_range.is_some()));
+    }
+
+    fn batch_document(path: &str, body: &str) -> IndexDocument {
+        IndexDocument {
+            relative_path: path.into(),
+            file_name: path.into(),
+            title: None,
+            body: body.into(),
+            mtime_ns: 10,
+            size_bytes: body.len() as i64,
+            content_hash: None,
+        }
+    }
+
+    #[test]
+    fn upsert_many_commits_every_document_and_updates_existing_rows() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let database = SearchDatabase::open(dir.path().join("index.sqlite")).expect("open");
+        let documents = (0..40)
+            .map(|index| {
+                batch_document(&format!("note-{index}.md"), &format!("batch-word-{index}"))
+            })
+            .collect::<Vec<_>>();
+        database.upsert_many(&documents).expect("batch insert");
+        assert_eq!(database.document_count().expect("count"), 40);
+        let hits = database
+            .search(QueryGeneration(1), "batch-word-17")
+            .expect("search inserted batch");
+        assert_eq!(hits.len(), 1);
+
+        let updated = vec![batch_document("note-17.md", "replaced-body-marker")];
+        database.upsert_many(&updated).expect("batch update");
+        assert_eq!(database.document_count().expect("count"), 40);
+        assert!(
+            database
+                .search(QueryGeneration(2), "batch-word-17")
+                .expect("search old body")
+                .is_empty()
+        );
+        assert_eq!(
+            database
+                .search(QueryGeneration(3), "replaced-body-marker")
+                .expect("search new body")
+                .len(),
+            1
+        );
+    }
+
+    #[test]
+    fn opening_a_reader_takes_no_schema_write_lock_during_a_writer_transaction() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("index.sqlite");
+        let database = SearchDatabase::open(&path).expect("create schema");
+        database
+            .upsert_many(&[batch_document("one.md", "one body")])
+            .expect("seed");
+        // Hold a write transaction on another connection: a reader open that executes schema
+        // DDL/PRAGMA journal_mode would now fail or block with `database is locked`.
+        let writer = Connection::open(&path).expect("blocker connection");
+        writer
+            .execute_batch("BEGIN IMMEDIATE;")
+            .expect("reserve write lock");
+        let reader = SearchDatabase::open(&path).expect("reader open must not write schema");
+        assert_eq!(reader.document_count().expect("reader count"), 1);
+        writer.execute_batch("ROLLBACK;").expect("release lock");
     }
 }
