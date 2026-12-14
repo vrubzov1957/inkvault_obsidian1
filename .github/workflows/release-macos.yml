@@ -44,6 +44,8 @@ jobs:
           cargo install cargo-packager --version 0.11.8 --locked
       - name: Release checks
         shell: bash
+        env:
+          INKVAULT_BUILD_COMMIT: ${{ github.sha }}
         run: |
           cargo fmt --all --check
           cargo test --workspace --locked
@@ -77,6 +79,7 @@ jobs:
           MACOSX_DEPLOYMENT_TARGET: '15.0'
           # Fail the release instead of silently shipping an unnotarized disk image.
           INKVAULT_REQUIRE_NOTARIZATION: '1'
+          INKVAULT_BUILD_COMMIT: ${{ github.sha }}
         run: |
           test -n "$APPLE_SIGNING_IDENTITY"
           test -n "$APPLE_ID"

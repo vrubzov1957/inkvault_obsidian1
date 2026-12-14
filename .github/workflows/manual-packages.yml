@@ -33,6 +33,8 @@ jobs:
         run: cargo metadata --format-version 1 --locked > /dev/null
       - name: Build release binary
         shell: bash
+        env:
+          INKVAULT_BUILD_COMMIT: ${{ github.sha }}
         run: cargo build -p inkvault-app --release --locked
       - name: Create portable archive
         shell: bash
@@ -61,6 +63,8 @@ jobs:
       # checksums and the archive against the folder without rebuilding.
       - name: Build, verify and stage the program folder and archive
         shell: bash
+        env:
+          INKVAULT_BUILD_COMMIT: ${{ github.sha }}
         run: |
           bash ./scripts/package_windows.sh
           bash ./scripts/package_windows.sh --verify-only
@@ -83,6 +87,7 @@ jobs:
       - name: Build, ad-hoc sign and verify the app, DMG and portable archive
         env:
           MACOSX_DEPLOYMENT_TARGET: '15.0'
+          INKVAULT_BUILD_COMMIT: ${{ github.sha }}
         run: bash ./scripts/package_macos.sh
       - uses: actions/upload-artifact@v7.0.1
         with:

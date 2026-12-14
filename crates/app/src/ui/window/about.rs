@@ -34,6 +34,12 @@ pub(super) fn about_facts() -> Vec<AboutFact> {
     } else {
         features.join(", ")
     };
+    let modules = crate::version::build_modules();
+    let modules = if modules.is_empty() {
+        tr("none").to_owned()
+    } else {
+        modules.join(", ")
+    };
     vec![
         AboutFact {
             label: tr("Version"),
@@ -42,6 +48,10 @@ pub(super) fn about_facts() -> Vec<AboutFact> {
         AboutFact {
             label: tr("Release"),
             value: info.release.to_owned(),
+        },
+        AboutFact {
+            label: tr("Build date"),
+            value: info.build_date.to_owned(),
         },
         AboutFact {
             label: tr("Build"),
@@ -54,6 +64,10 @@ pub(super) fn about_facts() -> Vec<AboutFact> {
         AboutFact {
             label: tr("Commit"),
             value: info.commit.to_owned(),
+        },
+        AboutFact {
+            label: tr("Modules"),
+            value: modules,
         },
         AboutFact {
             label: tr("Build features"),
@@ -92,9 +106,11 @@ pub(super) fn about_card(settings: &AppSettings) -> gpui::Div {
                 )
                 .child(
                     div()
+                        .flex_1()
                         .min_w(rems(0.0 / 16.0))
                         .text_size(ui_text_px(settings, 11.5))
                         .text_color(TEXT_MUTED)
+                        .text_right()
                         .child(fact.value),
                 ),
         );
@@ -193,7 +209,7 @@ pub(crate) fn open(settings: AppSettings, cx: &mut App) {
     if focus_existing(cx) {
         return;
     }
-    let bounds = Bounds::centered(None, size(px(440.0), px(430.0)), cx);
+    let bounds = Bounds::centered(None, size(px(460.0), px(540.0)), cx);
     let mut options = crate::bootstrap::about_window_options(bounds, cx);
     if let Some(titlebar) = options.titlebar.as_mut() {
         titlebar.title = Some(tr("About InkVault").into());
@@ -250,6 +266,12 @@ mod tests {
         assert_eq!(
             value(tr("Platform")),
             format!("{} · {}", std::env::consts::OS, std::env::consts::ARCH)
+        );
+        assert_eq!(value(tr("Build date")), info.build_date);
+        assert!(
+            value(tr("Modules")).contains("git-history")
+                && value(tr("Modules")).contains("full-text-search"),
+            "the Modules row must name the compiled-in subsystems"
         );
         assert!(
             value(tr("Release")).contains(info.release),

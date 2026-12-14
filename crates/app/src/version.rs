@@ -73,6 +73,10 @@ pub struct BuildInfo {
     /// passes `GITHUB_SHA` so a downloaded artifact can name its own tree; a local build answers
     /// `unknown` rather than inventing one.
     pub commit: &'static str,
+    /// When this binary was compiled, as `YYYY-MM-DD HH:MM UTC`. Packaging scripts stamp
+    /// `INKVAULT_BUILD_DATE` (honouring `SOURCE_DATE_EPOCH` for reproducible builds); a plain
+    /// cargo build uses the clock when its build script ran.
+    pub build_date: &'static str,
 }
 
 /// The About panel's facts, all of them compile-time constants.
@@ -85,6 +89,7 @@ pub fn build_info() -> BuildInfo {
         profile: env!("INKVAULT_BUILD_PROFILE"),
         target: env!("INKVAULT_BUILD_TARGET"),
         commit: env!("INKVAULT_BUILD_COMMIT"),
+        build_date: env!("INKVAULT_BUILD_DATE"),
     }
 }
 
@@ -114,6 +119,25 @@ pub fn build_features() -> Vec<&'static str> {
         features.push("spelling-en");
     }
     features
+}
+
+/// The product modules compiled into this binary, as short names a bug report can quote.
+///
+/// Unlike [`build_features`] these are not optional Cargo features — they are the subsystems the
+/// app always links from its workspace crates and which a reader may need to name when reporting a
+/// problem. Keeping the list here rather than hand-typed into the About renderer means the panel
+/// and its tests read one answer, and a new module is added in one place.
+#[must_use]
+pub fn build_modules() -> Vec<&'static str> {
+    vec![
+        "editor",
+        "git-history",
+        "full-text-search",
+        "wasm-plugins",
+        "encrypted-vaults",
+        "read-aloud",
+        "spellcheck",
+    ]
 }
 
 #[cfg(test)]
@@ -211,6 +235,34 @@ mod tests {
             !info.commit.is_empty(),
             "a missing commit is spelled `unknown`, never an empty field"
         );
+        // The date is a compile-time UTC stamp, not a blank or a runtime clock read. A caller
+        // may override the exact spelling through `INKVAULT_BUILD_DATE`; the default shape is
+        // `YYYY-MM-DD HH:MM UTC`.
+        assert!(!info.build_date.is_empty(), "the build date is blank");
+        assert!(
+            info.build_date.contains('-'),
+            "not a date: {}",
+            info.build_date
+        );
+        if info.build_date.len() == 20 && info.build_date.ends_with(" UTC") {
+            let bytes = info.build_date.as_bytes();
+            assert!(bytes[..4].iter().all(u8::is_ascii_digit));
+            assert_eq!(bytes[4], b'-');
+            assert_eq!(bytes[7], b'-');
+            assert_eq!(bytes[10], b' ');
+            assert_eq!(bytes[13], b':');
+        }
+    }
+
+    /// The module list is what the About panel names as compiled in, and a duplicate or empty
+    /// entry would make the report ambiguous.
+    #[test]
+    fn the_module_list_is_non_empty_and_unique() {
+        let modules = build_modules();
+        assert!(!modules.is_empty());
+        assert!(modules.iter().all(|module| !module.is_empty()));
+        let unique = modules.iter().collect::<std::collections::HashSet<_>>();
+        assert_eq!(unique.len(), modules.len(), "duplicate module: {modules:?}");
     }
 
     /// The feature list is the app manifest's `[features]` table, and each entry is reported exactly

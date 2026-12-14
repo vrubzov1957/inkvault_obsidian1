@@ -31,7 +31,14 @@
 //! come from Cargo (`CARGO_PKG_VERSION`, the crate name) and a committed copy would be a second
 //! place to keep them in sync.
 
-use std::{env, fmt::Write as _, fs, path::PathBuf};
+use std::{
+    env,
+    fmt::Write as _,
+    fs,
+    path::{Path, PathBuf},
+    process::Command,
+    time::{SystemTime, UNIX_EPOCH},
+};
 
 /// Name shown by Explorer and by the `.md` association dialog.
 const PRODUCT_NAME: &str = "InkVault";
@@ -43,6 +50,9 @@ const ITERATION_KEY: &str = "iteration";
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-changed=assets/icons/InkVault.ico");
+    if let Some(manifest_dir) = env::var_os("CARGO_MANIFEST_DIR") {
+        watch_sources(&PathBuf::from(manifest_dir).join("src"));
+    }
     let iteration = emit_version();
     if env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
         return;
@@ -196,15 +206,123 @@ fn emit_version() -> u32 {
         "cargo:rustc-env=INKVAULT_BUILD_TARGET={}",
         env::var("TARGET").unwrap_or_else(|_| "unknown".to_owned())
     );
-    // A release artifact should be able to name its own tree, so the release workflow passes the
-    // commit in `INKVAULT_BUILD_COMMIT`. A local build has no such fact and says so with `unknown`
-    // rather than inventing a placeholder a reader could mistake for a real hash.
+    let manifest_dir = PathBuf::from(
+        env::var_os("CARGO_MANIFEST_DIR")
+            .expect("CARGO_MANIFEST_DIR is always set for a build script"),
+    );
+    let workspace_root = manifest_dir.join("../..");
+
+    // The release workflow and both packaging scripts hand the commit in
+    // `INKVAULT_BUILD_COMMIT`; `GITHUB_SHA` is the same fact on a runner with no explicit step;
+    // and a plain `cargo build` or `just package` asks the checkout itself. Only a build outside
+    // a Git checkout (a source tarball, a vendored copy) says `unknown` rather than inventing a
+    // placeholder a reader could mistake for a real hash.
     println!("cargo:rerun-if-env-changed=INKVAULT_BUILD_COMMIT");
+    println!("cargo:rerun-if-env-changed=GITHUB_SHA");
+    let commit = env::var("INKVAULT_BUILD_COMMIT")
+        .ok()
+        .filter(|value| !value.trim().is_empty())
+        .or_else(|| {
+            env::var("GITHUB_SHA")
+                .ok()
+                .filter(|value| !value.trim().is_empty())
+        })
+        .or_else(|| git_head(&workspace_root));
+    watch_git_head(&workspace_root);
     println!(
         "cargo:rustc-env=INKVAULT_BUILD_COMMIT={}",
-        build_commit(env::var("INKVAULT_BUILD_COMMIT").ok().as_deref())
+        build_commit(commit.as_deref())
     );
+
+    // The build date is the compile-time answer to "when was this binary made?", in UTC. A
+    // packaging script stamps `INKVAULT_BUILD_DATE` so an incremental build that Cargo otherwise
+    // considers current still names the package run; `SOURCE_DATE_EPOCH` is honoured for
+    // reproducible builds; and a direct cargo build takes the clock at the moment the script
+    // runs. `version.rs` displays this string unchanged, so it is a fixed UTC timestamp rather
+    // than a local time whose meaning would depend on the machine reading it.
+    println!("cargo:rerun-if-env-changed=INKVAULT_BUILD_DATE");
+    println!("cargo:rerun-if-env-changed=SOURCE_DATE_EPOCH");
+    let explicit_date = env::var("INKVAULT_BUILD_DATE").ok();
+    let source_date_epoch = env::var("SOURCE_DATE_EPOCH").ok();
+    let build_date = build_date(
+        explicit_date.as_deref(),
+        source_date_epoch.as_deref(),
+        SystemTime::now(),
+    );
+    println!("cargo:rustc-env=INKVAULT_BUILD_DATE={build_date}");
     iteration
+}
+
+/// The current commit of the checkout containing the workspace, when Git is available.
+///
+/// Used only as the fallback when no environment variable supplied the commit: a developer's
+/// `just package` gets the real tree identity without having to export anything by hand, and a
+/// source tarball without `.git` still builds and honestly reports `unknown`.
+fn git_head(workspace_root: &Path) -> Option<String> {
+    let output = Command::new("git")
+        .arg("-C")
+        .arg(workspace_root)
+        .args(["rev-parse", "--verify", "HEAD"])
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let value = String::from_utf8(output.stdout).ok()?;
+    let value = value.trim();
+    if value.is_empty() {
+        None
+    } else {
+        Some(value.to_owned())
+    }
+}
+
+/// Watch every Rust source file in this crate so a direct `cargo build` reruns the script (and
+/// takes a fresh build date) when the app changes, not only when `build.rs` or the manifest does.
+///
+/// Cargo replaces its default whole-package scan once a script prints any `rerun-if-changed`
+/// instruction, and this script already prints several. Walking this one small directory is the
+/// honest way to keep the compile-time stamp current for a plain build without stamping anything
+/// into tracked source.
+fn watch_sources(directory: &Path) {
+    let Ok(entries) = fs::read_dir(directory) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            watch_sources(&path);
+        } else if path.extension().and_then(|extension| extension.to_str()) == Some("rs") {
+            println!("cargo:rerun-if-changed={}", path.display());
+        }
+    }
+}
+
+/// Keep Cargo's fingerprint tied to the Git ref the fallback commit came from.
+///
+/// Without this a build after `git commit` with no Rust file change would keep the previous
+/// hash, because `rerun-if-changed` entries replace Cargo's default package scan. Packaging
+/// scripts pass the commit explicitly (which is already watched through the environment), so this
+/// is for plain `cargo build` and `just dev` in a checkout.
+fn watch_git_head(workspace_root: &Path) {
+    let head = workspace_root.join(".git/HEAD");
+    if !head.is_file() {
+        return;
+    }
+    println!("cargo:rerun-if-changed={}", head.display());
+    let Ok(text) = fs::read_to_string(&head) else {
+        return;
+    };
+    if let Some(reference) = text.trim().strip_prefix("ref:").map(str::trim) {
+        let ref_path = workspace_root.join(".git").join(reference);
+        if ref_path.is_file() {
+            println!("cargo:rerun-if-changed={}", ref_path.display());
+        }
+    }
+    let packed = workspace_root.join(".git/packed-refs");
+    if packed.is_file() {
+        println!("cargo:rerun-if-changed={}", packed.display());
+    }
 }
 
 /// The commit the About panel reports: the first twelve characters of a hash, or `unknown`.
@@ -225,6 +343,65 @@ fn build_commit(value: Option<&str>) -> String {
     } else {
         cleaned
     }
+}
+
+/// The UTC timestamp the About panel calls the build date.
+///
+/// Precedence: an explicit `INKVAULT_BUILD_DATE` (set by packaging scripts, or by a caller that
+/// wants a pinned stamp), then `SOURCE_DATE_EPOCH` (the reproducible-build convention), then the
+/// clock at the moment the build script runs. The result is `YYYY-MM-DD HH:MM UTC`, the same
+/// spelling the packaging scripts write into `INSTALL.txt`.
+fn build_date(explicit: Option<&str>, source_date_epoch: Option<&str>, now: SystemTime) -> String {
+    if let Some(value) = explicit {
+        let cleaned: String = value
+            .trim()
+            .chars()
+            .filter(|character| !character.is_control())
+            .take(40)
+            .collect();
+        if !cleaned.is_empty() {
+            return cleaned;
+        }
+    }
+    if let Some(seconds) = source_date_epoch.and_then(|value| value.trim().parse::<u64>().ok()) {
+        return format_utc(seconds);
+    }
+    let seconds = now
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_secs())
+        .unwrap_or(0);
+    format_utc(seconds)
+}
+
+/// `YYYY-MM-DD HH:MM UTC` for a Unix timestamp, without pulling a date crate into a build script.
+///
+/// The civil-date conversion is Howard Hinnant's days-from-civil inverse: exact for every date
+/// the `u64` range can represent, and a handful of integer operations rather than a dependency
+/// whose only job would be to make this string.
+fn format_utc(seconds: u64) -> String {
+    let days = (seconds / 86_400) as i64;
+    let seconds_of_day = seconds % 86_400;
+    let (year, month, day) = civil_from_days(days);
+    format!(
+        "{year:04}-{month:02}-{day:02} {:02}:{:02} UTC",
+        seconds_of_day / 3_600,
+        (seconds_of_day % 3_600) / 60
+    )
+}
+
+/// Convert days since 1970-01-01 to `(year, month, day)` in the proleptic Gregorian calendar.
+fn civil_from_days(days: i64) -> (i64, u32, u32) {
+    let z = days + 719_468;
+    let era = (if z >= 0 { z } else { z - 146_096 }) / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let year = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = if month <= 2 { year + 1 } else { year };
+    (year, month as u32, day as u32)
 }
 
 /// The raw value of the `iteration` key under `[workspace.metadata.inkvault]`, if the manifest has

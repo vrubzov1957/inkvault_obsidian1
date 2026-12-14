@@ -233,7 +233,10 @@ verify-macos *args:
     bash ./scripts/package_macos.sh --verify-only {{args}}
 
 package-linux:
+    #!/usr/bin/env bash
+    set -euo pipefail
     test "$(uname -s)" = "Linux" || { echo "package-linux must run on Linux" >&2; exit 1; }
+    eval "$({{python}} ./scripts/build_metadata.py --export)"
     {{cargo}} build -p inkvault-app --release --locked
     bash ./scripts/run-python.sh ./scripts/package_portable.py --platform linux --binary target/release/inkvault
 

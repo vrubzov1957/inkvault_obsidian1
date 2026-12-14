@@ -235,6 +235,11 @@ if [ "$verify_only" -eq 0 ]; then
     fi
     export GPUI_FXC_PATH="$fxc"
 
+    # Stamp the build metadata the About panel reports. This is the one path both manual
+    # `just package-windows` and CI use, so the binary always names its checkout and build time;
+    # explicit CI values win (see scripts/build_metadata.py).
+    eval "$(py "$root/scripts/build_metadata.py" --export)"
+
     printf 'Building %s %s for Windows\n' "$product_name" "$version"
     mkdir -p "$root/target/logs"
     build_log="$root/target/logs/package-windows-build.log"

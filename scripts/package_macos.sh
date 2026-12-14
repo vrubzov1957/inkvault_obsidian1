@@ -313,6 +313,11 @@ if [ "$verify_only" -eq 0 ]; then
         printf 'No signing identity configured, producing an ad-hoc signed bundle.\n'
     fi
 
+    # Stamp the build metadata the About panel reports. Manual `just package-macos` and CI both
+    # go through here, so neither can leave the commit `unknown` or reuse yesterday's date on an
+    # incremental build; explicit CI values win (see scripts/build_metadata.py).
+    eval "$(py "$root/scripts/build_metadata.py" --export)"
+
     # Resolved as a JSON string on purpose: see the header of scripts/packager_config.py.
     resolved_config="$(py "$root/scripts/packager_config.py")"
     printf 'Packaging %s %s for macOS %s (deployment target %s)\n' \
