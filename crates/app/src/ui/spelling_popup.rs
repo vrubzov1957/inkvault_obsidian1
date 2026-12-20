@@ -206,6 +206,39 @@ pub fn place_popup(
     Point { x: px(x), y: px(y) }
 }
 
+/// What a pointer press at `x` resolves to inside a popup of `width`, in logical pixels.
+///
+/// The popup has three horizontal regions: the correction text on the left (keep), the divider
+/// (no gesture), and the close button on the right (revert). Keeping the answer as a pure function
+/// is what makes the close button's meaning testable without a window, and what keeps the renderer
+/// from ever putting a second handler over the close button.
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PopupAction {
+    Keep,
+    Revert,
+    None,
+}
+
+#[cfg(test)]
+#[must_use]
+pub fn popup_action_at_x(x: f32, width: f32, zoom: f32) -> PopupAction {
+    let pad = PAD_HORIZONTAL * zoom;
+    let gap = CLOSE_GAP * zoom;
+    let divider = DIVIDER_WIDTH * zoom;
+    let close = CLOSE_BUTTON * zoom;
+    let close_left = width - pad - close;
+    if x >= close_left && x <= width - pad {
+        PopupAction::Revert
+    } else if x >= close_left - gap - divider && x < close_left {
+        PopupAction::None
+    } else if x > pad && x < close_left - gap - divider {
+        PopupAction::Keep
+    } else {
+        PopupAction::None
+    }
+}
+
 /// The popup, positioned and drawn.
 ///
 /// Two gestures, both passed in so this file stays independent of the workspace:
@@ -215,6 +248,10 @@ pub fn place_popup(
 ///   correction has already been applied and keeping it is what happens if they do nothing.
 /// - `on_revert` runs on a left mouse-down on the close button. That is the only control the reader
 ///   asked for, and it takes the correction back out.
+///
+/// The keep handler is attached to the correction text run, **not** to the popup root: a root
+/// handler would receive the close button's press through event bubbling after `on_revert` ran,
+/// so clicking `×` reverted and then immediately applied the correction (iteration 123, item 2).
 ///
 /// A click, not a drag: each is a decision, and a decision is one gesture (handbook §11.4).
 pub fn render_popup<K, R>(inputs: PopupInputs<'_>, on_keep: K, on_revert: R) -> Stateful<Div>
@@ -251,13 +288,15 @@ where
         .gap(px(CLOSE_GAP * zoom))
         .text_size(text_size)
         .text_color(TEXT)
-        .on_mouse_down(MouseButton::Left, on_keep)
         .child(
             div()
+                .id("spelling-popup-keep")
                 .flex_1()
                 .min_w(px(0.0))
                 .overflow_hidden()
                 .whitespace_nowrap()
+                .cursor_pointer()
+                .on_mouse_down(MouseButton::Left, on_keep)
                 .child(SharedString::from(replacement)),
         )
         .child(
@@ -519,6 +558,25 @@ mod tests {
         assert!(
             (height - one_line).abs() < f32::EPSILON,
             "{height} is not one line ({one_line})"
+        );
+    }
+
+    /// The close button is its own gesture region and never overlaps the correction's keep region.
+    #[test]
+    fn the_close_button_is_a_revert_region_and_the_text_is_keep() {
+        let width = 200.0;
+        let close_center = width - PAD_HORIZONTAL - CLOSE_BUTTON / 2.0;
+        assert_eq!(
+            popup_action_at_x(close_center, width, 1.0),
+            PopupAction::Revert
+        );
+        assert_eq!(popup_action_at_x(40.0, width, 1.0), PopupAction::Keep);
+        let divider = width - PAD_HORIZONTAL - CLOSE_BUTTON - CLOSE_GAP - DIVIDER_WIDTH / 2.0;
+        assert_eq!(popup_action_at_x(divider, width, 1.0), PopupAction::None);
+        // The same geometry scales with the interface zoom.
+        assert_eq!(
+            popup_action_at_x(close_center * 2.0, width * 2.0, 2.0),
+            PopupAction::Revert
         );
     }
 

@@ -330,6 +330,117 @@ pub(super) fn render_editor_surface_scrollbar(
         .child(thumb)
 }
 
+/// The scrollbar of one inactive split pane (iteration 123 follow-up).
+///
+/// The same capsule, track and drag contract as [`render_editor_surface_scrollbar`], addressed to
+/// the pane's own list and drag state instead of the active editor's: an inactive pane is the same
+/// editor, so it must show where in its document the reader is and let them move it, without
+/// becoming editable. The ids carry the pane id so several panes on screen never collide.
+pub(super) fn render_split_pane_scrollbar(
+    workspace: &WorkspaceWindow,
+    weak: WeakEntity<WorkspaceWindow>,
+    pane_id: PaneId,
+) -> gpui::Stateful<gpui::Div> {
+    let thumb_id = SharedString::from(format!("split-pane-scrollbar-thumb-{}", pane_id.0));
+    let Some(handle) = workspace.split_pane_handles.get(&pane_id).cloned() else {
+        return div().id(thumb_id);
+    };
+    // A pane that has nothing to scroll draws no bar; drop the last painted track bounds so the
+    // pane overlay does not keep reserving a dead strip for presses the scrollbar no longer owns.
+    let clear_bounds = || {
+        *handle.scrollbar_bounds.borrow_mut() = None;
+        *handle.scrollbar_thumb_bounds.borrow_mut() = None;
+        *handle.scrollbar_hovered.borrow_mut() = false;
+    };
+    let Some((_origin_y, viewport_height, visible_fraction, progress)) =
+        workspace.split_pane_scrollbar_metrics(pane_id)
+    else {
+        clear_bounds();
+        return div().id(thumb_id);
+    };
+    let Some((thumb_top, thumb_height)) = vertical_scrollbar_geometry(
+        viewport_height,
+        visible_fraction,
+        progress,
+        SCROLLBAR_MIN_THUMB * workspace.app.settings.ui_zoom,
+    ) else {
+        clear_bounds();
+        return div().id(thumb_id);
+    };
+    let zoom = workspace.app.settings.ui_zoom;
+    let inset = SCROLLBAR_INSET * zoom;
+    let width = SCROLLBAR_WIDTH * zoom;
+    let track_weak = weak.clone();
+    let hover_weak = weak.clone();
+    let track_bounds = handle.scrollbar_bounds.clone();
+    let thumb_bounds = handle.scrollbar_thumb_bounds.clone();
+    let hovered_slot = handle.scrollbar_hovered.clone();
+    let dragging = workspace
+        .split_scrollbar_drag
+        .is_some_and(|drag| drag.pane_id == pane_id);
+    let track_bounds_capture = canvas(
+        |_, _, _| (),
+        move |bounds, _, window, _| {
+            *track_bounds.borrow_mut() = Some(bounds);
+            let capsule = scrollbar_capsule_bounds(bounds, thumb_top, thumb_height, inset, width);
+            *thumb_bounds.borrow_mut() = Some(capsule);
+            let hovered = dragging || capsule.contains(&window.mouse_position());
+            *hovered_slot.borrow_mut() = hovered;
+            let color = if hovered {
+                Hsla::from(TEXT_MUTED)
+            } else {
+                Hsla::from(SCROLLBAR_THUMB)
+            };
+            if let Some(path) = scrollbar_capsule_path(capsule) {
+                window.paint_path(path, color);
+            }
+        },
+    )
+    .absolute()
+    .top(rems(0.0 / 16.0))
+    .right(rems(0.0 / 16.0))
+    .bottom(rems(0.0 / 16.0))
+    .left(rems(0.0 / 16.0));
+    let thumb = div()
+        .id(thumb_id)
+        .absolute()
+        .top(px(thumb_top + inset))
+        .right(px(inset))
+        .w(px(width))
+        .h(px((thumb_height - inset * 2.0).max(width)))
+        .on_hover(move |_, _, app| {
+            let _ = hover_weak.update(app, |_, cx| cx.notify());
+        })
+        .cursor(CursorStyle::Arrow)
+        .on_mouse_down(MouseButton::Left, move |event: &MouseDownEvent, _, app| {
+            app.stop_propagation();
+            let pointer_y = f32::from(event.position.y);
+            let _ = weak.update(app, |workspace, cx| {
+                workspace.begin_split_pane_scrollbar_drag(pane_id, pointer_y, cx);
+            });
+        });
+    div()
+        .id(SharedString::from(format!(
+            "split-pane-scrollbar-track-{}",
+            pane_id.0
+        )))
+        .absolute()
+        .top(px(0.0))
+        .right(px(0.0))
+        .bottom(px(0.0))
+        .w(px(width + inset * 2.0))
+        .cursor(CursorStyle::Arrow)
+        .on_mouse_down(MouseButton::Left, move |event: &MouseDownEvent, _, app| {
+            app.stop_propagation();
+            let pointer_y = f32::from(event.position.y);
+            let _ = track_weak.update(app, |workspace, cx| {
+                workspace.jump_split_pane_scrollbar(pane_id, pointer_y, cx);
+            });
+        })
+        .child(track_bounds_capture)
+        .child(thumb)
+}
+
 /// The capsule the editor scrollbar thumb is painted as, in window coordinates.
 ///
 /// `track` is the painted track, `thumb_top` the un-inset travel from its top (the same value the
@@ -741,6 +852,62 @@ pub(super) fn render_inline_title_block(
     }
 
     title.child(bounds_capture)
+}
+
+/// The virtual filename row for an inactive split pane: the same styled title the active editor
+/// paints, for the pane's own file, with no rename field, caret or pointer handlers.
+///
+/// A pane is read-only while it is inactive, so a click on its title must not open a rename on the
+/// active file's name (the active file is a different note). The pane overlay already owns clicks.
+pub(super) fn render_split_inline_title_block(
+    workspace: &WorkspaceWindow,
+    file_id: FileId,
+    pane_id: PaneId,
+) -> gpui::Stateful<gpui::Div> {
+    let Some(path) = workspace.vault.path_for_file(file_id) else {
+        return div().id(SharedString::from(format!(
+            "split-pane-inline-title-{}",
+            pane_id.0
+        )));
+    };
+    let external_entry = workspace
+        .external_workspace
+        .as_ref()
+        .and_then(|session| session.entry_for_cache(&path));
+    let filename = external_entry
+        .map(|entry| entry.display_name.clone())
+        .unwrap_or_else(|| {
+            path.0
+                .file_stem()
+                .unwrap_or_else(|| path.file_name())
+                .to_owned()
+        });
+    let filename = workspace
+        .pending_rename_preview
+        .as_ref()
+        .filter(|preview| preview.file_id == file_id)
+        .map_or(filename, |preview| preview.stem.clone());
+    let zoom = workspace.app.settings.ui_zoom;
+    let font_size = workspace.app.settings.font_size * INLINE_TITLE_FONT_SCALE * zoom;
+    div()
+        .id(SharedString::from(format!(
+            "split-pane-inline-title-{}",
+            pane_id.0
+        )))
+        .relative()
+        .w_full()
+        .h(px(INLINE_TITLE_ROW_HEIGHT * zoom))
+        .flex_none()
+        .pb(px(INLINE_TITLE_BOTTOM_PADDING * zoom))
+        .overflow_hidden()
+        .whitespace_nowrap()
+        .text_size(px(font_size))
+        .line_height(px(
+            (INLINE_TITLE_ROW_HEIGHT - INLINE_TITLE_BOTTOM_PADDING) * zoom
+        ))
+        .text_color(TEXT)
+        .font_family(workspace.app.settings.editor_font_family.clone())
+        .child(inline_title_styled_text(filename, None, Hsla::from(TEXT)))
 }
 
 /// The two widths a row needs, which are deliberately **not** one number.
@@ -2373,9 +2540,19 @@ pub(super) fn render_editor_block(
             row = row.whitespace_nowrap().overflow_hidden();
         }
         let mut content = div().relative().left(px(-code_offset));
+        // Fenced code rows carry the same find-match outlines as ordinary text (iteration 123,
+        // item 4). The outline is painted over the glyphs in both the cached and rich paths; before
+        // this, only the active match's fill was visible inside code blocks.
+        let find_outline;
         if let Some(line) = cached_line {
             let (text, layout) = editor_shaped_line_canvas(line, line_height);
             let (behind, front) = decoration_layers(&layout, 0, &prepared.paint);
+            find_outline = find_match_outline_overlay(
+                layout.clone(),
+                0,
+                &prepared.find_match_ranges,
+                prepared.active_find_match.as_ref(),
+            );
             content = content.when_some(behind, |content, layer| content.child(layer));
             content = content.child(text);
             content = content.when_some(front, |content, layer| content.child(layer));
@@ -2385,11 +2562,18 @@ pub(super) fn render_editor_block(
                 StyledText::new(prepared.text.clone()).with_highlights(prepared.highlights.clone());
             let layout = EditorTextLayout::Rich(text.layout().clone());
             let (behind, front) = decoration_layers(&layout, 0, &prepared.paint);
+            find_outline = find_match_outline_overlay(
+                layout.clone(),
+                0,
+                &prepared.find_match_ranges,
+                prepared.active_find_match.as_ref(),
+            );
             content = content.when_some(behind, |content, layer| content.child(layer));
             content = content.child(text);
             content = content.when_some(front, |content, layer| content.child(layer));
             text_layout = Some(PendingEditorBlockLayout::text(layout, 0));
         }
+        content = content.when_some(find_outline, |content, layer| content.child(layer));
         row = row.child(content);
         if !code_block_wrap && let Some(group) = code_group {
             let scroll_weak = (*weak).clone();

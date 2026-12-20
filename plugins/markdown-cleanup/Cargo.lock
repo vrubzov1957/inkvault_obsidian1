@@ -61,7 +61,7 @@ dependencies = [
 
 [[package]]
 name = "inkvault-markdown-cleanup"
-version = "0.1.122"
+version = "0.1.123"
 dependencies = [
  "pulldown-cmark",
 ]

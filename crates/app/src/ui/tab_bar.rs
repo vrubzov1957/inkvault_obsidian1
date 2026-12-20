@@ -77,6 +77,40 @@ pub fn tab_row_bounds_capture(
     .left(px(0.0))
 }
 
+/// Records a horizontal tab's laid-out width for label ellipsis (iteration 123 follow-up).
+///
+/// The label budget needs the tab's real box, and tabs are flex-sized: the box exists only after
+/// layout. The capture stores the width for the next render; when the width changed (first paint,
+/// a resize, a tab opened or closed) it asks for one follow-up frame so the ellipsis settles
+/// without waiting for an unrelated event. In steady state the compare finds equal widths and
+/// does nothing.
+pub fn tab_width_measure_capture(
+    slot: Rc<RefCell<Vec<(TabId, f32)>>>,
+    tab_id: TabId,
+) -> gpui::Canvas<()> {
+    canvas(
+        |_, _, _| (),
+        move |bounds, _, _, cx| {
+            let width = f32::from(bounds.size.width);
+            let mut widths = slot.borrow_mut();
+            if let Some((_, saved)) = widths.iter_mut().find(|(id, _)| *id == tab_id) {
+                if (*saved - width).abs() > 0.25 {
+                    *saved = width;
+                    cx.refresh_windows();
+                }
+            } else {
+                widths.push((tab_id, width));
+                cx.refresh_windows();
+            }
+        },
+    )
+    .absolute()
+    .top(px(0.0))
+    .right(px(0.0))
+    .bottom(px(0.0))
+    .left(px(0.0))
+}
+
 /// How far `point` is from one row along the list's own axis. Zero inside the row, which is the
 /// ordinary case; the distance is what picks a row when the pointer is in the padding past the last
 /// one.

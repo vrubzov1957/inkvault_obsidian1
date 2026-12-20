@@ -5820,3 +5820,31 @@ that record's `Supersedes:` header. Nothing above this section changes.
   owns indexed `FileId`/path maps; `VaultModel::replace_tree` is linear; tree/flat sidebar projections
   and folder counts are cached by snapshot and epoch; initial indexing audits `(mtime, size)` before
   reading a body; SQLite writes are batched and read connections do not take schema write locks.
+
+## 35.44. Iteration 123 amendment — split panes, grouped undo, one caret reveal rule and tab chrome
+
+- **A tab owns ordered panes (ADR-0290).** `NavigationTab` stores `panes: Vec<TabPane>` and an active
+  pane index; `PaneId` keys Read Aloud plans, rows and the shared player owner, and a tab marker
+  aggregates its panes. The model has no fixed pane limit; the split entry point applies a soft cap of
+  eight panes per tab. A locked tab locks the pane layout (no split, close or move), while the file in
+  its active pane can still change and the tab title follows it. The active pane renders the editor;
+  sibling panes render a read-only preview with a short header and close cross and become active on
+  click. Legacy single-pane sessions load through serde defaults. Each split column renders its own
+  Read Aloud player row only when that pane has a plan.
+- **Undo groups typing bursts and reveals the edit (ADR-0290).** Single-character inserts and
+  single-grapheme deletions coalesce by kind, 1.2 s window and contiguity; newline, paste, selection
+  edits, cursor movement, composition finish and undo/redo break the group, with history depth 256.
+  Undo/redo syncs the reveal line, ensures the caret is visible, queues the navigation reveal and
+  starts the tween.
+- **Caret reveal has one rule (ADR-0290).** Arrow keys, typing and undo use the minimal row travel and
+  the index landing with zero margin rows; blocks taller than the viewport keep the shaped sub-cell
+  correction. Every travel is animated through the retargetable tween.
+- **Small fixes (ADR-0290).** Code-block rows draw the find outline overlay; the find field selects all
+  on a focus-acquiring click and collapses on a second click or arrow key; tab trailing icons share one
+  24 px box, every tab label keeps one fixed text style (active only changes colour/ground) and labels
+  truncate with `…` by their measured laid-out width; the spelling popup close cross only dismisses.
+  Vertical tabs remain a right-pane mode and their description states that explicitly.
+- **One file per tab (ADR-0290).** A pane never opens or navigates to a file another pane of the same
+  tab already shows (split, tree/palette/link/search navigation and pane history all stop), with the
+  transient notice `A file can be opened only once in this tab` in English and Russian. Another tab may
+  still show that file.

@@ -3,7 +3,7 @@ use inkvault_core::{
     document::Document,
     quick_open::{PathItem, PathItemKind, QuickOpenMatcher},
     save::SaveState,
-    session::{SessionTab, TreeSortMode, VaultSession},
+    session::{SessionPane, SessionTab, TreeSortMode, VaultSession},
     vault::{
         TreeLabelColor, VaultDecorations, VaultInstanceLock, VaultNodeKind, VaultTreeSnapshot,
         storage::VaultStorage,
@@ -17,16 +17,44 @@ use std::{
 
 const NAVIGATION_HISTORY_LIMIT: usize = 100;
 
+/// Soft cap on side-by-side panes in one tab (iteration 123, item 9).
+///
+/// The model stores any number of panes; the cap keeps a split readable and is enforced at the
+/// "Open in Split" entry point.
+pub const MAX_SPLIT_PANES: usize = 8;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct TabId(pub u64);
+
+/// Stable identity of one file pane inside a tab (iteration 123, item 9).
+///
+/// Panes outlive tab activation and tab reordering, so per-pane state (Read Aloud plans, the
+/// player owner) is keyed by this id rather than by the tab.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct PaneId(pub u64);
+
+/// One file pane of a tab: its own file and its own back/forward history.
+///
+/// A tab with a single pane is the ordinary case and behaves exactly like the pre-split tab. A
+/// split tab holds several panes left to right; exactly one of them is active and owns the window's
+/// editor, the tab title and the sidebar highlight.
+#[derive(Clone, Debug)]
+pub struct TabPane {
+    pub id: PaneId,
+    pub current_file: Option<FileId>,
+    pub back: Vec<FileId>,
+    pub forward: Vec<FileId>,
+}
 
 #[derive(Clone, Debug)]
 pub struct NavigationTab {
     pub id: TabId,
-    pub current_file: Option<FileId>,
-    pub back: Vec<FileId>,
-    pub forward: Vec<FileId>,
-    /// A locked tab is pinned: it refuses to close and refuses to change which file it shows.
+    /// The tab's panes, left to right. Never empty in normal operation.
+    pub panes: Vec<TabPane>,
+    /// Index into `panes` of the focused pane.
+    pub active_pane: usize,
+    /// A locked tab is pinned: it refuses to close and refuses to change its pane layout (no pane
+    /// added, removed or moved). The file shown inside the active pane can still change.
     ///
     /// The flag lives on the tab rather than in a side table so a tab cannot be moved, closed and
     /// reopened while leaving a stale lock behind. Persisted in the session, so a lock survives a
@@ -39,6 +67,45 @@ pub struct NavigationTab {
     /// tab is not a path, and the colour has to travel with the tab through close, reopen and
     /// reorder exactly as the lock does. Persisted in the session for the same reason.
     pub color: Option<TreeLabelColor>,
+}
+
+impl NavigationTab {
+    /// The pane whose file owns the tab title and the sidebar highlight.
+    #[must_use]
+    pub fn active_pane(&self) -> Option<&TabPane> {
+        self.panes
+            .get(self.active_pane)
+            .or_else(|| self.panes.first())
+    }
+
+    fn active_pane_mut(&mut self) -> Option<&mut TabPane> {
+        let index = self.active_pane.min(self.panes.len().saturating_sub(1));
+        self.panes.get_mut(index)
+    }
+
+    /// The file the tab title names: the active pane's file.
+    #[must_use]
+    pub fn current_file(&self) -> Option<FileId> {
+        self.active_pane().and_then(|pane| pane.current_file)
+    }
+
+    /// Every file this tab references, panes and their histories alike.
+    pub fn referenced_files(&self) -> impl Iterator<Item = FileId> + '_ {
+        self.panes.iter().flat_map(|pane| {
+            pane.current_file
+                .into_iter()
+                .chain(pane.back.iter().copied())
+                .chain(pane.forward.iter().copied())
+        })
+    }
+
+    /// Whether any pane of this tab shows `file_id`.
+    #[must_use]
+    pub fn shows_file(&self, file_id: FileId) -> bool {
+        self.panes
+            .iter()
+            .any(|pane| pane.current_file == Some(file_id))
+    }
 }
 
 pub struct VaultModel {
@@ -64,6 +131,7 @@ pub struct VaultModel {
     pub flat_file_sort: TreeSortMode,
     pub quick_open: QuickOpenMatcher,
     next_tab_id: u64,
+    next_pane_id: u64,
 }
 
 impl VaultModel {
@@ -82,7 +150,7 @@ impl VaultModel {
             .iter()
             .map(|path| path.0.to_string())
             .collect();
-        let (tabs, active_tab, next_tab_id) = restore_tabs(&tree, &session);
+        let (tabs, active_tab, next_tab_id, next_pane_id) = restore_tabs(&tree, &session);
         let mut model = Self {
             root,
             storage,
@@ -103,6 +171,7 @@ impl VaultModel {
             expanded,
             quick_open: QuickOpenMatcher::new(items),
             next_tab_id,
+            next_pane_id,
         };
         model.selected_node = model.active_file();
         model
@@ -139,14 +208,16 @@ impl VaultModel {
         }
 
         for tab in &mut self.tabs {
-            tab.current_file = tab
-                .current_file
-                .map(|file_id| remapped_file_id(file_id, &id_remap));
-            for file_id in &mut tab.back {
-                *file_id = remapped_file_id(*file_id, &id_remap);
-            }
-            for file_id in &mut tab.forward {
-                *file_id = remapped_file_id(*file_id, &id_remap);
+            for pane in &mut tab.panes {
+                pane.current_file = pane
+                    .current_file
+                    .map(|file_id| remapped_file_id(file_id, &id_remap));
+                for file_id in &mut pane.back {
+                    *file_id = remapped_file_id(*file_id, &id_remap);
+                }
+                for file_id in &mut pane.forward {
+                    *file_id = remapped_file_id(*file_id, &id_remap);
+                }
             }
         }
         if let Some(selected) = self.selected_node {
@@ -183,17 +254,19 @@ impl VaultModel {
             return;
         }
         for tab in &mut self.tabs {
-            if tab.current_file == Some(from) {
-                tab.current_file = Some(to);
-            }
-            for file_id in &mut tab.back {
-                if *file_id == from {
-                    *file_id = to;
+            for pane in &mut tab.panes {
+                if pane.current_file == Some(from) {
+                    pane.current_file = Some(to);
                 }
-            }
-            for file_id in &mut tab.forward {
-                if *file_id == from {
-                    *file_id = to;
+                for file_id in &mut pane.back {
+                    if *file_id == from {
+                        *file_id = to;
+                    }
+                }
+                for file_id in &mut pane.forward {
+                    if *file_id == from {
+                        *file_id = to;
+                    }
                 }
             }
         }
@@ -237,17 +310,63 @@ impl VaultModel {
 
     #[must_use]
     pub fn active_file(&self) -> Option<FileId> {
-        self.active_tab().and_then(|tab| tab.current_file)
+        self.active_tab().and_then(|tab| tab.current_file())
+    }
+
+    /// The focused pane of the active tab.
+    #[must_use]
+    pub fn active_pane(&self) -> Option<&TabPane> {
+        self.active_tab().and_then(|tab| tab.active_pane())
+    }
+
+    /// Identity of the focused pane of the active tab.
+    #[must_use]
+    pub fn active_pane_id(&self) -> Option<PaneId> {
+        self.active_pane().map(|pane| pane.id)
+    }
+
+    /// All panes of one tab, left to right.
+    #[must_use]
+    pub fn panes_of_tab(&self, tab_id: TabId) -> Option<&[TabPane]> {
+        self.tabs
+            .iter()
+            .find(|tab| tab.id == tab_id)
+            .map(|tab| tab.panes.as_slice())
+    }
+
+    /// The pane with `pane_id`, wherever it is.
+    #[must_use]
+    pub fn pane_by_id(&self, pane_id: PaneId) -> Option<&TabPane> {
+        self.tabs
+            .iter()
+            .flat_map(|tab| tab.panes.iter())
+            .find(|pane| pane.id == pane_id)
+    }
+
+    /// The tab that contains `pane_id`.
+    #[must_use]
+    pub fn tab_for_pane(&self, pane_id: PaneId) -> Option<TabId> {
+        self.tabs
+            .iter()
+            .find(|tab| tab.panes.iter().any(|pane| pane.id == pane_id))
+            .map(|tab| tab.id)
+    }
+
+    /// Whether `pane_id` still belongs to an open tab.
+    #[must_use]
+    pub fn pane_exists(&self, pane_id: PaneId) -> bool {
+        self.pane_by_id(pane_id).is_some()
     }
 
     #[must_use]
     pub fn can_go_back(&self) -> bool {
-        self.active_tab().is_some_and(|tab| !tab.back.is_empty())
+        self.active_pane().is_some_and(|pane| !pane.back.is_empty())
     }
 
     #[must_use]
     pub fn can_go_forward(&self) -> bool {
-        self.active_tab().is_some_and(|tab| !tab.forward.is_empty())
+        self.active_pane()
+            .is_some_and(|pane| !pane.forward.is_empty())
     }
 
     pub fn navigate_active(&mut self, file_id: FileId) -> TabId {
@@ -258,32 +377,46 @@ impl VaultModel {
             return self.active_tab.expect("active tab checked above");
         }
         let tab_id = self.active_tab.expect("active tab checked above");
-        // Backstop for the lock. The caller is expected to check `active_tab_is_locked` first so it
-        // can tell the user why nothing happened; refusing here as well is what stops a future call
-        // site from quietly switching the file inside a pinned tab.
-        if self.active_tab_is_locked() {
+        // One file, one pane per tab (iteration 123 follow-up): the active pane never navigates to
+        // a file another pane of this tab already shows. The caller checks the same rule first to
+        // raise the notice; this is the backstop for a path that forgets to.
+        if self.active_tab_shows_file_in_other_pane(file_id) {
             return tab_id;
         }
-        if let Some(tab) = self.active_tab_mut() {
-            if let Some(current_file) = tab.current_file {
-                tab.back.push(current_file);
-                trim_history(&mut tab.back);
+        // The lock protects the pane layout, not the file shown inside a pane (iteration 123).
+        if let Some(tab) = self.active_tab_mut()
+            && let Some(pane) = tab.active_pane_mut()
+        {
+            if let Some(current_file) = pane.current_file {
+                pane.back.push(current_file);
+                trim_history(&mut pane.back);
             }
-            tab.current_file = Some(file_id);
-            tab.forward.clear();
+            pane.current_file = Some(file_id);
+            pane.forward.clear();
         }
         self.sync_active_document();
         tab_id
     }
 
+    fn allocate_pane_id(&mut self) -> PaneId {
+        let id = PaneId(self.next_pane_id);
+        self.next_pane_id += 1;
+        id
+    }
+
     pub fn open_new_tab(&mut self, file_id: FileId) -> TabId {
         let id = TabId(self.next_tab_id);
         self.next_tab_id += 1;
+        let pane_id = self.allocate_pane_id();
         self.tabs.push(NavigationTab {
             id,
-            current_file: Some(file_id),
-            back: Vec::new(),
-            forward: Vec::new(),
+            panes: vec![TabPane {
+                id: pane_id,
+                current_file: Some(file_id),
+                back: Vec::new(),
+                forward: Vec::new(),
+            }],
+            active_pane: 0,
             locked: false,
             color: None,
         });
@@ -297,17 +430,160 @@ impl VaultModel {
     pub fn open_empty_tab(&mut self) -> TabId {
         let id = TabId(self.next_tab_id);
         self.next_tab_id += 1;
+        let pane_id = self.allocate_pane_id();
         self.tabs.push(NavigationTab {
             id,
-            current_file: None,
-            back: Vec::new(),
-            forward: Vec::new(),
+            panes: vec![TabPane {
+                id: pane_id,
+                current_file: None,
+                back: Vec::new(),
+                forward: Vec::new(),
+            }],
+            active_pane: 0,
             locked: false,
             color: None,
         });
         self.active_tab = Some(id);
         self.sync_active_document();
         id
+    }
+
+    /// Open `file_id` in a new pane of the active tab (context menu "Open in Split").
+    ///
+    /// Returns the pane that now shows the file. One file can be open only once inside a tab: a
+    /// file already shown in any pane of this tab is refused rather than duplicated (iteration 123
+    /// follow-up). A locked tab and a tab at [`MAX_SPLIT_PANES`] refuse the same way. Without an
+    /// active tab a new tab is made.
+    pub fn open_in_split(&mut self, file_id: FileId) -> Option<PaneId> {
+        let Some(tab_id) = self.active_tab else {
+            self.open_new_tab(file_id);
+            return self.active_pane_id();
+        };
+        let tab = self.tabs.iter_mut().find(|tab| tab.id == tab_id)?;
+        if tab.locked {
+            return None;
+        }
+        if tab
+            .panes
+            .iter()
+            .any(|pane| pane.current_file == Some(file_id))
+        {
+            return None;
+        }
+        if tab.panes.len() >= MAX_SPLIT_PANES {
+            return None;
+        }
+        // An untouched empty tab fills its first pane rather than growing a second blank one.
+        if tab.panes.len() == 1 {
+            let pane = &mut tab.panes[0];
+            if pane.current_file.is_none() && pane.back.is_empty() && pane.forward.is_empty() {
+                pane.current_file = Some(file_id);
+                let pane_id = pane.id;
+                self.sync_active_document();
+                return Some(pane_id);
+            }
+        }
+        let pane_id = PaneId(self.next_pane_id);
+        self.next_pane_id += 1;
+        let tab = self.tabs.iter_mut().find(|tab| tab.id == tab_id)?;
+        tab.panes.push(TabPane {
+            id: pane_id,
+            current_file: Some(file_id),
+            back: Vec::new(),
+            forward: Vec::new(),
+        });
+        tab.active_pane = tab.panes.len() - 1;
+        self.sync_active_document();
+        Some(pane_id)
+    }
+
+    /// Focus one pane inside its tab and make that tab active.
+    pub fn activate_pane(&mut self, pane_id: PaneId) -> bool {
+        let Some((tab_index, pane_index)) = self.tabs.iter().enumerate().find_map(|(ti, tab)| {
+            tab.panes
+                .iter()
+                .position(|pane| pane.id == pane_id)
+                .map(|pi| (ti, pi))
+        }) else {
+            return false;
+        };
+        let tab = &mut self.tabs[tab_index];
+        let changed = tab.active_pane != pane_index || self.active_tab != Some(tab.id);
+        tab.active_pane = pane_index;
+        self.active_tab = Some(tab.id);
+        self.sync_active_document();
+        changed
+    }
+
+    /// Close one pane of a split tab. A locked tab and the last remaining pane are refused.
+    pub fn close_pane(&mut self, pane_id: PaneId) -> bool {
+        let Some(tab_index) = self
+            .tabs
+            .iter()
+            .position(|tab| tab.panes.iter().any(|pane| pane.id == pane_id))
+        else {
+            return false;
+        };
+        let tab = &mut self.tabs[tab_index];
+        if tab.locked || tab.panes.len() <= 1 {
+            return false;
+        }
+        let Some(pane_index) = tab.panes.iter().position(|pane| pane.id == pane_id) else {
+            return false;
+        };
+        tab.panes.remove(pane_index);
+        if tab.active_pane > pane_index {
+            tab.active_pane -= 1;
+        } else if tab.active_pane == pane_index {
+            tab.active_pane = tab.active_pane.min(tab.panes.len() - 1);
+        }
+        self.sync_active_document();
+        true
+    }
+
+    /// Whether another pane of the active tab already shows `file_id` (iteration 123 follow-up).
+    ///
+    /// A tab may show a file in exactly one pane. Navigation and "Open in Split" ask this before
+    /// replacing or adding a pane, so the attempt can be stopped with a notice instead of opening a
+    /// second copy of the same note inside the tab.
+    #[must_use]
+    pub fn active_tab_shows_file_in_other_pane(&self, file_id: FileId) -> bool {
+        let Some(tab) = self.active_tab() else {
+            return false;
+        };
+        tab.panes
+            .iter()
+            .enumerate()
+            .any(|(index, pane)| index != tab.active_pane && pane.current_file == Some(file_id))
+    }
+
+    /// The file the active pane's Back or Forward history would move to, without moving there.
+    #[must_use]
+    pub fn active_pane_history_target(&self, back: bool) -> Option<FileId> {
+        let tab = self.active_tab()?;
+        let pane = tab.panes.get(tab.active_pane)?;
+        let history = if back { &pane.back } else { &pane.forward };
+        history.last().copied()
+    }
+
+    /// The pane showing `file_id`, preferring the active tab and its active pane.
+    #[must_use]
+    pub fn pane_showing_file(&self, file_id: FileId) -> Option<(TabId, PaneId)> {
+        let active_tab = self.active_tab();
+        if let Some(tab) = active_tab
+            && let Some(pane) = tab
+                .panes
+                .iter()
+                .find(|pane| pane.current_file == Some(file_id))
+        {
+            return Some((tab.id, pane.id));
+        }
+        self.tabs.iter().find_map(|tab| {
+            tab.panes
+                .iter()
+                .find(|pane| pane.current_file == Some(file_id))
+                .map(|pane| (tab.id, pane.id))
+        })
     }
 
     pub fn activate_tab(&mut self, tab_id: TabId) -> bool {
@@ -319,11 +595,8 @@ impl VaultModel {
         true
     }
 
-    /// Whether the active tab refuses to change which file it shows.
-    ///
-    /// The lock pins a tab's *content*, not the user's ability to look at it: focusing a locked tab
-    /// is always allowed, and this is what the navigation entry points check before replacing the
-    /// file inside it.
+    /// Whether the active tab is locked. A lock pins the tab's pane layout and prevents closing it;
+    /// changing the file inside a pane stays allowed (iteration 123).
     #[must_use]
     pub fn active_tab_is_locked(&self) -> bool {
         self.active_tab().is_some_and(|tab| tab.locked)
@@ -340,37 +613,36 @@ impl VaultModel {
     /// request has to ask before it decides to replace the current tab: replacing a tab when the
     /// file is already open in another one silently throws away the reader's place in the file in
     /// front of them.
-    #[must_use]
-    pub fn tab_showing_file(&self, file_id: FileId) -> Option<TabId> {
-        tab_showing_file_in(&self.tabs, self.active_tab, file_id)
-    }
-
     pub fn go_back(&mut self) -> Option<FileId> {
-        if self.active_tab_is_locked() {
+        let target = self.active_pane_history_target(true)?;
+        if self.active_tab_shows_file_in_other_pane(target) {
             return None;
         }
         let tab = self.active_tab_mut()?;
-        let target = tab.back.pop()?;
-        if let Some(current_file) = tab.current_file {
-            tab.forward.push(current_file);
-            trim_history(&mut tab.forward);
+        let pane = tab.active_pane_mut()?;
+        let target = pane.back.pop()?;
+        if let Some(current_file) = pane.current_file {
+            pane.forward.push(current_file);
+            trim_history(&mut pane.forward);
         }
-        tab.current_file = Some(target);
+        pane.current_file = Some(target);
         self.sync_active_document();
         Some(target)
     }
 
     pub fn go_forward(&mut self) -> Option<FileId> {
-        if self.active_tab_is_locked() {
+        let target = self.active_pane_history_target(false)?;
+        if self.active_tab_shows_file_in_other_pane(target) {
             return None;
         }
         let tab = self.active_tab_mut()?;
-        let target = tab.forward.pop()?;
-        if let Some(current_file) = tab.current_file {
-            tab.back.push(current_file);
-            trim_history(&mut tab.back);
+        let pane = tab.active_pane_mut()?;
+        let target = pane.forward.pop()?;
+        if let Some(current_file) = pane.current_file {
+            pane.back.push(current_file);
+            trim_history(&mut pane.back);
         }
-        tab.current_file = Some(target);
+        pane.current_file = Some(target);
         self.sync_active_document();
         Some(target)
     }
@@ -516,14 +788,26 @@ fn tabs_after_file_removal(
     mut tabs: Vec<NavigationTab>,
     removed: &HashSet<FileId>,
 ) -> Vec<NavigationTab> {
-    tabs.retain(|tab| {
-        tab.current_file
-            .is_none_or(|file_id| !removed.contains(&file_id))
-    });
     for tab in &mut tabs {
-        tab.back.retain(|file_id| !removed.contains(file_id));
-        tab.forward.retain(|file_id| !removed.contains(file_id));
+        let previous_active = tab.active_pane;
+        let active_id = tab.panes.get(previous_active).map(|pane| pane.id);
+        tab.panes.retain(|pane| {
+            pane.current_file
+                .is_none_or(|file_id| !removed.contains(&file_id))
+        });
+        for pane in &mut tab.panes {
+            pane.back.retain(|file_id| !removed.contains(file_id));
+            pane.forward.retain(|file_id| !removed.contains(file_id));
+        }
+        if let Some(active_id) = active_id
+            && let Some(index) = tab.panes.iter().position(|pane| pane.id == active_id)
+        {
+            tab.active_pane = index;
+        } else {
+            tab.active_pane = tab.active_pane.min(tab.panes.len().saturating_sub(1));
+        }
     }
+    tabs.retain(|tab| !tab.panes.is_empty());
     tabs
 }
 
@@ -543,12 +827,7 @@ pub fn unreferenced_tombstones(
 ) -> Vec<DocumentId> {
     let referenced = tabs
         .iter()
-        .flat_map(|tab| {
-            tab.current_file
-                .into_iter()
-                .chain(tab.back.iter().copied())
-                .chain(tab.forward.iter().copied())
-        })
+        .flat_map(NavigationTab::referenced_files)
         .collect::<HashSet<_>>();
     documents
         .iter()
@@ -568,12 +847,7 @@ impl VaultModel {
         let referenced = self
             .tabs
             .iter()
-            .flat_map(|tab| {
-                tab.current_file
-                    .into_iter()
-                    .chain(tab.back.iter().copied())
-                    .chain(tab.forward.iter().copied())
-            })
+            .flat_map(NavigationTab::referenced_files)
             .collect::<HashSet<_>>();
         let removable = self
             .documents
@@ -613,27 +887,51 @@ impl VaultModel {
         let mut flows = Vec::with_capacity(self.tabs.len());
         let mut active_index = None;
         for tab in &self.tabs {
-            let Some(current_file) = tab.current_file else {
+            let mut panes = Vec::with_capacity(tab.panes.len());
+            let mut active_pane = 0;
+            for (index, pane) in tab.panes.iter().enumerate() {
+                let Some(current_path) = pane
+                    .current_file
+                    .and_then(|file_id| self.path_for_file(file_id))
+                else {
+                    continue;
+                };
+                if index == tab.active_pane {
+                    active_pane = panes.len();
+                }
+                panes.push(SessionPane {
+                    current_path,
+                    back: pane
+                        .back
+                        .iter()
+                        .filter_map(|file_id| self.path_for_file(*file_id))
+                        .collect(),
+                    forward: pane
+                        .forward
+                        .iter()
+                        .filter_map(|file_id| self.path_for_file(*file_id))
+                        .collect(),
+                });
+            }
+            let Some(active) = panes.get(active_pane).or_else(|| panes.last()) else {
                 continue;
             };
-            let Some(current_path) = self.path_for_file(current_file) else {
-                continue;
-            };
+            let current_path = active.current_path.clone();
+            let back = active.back.clone();
+            let forward = active.forward.clone();
+            let active_pane = panes
+                .iter()
+                .position(|pane| pane.current_path == current_path)
+                .unwrap_or(0);
             if self.active_tab == Some(tab.id) {
                 active_index = Some(flows.len());
             }
             flows.push(SessionTab {
                 current_path,
-                back: tab
-                    .back
-                    .iter()
-                    .filter_map(|file_id| self.path_for_file(*file_id))
-                    .collect(),
-                forward: tab
-                    .forward
-                    .iter()
-                    .filter_map(|file_id| self.path_for_file(*file_id))
-                    .collect(),
+                back,
+                forward,
+                panes,
+                active_pane,
                 locked: tab.locked,
                 color: tab.color,
             });
@@ -668,7 +966,7 @@ fn remapped_file_id(file_id: FileId, remap: &HashMap<FileId, FileId>) -> FileId 
 fn restore_tabs(
     tree: &VaultTreeSnapshot,
     session: &VaultSession,
-) -> (Vec<NavigationTab>, Option<TabId>, u64) {
+) -> (Vec<NavigationTab>, Option<TabId>, u64, u64) {
     let source = if session.tab_flows.is_empty() {
         session
             .open_tabs
@@ -677,6 +975,12 @@ fn restore_tabs(
                 current_path: path.clone(),
                 back: Vec::new(),
                 forward: Vec::new(),
+                panes: vec![SessionPane {
+                    current_path: path.clone(),
+                    back: Vec::new(),
+                    forward: Vec::new(),
+                }],
+                active_pane: 0,
                 locked: false,
                 // A legacy `open_tabs` session predates both locking and colours; a tab it restores
                 // has never been given one.
@@ -688,24 +992,54 @@ fn restore_tabs(
     };
 
     let mut tabs = Vec::new();
+    let mut next_pane_id = 1_u64;
     for flow in source {
-        let Some(current_file) = tree.by_path(&flow.current_path).map(|node| node.id) else {
-            continue;
+        // `panes` is authoritative when present; a legacy flow has only the single-pane fields.
+        let source_panes: Vec<SessionPane> = if flow.panes.is_empty() {
+            vec![SessionPane {
+                current_path: flow.current_path.clone(),
+                back: flow.back.clone(),
+                forward: flow.forward.clone(),
+            }]
+        } else {
+            flow.panes.clone()
         };
+        let mut panes = Vec::new();
+        let mut active_pane = None;
+        for (index, source_pane) in source_panes.iter().enumerate() {
+            let Some(current_file) = tree.by_path(&source_pane.current_path).map(|node| node.id)
+            else {
+                continue;
+            };
+            if index == flow.active_pane {
+                active_pane = Some(panes.len());
+            }
+            let pane_id = PaneId(next_pane_id);
+            next_pane_id += 1;
+            panes.push(TabPane {
+                id: pane_id,
+                current_file: Some(current_file),
+                back: source_pane
+                    .back
+                    .iter()
+                    .filter_map(|path| tree.by_path(path).map(|node| node.id))
+                    .collect(),
+                forward: source_pane
+                    .forward
+                    .iter()
+                    .filter_map(|path| tree.by_path(path).map(|node| node.id))
+                    .collect(),
+            });
+        }
+        if panes.is_empty() {
+            continue;
+        }
+        let active_pane = active_pane.unwrap_or(0);
         let id = TabId(tabs.len() as u64 + 1);
         tabs.push(NavigationTab {
             id,
-            current_file: Some(current_file),
-            back: flow
-                .back
-                .iter()
-                .filter_map(|path| tree.by_path(path).map(|node| node.id))
-                .collect(),
-            forward: flow
-                .forward
-                .iter()
-                .filter_map(|path| tree.by_path(path).map(|node| node.id))
-                .collect(),
+            panes,
+            active_pane,
             locked: flow.locked,
             color: flow.color,
         });
@@ -717,7 +1051,7 @@ fn restore_tabs(
         .or_else(|| {
             session.active_tab.as_ref().and_then(|path| {
                 tabs.iter().position(|tab| {
-                    tab.current_file
+                    tab.current_file()
                         .and_then(|file_id| tree.node(file_id))
                         .is_some_and(|node| &node.relative_path == path)
                 })
@@ -726,7 +1060,7 @@ fn restore_tabs(
         .or_else(|| (!tabs.is_empty()).then(|| tabs.len() - 1));
     let active_tab = active_index.and_then(|index| tabs.get(index).map(|tab| tab.id));
     let next_tab_id = tabs.len() as u64 + 1;
-    (tabs, active_tab, next_tab_id)
+    (tabs, active_tab, next_tab_id, next_pane_id)
 }
 
 fn trim_history(history: &mut Vec<FileId>) {
@@ -746,6 +1080,7 @@ fn trim_history(history: &mut Vec<FileId>) {
 /// This answers "is this file already on screen somewhere", which is the question a navigation
 /// request has to ask before it decides to replace the current tab: replacing a tab when the file is
 /// already open in another one silently throws away the reader's place in the file in front of them.
+#[cfg(test)]
 fn tab_showing_file_in(
     tabs: &[NavigationTab],
     active_tab: Option<TabId>,
@@ -753,12 +1088,12 @@ fn tab_showing_file_in(
 ) -> Option<TabId> {
     if active_tab.is_some_and(|id| {
         tabs.iter()
-            .any(|tab| tab.id == id && tab.current_file == Some(file_id))
+            .any(|tab| tab.id == id && tab.shows_file(file_id))
     }) {
         return active_tab;
     }
     tabs.iter()
-        .find(|tab| tab.current_file == Some(file_id))
+        .find(|tab| tab.shows_file(file_id))
         .map(|tab| tab.id)
 }
 
@@ -924,9 +1259,13 @@ mod tests {
     fn tab(id: u64, file: Option<u64>, locked: bool) -> NavigationTab {
         NavigationTab {
             id: TabId(id),
-            current_file: file.map(FileId),
-            back: Vec::new(),
-            forward: Vec::new(),
+            panes: vec![TabPane {
+                id: PaneId(id),
+                current_file: file.map(FileId),
+                back: Vec::new(),
+                forward: Vec::new(),
+            }],
+            active_pane: 0,
             locked,
             color: None,
         }
@@ -934,34 +1273,53 @@ mod tests {
 
     #[test]
     fn history_switches_content_inside_one_tab() {
-        let mut tab = NavigationTab {
-            id: TabId(1),
-            current_file: Some(FileId(1)),
-            back: Vec::new(),
-            forward: Vec::new(),
-            locked: false,
-            color: None,
-        };
-        tab.back
-            .push(tab.current_file.expect("test tab has a file"));
-        tab.current_file = Some(FileId(2));
-        assert_eq!(tab.back, vec![FileId(1)]);
-        assert_eq!(tab.current_file, Some(FileId(2)));
+        let mut tab = tab(1, Some(1), false);
+        let pane = tab.active_pane_mut().expect("the tab has a pane");
+        pane.back
+            .push(pane.current_file.expect("test tab has a file"));
+        pane.current_file = Some(FileId(2));
+        assert_eq!(tab.panes[0].back, vec![FileId(1)]);
+        assert_eq!(tab.current_file(), Some(FileId(2)));
     }
 
     #[test]
     fn empty_tab_accepts_first_navigation_without_fake_history() {
+        let mut tab = tab(1, None, false);
+        tab.active_pane_mut()
+            .expect("the tab has a pane")
+            .current_file = Some(FileId(9));
+        assert!(tab.panes[0].back.is_empty());
+        assert_eq!(tab.current_file(), Some(FileId(9)));
+    }
+
+    /// A split tab keeps one history per pane, and the tab title follows the active pane only.
+    #[test]
+    fn split_panes_keep_independent_histories_and_the_active_one_names_the_tab() {
         let mut tab = NavigationTab {
             id: TabId(1),
-            current_file: None,
-            back: Vec::new(),
-            forward: Vec::new(),
+            panes: vec![
+                TabPane {
+                    id: PaneId(1),
+                    current_file: Some(FileId(1)),
+                    back: Vec::new(),
+                    forward: Vec::new(),
+                },
+                TabPane {
+                    id: PaneId(2),
+                    current_file: Some(FileId(2)),
+                    back: vec![FileId(7)],
+                    forward: Vec::new(),
+                },
+            ],
+            active_pane: 1,
             locked: false,
             color: None,
         };
-        tab.current_file = Some(FileId(9));
-        assert!(tab.back.is_empty());
-        assert_eq!(tab.current_file, Some(FileId(9)));
+        assert_eq!(tab.current_file(), Some(FileId(2)));
+        assert!(tab.shows_file(FileId(1)));
+        assert!(tab.referenced_files().any(|file| file == FileId(7)));
+        tab.active_pane = 0;
+        assert_eq!(tab.current_file(), Some(FileId(1)));
     }
 
     #[test]
@@ -1208,7 +1566,7 @@ mod tests {
         let mut documents = HashMap::new();
         documents.insert(DocumentId(1), document(7, "gone.md", missing()));
         let mut history = tab(1, Some(8), false);
-        history.back.push(FileId(7));
+        history.panes[0].back.push(FileId(7));
         assert!(unreferenced_tombstones(&documents, &[history]).is_empty());
     }
 
@@ -1254,12 +1612,12 @@ mod tests {
     #[test]
     fn a_removed_file_leaves_the_history_of_the_tabs_that_survive() {
         let mut survivor = tab(1, Some(8), false);
-        survivor.back = vec![FileId(7), FileId(6)];
-        survivor.forward = vec![FileId(7)];
+        survivor.panes[0].back = vec![FileId(7), FileId(6)];
+        survivor.panes[0].forward = vec![FileId(7)];
         let survivors = tabs_after_file_removal(vec![survivor], &removal(7));
         assert_eq!(survivors.len(), 1);
-        assert_eq!(survivors[0].back, vec![FileId(6)]);
-        assert!(survivors[0].forward.is_empty());
+        assert_eq!(survivors[0].panes[0].back, vec![FileId(6)]);
+        assert!(survivors[0].panes[0].forward.is_empty());
     }
 
     /// An empty tab (no file yet) has no file to match, so it is never closed by a removal.

@@ -1,5 +1,41 @@
 # Changelog
 
+## Iteration 123 — tab chrome polish, grouped undo, one caret reveal rule, find fixes and split panes — 2026-12-20
+
+- **Split panes inside a tab.** A tab now holds ordered panes side by side, each with a short header
+  row and a close cross. The file-list right-click menu has **Open in Split** (current tab); the tab
+  title, sidebar highlight and reveal follow the active pane. Inactive panes render through the same
+  editor model read-only — same rich rows, typography and width cap, no caret, no keyboard editing —
+  scroll with the mouse wheel, show their own scrollbar, and keep their own scroll position when you
+  switch between panes. Read Aloud plans, rows and players are keyed per pane, so a
+  three-pane tab with two plans shows a player under each of those two panes and none under the third.
+  The model has no fixed pane limit; the split entry point applies a soft cap of 8 panes per tab. A
+  locked tab locks the pane layout only — the active file in its pane can still change. Session
+  persistence keeps panes and loads legacy single-pane sessions. ADR-0290.
+- **Undo is grouped and returns the view.** Single-character typing and single-grapheme deletion
+  bursts within 1.2 s share one undo snapshot; newline, paste, selection edits, cursor movement,
+  composition finish and undo/redo break the group. History depth stays 256. `Cmd+Z`/redo now scroll
+  the editor and caret back to the changed place, using the same animated reveal as arrow keys.
+  ADR-0290.
+- **One caret reveal rule.** Typing, arrow keys and undo all bring the caret row in with the minimal
+  travel and no extra margin rows; blocks taller than the viewport keep the shaped sub-cell pass.
+  ADR-0290.
+- **Find-in-file fixes.** Non-active match outlines now draw inside fenced code blocks like ordinary
+  text. Clicking the find field when focus was elsewhere selects all its text; clicking again or an
+  arrow key collapses the selection so typing appends or replaces. ADR-0290.
+- **Tab chrome and spelling popup.** Speaker, padlock and close icons in the horizontal tab row share
+  one 24 px centred box (equal gaps). Every tab label has one fixed text style (active state only
+  changes colour and ground), and long names truncate with `…` using the tab's real laid-out width.
+  The spelling popup close cross now only dismisses (like `Escape`) instead of applying a correction.
+  ADR-0290.
+- **One file per tab.** Trying to open a file that a pane of the current tab already shows is
+  stopped with a corner notice ("A file can be opened only once in this tab", Russian translated).
+  This covers **Open in Split**, tree/palette/link/search navigation and pane back/forward history;
+  another tab may still open the same file. ADR-0290.
+- **Vertical tabs stay.** The vertical tab list remains a mode of the right pane; its setting and
+  Russian localisation state that it is the right pane's vertical tab list, not a second strip.
+  ADR-0290.
+
 ## Iteration 122 — huge vaults open without freezing, indexing reports live, forgotten caches are freed — 2026-12-14
 
 - **Opening a large vault no longer freezes the interface.** File-tree reconciliation was quadratic:

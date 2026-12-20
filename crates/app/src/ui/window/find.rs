@@ -1029,7 +1029,8 @@ impl WorkspaceWindow {
 
     /// Press inside one find field: focus it, then place the caret, extend the existing selection
     /// with `Shift`, or select the word under the pointer on a double click and the whole field on a
-    /// triple click -- the gestures every text field in the app already answers.
+    /// triple click -- the gestures every text field in the app already answers. A first click that
+    /// acquires focus selects the whole field (iteration 123, item 8).
     fn begin_find_field_pointer(
         &mut self,
         field: FindField,
@@ -1037,9 +1038,16 @@ impl WorkspaceWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let was_focused = self.find_accepts_platform_input() && self.find.field == field;
         self.focus_find_field(field, window, cx);
-        let offset = self.find_input_byte_for_point(field, event.position, window);
         self.find_mouse_selection_anchor = None;
+        if find_pointer_selects_all(was_focused, event.click_count, event.modifiers.shift) {
+            self.find.select_all_focused();
+            self.reset_caret_blink();
+            cx.notify();
+            return;
+        }
+        let offset = self.find_input_byte_for_point(field, event.position, window);
         if event.click_count >= 3 {
             self.find.select_all_focused();
         } else if event.click_count == 2 {
@@ -1616,4 +1624,14 @@ pub(super) fn rebased_active_find_index(
                 .position(|candidate| candidate.start.0 >= range.start.0)
         })
         .unwrap_or_else(|| ranges.len().saturating_sub(1))
+}
+
+/// Whether a press should select the whole find field (iteration 123, item 8).
+///
+/// A plain first click that brings focus *into* the field selects all of its text, because the
+/// reader is about to type a new query and expects the old one to be replaced. Clicking again,
+/// pressing Shift, or clicking a field that already has focus keeps normal caret placement so a
+/// small edit can append to the query.
+pub(super) fn find_pointer_selects_all(was_focused: bool, click_count: usize, shift: bool) -> bool {
+    !was_focused && click_count == 1 && !shift
 }

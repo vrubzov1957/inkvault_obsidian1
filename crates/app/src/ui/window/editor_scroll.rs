@@ -176,6 +176,174 @@ pub(super) fn editor_scrollbar_frame_content_fits(
     }
 }
 
+/// One frame of an inactive split pane's scrollbar, in the same visual rows as the active editor.
+///
+/// This is the read-only pane's counterpart of [`editor_scrollbar_units`]: the pane owns its own
+/// list, its own visual-row model and its own captured rows, so the active editor's fields cannot
+/// answer for it. The mapping is identical in every other respect — the extent is the viewport's
+/// share of the pane document's visual rows, the position is the pane list's synchronous logical
+/// top mapped through the block it sits in — because an inactive pane is the same editor model,
+/// only without the caret. There is no measured-extent reconciliation here: the visual-row model is
+/// rebuilt synchronously in the pane's render before this is read, so the one-frame stale visible
+/// count the active editor reconciles cannot occur.
+pub(super) fn split_scrollbar_frame_units(
+    list: &ListState,
+    model: Option<&EditorVisualRowsModel>,
+    pointer_rows: &[EditorPointerRowLayout],
+    row_height: f32,
+    viewport_height: f32,
+    item_count: usize,
+) -> EditorScrollbarFrameUnits {
+    let (total_units, visible_units, top_units) = split_scrollbar_units(
+        list,
+        model,
+        pointer_rows,
+        row_height,
+        viewport_height,
+        item_count,
+    );
+    editor_scrollbar_frame_units(total_units, visible_units, top_units)
+}
+
+fn split_scrollbar_units(
+    list: &ListState,
+    model: Option<&EditorVisualRowsModel>,
+    pointer_rows: &[EditorPointerRowLayout],
+    row_height: f32,
+    viewport_height: f32,
+    item_count: usize,
+) -> (f32, f32, f32) {
+    if item_count == 0 {
+        return (1.0, 1.0, 0.0);
+    }
+    let row_height = row_height.max(1.0);
+    let viewport_rows = (viewport_height / row_height).max(1.0);
+    let logical_top = list.logical_scroll_top();
+    let item_ix = logical_top.item_ix.min(item_count.saturating_sub(1));
+    let Some(model) =
+        model.filter(|model| model.block_count == item_count && !model.block_rows.is_empty())
+    else {
+        let total_units = item_count as f32;
+        let visible_units = scrollbar_visible_rows(total_units, viewport_rows);
+        let within_item =
+            (f32::from(logical_top.offset_in_item).abs() / row_height).clamp(0.0, 0.999);
+        let top_units = (item_ix as f32 + within_item).clamp(0.0, total_units);
+        return (total_units, visible_units, top_units);
+    };
+    let total_units = model.total_rows.max(1.0);
+    let visible_units = scrollbar_visible_rows(total_units, viewport_rows);
+    let before = model.prefix_rows.get(item_ix).copied().unwrap_or(0.0);
+    let span = model.block_rows.get(item_ix).copied().unwrap_or(0.0);
+    let height = block_height_or_estimate(
+        measured_block_line_height(pointer_rows, item_ix),
+        row_height,
+        span,
+    );
+    let top_units =
+        visual_row_position(before, span, f32::from(logical_top.offset_in_item), height);
+    (
+        total_units,
+        visible_units,
+        top_units.clamp(0.0, total_units),
+    )
+}
+
+/// The list offset that names `target_progress` for an inactive split pane's scrollbar — the exact
+/// inverse of [`split_scrollbar_frame_units`], block by block, for the same reason
+/// [`editor_scrollbar_target_offset`] is the inverse of the active editor's frame.
+pub(super) fn split_scrollbar_target_offset(
+    list: &ListState,
+    model: Option<&EditorVisualRowsModel>,
+    pointer_rows: &[EditorPointerRowLayout],
+    row_height: f32,
+    target_progress: f32,
+    viewport_height: f32,
+    item_count: usize,
+) -> ListOffset {
+    if item_count == 0 {
+        return ListOffset {
+            item_ix: 0,
+            offset_in_item: px(0.0),
+        };
+    }
+    if target_progress >= 0.999 {
+        // Past-the-end request: `ListState` clamps it to the real bottom, including the editor's
+        // bottom padding — the same landing the active editor's scrollbar uses.
+        return ListOffset {
+            item_ix: item_count,
+            offset_in_item: px(0.0),
+        };
+    }
+    let row_height = row_height.max(1.0);
+    let frame = split_scrollbar_frame_units(
+        list,
+        model,
+        pointer_rows,
+        row_height,
+        viewport_height,
+        item_count,
+    );
+    let max_top_units = (frame.total_units - frame.visible_units).max(0.0);
+    let target_units = max_top_units * target_progress.clamp(0.0, 1.0);
+    if let Some(model) =
+        model.filter(|model| model.block_count == item_count && !model.block_rows.is_empty())
+    {
+        let item_ix = visual_row_block_index(&model.prefix_rows, target_units)
+            .min(item_count.saturating_sub(1));
+        let before = model.prefix_rows.get(item_ix).copied().unwrap_or(0.0);
+        let span = model.block_rows.get(item_ix).copied().unwrap_or(0.0);
+        let height = block_height_or_estimate(
+            measured_block_line_height(pointer_rows, item_ix),
+            row_height,
+            span,
+        );
+        return ListOffset {
+            item_ix,
+            offset_in_item: px(visual_row_offset(before, span, target_units, height)),
+        };
+    }
+    let item_ix = (target_units.floor() as usize).min(item_count.saturating_sub(1));
+    ListOffset {
+        item_ix,
+        offset_in_item: px(0.0),
+    }
+}
+
+/// The session anchor of an inactive split pane's scroll: the source line of the block at its list
+/// top, and the sub-block offset in whole pixels.
+///
+/// The counterpart of [`split_pane_scroll_offset`]. A pane switch saves the leaving pane through
+/// this and restores the entering pane through the other, so the place the reader left a pane is
+/// the place they find it again.
+pub(super) fn split_pane_scroll_anchor(list: &ListState, map: &DisplayMap) -> (usize, u32) {
+    let top = list.logical_scroll_top();
+    let top_line = map
+        .blocks
+        .get(top.item_ix)
+        .map_or(top.item_ix, |block| block.line_index);
+    (top_line, rounded_scroll_offset_px(top.offset_in_item))
+}
+
+/// The list offset a saved `(top_line, top_offset_px)` anchor names in `map`'s projection.
+///
+/// The inverse of [`split_pane_scroll_anchor`]: the block index is resolved through the projection
+/// itself, so a pane restored after its document was re-projected still lands on the block that
+/// carries the saved source line.
+pub(super) fn split_pane_scroll_offset(
+    map: &DisplayMap,
+    top_line: usize,
+    top_offset_px: f32,
+) -> ListOffset {
+    let item_ix = map
+        .block_index_for_source_line(top_line)
+        .unwrap_or(0)
+        .min(map.blocks.len().saturating_sub(1));
+    ListOffset {
+        item_ix,
+        offset_in_item: px(top_offset_px),
+    }
+}
+
 /// How far the **coarse** caret reveal may move the viewport to show one painted row, if at all.
 ///
 /// This is the pass that runs when the shaped layout for the caret's line is not available — the

@@ -1125,7 +1125,7 @@ impl WorkspaceWindow {
                     .tabs
                     .iter()
                     .find(|tab| tab.id == tab_id)
-                    .and_then(|tab| tab.current_file);
+                    .and_then(|tab| tab.current_file());
                 panel = panel
                     .child(
                         item_base("context-tab-reveal")
@@ -1362,6 +1362,13 @@ impl WorkspaceWindow {
                                     this.search.pending_jump = None;
                                     this.navigate_to_file(file_id, NavigationDisposition::NewTab);
                                     cx.notify();
+                                })),
+                        )
+                        .child(
+                            item_base("context-open-in-split")
+                                .child(tr("Open in Split"))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.open_file_in_split(file_id, cx);
                                 })),
                         )
                         .child(div().h(rems(1.0 / 16.0)).my_1().bg(BORDER));

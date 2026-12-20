@@ -581,3 +581,8 @@ Changes to the architectural rules in the implementation handbook require an ADR
   indexing audits metadata before reading bodies and batches SQLite upserts with busy timeouts, the
   save slot shows live `Indexing files {indexed}/{total}` progress while indexing, and forgetting a
   vault safely removes its derived cache directory in the background under the instance lock.
+- [ADR-0290](0290-iteration-123-tab-chrome-polish-grouped-undo-unified-caret-reveal-find-fixes-and-split-panes.md)
+  — tab controls share one 24 px box and labels end with `…`; popup `×` only dismisses; vertical
+  tabs stay in the right pane; fenced code draws find outlines; grouped undo reveals the edit; one
+  reveal rule for arrows/typing/undo; find field selects all on focus; tabs own ordered split panes
+  with per-pane Read Aloud rows and a locked layout.

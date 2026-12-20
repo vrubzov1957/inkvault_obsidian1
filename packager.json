@@ -1,7 +1,7 @@
 {
   "name": "inkvault-app",
   "productName": "InkVault",
-  "version": "0.1.122",
+  "version": "0.1.123",
   "identifier": "io.inkvault.app",
   "description": "Local-first Markdown vault editor.",
   "copyright": "Copyright © 2026 InkVault contributors",

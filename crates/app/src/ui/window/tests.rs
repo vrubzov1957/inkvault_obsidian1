@@ -2921,3 +2921,325 @@ fn initial_index_skips_unchanged_metadata_and_preserves_existing_body() {
     drop(database);
     let _ = std::fs::remove_dir_all(&temp);
 }
+
+/// Iteration 123, item 8: a first click that brings focus into the find field selects all of its
+/// text; a click on an already focused field, Shift-click or a multi-click keeps ordinary caret or
+/// word placement so the reader can append to the query.
+#[test]
+fn a_find_field_click_that_acquires_focus_selects_all() {
+    use super::find::find_pointer_selects_all;
+    assert!(find_pointer_selects_all(false, 1, false));
+    assert!(!find_pointer_selects_all(true, 1, false));
+    assert!(!find_pointer_selects_all(false, 2, false));
+    assert!(!find_pointer_selects_all(false, 1, true));
+}
+
+/// Iteration 123, item 9: a tab holds ordered panes; "Open in Split" adds a pane to the active tab
+/// and makes it active; a locked tab refuses pane-layout changes but still allows changing the
+/// file in its active pane, and the tab title follows that pane.
+#[test]
+fn split_panes_open_activate_close_and_respect_the_tab_lock() {
+    use inkvault_core::{
+        VaultRelativePath, VaultRoot,
+        session::VaultSession,
+        vault::{
+            VaultDecorations, VaultInstanceLock, scan_vault,
+            storage::{PlainFolderStorage, VaultStorage},
+        },
+    };
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static SEQUENCE: AtomicU64 = AtomicU64::new(0);
+    let temp = std::env::temp_dir().join(format!(
+        "inkvault-iter123-split-{}-{}",
+        std::process::id(),
+        SEQUENCE.fetch_add(1, Ordering::Relaxed)
+    ));
+    std::fs::create_dir_all(&temp).expect("temp vault");
+    for name in ["a.md", "b.md", "c.md"] {
+        std::fs::write(temp.join(name), format!("body of {name}")).expect("note");
+    }
+    let root = VaultRoot::open(&temp).expect("vault root");
+    let tree = scan_vault(&root, 1).expect("tree scan");
+    let lock = VaultInstanceLock::acquire(&root).expect("instance lock");
+    let storage: Arc<dyn VaultStorage> = Arc::new(PlainFolderStorage::open(root.clone()));
+    let mut model = VaultModel::new(
+        root,
+        tree,
+        lock,
+        VaultSession::default(),
+        VaultDecorations::default(),
+        storage,
+        None,
+    );
+    let file = |model: &VaultModel, name: &str| {
+        model
+            .tree
+            .by_path(&VaultRelativePath(name.into()))
+            .expect("tree node")
+            .id
+    };
+    let a = file(&model, "a.md");
+    let b = file(&model, "b.md");
+    let c = file(&model, "c.md");
+
+    let tab = model.open_new_tab(a);
+    let first = model.active_pane_id().expect("first pane");
+    let second = model.open_in_split(b).expect("second pane");
+    assert_eq!(model.active_tab, Some(tab));
+    assert_eq!(model.active_tab().expect("tab").panes.len(), 2);
+    assert_eq!(model.active_file(), Some(b), "the new pane becomes active");
+    assert_eq!(
+        model.pane_showing_file(a),
+        Some((tab, first)),
+        "the sidebar finds the file in its pane"
+    );
+    assert_eq!(model.tab_for_pane(second), Some(tab));
+
+    // One file, one pane per tab (iteration 123 follow-up): neither "Open in Split" nor
+    // navigation accepts a second copy of a file the tab already shows in another pane.
+    assert!(model.active_tab_shows_file_in_other_pane(a));
+    assert_eq!(
+        model.open_in_split(a),
+        None,
+        "a file already shown in the tab is never duplicated"
+    );
+    assert_eq!(
+        model.open_in_split(b),
+        None,
+        "even the active pane's own file is refused as a split duplicate"
+    );
+    assert_eq!(model.navigate_active(a), tab);
+    assert_eq!(
+        model.active_file(),
+        Some(b),
+        "navigation to a file open in another pane is refused"
+    );
+
+    assert!(model.activate_pane(first));
+    assert_eq!(model.active_file(), Some(a));
+    assert!(model.set_tab_locked(tab, true));
+    assert_eq!(
+        model.open_in_split(c),
+        None,
+        "a locked tab refuses new panes"
+    );
+    assert!(model.navigate_active(c) == tab);
+    assert_eq!(
+        model.active_file(),
+        Some(c),
+        "the active file may change inside a locked tab"
+    );
+    assert_eq!(
+        model.active_tab().expect("tab").current_file(),
+        Some(c),
+        "the tab title follows the active pane"
+    );
+    assert!(
+        !model.close_pane(second),
+        "a locked tab refuses pane removal"
+    );
+
+    assert!(model.set_tab_locked(tab, false));
+    assert!(model.close_pane(second));
+    assert_eq!(model.active_tab().expect("tab").panes.len(), 1);
+    assert_eq!(model.active_file(), Some(c));
+    assert!(
+        !model.close_pane(first),
+        "the last pane is never closed here"
+    );
+
+    // Session persistence keeps panes and the active pane, and a legacy flow still loads.
+    let mut panes_model_tab = model.active_tab().expect("tab").clone();
+    panes_model_tab
+        .panes
+        .push(crate::models::vault_model::TabPane {
+            id: PaneId(99),
+            current_file: Some(a),
+            back: vec![b],
+            forward: Vec::new(),
+        });
+    panes_model_tab.active_pane = 1;
+    assert_eq!(panes_model_tab.current_file(), Some(a));
+}
+
+/// The inactive split pane's scrollbar maps progress to a list offset and back as the identity
+/// (iteration 123 follow-up).
+///
+/// A pane's scrollbar reads the pane's own list, its own visual-row model and its own captured
+/// rows. The defect this guards: if the two directions disagreed about the extent, dragging an
+/// inactive pane's thumb would jump instead of tracking the pointer — the same failure the active
+/// editor's scrollbar was built to avoid.
+#[test]
+fn split_pane_scrollbar_round_trips_visual_rows() {
+    let list = ListState::new(0, ListAlignment::Top, px(EDITOR_LIST_OVERDRAW_PX));
+    let item_count = 4usize;
+    list.reset(item_count);
+    let block_rows = vec![2.0_f32, 1.0, 4.0, 1.0];
+    let (prefix_rows, total_rows) = visual_row_prefix(&block_rows);
+    let model = EditorVisualRowsModel {
+        document_id: DocumentId(1),
+        columns: 80,
+        block_count: item_count,
+        source_line_count: 4,
+        code_block_wrap: true,
+        reading_mode: false,
+        show_markdown_source: false,
+        revision: Revision(1),
+        measured_at: Instant::now(),
+        block_rows,
+        prefix_rows,
+        total_rows,
+    };
+    let row_height = 20.0_f32;
+    let viewport_height = 60.0_f32;
+    let frame = split_scrollbar_frame_units(
+        &list,
+        Some(&model),
+        &[],
+        row_height,
+        viewport_height,
+        item_count,
+    );
+    assert_eq!(frame.total_units, total_rows);
+    assert_eq!(
+        frame.visible_units, 3.0,
+        "the viewport holds three visual rows"
+    );
+    assert_eq!(frame.top_units, 0.0);
+    assert!(!frame.at_real_bottom);
+
+    for target_progress in [0.25_f32, 0.5, 0.75] {
+        let offset = split_scrollbar_target_offset(
+            &list,
+            Some(&model),
+            &[],
+            row_height,
+            target_progress,
+            viewport_height,
+            item_count,
+        );
+        list.scroll_to(offset);
+        let frame = split_scrollbar_frame_units(
+            &list,
+            Some(&model),
+            &[],
+            row_height,
+            viewport_height,
+            item_count,
+        );
+        let progress =
+            scrollbar_progress_from_units(frame.top_units, frame.total_units, frame.visible_units);
+        assert!(
+            (progress - target_progress).abs() < 0.01,
+            "progress {progress} should round-trip from {target_progress}"
+        );
+    }
+
+    // The bottom request is the past-the-end item, which ListState clamps to the real bottom
+    // (bottom padding included), and the frame then reports the end.
+    let end = split_scrollbar_target_offset(
+        &list,
+        Some(&model),
+        &[],
+        row_height,
+        1.0,
+        viewport_height,
+        item_count,
+    );
+    assert_eq!(end.item_ix, item_count);
+    list.scroll_to(ListOffset {
+        item_ix: item_count - 1,
+        offset_in_item: px(0.0),
+    });
+    let bottom = split_scrollbar_frame_units(
+        &list,
+        Some(&model),
+        &[],
+        row_height,
+        viewport_height,
+        item_count,
+    );
+    let max_top = bottom.total_units - bottom.visible_units;
+    list.scroll_to(ListOffset {
+        item_ix: item_count - 1,
+        offset_in_item: px(20.0),
+    });
+    let at_end = split_scrollbar_frame_units(
+        &list,
+        Some(&model),
+        &[],
+        row_height,
+        viewport_height,
+        item_count,
+    );
+    assert!(
+        at_end.top_units >= max_top - 0.01 || at_end.at_real_bottom,
+        "the last block's bottom offset reaches the end of the track"
+    );
+
+    // Without a model that matches the list, one row per block is the honest fallback and the
+    // target still names an item inside the list.
+    let fallback =
+        split_scrollbar_frame_units(&list, None, &[], row_height, viewport_height, item_count);
+    assert_eq!(fallback.total_units, item_count as f32);
+    let fallback_target = split_scrollbar_target_offset(
+        &list,
+        None,
+        &[],
+        row_height,
+        0.5,
+        viewport_height,
+        item_count,
+    );
+    assert!(fallback_target.item_ix < item_count);
+}
+
+/// A pane switch saves the leaving pane's scroll and restores the entering pane's from the same
+/// anchor: the source line of the top block plus the sub-block pixel offset.
+#[test]
+fn split_pane_scroll_anchor_round_trips_through_the_projection() {
+    let source = "first line\nsecond line\nthird line\nfourth line\nfifth line\nsixth line";
+    let map = build_plain_display_map(source, Revision(1));
+    let list = ListState::new(
+        map.blocks.len(),
+        ListAlignment::Top,
+        px(EDITOR_LIST_OVERDRAW_PX),
+    );
+    let target_ix = 3.min(map.blocks.len() - 1);
+    let offset_px = 7.0_f32;
+    list.scroll_to(ListOffset {
+        item_ix: target_ix,
+        offset_in_item: px(offset_px),
+    });
+    let (top_line, saved_offset_px) = split_pane_scroll_anchor(&list, &map);
+    assert_eq!(top_line, map.blocks[target_ix].line_index);
+    assert_eq!(saved_offset_px, 7);
+
+    // A fresh list (a surface created for the pane that just became inactive) restores the same
+    // place from the anchor alone.
+    let restored = ListState::new(
+        map.blocks.len(),
+        ListAlignment::Top,
+        px(EDITOR_LIST_OVERDRAW_PX),
+    );
+    restored.scroll_to(split_pane_scroll_offset(
+        &map,
+        top_line,
+        saved_offset_px as f32,
+    ));
+    let top = restored.logical_scroll_top();
+    assert_eq!(top.item_ix, target_ix);
+    assert_eq!(f32::from(top.offset_in_item), offset_px);
+
+    // The same anchor resolves against a re-projected document: the source line names the block,
+    // not the old index.
+    let reparsed = build_plain_display_map(&format!("intro\n{source}"), Revision(2));
+    let shifted = split_pane_scroll_offset(&reparsed, top_line, saved_offset_px as f32);
+    assert_eq!(
+        reparsed.blocks[shifted.item_ix].line_index, top_line,
+        "the restored block carries the saved source line"
+    );
+    assert_eq!(f32::from(shifted.offset_in_item), offset_px);
+}

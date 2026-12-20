@@ -1636,8 +1636,11 @@ assert "self.reveal_active_caret(true)" in edit, (
 )
 assert "self.editor_list.viewport_bounds()" in reveal
 assert "caret_visibility_scroll_delta(" in reveal
-assert "self.editor_list.scroll_by(" in reveal, (
-    "the shaped pass is the one path that resolves a measured distance"
+assert "self.request_animated_editor_reveal_delta(" in reveal, (
+    "the shaped correction enters the same retargetable travel as every other caret reveal"
+)
+assert "self.editor_list.scroll_by(" not in reveal, (
+    "iteration 123 animates every caret reveal; no raw scroll_by remains"
 )
 assert "caret_visibility_scroll_delta_only_moves_after_crossing_viewport_edge" in window
 PYNAV'
@@ -2557,7 +2560,7 @@ def body(name, s=w):
             end = min(end, found)
     chunk = s[start:start + 1 + end]
     return chunk[: chunk.rindex("}") + 1]
-player = body("render_read_aloud_player")
+player = body("render_read_aloud_player_for")
 # Iteration 82 replaced the floating launcher with a composition row, so the five controls are
 # pinned where they now live. Start and stop are one control by design (the row has one transport
 # button that means "carry on from here"), so the guard pins the *branch* that reaches both:
@@ -3276,8 +3279,11 @@ def body(name):
 # What the lock stops: a locked tab refuses to close and refuses to change the file it shows.
 assert "locked" in body("close_tab"), "closing a locked tab must be refused"
 assert "return false" in body("close_tab")
-for guarded in ("navigate_active", "go_back", "go_forward"):
-    assert "active_tab_is_locked" in body(guarded), f"{guarded} must respect the lock"
+# Iteration 123: the lock protects the pane layout, not the file inside the active pane.
+for free in ("navigate_active", "go_back", "go_forward"):
+    assert "active_tab_is_locked" not in body(free), f"{free} stays allowed in a locked tab"
+for layout in ("open_in_split", "close_pane"):
+    assert "locked" in body(layout), f"{layout} must respect the lock"
 # What the lock must NOT stop: reaching the tab, and moving it. A lock that hid its own tab from
 # the keyboard would be a reachability bug wearing a safety badge.
 assert "locked" not in body("activate_tab"), "focusing a locked tab stays allowed"
@@ -3315,7 +3321,7 @@ assert "pending_tab_close" not in bulk, "the deferral belongs to request_close_t
 close = body("request_close_tab")
 assert "tab_is_locked" in close and "show_notice" in close, "a refused close must say why"
 nav = body("navigate_to_file")
-assert "active_tab_is_locked" in nav and "show_notice" in nav, "a refused navigation must say why"
+assert "active_tab_is_locked" not in nav, "a locked tab still allows changing the file in its active pane"
 assert "NavigationDisposition::CurrentTab" in nav, "opening a new tab is not blocked by a lock"
 PY50D'
 check "Iteration 50 spelling corrections lead the editor context menu" bash -c 'gq -q "struct ContextMenuSpelling" crates/app/src/ui/window && gq -q "const CONTEXT_MENU_SPELLING_ROWS: usize = 3;" crates/app/src/ui/window && gq -q "fn editor_offset_for_pointer" crates/app/src/ui/window && gq -q "fn request_context_menu_spelling" crates/app/src/ui/window && gq -q "fn apply_context_menu_spelling" crates/app/src/ui/window && gq -q "fn replace_spelling" crates/app/src/ui/window && gq -q "fn spell_suggestion_request_at" crates/app/src/ui/window && python3 -S - <<"PY50E"
@@ -3595,7 +3601,7 @@ def body(name):
     return s[start : s.index("\n    fn ", start + 10)]
 
 
-toggle = body("toggle_read_aloud_for_tab(")
+toggle = body("toggle_read_aloud_for_pane(")
 pause_arm = toggle.index("PlaybackStatus::Preparing | PlaybackStatus::Playing")
 paused_arm = toggle.index("PlaybackStatus::Paused", pause_arm)
 # Each assertion is scoped to its own arm. Searching the whole toggle instead would find the call in
@@ -3614,7 +3620,7 @@ assert paused_body.index("read_aloud.resume()") < paused_body.index("reset_read_
 
 # Every boundary resets it. Stop, close and a fresh plan are the three the user named; a seek is the
 # fourth place the chunk can change without a `Started` event. Since iteration 120 close drops the
-# plan of the closed tab through `drop_read_aloud_for_tab`, which stops the shared player through
+# plan of the closed pane through `drop_read_aloud_for_pane`, which stops the shared player through
 # `stop_read_aloud_state`; the close body itself no longer owns that call.
 for name in (
     "stop_read_aloud_state",
@@ -3623,8 +3629,8 @@ for name in (
     assert "reset_read_aloud_clock()" in body(name), name + " must reset the in-chunk clock"
 close = body("close_read_aloud_panel")
 assert "reset_read_aloud_clock()" in close or (
-    "drop_read_aloud_for_tab" in close
-    and "stop_read_aloud_state" in body("drop_read_aloud_for_tab")
+    "drop_read_aloud_for_pane" in close
+    and "stop_read_aloud_state" in body("drop_read_aloud_for_pane")
     and "reset_read_aloud_clock()" in body("stop_read_aloud_state")
 ), "close must reset the clock through the plan it stops"
 
@@ -5814,13 +5820,14 @@ assert "icons::icon(icons::TTS_SPEAKER, 12.0, ACCENT)" not in trail, (
 )
 assert "if self.read_aloud_targets_active_document() {" in trail, trail
 predicate = body("read_aloud_targets_active_document")
-assert "self.read_aloud_tab_plan(tab_id).is_some()" in predicate, (
-    "the icon is about the active tab own plan, not about whichever tab owns the player"
+assert "self.read_aloud_pane_plan(pane_id).is_some()" in predicate, (
+    "the icon is about the active pane own plan, not about whichever pane owns the player"
 )
 marker = body("read_aloud_tab_marker")
-assert "self.read_aloud_tab == Some(tab_id)" in marker
+assert "for pane in panes" in marker, "the tab marker aggregates every pane in the tab"
+assert "self.read_aloud_pane == Some(pane.id)" in marker
 assert "self.read_aloud_is_audible()" in marker
-assert "self.suspended_read_aloud.contains_key(&tab_id)" in marker
+assert "self.suspended_read_aloud.contains_key(&pane.id)" in marker
 assert "PlaybackStatus::Idle | PlaybackStatus::Finished | PlaybackStatus::Error" in source, (
     "a paused session still counts; a stopped or failed one does not"
 )
@@ -5981,32 +5988,24 @@ def toplevel(source, name):
     start = source.index("fn " + name + "(")
     return source[start : source.index("\n}\n", start) + 3]
 
-# The lookup answers "is this file already on screen somewhere". The active tab is named only when it
-# is the one showing the file, so focusing a file never moves the reader off the tab they are on; the
-# fallback is the first tab in tab order that shows it.
-lookup = toplevel(model, "tab_showing_file_in")
-assert "if active_tab.is_some_and(|id| {" in lookup, lookup
-assert "tab.id == id && tab.current_file == Some(file_id)" in lookup, (
-    "the active tab is named only when it is itself showing the file"
-)
-assert ".find(|tab| tab.current_file == Some(file_id))" in lookup, (
+# The lookup answers "is this file already on screen somewhere". The active tab and its active pane
+# are preferred, then the first tab and pane in order; a pane inside a tab is the unit (iteration 123).
+lookup = method(model, "pane_showing_file")
+assert "let active_tab = self.active_tab();" in lookup, lookup
+assert "self.tabs.iter().find_map(|tab| {" in lookup, (
     "the fallback is the first tab in tab order that shows the file"
 )
-assert "tab_showing_file_in(&self.tabs, self.active_tab, file_id)" in method(model, "tab_showing_file"), (
-    "the model method asks the one rule rather than repeating it"
-)
+assert "pane.current_file == Some(file_id)" in lookup
 
 # Three outcomes, in order: an existing tab wins, the current tab takes the file only when it is
 # free, and a pinned tab or an empty strip means a new tab. A refusal is what the request replaces.
 reveal = method(window, "reveal_read_aloud_file")
-assert "if let Some(tab_id) = self.vault.tab_showing_file(file_id) {" in reveal, reveal
+assert "if let Some((tab_id, pane_id)) = self.vault.pane_showing_file(file_id) {" in reveal, reveal
 assert "self.activate_tab_flow(tab_id);" in reveal, "an existing tab is focused, not replaced"
-assert "if self.vault.active_tab.is_some() && !self.vault.active_tab_is_locked() {" in reveal, (
-    "the current tab is used only when a tab exists and is not pinned"
-)
+assert "self.activate_pane_flow(pane_id);" in reveal, "the pane showing the file is focused"
 assert "NavigationDisposition::CurrentTab" in reveal, reveal
 assert "NavigationDisposition::NewTab" in reveal, (
-    "a pinned tab means a new tab; going nowhere is the defect this replaces"
+    "an empty window opens a new tab; going nowhere is the defect this replaces"
 )
 
 # Three doors now ask one helper, and none of them still replaces the current tab on its own. The
@@ -9407,10 +9406,10 @@ branch = body[body.index("if matches!(disposition, NavigationDisposition::Curren
 assert "self.vault.active_document.is_some()" in branch, (
     "an unloaded file is still a navigation"
 )
-# Iteration 90, item 7: both early returns now name what they did, so a create gesture can tell a
-# locked refusal from a real arrival. The no-op decisions still happen before the capture.
+# Iteration 123: a locked tab no longer refuses navigation, so only the no-op arrival remains in
+# the gate; the lock belongs to the pane layout.
 assert "return NavigationOutcome::AlreadyShown;" in branch
-assert "return NavigationOutcome::RefusedLocked;" in branch
+assert "return NavigationOutcome::RefusedLocked;" not in branch
 assert capture > 0
 PY81FU4'
 
@@ -10320,12 +10319,13 @@ for status in ("PlaybackStatus::Idle", "PlaybackStatus::Finished", "PlaybackStat
     assert status in body, status + " must not keep the speaker"
 assert "engaged.then_some(audible)" in body
 assert "stored.then_some(false)" in body, "a stored plan keeps a grey speaker"
-# The method that the strip calls hands the tab own ownership to that function and nothing else.
+# The method that the strip calls aggregates every pane of the tab into that function.
 method = marker[marker.index("pub(super) fn read_aloud_tab_marker(") :]
 method = method[: method.index("\n    }")]
-assert "self.read_aloud_tab == Some(tab_id)" in method
+assert "for pane in panes" in method
+assert "self.read_aloud_pane == Some(pane.id)" in method
 assert "self.read_aloud_is_audible()" in method
-assert "self.suspended_read_aloud.contains_key(&tab_id)" in method
+assert "self.suspended_read_aloud.contains_key(&pane.id)" in method
 # The strip asks about the tab own plan, not the active document or the player document.
 strip = window[window.index("fn render_tabbar(") :]
 strip = strip[: strip.index("\n    fn ", 10)]
@@ -10455,9 +10455,10 @@ assert ".bg(vertical_tab_ground(active))" in vertical
 assert "row.hover(|style| style.bg(BG_HOVER))" in vertical, (
     "hover is a refinement of the inactive row only"
 )
-# One label function, two views.
+# One label function, three views: horizontal tabs, vertical tabs and, since iteration 123, the
+# split pane header.
 assert "fn tab_display_label(" in window
-assert window.count("let label = self.tab_display_label(file_id);") == 2
+assert window.count("let label = self.tab_display_label(file_id);") == 3
 
 # The switcher draws only the modes the predicate admits, and the pair is centred.
 switcher = window[window.index("fn render_right_pane_switcher(") :]
@@ -11363,8 +11364,8 @@ unpainted = reveal.split("match unpainted_row_landing(")[1].split("CaretReveal::
 assert "scroll_by" not in unpainted, "nor may the unpainted path"
 assert "self.request_animated_editor_reveal(target);" in unpainted
 assert "CaretReveal::Moved" in unpainted
-assert reveal.count("self.editor_list.scroll_by(") == 1, (
-    "exactly one path keeps a raw scroll_by: the shaped, measured one, and its comment says so"
+assert reveal.count("self.editor_list.scroll_by(") == 0, (
+    "iteration 123 animates every caret reveal; no path scrolls raw any more"
 )
 assert reveal.count("request_animated_editor_reveal_delta(delta, line)") == 3, (
     "both navigation distances (measured and estimated) and the shaped correction enter the "
@@ -12990,7 +12991,7 @@ assert "this.follow_read_aloud_position(window, cx)" in status, (
 # The way back opens the row of the tab that *owns* the audible plan, not the active tab row.
 start = read_aloud.index("fn follow_read_aloud_position(")
 follow = read_aloud[start : read_aloud.index("\n    fn ", start)]
-assert "let owner = self.read_aloud_tab.or(self.vault.active_tab);" in follow
+assert "let owner = self.read_aloud_pane.or(self.vault.active_pane_id());" in follow
 assert "self.read_aloud_panel.open(owner);" in follow, "a minimised player stays minimised"
 assert "self.reveal_spoken_document()" in follow
 PY98H'
@@ -14771,8 +14772,8 @@ assert "unreferenced_tombstones(&self.vault.documents, &self.vault.tabs)" in win
 )
 model = read("crates/app/src/models/vault_model.rs")
 assert "pub fn unreferenced_tombstones(" in model
-assert "chain(tab.back.iter().copied())" in model and "chain(tab.forward.iter().copied())" in model, (
-    "a document the reader can walk back to is reachable, so its name stays reserved"
+assert "chain(pane.back.iter().copied())" in model and "chain(pane.forward.iter().copied())" in model, (
+    "a document any pane of a tab can walk back to is reachable, so its name stays reserved"
 )
 assert "fn tabs_after_file_removal(" in model, (
     "the locked-tab rule is not its own function, so case A6 cannot be tested without a window"
@@ -14850,8 +14851,8 @@ assert "retarget_reveal_travel(" in source and "reveal_travel_step(" in source, 
 assert "minimal_reveal_scroll_delta(" in reveal, (
     "a measured navigation row travels the exact distance, not a source-line-rounded one"
 )
-assert "let margin_rows = if require_current_projection" in reveal, (
-    "navigation crosses the fold one block at a time; the edit-only margin is not reused"
+assert "unpainted_row_landing(item_ix, &window, 0)" in reveal, (
+    "iteration 123 unifies arrow, typing and undo reveal with no extra margin rows"
 )
 PY116A'
 
@@ -14954,10 +14955,10 @@ for needle in (
     "suspended_read_aloud",
     "suspend_active_read_aloud",
     "restore_suspended_read_aloud",
-    "prune_read_aloud_tabs",
-    "read_aloud_tab_plan",
-    "read_aloud_tab_index",
-    "drop_read_aloud_for_tab",
+    "prune_read_aloud_panes",
+    "read_aloud_pane_plan",
+    "read_aloud_pane_index",
+    "drop_read_aloud_for_pane",
     "read_aloud_plan_for_document",
     "read_aloud_pinned_documents",
     "confirm_read_aloud_file_change",
@@ -14967,8 +14968,12 @@ for needle in (
     assert needle in window, "missing per-file plan piece: %s" % needle
 mod = read("crates/app/src/ui/window/mod.rs")
 assert "PendingReadAloudNavigation" in mod, "the file-change guard has no pending target"
-assert "active_tab_is_locked()" in mod.split("fn navigate_to_file(", 1)[1].split("fn navigate_to_file_now(", 1)[0], (
-    "the guard can question a locked tab"
+nav_gate = mod.split("fn navigate_to_file(", 1)[1].split("fn navigate_to_file_now(", 1)[0]
+assert "PendingReadAloudNavigation" in nav_gate or "pending_read_aloud_navigation" in nav_gate, (
+    "the file-change guard waits for the reader continuity choice"
+)
+assert "active_tab_is_locked" not in nav_gate, (
+    "iteration 123 lets the file change inside a locked tab"
 )
 model = read("crates/app/src/models/vault_model.rs")
 assert "prune_unreferenced_clean_documents(\n        &mut self,\n        keep: &HashSet<DocumentId>,\n    )" in model, (
@@ -15100,7 +15105,7 @@ assert "permanent public repository" in dependabot, (
 print("ok")
 PY119F'
 
-check "Iteration 120 plans and rows belong to one tab" bash -c 'python3 -S - <<"PY120A"
+check "Iteration 120 plans and rows belong to one pane" bash -c 'python3 -S - <<"PY120A"
 from pathlib import Path
 
 
@@ -15116,89 +15121,89 @@ def body(name, next_name):
     return window.split("fn " + name, 1)[1].split("fn " + next_name, 1)[0]
 
 
-# The row is per tab: an open set keyed by TabId plus focus mode independent hide flag.
+# Iteration 123, item 9: the row and the plan are per pane, the unit that shows one note.
 assert "struct ReadAloudPanel" in window
-assert "open: HashSet<TabId>" in window, "the row is not keyed by tab"
+assert "open: HashSet<PaneId>" in window, "the row is not keyed by pane"
 assert "focus_hidden: bool" in window, "focus mode has no independent presentation flag"
 assert "dismissed: HashSet<DocumentId>" not in window, "the row is still keyed by document"
 assert "enabled: bool" not in window, "a window-wide switch is back"
-assert "fn visible(&self, tab: Option<TabId>) -> bool" in window
-assert "fn dismiss(&mut self, tab: Option<TabId>)" in window
-assert "fn retain_tabs(" in window
+assert "fn visible(&self, tab: Option<PaneId>) -> bool" in window
+assert "fn dismiss(&mut self, tab: Option<PaneId>)" in window
+assert "fn retain_panes(" in window
 
-# Close removes one tab plan; minimise only one tab row. Neither touches another tab.
+# Close removes one pane plan; minimise only one pane row. Neither touches another pane.
 close = body("close_read_aloud_panel", "minimize_read_aloud_panel")
-assert "self.vault.active_tab" in close, "close does not name the tab it closes"
-assert "self.drop_read_aloud_for_tab(tab_id, cx);" in close
+assert "self.vault.active_pane_id()" in close, "close does not name the pane it closes"
+assert "self.drop_read_aloud_for_pane(pane_id, cx);" in close
 assert "self.read_aloud.stop();" not in close, "close still stops whichever plan is live"
 minimize = body("minimize_read_aloud_panel", "dismiss_read_aloud_panel")
 assert "self.dismiss_read_aloud_panel();" in minimize
 assert "self.read_aloud.stop();" not in minimize, "minimise stops playback again"
 
 dismiss = body("dismiss_read_aloud_panel", "open_read_aloud_settings")
-assert "self.read_aloud_panel.dismiss(self.vault.active_tab);" in dismiss
+assert "self.read_aloud_panel.dismiss(self.vault.active_pane_id());" in dismiss
 assert "any_tab_shows_row" not in dismiss, "close still reasons about the whole window"
 
-# Switching tabs only prunes unreachable state; it never restores or pauses a plan.
-prune = body("prune_read_aloud_tabs", "forget_read_aloud_tab")
-assert ".retain_tabs(|tab_id| tabs.contains(&tab_id))" in prune
+# Switching panes only prunes unreachable state; it never restores or pauses a plan.
+prune = body("prune_read_aloud_panes", "forget_read_aloud_pane")
+assert ".retain_panes(|pane_id| panes.contains(&pane_id))" in prune
 assert "suspended_read_aloud.retain" in prune
-assert "restore_suspended_read_aloud" not in prune, "a tab switch restores a plan"
-assert "suspend_active_read_aloud" not in prune, "a tab switch pauses a plan"
+assert "restore_suspended_read_aloud" not in prune, "a pane switch restores a plan"
+assert "suspend_active_read_aloud" not in prune, "a pane switch pauses a plan"
 assert "sync_read_aloud_to_active_document" not in window
 assert "promote_read_aloud_for_document" not in window
 
-# The row always describes the active tab own plan.
-visible = body("read_aloud_player_visible", "render_read_aloud_player")
-assert "read_aloud_panel_visible()" in visible
+# The row always describes the plan of the pane.
+visible = body("read_aloud_panel_visible_for", "render_read_aloud_player")
+assert "self.read_aloud_panel.visible(pane_id)" in visible
 assert "active_document" not in visible, "the row is still gated by a document"
 
-# Starting audio in another tab is the only cross-tab action: it stores the current plan.
-toggle = body("toggle_read_aloud_for_tab", "start_read_aloud_for_tab")
-assert "self.suspend_active_read_aloud();" in toggle, "the other tab audio is not paused"
-assert "self.restore_suspended_read_aloud(tab_id);" in toggle
-assert "self.read_aloud_tab != Some(tab_id)" in toggle
+# Starting audio in another pane is the only cross-pane action: it stores the current plan.
+toggle = body("toggle_read_aloud_for_pane", "start_read_aloud_for_pane")
+assert "self.suspend_active_read_aloud();" in toggle, "the other pane audio is not paused"
+assert "self.restore_suspended_read_aloud(pane_id);" in toggle
+assert "self.read_aloud_pane != Some(pane_id)" in toggle
 
 start = body("start_read_aloud_plan", "approve_pending_tts_consent")
-assert "current_tab != tab_id" in start, "starting a tab does not identify the previous owner"
-assert "self.read_aloud_tab = Some(tab_id);" in start, "the player has no owning tab"
+assert "current_tab != pane_id" in start, "starting a pane does not identify the previous owner"
+assert "self.read_aloud_pane = Some(pane_id);" in start, "the player has no owning pane"
 
 suspend = body("suspend_active_read_aloud", "restore_suspended_read_aloud")
-assert "self.read_aloud_tab.take()" in suspend
-assert ".insert(tab_id, SuspendedReadAloudPlan" in suspend, "the plan is not stored by tab"
+assert "self.read_aloud_pane.take()" in suspend
+assert ".insert(pane_id, SuspendedReadAloudPlan" in suspend, "the plan is not stored by pane"
 restore = body("restore_suspended_read_aloud", "read_aloud_plan_for_document")
-assert "self.read_aloud_tab = Some(tab_id);" in restore, "a restored plan has no owner"
+assert "self.read_aloud_pane = Some(pane_id);" in restore, "a restored plan has no owner"
 
-index = body("read_aloud_tab_index", "read_aloud_tab_status")
-assert "read_aloud_row_index" in index, "the row has no per-tab chunk position"
-status = body("read_aloud_tab_status", "read_aloud_tab_is_live")
+index = body("read_aloud_pane_index", "read_aloud_pane_status")
+assert "read_aloud_row_index" in index, "the row has no per-pane chunk position"
+status = body("read_aloud_pane_status", "read_aloud_pane_is_live")
 assert "read_aloud_row_status" in status, "a stored plan does not read as paused"
 
-# The rendered row takes plan, chunk and status from the active tab, never from the shared player.
-render = body("render_read_aloud_player", "render_tts_consent_overlay")
-assert "let row_plan = tab_id.and_then(|tab_id| self.read_aloud_tab_plan(tab_id));" in render
-assert "let row_index = tab_id.map_or(0, |tab_id| self.read_aloud_tab_index(tab_id));" in render
-assert "let row_status = tab_id.map_or(PlaybackStatus::Idle" in render
+# The rendered row takes plan, chunk and status from the pane, never from the shared player.
+render = body("render_read_aloud_player_for", "render_tts_consent_overlay")
+assert "let row_plan = pane_id.and_then(|pane_id| self.read_aloud_pane_plan(pane_id));" in render
+assert "let row_index = pane_id.map_or(0, |pane_id| self.read_aloud_pane_index(pane_id));" in render
+assert "let row_status = pane_id.map_or(PlaybackStatus::Idle" in render
 assert "self.read_aloud_status_label_for(row_status)" in render
 assert "self.read_aloud.index" not in render, "the row still renders the shared player chunk"
 assert "self.read_aloud.status" not in render, "the row still renders the shared player status"
 assert "self.read_aloud_current_tab" not in render
 
-# The text highlight and the in-chunk band use the same per-tab plan and index.
+# The text highlight and the in-chunk band use the same per-pane plan and index.
 highlight = body("read_aloud_highlights", "keep_read_aloud_plan_after_document_change")
-assert "self.read_aloud_tab_plan(tab_id)" in highlight, "the highlight still follows the player alone"
+assert "self.read_aloud_pane_plan(pane_id)" in highlight, "the highlight still follows the player alone"
 segment = body("read_aloud_active_segment", "read_aloud_tab_marker")
-assert "read_aloud_tab_plan(tab_id)" in segment and "read_aloud_tab_index(tab_id)" in segment
+assert "read_aloud_pane_plan(pane_id)" in segment and "read_aloud_pane_index(pane_id)" in segment
 estimate = body("estimate_read_aloud_offset", "update_read_aloud_offset")
-assert "self.read_aloud_tab != Some(tab_id)" in estimate, "the band can bleed across tabs"
+assert "self.read_aloud_pane != Some(pane_id)" in estimate, "the band can bleed across panes"
 
-# The window stores plans by TabId and remembers the owning tab.
-assert "suspended_read_aloud: HashMap<TabId, SuspendedReadAloudPlan>" in mod
-assert "read_aloud_tab: Option<TabId>" in mod
+# The window stores plans by PaneId and remembers the owning pane.
+assert "suspended_read_aloud: HashMap<PaneId, SuspendedReadAloudPlan>" in mod
+assert "read_aloud_pane: Option<PaneId>" in mod
 assert "read_aloud_panel_was_open" not in mod, "the retired window switch is back"
 assert "read_aloud_panel.set_focus_hidden(focus_active)" in mod
-assert "self.prune_read_aloud_tabs();" in mod
-assert "self.forget_read_aloud_tab(tab_id);" in mod, "closing a tab leaks its plan"
+assert "self.prune_read_aloud_panes();" in mod
+assert "self.forget_read_aloud_pane(pane_id);" in mod, "closing a pane leaks its plan"
 assert "toggle_read_aloud_live(cx)" in mod, "media keys no longer follow the audible plan"
 assert "move_read_aloud_live" in mod
 assert "self.read_aloud_tab_marker(tab_id)" in mod, "a tab icon still asks about a document"
@@ -15226,8 +15231,9 @@ for test in (
     "pruned_tabs_lose_their_rows",
     "the_tab_speaker_marks_stored_plans_grey_and_only_the_audible_one_accented",
     "a_stored_plan_reports_a_paused_blank_row_position",
+    "read_aloud_rows_are_per_pane_not_per_tab",
 ):
-    assert test in window, "missing per-tab regression test: " + test
+    assert test in window, "missing per-pane regression test: " + test
 print("ok")
 PY120A'
 
@@ -15306,6 +15312,74 @@ assert Path("docs/working/inkvault-iteration-122-worklog.md").is_file()
 report = Path("docs/iteration_reports/inkvault-iteration-122-report.md").read_text()
 assert "## Status" in report and re.search(r"\*\*(SUCCESS|PARTIAL|BLOCKED)\*\*", report)
 PY122E'
+
+
+check "Iteration 123 tab labels stay one size and a file opens once per tab" bash -c 'python3 -S - <<"PY123F"
+from pathlib import Path
+window = __import__("window_source").text()
+strip = window[window.index("fn render_tabbar("):]
+strip = strip[: strip.index("\n    fn ", 10)]
+assert strip.count(".text_size(label_font_size)") == 2, "both the row and the label share one text size"
+assert ".when(active" not in strip or ".text_size(" not in strip.split(".when(active", 1)[1].split("\n", 1)[0], "active never changes the size"
+assert strip.count("tab_label_width_budget(ui_zoom, trailing_icons, tab_width)") == 1
+assert "tab_width_measure_capture(" in strip
+assert "measured_tab_width: Option<f32>" in Path("crates/app/src/ui/window/text_measure.rs").read_text()
+assert "tab_width_measure_capture" in Path("crates/app/src/ui/tab_bar.rs").read_text()
+model = Path("crates/app/src/models/vault_model.rs").read_text()
+assert "active_tab_shows_file_in_other_pane" in model
+assert "active_pane_history_target" in model
+for name in ("open_in_split", "navigate_active"):
+    body = model[model.index("pub fn " + name + "("):]
+    body = body[: body.index("\n    }")]
+    assert "current_file == Some(file_id)" in body or "active_tab_shows_file_in_other_pane" in body, name
+notice = "A file can be opened only once in this tab"
+assert window.count(notice) >= 3, "navigation, split and history each raise the duplicate notice"
+import json
+ru = json.loads(Path("crates/app/assets/locales/ru.json").read_text())
+assert notice in ru and "только один раз" in ru[notice]
+assert "split_panes_open_activate_close_and_respect_the_tab_lock" in window
+PY123F'
+
+check "Iteration 123 inactive split panes are the same editor model read-only" bash -c 'python3 -S - <<"PY123G"
+from pathlib import Path
+window = __import__("window_source").text()
+area = window[window.index("fn render_editor_area("):]
+area = area[: area.index("\n    fn ", 10)]
+assert "ensure_split_pane_surface(pane_id, cx)" in area, "each inactive pane renders its own surface"
+assert "render_split_pane_preview" not in window, "the static preview renderer is gone"
+surface = window[window.index("fn render_split_pane_surface("):]
+surface = surface[: surface.index("\n}\n", 10)]
+assert "sync_split_list(" in surface, "the pane list follows its own document and revision"
+assert "split_projection_snapshot(" in surface, "the pane projects its own document"
+assert "render_editor_block(" in surface, "the pane paints the same rows as the active editor"
+assert "block_mouse_except_scroll()" in surface, "the overlay blocks clicks but lets the wheel through"
+assert "window.handle_input(" not in surface, "an inactive pane never takes keyboard input"
+assert "activate_pane_flow(pane_id)" in surface, "a click makes the pane active"
+assert "render_split_pane_scrollbar(" in surface, "the pane has its own scrollbar"
+assert "render_split_inline_title_block(" in surface, "the pane title is read-only for its own file"
+render = Path("crates/app/src/ui/window/editor_render.rs").read_text()
+assert "pub(super) fn render_split_pane_scrollbar(" in render
+assert "pub(super) fn render_split_inline_title_block(" in render
+scroll = Path("crates/app/src/ui/window/editor_scroll.rs").read_text()
+assert "pub(super) fn split_scrollbar_frame_units(" in scroll
+assert "pub(super) fn split_scrollbar_target_offset(" in scroll
+assert "pub(super) fn split_pane_scroll_anchor(" in scroll
+assert "pub(super) fn split_pane_scroll_offset(" in scroll
+assert "split_pane_scrollbar_round_trips_visual_rows" in window
+assert "split_pane_scroll_anchor_round_trips_through_the_projection" in window
+PY123G'
+
+check "Iteration 123 the decision records, worklog and report are bundled" bash -c 'python3 -S - <<"PY123E"
+from pathlib import Path
+import re
+adr = "0290-iteration-123-tab-chrome-polish-grouped-undo-unified-caret-reveal-find-fixes-and-split-panes.md"
+assert Path("docs/adr/" + adr).is_file()
+assert adr in Path("docs/adr/README.md").read_text()
+assert "## Iteration 123 " in Path("CHANGELOG.md").read_text()
+assert Path("docs/working/inkvault-iteration-123-worklog.md").is_file()
+report = Path("docs/iteration_reports/inkvault-iteration-123-report.md").read_text()
+assert "## Status" in report and re.search(r"\*\*(SUCCESS|PARTIAL|BLOCKED)\*\*", report)
+PY123E'
 
 
 # --- Worker: report and stop -------------------------------------------------

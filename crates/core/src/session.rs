@@ -913,13 +913,34 @@ impl TreeSortMode {
     }
 }
 
+/// One pane of a split tab: the file it shows and its own back/forward history.
+///
+/// Added in iteration 123 (item 9). Older sessions have no `panes` key; restore builds a single
+/// pane from the legacy `current_path`/`back`/`forward` fields in that case.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SessionTab {
+pub struct SessionPane {
     pub current_path: VaultRelativePath,
     #[serde(default)]
     pub back: Vec<VaultRelativePath>,
     #[serde(default)]
     pub forward: Vec<VaultRelativePath>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionTab {
+    /// The active pane's path. Kept as a mirror of `panes[active_pane]` so older builds and the
+    /// open-tab path list keep one obvious truth; `panes` is authoritative when it is non-empty.
+    pub current_path: VaultRelativePath,
+    #[serde(default)]
+    pub back: Vec<VaultRelativePath>,
+    #[serde(default)]
+    pub forward: Vec<VaultRelativePath>,
+    /// All panes of the tab, left to right (iteration 123, item 9).
+    #[serde(default)]
+    pub panes: Vec<SessionPane>,
+    /// Index of the focused pane inside `panes`; the active pane owns the title and the editor.
+    #[serde(default)]
+    pub active_pane: usize,
     /// A locked tab refuses to close and refuses to switch the file it shows.
     ///
     /// Defaulted so a session written before tab locking existed deserializes in place with every
@@ -1104,6 +1125,15 @@ impl VaultSession {
             }
             for path in &mut tab.forward {
                 rewrite_path(path, from, to);
+            }
+            for pane in &mut tab.panes {
+                rewrite_path(&mut pane.current_path, from, to);
+                for path in &mut pane.back {
+                    rewrite_path(path, from, to);
+                }
+                for path in &mut pane.forward {
+                    rewrite_path(path, from, to);
+                }
             }
         }
         for state in &mut self.per_file_cursor_and_scroll_lru {
@@ -2087,6 +2117,12 @@ mod tests {
                 current_path: path("docs/a.md"),
                 back: vec![path("docs/older.md")],
                 forward: vec![],
+                panes: vec![SessionPane {
+                    current_path: path("docs/a.md"),
+                    back: vec![path("docs/older.md")],
+                    forward: vec![],
+                }],
+                active_pane: 0,
                 locked: false,
                 color: Some(TreeLabelColor::Purple),
             }],
@@ -2105,6 +2141,10 @@ mod tests {
         session.rewrite_path_prefix(&path("docs"), &path("archive"));
         assert_eq!(session.open_tabs, vec![path("archive/a.md")]);
         assert_eq!(session.tab_flows[0].back, vec![path("archive/older.md")]);
+        assert_eq!(
+            session.tab_flows[0].panes[0].back,
+            vec![path("archive/older.md")]
+        );
         assert_eq!(
             session.per_file_cursor_and_scroll_lru[0].path,
             path("archive/a.md")
@@ -2126,6 +2166,12 @@ mod tests {
                     current_path: path("docs/a.md"),
                     back: vec![],
                     forward: vec![],
+                    panes: vec![SessionPane {
+                        current_path: path("docs/a.md"),
+                        back: vec![],
+                        forward: vec![],
+                    }],
+                    active_pane: 0,
                     locked: false,
                     color: Some(TreeLabelColor::Green),
                 },
@@ -2133,6 +2179,12 @@ mod tests {
                     current_path: path("docs/b.md"),
                     back: vec![],
                     forward: vec![],
+                    panes: vec![SessionPane {
+                        current_path: path("docs/b.md"),
+                        back: vec![],
+                        forward: vec![],
+                    }],
+                    active_pane: 0,
                     locked: true,
                     color: None,
                 },

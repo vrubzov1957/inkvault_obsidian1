@@ -8,7 +8,10 @@ use floem_editor_core::{
     selection::Selection,
     xi_rope::{Rope, RopeDelta, rope::Utf16CodeUnitsMetric},
 };
-use std::ops::Range;
+use std::{
+    ops::Range,
+    time::{Duration, Instant},
+};
 
 #[derive(Clone, Debug)]
 pub struct EditOutcome {
@@ -75,7 +78,39 @@ pub struct EditorAdapter {
     /// replacements intentionally do not create separate undo entries; `finish_composition`
     /// commits this single pre-composition snapshot to the normal bounded undo stack.
     composition_undo: Option<(Rope, Cursor)>,
+    /// The typing burst that currently shares the top undo snapshot (iteration 123, item 6).
+    undo_group: Option<ActiveUndoGroup>,
 }
+
+/// Which single-step gesture a coalesced undo group holds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum UndoGroupKind {
+    /// A single typed character.
+    Insert,
+    /// A single grapheme deleted before the caret.
+    Backspace,
+    /// A single grapheme deleted after the caret.
+    DeleteForward,
+}
+
+/// The live typing burst: its kind, the source span it covers, and when its last edit landed.
+#[derive(Clone, Copy, Debug)]
+struct ActiveUndoGroup {
+    kind: UndoGroupKind,
+    start: usize,
+    end: usize,
+    at: Instant,
+}
+
+/// How long a typing burst keeps one undo snapshot (iteration 123, item 6).
+///
+/// A pause longer than this, a different edit kind, a newline, a paste, a selection edit, or any
+/// cursor/selection movement closes the group so the next edit gets a snapshot of its own. The
+/// history still holds 256 snapshots, so grouped typing keeps hundreds of undo steps.
+const UNDO_COALESCE_WINDOW: Duration = Duration::from_millis(1_200);
+
+/// How many undo snapshots the history keeps.
+const UNDO_HISTORY_LIMIT: usize = 256;
 
 impl Clone for EditorAdapter {
     fn clone(&self) -> Self {
@@ -86,6 +121,7 @@ impl Clone for EditorAdapter {
             undo: self.undo.clone(),
             redo: self.redo.clone(),
             composition_undo: self.composition_undo.clone(),
+            undo_group: self.undo_group,
         }
     }
 }
@@ -133,6 +169,7 @@ impl EditorAdapter {
             undo: Vec::new(),
             redo: Vec::new(),
             composition_undo: None,
+            undo_group: None,
         }
     }
 
@@ -154,6 +191,7 @@ impl EditorAdapter {
         self.undo.clear();
         self.redo.clear();
         self.composition_undo = None;
+        self.undo_group = None;
         self.revision.0 = self.revision.0.wrapping_add(1);
     }
 
@@ -256,14 +294,21 @@ impl EditorAdapter {
         trim_cursor_history(&mut self.cursor);
     }
 
+    /// Close the current typing burst so the next edit gets its own undo snapshot.
+    fn break_undo_group(&mut self) {
+        self.undo_group = None;
+    }
+
     pub fn set_cursor(&mut self, offset: SourceOffset, modify: bool) -> CoreResult<()> {
         self.validate_offset(offset.0)?;
+        self.break_undo_group();
         self.move_cursor(offset.0, modify, false);
         Ok(())
     }
 
     pub fn select(&mut self, start: SourceOffset, end: SourceOffset) -> CoreResult<()> {
         self.validate_offset(start.0)?;
+        self.break_undo_group();
         self.validate_offset(end.0)?;
         self.cursor.set_insert(Selection::region(start.0, end.0));
         trim_cursor_history(&mut self.cursor);
@@ -341,14 +386,22 @@ impl EditorAdapter {
     /// selection but never replace it. The normalization belongs here, on the one operation every
     /// insertion goes through, so no call site can forget it.
     pub fn insert(&mut self, text: &str) -> CoreResult<EditOutcome> {
-        let (start, end) = self.selection().map_or_else(
+        let selection = self.selection().map_or_else(
             || {
                 let at = self.cursor_offset().0;
                 (at, at)
             },
             |(anchor, head)| (anchor.0.min(head.0), anchor.0.max(head.0)),
         );
-        self.replace(start..end, text)
+        let (start, end) = selection;
+        self.finish_composition();
+        let typed_char = start == end && text.chars().count() == 1 && !text.contains(['\n', '\r']);
+        self.replace_impl_with_group(
+            start..end,
+            text,
+            true,
+            typed_char.then_some(UndoGroupKind::Insert),
+        )
     }
 
     pub fn backspace(&mut self) -> CoreResult<Option<EditOutcome>> {
@@ -360,7 +413,9 @@ impl EditorAdapter {
             return Ok(None);
         }
         let previous = self.rope.prev_grapheme_offset(cursor).unwrap_or(0);
-        self.replace(previous..cursor, "").map(Some)
+        self.finish_composition();
+        self.replace_impl_with_group(previous..cursor, "", true, Some(UndoGroupKind::Backspace))
+            .map(Some)
     }
 
     pub fn delete_forward(&mut self) -> CoreResult<Option<EditOutcome>> {
@@ -375,7 +430,9 @@ impl EditorAdapter {
             .rope
             .next_grapheme_offset(cursor)
             .unwrap_or(self.rope.len());
-        self.replace(cursor..next, "").map(Some)
+        self.finish_composition();
+        self.replace_impl_with_group(cursor..next, "", true, Some(UndoGroupKind::DeleteForward))
+            .map(Some)
     }
 
     /// Move the caret to the start or the end of its logical line.
@@ -385,6 +442,7 @@ impl EditorAdapter {
     /// source, and a wrapped paragraph is still one line. The terminator is not a column, so `End`
     /// lands after the last character and typing there appends instead of starting a new line.
     pub fn move_line_edge(&mut self, to_start: bool, modify: bool) -> CoreResult<()> {
+        self.break_undo_group();
         let offset = self.cursor_offset().0.min(self.rope.len());
         let span = self.line_span(offset);
         self.move_cursor(if to_start { span.start } else { span.end }, modify, false);
@@ -392,6 +450,7 @@ impl EditorAdapter {
     }
 
     pub fn move_grapheme(&mut self, right: bool, modify: bool) -> CoreResult<()> {
+        self.break_undo_group();
         let current = self.cursor.offset();
         let next = if right {
             self.rope
@@ -416,6 +475,7 @@ impl EditorAdapter {
         preferred_column: Option<usize>,
         modify: bool,
     ) -> CoreResult<usize> {
+        self.break_undo_group();
         let current = self.cursor.offset();
         let row = self.rope.line_of_offset(current);
         let last_row = self.rope.line_of_offset(self.rope.len());
@@ -1167,6 +1227,7 @@ impl EditorAdapter {
 
     pub fn replace(&mut self, range: Range<usize>, text: &str) -> CoreResult<EditOutcome> {
         self.finish_composition();
+        self.break_undo_group();
         self.replace_impl(range, text, true)
     }
 
@@ -1201,9 +1262,10 @@ impl EditorAdapter {
             return;
         };
         self.undo.push(snapshot);
-        if self.undo.len() > 256 {
+        if self.undo.len() > UNDO_HISTORY_LIMIT {
             self.undo.remove(0);
         }
+        self.undo_group = None;
     }
 
     /// Replace the final marked-text range and close the composition as a single undo group.
@@ -1217,6 +1279,7 @@ impl EditorAdapter {
             self.finish_composition();
             Ok(outcome)
         } else {
+            self.break_undo_group();
             self.replace_impl(range, text, true)
         }
     }
@@ -1226,6 +1289,23 @@ impl EditorAdapter {
         range: Range<usize>,
         text: &str,
         record_undo: bool,
+    ) -> CoreResult<EditOutcome> {
+        self.break_undo_group();
+        self.replace_impl_with_group(range, text, record_undo, None)
+    }
+
+    /// Apply one edit and record undo history, optionally coalescing it into the live typing burst.
+    ///
+    /// `group` is `Some` only for a single typed character or a single-grapheme deletion. The edit
+    /// joins the top snapshot when the kind matches, the time since the previous edit is within
+    /// [`UNDO_COALESCE_WINDOW`], and the edit is contiguous with the burst (typing continues at the
+    /// burst's end; backspace continues before its start; delete-forward stays at its start).
+    fn replace_impl_with_group(
+        &mut self,
+        range: Range<usize>,
+        text: &str,
+        record_undo: bool,
+        group: Option<UndoGroupKind>,
     ) -> CoreResult<EditOutcome> {
         self.validate_offset(range.start)?;
         self.validate_offset(range.end)?;
@@ -1237,16 +1317,59 @@ impl EditorAdapter {
         }
         let base_len = self.rope.len();
         let delta = RopeDelta::simple_edit(range.clone(), Rope::from(text), base_len);
-        if record_undo {
+        let new_cursor = range.start + text.len();
+        let now = Instant::now();
+        if !record_undo {
+            self.rope = delta.apply(&self.rope);
+            self.cursor.apply_delta(&delta);
+            self.move_cursor(new_cursor, false, false);
+            self.revision.0 = self.revision.0.wrapping_add(1);
+            return Ok(EditOutcome {
+                revision: self.revision,
+                old_range: SourceOffset(range.start)..SourceOffset(range.end),
+                new_range: SourceOffset(range.start)..SourceOffset(new_cursor),
+                delta,
+            });
+        }
+        let coalesce = group.is_some_and(|kind| {
+            self.undo_group.is_some_and(|active| {
+                active.kind == kind
+                    && now.saturating_duration_since(active.at) <= UNDO_COALESCE_WINDOW
+                    && match kind {
+                        UndoGroupKind::Insert => {
+                            range.start == active.end && range.start == self.cursor.offset()
+                        }
+                        UndoGroupKind::Backspace => range.end == active.start,
+                        UndoGroupKind::DeleteForward => {
+                            range.start == active.start && self.cursor.offset() == active.start
+                        }
+                    }
+            })
+        });
+        if coalesce {
+            if let Some(active) = self.undo_group.as_mut() {
+                active.at = now;
+                match active.kind {
+                    UndoGroupKind::Insert => active.end = new_cursor,
+                    UndoGroupKind::Backspace => active.start = range.start,
+                    UndoGroupKind::DeleteForward => {}
+                }
+            }
+        } else {
             self.undo
                 .push((self.rope.clone(), snapshot_cursor(&self.cursor)));
-            if self.undo.len() > 256 {
+            if self.undo.len() > UNDO_HISTORY_LIMIT {
                 self.undo.remove(0);
             }
             self.redo.clear();
+            self.undo_group = group.map(|kind| ActiveUndoGroup {
+                kind,
+                start: range.start,
+                end: new_cursor,
+                at: now,
+            });
         }
         self.rope = delta.apply(&self.rope);
-        let new_cursor = range.start + text.len();
         self.cursor.apply_delta(&delta);
         self.move_cursor(new_cursor, false, false);
         self.revision.0 = self.revision.0.wrapping_add(1);
@@ -1260,6 +1383,7 @@ impl EditorAdapter {
 
     pub fn undo(&mut self) -> bool {
         self.finish_composition();
+        self.break_undo_group();
         let Some(previous) = self.undo.pop() else {
             return false;
         };
@@ -1273,6 +1397,7 @@ impl EditorAdapter {
 
     pub fn redo(&mut self) -> bool {
         self.finish_composition();
+        self.break_undo_group();
         let Some(next) = self.redo.pop() else {
             return false;
         };
@@ -1731,5 +1856,113 @@ mod cursor_history_tests {
         assert!(editor.undo());
         assert_eq!(editor.source(), "abc\n");
         assert_eq!(editor.cursor_offset(), SourceOffset(1));
+    }
+    /// Age the live typing burst so the next edit is treated as a new step.
+    fn age_undo_group(editor: &mut EditorAdapter) {
+        if let Some(group) = editor.undo_group.as_mut() {
+            group.at = Instant::now() - UNDO_COALESCE_WINDOW - Duration::from_millis(1);
+        }
+    }
+
+    #[test]
+    fn typed_characters_in_one_burst_share_a_single_undo_snapshot() {
+        let mut editor = EditorAdapter::new("");
+        for ch in ["a", "b", "c"] {
+            editor.insert(ch).unwrap();
+        }
+        assert_eq!(editor.source(), "abc");
+        assert_eq!(editor.cursor_offset(), SourceOffset(3));
+        assert!(editor.undo());
+        assert_eq!(editor.source(), "");
+        assert_eq!(editor.cursor_offset(), SourceOffset(0));
+        assert!(!editor.undo(), "the burst was one snapshot, not three");
+        assert!(editor.redo());
+        assert_eq!(editor.source(), "abc");
+    }
+
+    #[test]
+    fn a_pause_longer_than_the_window_starts_a_new_undo_snapshot() {
+        let mut editor = EditorAdapter::new("");
+        editor.insert("a").unwrap();
+        age_undo_group(&mut editor);
+        editor.insert("b").unwrap();
+        assert_eq!(editor.source(), "ab");
+        assert!(editor.undo());
+        assert_eq!(editor.source(), "a");
+        assert!(editor.undo());
+        assert_eq!(editor.source(), "");
+    }
+
+    #[test]
+    fn switching_between_typing_and_backspace_starts_a_new_step() {
+        let mut editor = EditorAdapter::new("");
+        editor.insert("a").unwrap();
+        editor.insert("b").unwrap();
+        editor.backspace().unwrap();
+        assert_eq!(editor.source(), "a");
+        assert!(editor.undo());
+        assert_eq!(editor.source(), "ab");
+        assert!(editor.undo());
+        assert_eq!(editor.source(), "");
+    }
+
+    #[test]
+    fn repeated_backspace_in_one_burst_is_one_undo_step() {
+        let mut editor = EditorAdapter::new("abcd");
+        editor.set_cursor(SourceOffset(4), false).unwrap();
+        editor.backspace().unwrap();
+        editor.backspace().unwrap();
+        assert_eq!(editor.source(), "ab");
+        assert!(editor.undo());
+        assert_eq!(editor.source(), "abcd");
+        assert_eq!(editor.cursor_offset(), SourceOffset(4));
+    }
+
+    #[test]
+    fn caret_movement_newline_and_paste_close_the_typing_burst() {
+        let mut editor = EditorAdapter::new("");
+        editor.insert("a").unwrap();
+        editor.move_grapheme(false, false).unwrap();
+        editor.insert("b").unwrap();
+        assert_eq!(editor.source(), "ba");
+        assert!(editor.undo());
+        assert_eq!(editor.source(), "a");
+        assert!(editor.undo());
+        assert_eq!(editor.source(), "");
+
+        let mut editor = EditorAdapter::new("");
+        editor.insert("a").unwrap();
+        editor.insert("\n").unwrap();
+        editor.insert("b").unwrap();
+        assert!(editor.undo());
+        assert_eq!(editor.source(), "a\n");
+        assert!(editor.undo());
+        assert_eq!(editor.source(), "a");
+        assert!(editor.undo());
+        assert_eq!(editor.source(), "");
+
+        let mut editor = EditorAdapter::new("");
+        editor.insert("paste").unwrap();
+        editor.insert("x").unwrap();
+        assert!(editor.undo());
+        assert_eq!(editor.source(), "paste");
+        assert!(editor.undo());
+        assert_eq!(editor.source(), "");
+    }
+
+    #[test]
+    fn delete_forward_in_one_burst_is_one_undo_step_and_breaks_after_a_pause() {
+        let mut editor = EditorAdapter::new("abcd");
+        editor.set_cursor(SourceOffset(0), false).unwrap();
+        editor.delete_forward().unwrap();
+        editor.delete_forward().unwrap();
+        assert_eq!(editor.source(), "cd");
+        age_undo_group(&mut editor);
+        editor.delete_forward().unwrap();
+        assert_eq!(editor.source(), "d");
+        assert!(editor.undo());
+        assert_eq!(editor.source(), "cd");
+        assert!(editor.undo());
+        assert_eq!(editor.source(), "abcd");
     }
 }

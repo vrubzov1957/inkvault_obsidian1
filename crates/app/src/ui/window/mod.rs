@@ -19,6 +19,7 @@ use crate::{
         resolve_image_source,
     },
     minimap::{MinimapRequest, MinimapSnapshot, MinimapWorker},
+    models::vault_model::PaneId,
     models::{
         ActiveGitFileStatus, AppModel, EditScrollAnchor, EditorViewState, FindField, FindOptions,
         FindRevealAnchor, FindState, GitUiState, HistoricalPreview, PendingGitCommit,
@@ -84,7 +85,7 @@ use crate::{
         status_bar::status_bar_readout_label,
         tab_bar::{
             TabMarker, TabRowBounds, tab_drop_target_index, tab_gap_for_point, tab_gap_marker,
-            tab_label, tab_row_bounds_capture,
+            tab_label, tab_row_bounds_capture, tab_width_measure_capture,
         },
     },
 };
@@ -103,8 +104,8 @@ use inkvault_core::{
     DocumentId, FileId, Revision, SourceOffset, Utf16Offset, VaultRelativePath,
     display_map::{
         CodeBlockPart, DisplayMap, MarkdownTableAlignment, MarkdownTableColumns,
-        MarkdownTableRowKind, VisualBlock, distribute_table_column_widths, inline_reveal_spans_at,
-        visible_byte_to_source,
+        MarkdownTableRowKind, VisualBlock, build_plain_display_map, build_reading_display_map,
+        distribute_table_column_widths, inline_reveal_spans_at, visible_byte_to_source,
     },
     document::{
         CoordinateMapper, Document, EditOutcome, EditorAdapter, GuardedEdit, LoadedTextFile,
@@ -467,7 +468,6 @@ const EDITOR_VISUAL_ROWS_REFRESH: Duration = Duration::from_millis(400);
 /// still unpainted is exactly when an underestimate lands the caret just off screen. The value is
 /// capped by [`unpainted_row_reveal_delta`] at half a viewport and is stated against the visible
 /// row *window*, so it cannot accumulate from frame to frame.
-const CARET_REVEAL_MARGIN_ROWS: f32 = 2.0;
 // Drag-selection edge autoscroll. The band is measured inward from the editor viewport edge: a
 // selection drag that reaches it scrolls continuously, so pulling the pointer past the bottom of the
 // window extends the selection instead of stopping at the last painted row. Speed ramps from zero at
@@ -883,6 +883,8 @@ enum NavigationOutcome {
     AlreadyShown,
     /// A locked tab was asked to change its file. Nothing was navigated and nothing moved.
     RefusedLocked,
+    /// The file is already open in another pane of this tab; the attempt was stopped with a notice.
+    DuplicateInTab,
     /// The tab's note has a Read Aloud plan, so the file change is waiting for the reader's answer.
     /// Nothing was navigated yet.
     DeferredReadAloud,
@@ -2181,8 +2183,61 @@ struct EditorTypographySignature {
     reading_mode: bool,
 }
 
+/// Shared state for one inactive split pane's editor surface (iteration 123 follow-up).
+///
+/// The surface owns the projection and row rendering; the handle exposes the pane's own virtual
+/// list, its captured rows and scrollbar slots to the workspace so scroll saving/restoring and the
+/// pane scrollbar read the same state the rows are painted from.
+#[derive(Clone)]
+struct SplitPaneHandle {
+    list: ListState,
+    map: Rc<RefCell<Option<Arc<DisplayMap>>>>,
+    /// The pane's document-wide visual-row model, the same shape the active editor scrollbar uses.
+    visual_rows: Rc<RefCell<Option<EditorVisualRowsModel>>>,
+    /// Captured row geometry for the pane, read by the scrollbar's block-height metric.
+    pointer_rows: Rc<RefCell<Vec<EditorPointerRowLayout>>>,
+    /// The scroll offset the current `pointer_rows` snapshot belongs to.
+    pointer_rows_offset: Rc<RefCell<Option<ListOffset>>>,
+    /// Shaped layouts captured for the pane's rows (table and hit-testing geometry).
+    block_layouts: Rc<RefCell<Vec<EditorBlockLayout>>>,
+    scrollbar_bounds: Rc<RefCell<Option<Bounds<Pixels>>>>,
+    scrollbar_thumb_bounds: Rc<RefCell<Option<Bounds<Pixels>>>>,
+    scrollbar_hovered: Rc<RefCell<bool>>,
+}
+
+impl SplitPaneHandle {
+    fn new() -> Self {
+        Self {
+            list: ListState::new(0, ListAlignment::Top, px(EDITOR_LIST_OVERDRAW_PX)),
+            map: Rc::new(RefCell::new(None)),
+            visual_rows: Rc::new(RefCell::new(None)),
+            pointer_rows: Rc::new(RefCell::new(Vec::new())),
+            pointer_rows_offset: Rc::new(RefCell::new(None)),
+            block_layouts: Rc::new(RefCell::new(Vec::new())),
+            scrollbar_bounds: Rc::new(RefCell::new(None)),
+            scrollbar_thumb_bounds: Rc::new(RefCell::new(None)),
+            scrollbar_hovered: Rc::new(RefCell::new(false)),
+        }
+    }
+}
+
+/// Active drag of an inactive split pane's scrollbar thumb.
+#[derive(Clone, Copy, Debug)]
+struct SplitPaneScrollbarDrag {
+    pane_id: PaneId,
+    pointer_delta: f32,
+}
+
 struct EditorSurface {
     workspace: WeakEntity<WorkspaceWindow>,
+    /// `Some` when this surface renders an inactive split pane read-only.
+    split_pane_id: Option<PaneId>,
+    split_handle: Option<SplitPaneHandle>,
+    split_document: Option<DocumentId>,
+    split_revision: Option<Revision>,
+    split_wrap_columns: usize,
+    split_source: Option<(DocumentId, Revision, Arc<str>)>,
+    split_projection: Option<(DocumentId, Revision, bool, bool, Arc<DisplayMap>)>,
     font_metrics_cache: Option<EditorFontMetricsCache>,
     prepared_blocks: Rc<RefCell<EditorPreparedBlockCache>>,
     shaped_lines: Rc<RefCell<EditorShapedLineCache>>,
@@ -2207,6 +2262,13 @@ impl EditorSurface {
         cx.observe(&workspace, |_, _, cx| cx.notify()).detach();
         Self {
             workspace: workspace.downgrade(),
+            split_pane_id: None,
+            split_handle: None,
+            split_document: None,
+            split_revision: None,
+            split_wrap_columns: 0,
+            split_source: None,
+            split_projection: None,
             font_metrics_cache: None,
             prepared_blocks: Rc::new(RefCell::new(EditorPreparedBlockCache::default())),
             shaped_lines: Rc::new(RefCell::new(EditorShapedLineCache::default())),
@@ -2219,6 +2281,204 @@ impl EditorSurface {
             typography_signature: None,
             typography_generation: 0,
         }
+    }
+
+    fn new_split(
+        workspace: Entity<WorkspaceWindow>,
+        pane_id: PaneId,
+        handle: SplitPaneHandle,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let mut surface = Self::new(workspace, cx);
+        surface.split_pane_id = Some(pane_id);
+        surface.split_handle = Some(handle);
+        surface
+    }
+
+    fn split_source_snapshot<F>(
+        &mut self,
+        document_id: DocumentId,
+        revision: Revision,
+        load: F,
+    ) -> Arc<str>
+    where
+        F: FnOnce() -> String,
+    {
+        if let Some((cached_document, cached_revision, source)) = &self.split_source
+            && *cached_document == document_id
+            && *cached_revision == revision
+        {
+            return source.clone();
+        }
+        let source = Arc::<str>::from(load());
+        self.split_source = Some((document_id, revision, source.clone()));
+        source
+    }
+
+    fn split_projection_snapshot(
+        &mut self,
+        document_id: DocumentId,
+        revision: Revision,
+        source: &str,
+        language: &DocumentLanguage,
+        reading_mode: bool,
+        show_source: bool,
+    ) -> Arc<DisplayMap> {
+        if let Some((cached_document, cached_revision, cached_reading, cached_source, map)) =
+            &self.split_projection
+            && *cached_document == document_id
+            && *cached_revision == revision
+            && *cached_reading == reading_mode
+            && *cached_source == show_source
+        {
+            return map.clone();
+        }
+        let map = if !language.is_markdown() {
+            Arc::new(build_plain_display_map(source, revision))
+        } else if reading_mode {
+            Arc::new(build_reading_display_map(source, revision))
+        } else {
+            Arc::new(
+                inkvault_core::display_map::build_display_map_with_source_mode(
+                    source,
+                    revision,
+                    usize::MAX,
+                    None,
+                    show_source,
+                ),
+            )
+        };
+        self.split_projection = Some((
+            document_id,
+            revision,
+            reading_mode,
+            show_source,
+            map.clone(),
+        ));
+        map
+    }
+
+    /// Keep an inactive split pane's own virtual list in step with its document, revision and
+    /// width (iteration 123 follow-up). The active editor has `sync_editor_list`; this is the same
+    /// contract for a read-only pane, restoring the pane's own saved scroll position instead of the
+    /// active editor's reveal line.
+    #[allow(clippy::too_many_arguments)]
+    fn sync_split_list(
+        &mut self,
+        handle: &SplitPaneHandle,
+        workspace: &WorkspaceWindow,
+        document: &Document,
+        document_id: DocumentId,
+        revision: Revision,
+        map: &Arc<DisplayMap>,
+        columns: usize,
+    ) {
+        let block_count = map.blocks.len();
+        let old_count = handle.list.item_count();
+        let document_changed = self.split_document != Some(document_id);
+        let width_changed =
+            !document_changed && self.split_wrap_columns != 0 && self.split_wrap_columns != columns;
+        let revision_changed = !document_changed && self.split_revision != Some(revision);
+        self.split_wrap_columns = columns;
+        self.split_document = Some(document_id);
+        self.split_revision = Some(revision);
+        let old_map = handle.map.borrow().clone();
+        let old_anchor = old_map
+            .as_ref()
+            .map(|map| split_pane_scroll_anchor(&handle.list, map));
+        let restore_by_content = document_changed || width_changed || block_count != old_count;
+        // A reset because the document changed or its block shape moved prefers the pane's own
+        // saved session position: the handle's stale map cannot name the place the reader was
+        // left at while this pane was the active editor and the document changed under it.
+        // A reset for a width change alone keeps the live anchor, which is exact for the frame.
+        let saved_top = (document_changed || block_count != old_count).then(|| {
+            workspace
+                .vault
+                .session
+                .file_view_state(&document.relative_path)
+                .map(|state| (state.top_line, state.top_offset_px as f32))
+        });
+        if restore_by_content {
+            handle.list.reset(block_count);
+            if block_count > 0 {
+                let (source_line, offset_px) = if let Some(Some((line, offset))) = saved_top {
+                    (line, offset)
+                } else {
+                    old_anchor.map_or((0, 0.0), |(line, offset)| (line, offset as f32))
+                };
+                handle
+                    .list
+                    .scroll_to(split_pane_scroll_offset(map, source_line, offset_px));
+            }
+        } else if revision_changed && block_count > 0 {
+            handle.list.remeasure_items(0..block_count);
+        }
+        *handle.map.borrow_mut() = Some(map.clone());
+        self.sync_split_visual_rows(handle, workspace, document_id, revision, map, columns);
+    }
+
+    /// The visual-row model behind an inactive split pane's scrollbar. Mirrors
+    /// `WorkspaceWindow::sync_editor_visual_rows` for the pane's own document and width so the
+    /// thumb extent and position use the same units as the active editor's.
+    fn sync_split_visual_rows(
+        &mut self,
+        handle: &SplitPaneHandle,
+        workspace: &WorkspaceWindow,
+        document_id: DocumentId,
+        revision: Revision,
+        map: &DisplayMap,
+        columns: usize,
+    ) {
+        let columns = if columns == 0 {
+            workspace.minimap_effective_max_columns()
+        } else {
+            columns
+        };
+        let now = Instant::now();
+        let code_block_wrap = workspace.app.settings.code_block_wrap;
+        let reading_mode = workspace.app.settings.reading_mode;
+        let show_markdown_source = workspace.app.settings.show_markdown_source;
+        let mut slot = handle.visual_rows.borrow_mut();
+        let shape_changed = slot.as_ref().is_none_or(|model| {
+            model.document_id != document_id
+                || model.columns != columns
+                || model.block_count != map.blocks.len()
+                || model.source_line_count != map.source_line_count
+                || model.code_block_wrap != code_block_wrap
+                || model.reading_mode != reading_mode
+                || model.show_markdown_source != show_markdown_source
+        });
+        let revision_changed = slot.as_ref().is_none_or(|model| model.revision != revision);
+        let refresh_due = slot.as_ref().is_none_or(|model| {
+            now.duration_since(model.measured_at) >= EDITOR_VISUAL_ROWS_REFRESH
+        });
+        if !shape_changed && !(revision_changed && refresh_due) {
+            return;
+        }
+        let mut block_rows = document_visual_row_spans(&map.blocks, columns, code_block_wrap);
+        let row_height = workspace.editor_scrollbar_row_height().max(1.0);
+        let ui_zoom = workspace.app.settings.ui_zoom.max(UI_ZOOM_MIN);
+        if let Some(first) = block_rows.first_mut() {
+            *first += EDITOR_TOP_PADDING * ui_zoom / row_height;
+        }
+        if let Some(last) = block_rows.last_mut() {
+            *last += EDITOR_BOTTOM_PADDING * ui_zoom / row_height;
+        }
+        let (prefix_rows, total_rows) = visual_row_prefix(&block_rows);
+        *slot = Some(EditorVisualRowsModel {
+            document_id,
+            columns,
+            block_count: map.blocks.len(),
+            source_line_count: map.source_line_count,
+            code_block_wrap,
+            reading_mode,
+            show_markdown_source,
+            revision,
+            measured_at: now,
+            block_rows,
+            prefix_rows,
+            total_rows,
+        });
     }
 
     fn projection_generation(&mut self, map: &Arc<DisplayMap>) -> u64 {
@@ -2389,7 +2649,7 @@ struct PendingTtsConsent {
 enum PendingTtsAction {
     Playback {
         plan: inkvault_core::speech::SpeechPlan,
-        tab_id: TabId,
+        pane_id: PaneId,
     },
     Recording {
         plan: inkvault_core::speech::SpeechPlan,
@@ -2677,7 +2937,7 @@ pub struct WorkspaceWindow {
     read_aloud_panel: read_aloud::ReadAloudPanel,
     /// The tab whose plan owns the shared audio pipeline. `None` means nothing is audible; a plan in
     /// any other tab lives in `suspended_read_aloud` (ADR-0286).
-    read_aloud_tab: Option<TabId>,
+    read_aloud_pane: Option<PaneId>,
     /// The caret offset Read Aloud follow last placed, while it owns the caret. The pump compares
     /// the live caret against it to detect a caret the user moved by hand, which ends follow.
     read_aloud_follow_caret: Option<SourceOffset>,
@@ -2720,7 +2980,7 @@ pub struct WorkspaceWindow {
     /// Paused plans that belong to other tabs. Exactly one plan (`read_aloud`) owns the shared
     /// pipeline at a time; this map is what lets each tab keep its own plan and its own chunk
     /// position (ADR-0286).
-    suspended_read_aloud: HashMap<TabId, SuspendedReadAloudPlan>,
+    suspended_read_aloud: HashMap<PaneId, SuspendedReadAloudPlan>,
     /// A file change held back because the tab's current note has a Read Aloud plan.
     pending_read_aloud_navigation: Option<PendingReadAloudNavigation>,
     /// Set only while the status speaker / reveal opens the spoken file, which must never be
@@ -2851,6 +3111,8 @@ pub struct WorkspaceWindow {
     /// render, read by the drag's move and drop handlers.
     tab_strip_rows: Rc<RefCell<Vec<TabRowBounds>>>,
     vertical_tab_rows: Rc<RefCell<Vec<TabRowBounds>>>,
+    /// The horizontal tabs' painted widths, kept across frames for the label ellipsis budget.
+    tab_strip_widths: Rc<RefCell<Vec<(TabId, f32)>>>,
     /// Which Git changes row the pointer is over (iteration 73, item 9). The row's `+`, `−` and
     /// revert controls are drawn only while it is hovered, so the panel reads as a list of files
     /// rather than as a wall of buttons.
@@ -2877,6 +3139,11 @@ pub struct WorkspaceWindow {
     /// `.json` survive.
     git_show_media: bool,
     editor_surface: Entity<EditorSurface>,
+    /// Per-pane virtual lists and scrollbar capture slots for inactive split panes (iteration 123
+    /// follow-up). Each inactive pane renders through its own `EditorSurface`.
+    split_pane_handles: HashMap<PaneId, SplitPaneHandle>,
+    split_pane_surfaces: HashMap<PaneId, Entity<EditorSurface>>,
+    split_scrollbar_drag: Option<SplitPaneScrollbarDrag>,
     editor_list: ListState,
     editor_list_document: Option<DocumentId>,
     editor_list_revision: Option<Revision>,
@@ -3719,7 +3986,7 @@ impl WorkspaceWindow {
             read_aloud_render_queue: VecDeque::new(),
             read_aloud_backend: SpeechBackend::System,
             read_aloud_panel: read_aloud::ReadAloudPanel::default(),
-            read_aloud_tab: None,
+            read_aloud_pane: None,
             read_aloud_follow_caret: None,
             read_aloud_chunk_started_at: None,
             read_aloud_started_index: None,
@@ -3810,10 +4077,14 @@ impl WorkspaceWindow {
             tab_drag: None,
             tab_strip_rows: Rc::new(RefCell::new(Vec::new())),
             vertical_tab_rows: Rc::new(RefCell::new(Vec::new())),
+            tab_strip_widths: Rc::new(RefCell::new(Vec::new())),
             git_hovered: None,
             git_changes_revealed_path: None,
             git_show_media: true,
             editor_surface,
+            split_pane_handles: HashMap::new(),
+            split_pane_surfaces: HashMap::new(),
+            split_scrollbar_drag: None,
             editor_list: ListState::new(0, ListAlignment::Top, px(EDITOR_LIST_OVERDRAW_PX)),
             editor_list_document: None,
             editor_list_revision: None,
@@ -3957,7 +4228,7 @@ impl WorkspaceWindow {
             .vault
             .tabs
             .iter()
-            .filter_map(|tab| tab.current_file)
+            .filter_map(|tab| tab.current_file())
             .collect::<HashSet<_>>();
         for file_id in restore_files {
             workspace.ensure_note_loaded(file_id);
@@ -4162,7 +4433,7 @@ impl WorkspaceWindow {
         // Plans belong to tabs now: a tab switch is not a player action, so the pump only drops
         // state whose tab or document the vault has closed. It never promotes, restores or pauses a
         // plan merely because the reader changed tabs (ADR-0286).
-        changed |= self.prune_read_aloud_tabs();
+        changed |= self.prune_read_aloud_panes();
         // A session cannot outlive the note it speaks. A plan is `(document_id, revision)`-bound
         // (ADR-0035), and the vault prunes a *clean* document once no tab references it — so
         // closing the tab of a clean note being read leaves a plan naming a document that no longer
@@ -4533,11 +4804,16 @@ impl WorkspaceWindow {
         // The plan belongs to a tab, and that is the tab the reader must be taken to. Choosing "any
         // tab showing the file" would move them to a different tab that happens to show the same
         // note but owns another plan (ADR-0286).
-        if let Some(tab_id) = self.read_aloud_tab
-            && self.vault.tabs.iter().any(|tab| tab.id == tab_id)
+        if let Some(pane_id) = self.read_aloud_pane
+            && self.vault.pane_exists(pane_id)
         {
-            if self.vault.active_tab != Some(tab_id) {
+            if let Some(tab_id) = self.vault.tab_for_pane(pane_id)
+                && self.vault.active_tab != Some(tab_id)
+            {
                 self.activate_tab_flow(tab_id);
+            }
+            if self.vault.active_pane_id() != Some(pane_id) {
+                self.activate_pane_flow(pane_id);
             }
             return self.vault.active_document == Some(document_id);
         }
@@ -6138,16 +6414,6 @@ impl WorkspaceWindow {
         file_id: FileId,
         disposition: NavigationDisposition,
     ) -> NavigationOutcome {
-        // A locked tab is pinned to the file it shows. Refusing here rather than only inside the
-        // model is what lets the user be told why the click did nothing, and it keeps the Read Aloud
-        // guard from asking a question the lock already answered.
-        if matches!(disposition, NavigationDisposition::CurrentTab)
-            && self.vault.active_tab_is_locked()
-            && self.vault.active_file() != Some(file_id)
-        {
-            self.show_notice(tr("Tab is locked — unlock it first"));
-            return NavigationOutcome::RefusedLocked;
-        }
         // Re-selecting the file the current tab already shows is not navigation (iteration 81,
         // follow-up). It used to run the whole capture → re-create → restore cycle and land the note
         // back at the top, which is the one thing the reader did not ask for: clicking the row you
@@ -6167,6 +6433,17 @@ impl WorkspaceWindow {
             self.request_sidebar_reveal_for_active_file();
             self.context_menu = None;
             return NavigationOutcome::AlreadyShown;
+        }
+        // One file, one pane per tab (iteration 123 follow-up): navigating the active pane to a
+        // file another pane of this tab already shows is stopped before the Read Aloud guard, so
+        // the reader gets the notice instead of being asked about a change that cannot happen.
+        if matches!(disposition, NavigationDisposition::CurrentTab)
+            && self.vault.active_tab_shows_file_in_other_pane(file_id)
+        {
+            // Keep the sidebar highlight on the file the active pane really shows.
+            self.vault.selected_node = self.vault.active_file();
+            self.show_notice(tr("A file can be opened only once in this tab"));
+            return NavigationOutcome::DuplicateInTab;
         }
         if matches!(disposition, NavigationDisposition::CurrentTab)
             && !self.suppress_read_aloud_file_guard
@@ -6199,17 +6476,6 @@ impl WorkspaceWindow {
         let is_image = matches!(&node.kind, VaultNodeKind::Image(_));
         if !is_image && !matches!(&node.kind, VaultNodeKind::Markdown) {
             return NavigationOutcome::Unsupported;
-        }
-        // A locked tab is pinned to the file it shows. Refusing here rather than only inside the
-        // model is what lets the user be told why the click did nothing. Navigating to the file the
-        // tab already shows is not a content change, so it stays allowed; opening a new tab is
-        // likewise untouched, because the lock is a statement about *this* tab.
-        if matches!(disposition, NavigationDisposition::CurrentTab)
-            && self.vault.active_tab_is_locked()
-            && self.vault.active_file() != Some(file_id)
-        {
-            self.show_notice(tr("Tab is locked — unlock it first"));
-            return NavigationOutcome::RefusedLocked;
         }
         let relative_path = node.relative_path.clone();
         self.capture_active_view_state();
@@ -6247,7 +6513,7 @@ impl WorkspaceWindow {
         if self.editor_focus_mode_active() {
             self.persist_vault_presentation();
         }
-        self.prune_read_aloud_tabs();
+        self.prune_read_aloud_panes();
         NavigationOutcome::Opened
     }
 
@@ -6269,6 +6535,431 @@ impl WorkspaceWindow {
         self.reset_caret_blink();
         self.prune_unreferenced_clean_documents();
         self.mark_session_dirty();
+    }
+
+    /// Refresh the window after the active pane changed (iteration 123, item 9): load the pane's
+    /// file, restore its view state, and keep the sidebar highlight and reveal on the active file.
+    fn finish_pane_switch(&mut self) {
+        self.vault.selected_node = self.vault.active_file();
+        self.request_sidebar_reveal_for_active_file();
+        self.editor.invalidate_projection();
+        self.editor_list_document = None;
+        if let Some(file_id) = self.vault.active_file() {
+            self.ensure_note_loaded(file_id);
+        }
+        self.restore_active_view_state();
+        self.reset_caret_blink();
+        if let Some(path) = self
+            .vault
+            .active_file()
+            .and_then(|file_id| self.vault.path_for_file(file_id))
+        {
+            let _ = self
+                .vault
+                .session
+                .touch_spotlight_file(&path, unix_now_ms());
+        }
+        self.mark_session_dirty();
+        self.prune_read_aloud_panes();
+        self.restore_split_pane_scrolls_from_session();
+    }
+
+    /// Focus another pane in the split view, switching the active file and the tab title with it.
+    pub(super) fn activate_pane_flow(&mut self, pane_id: PaneId) {
+        if self.vault.active_pane_id() == Some(pane_id) {
+            return;
+        }
+        self.pending_read_aloud_navigation = None;
+        self.capture_active_view_state();
+        self.search.pending_jump = None;
+        self.reset_git_view_for_navigation();
+        self.reset_minimap_for_navigation();
+        if !self.vault.activate_pane(pane_id) {
+            return;
+        }
+        self.finish_pane_switch();
+    }
+
+    /// Open a file in a new pane of the current tab ("Open in Split" in the file tree menu).
+    pub(super) fn open_file_in_split(&mut self, file_id: FileId, cx: &mut Context<Self>) {
+        self.context_menu = None;
+        self.search.pending_jump = None;
+        let Some(node) = self.vault.tree.node(file_id) else {
+            return;
+        };
+        if !matches!(
+            &node.kind,
+            VaultNodeKind::Markdown | VaultNodeKind::Image(_)
+        ) {
+            return;
+        }
+        if let Some(tab) = self.vault.active_tab() {
+            if tab.shows_file(file_id) {
+                self.show_notice(tr("A file can be opened only once in this tab"));
+                cx.notify();
+                return;
+            }
+            if tab.locked {
+                self.show_notice(tr("Tab is locked — unlock it first"));
+                cx.notify();
+                return;
+            }
+            if tab.panes.len() >= crate::models::vault_model::MAX_SPLIT_PANES {
+                self.show_notice(tr("Split pane limit reached"));
+                cx.notify();
+                return;
+            }
+        }
+        self.capture_active_view_state();
+        let Some(_pane_id) = self.vault.open_in_split(file_id) else {
+            self.show_notice(tr("Tab is locked — unlock it first"));
+            cx.notify();
+            return;
+        };
+        self.pending_read_aloud_navigation = None;
+        self.search.pending_jump = None;
+        self.reset_git_view_for_navigation();
+        self.reset_minimap_for_navigation();
+        self.finish_pane_switch();
+        cx.notify();
+    }
+
+    /// Close one pane of a split tab. A locked tab refuses, as does the last remaining pane.
+    pub(super) fn close_split_pane(&mut self, pane_id: PaneId, cx: &mut Context<Self>) {
+        let locked = self
+            .vault
+            .tab_for_pane(pane_id)
+            .is_some_and(|tab_id| self.vault.tab_is_locked(tab_id));
+        if locked {
+            self.show_notice(tr("Tab is locked — unlock it first"));
+            cx.notify();
+            return;
+        }
+        self.capture_active_view_state();
+        if !self.vault.close_pane(pane_id) {
+            cx.notify();
+            return;
+        }
+        self.finish_pane_switch();
+        cx.notify();
+    }
+
+    /// The persistent read-only surface for one inactive split pane, created on first use.
+    fn ensure_split_pane_surface(
+        &mut self,
+        pane_id: PaneId,
+        cx: &mut Context<Self>,
+    ) -> Entity<EditorSurface> {
+        if let Some(surface) = self.split_pane_surfaces.get(&pane_id) {
+            return surface.clone();
+        }
+        let handle = self
+            .split_pane_handles
+            .entry(pane_id)
+            .or_insert_with(SplitPaneHandle::new)
+            .clone();
+        let workspace = cx.entity();
+        let surface = cx.new(|cx| EditorSurface::new_split(workspace, pane_id, handle, cx));
+        self.split_pane_surfaces.insert(pane_id, surface.clone());
+        surface
+    }
+
+    /// Drop split pane state for panes that no longer belong to the active tab.
+    fn prune_split_pane_state(&mut self) {
+        let live: Vec<PaneId> = self
+            .vault
+            .active_tab()
+            .map(|tab| tab.panes.iter().map(|pane| pane.id).collect())
+            .unwrap_or_default();
+        self.split_pane_handles
+            .retain(|pane_id, _| live.contains(pane_id));
+        self.split_pane_surfaces
+            .retain(|pane_id, _| live.contains(pane_id));
+        if let Some(drag) = self.split_scrollbar_drag
+            && !live.contains(&drag.pane_id)
+        {
+            self.split_scrollbar_drag = None;
+        }
+    }
+
+    /// Persist every inactive split pane's scroll position into the per-file session view state.
+    fn capture_inactive_split_pane_view_states(&mut self) -> bool {
+        let Some(tab) = self.vault.active_tab() else {
+            return false;
+        };
+        let active_pane = tab.active_pane;
+        let inactive: Vec<(PaneId, FileId)> = tab
+            .panes
+            .iter()
+            .enumerate()
+            .filter(|(index, _)| *index != active_pane)
+            .filter_map(|(_, pane)| pane.current_file.map(|file_id| (pane.id, file_id)))
+            .collect();
+        let mut changed = false;
+        for (pane_id, file_id) in inactive {
+            let Some(handle) = self.split_pane_handles.get(&pane_id).cloned() else {
+                continue;
+            };
+            if handle.list.item_count() == 0 {
+                continue;
+            }
+            let Some(document_id) = self.vault.file_to_document.get(&file_id).copied() else {
+                continue;
+            };
+            let top = handle.list.logical_scroll_top();
+            let (top_source_line, top_offset_px) = match handle.map.borrow().as_ref() {
+                Some(map) => split_pane_scroll_anchor(&handle.list, map),
+                None => (top.item_ix, rounded_scroll_offset_px(top.offset_in_item)),
+            };
+            let Some((path, cursor, anchor)) = self.vault.documents.get(&document_id).map(|doc| {
+                (
+                    doc.relative_path.clone(),
+                    doc.editor.cursor_offset().0,
+                    editor_selection_anchor_offset(doc),
+                )
+            }) else {
+                continue;
+            };
+            if self.vault.session.upsert_file_view_state(
+                path,
+                cursor,
+                anchor,
+                top_source_line,
+                top_offset_px,
+            ) {
+                changed = true;
+            }
+        }
+        if changed {
+            self.schedule_session_write();
+        }
+        changed
+    }
+
+    /// Scroll each inactive pane's list to its saved session position after a pane switch, so a
+    /// pane that just lost focus keeps the exact place it had while active.
+    fn restore_split_pane_scrolls_from_session(&mut self) {
+        let Some(tab) = self.vault.active_tab() else {
+            return;
+        };
+        let active_pane = tab.active_pane;
+        let inactive: Vec<(PaneId, FileId)> = tab
+            .panes
+            .iter()
+            .enumerate()
+            .filter(|(index, _)| *index != active_pane)
+            .filter_map(|(_, pane)| pane.current_file.map(|file_id| (pane.id, file_id)))
+            .collect();
+        for (pane_id, file_id) in inactive {
+            let Some(handle) = self.split_pane_handles.get(&pane_id).cloned() else {
+                continue;
+            };
+            let Some(document_id) = self.vault.file_to_document.get(&file_id).copied() else {
+                continue;
+            };
+            let Some(document) = self.vault.documents.get(&document_id) else {
+                continue;
+            };
+            let map = handle.map.borrow().clone();
+            let Some(map) = map else {
+                continue;
+            };
+            if map.blocks.is_empty() || handle.list.item_count() != map.blocks.len() {
+                continue;
+            }
+            let (top_line, offset_px) = self
+                .vault
+                .session
+                .file_view_state(&document.relative_path)
+                .map_or((0, 0.0), |state| {
+                    (state.top_line, state.top_offset_px as f32)
+                });
+            handle
+                .list
+                .scroll_to(split_pane_scroll_offset(&map, top_line, offset_px));
+        }
+    }
+
+    /// `(origin_y, viewport_height, visible_fraction, progress)` for one inactive split pane's
+    /// scrollbar, in the same visual-row units as the active editor's scrollbar.
+    fn split_pane_scrollbar_metrics(&self, pane_id: PaneId) -> Option<(f32, f32, f32, f32)> {
+        let handle = self.split_pane_handles.get(&pane_id)?;
+        let bounds = handle.list.viewport_bounds();
+        let origin_y = f32::from(bounds.origin.y);
+        let viewport_height = f32::from(bounds.size.height);
+        let item_count = handle.list.item_count();
+        if viewport_height <= 0.5 || item_count == 0 {
+            return None;
+        }
+        let row_height = self.editor_scrollbar_row_height();
+        let model = handle.visual_rows.borrow();
+        let pointer_rows = handle.pointer_rows.borrow();
+        let frame = split_scrollbar_frame_units(
+            &handle.list,
+            model.as_ref(),
+            &pointer_rows,
+            row_height,
+            viewport_height,
+            item_count,
+        );
+        if frame.visible_units >= frame.total_units
+            || frame.total_units - frame.visible_units <= f32::EPSILON
+        {
+            return None;
+        }
+        let progress = if frame.at_real_bottom {
+            1.0
+        } else {
+            scrollbar_progress_from_units(frame.top_units, frame.total_units, frame.visible_units)
+        };
+        Some((
+            origin_y,
+            viewport_height,
+            (frame.visible_units / frame.total_units).clamp(0.0, 1.0),
+            progress,
+        ))
+    }
+
+    fn split_pane_scrollbar_target_offset(
+        &self,
+        pane_id: PaneId,
+        target_progress: f32,
+        viewport_height: f32,
+        item_count: usize,
+    ) -> ListOffset {
+        let Some(handle) = self.split_pane_handles.get(&pane_id) else {
+            return ListOffset {
+                item_ix: 0,
+                offset_in_item: px(0.0),
+            };
+        };
+        let row_height = self.editor_scrollbar_row_height();
+        let model = handle.visual_rows.borrow();
+        let pointer_rows = handle.pointer_rows.borrow();
+        split_scrollbar_target_offset(
+            &handle.list,
+            model.as_ref(),
+            &pointer_rows,
+            row_height,
+            target_progress,
+            viewport_height,
+            item_count,
+        )
+    }
+
+    fn apply_split_pane_scrollbar_progress(
+        &mut self,
+        pane_id: PaneId,
+        target_progress: f32,
+        viewport_height: f32,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(handle) = self.split_pane_handles.get(&pane_id).cloned() else {
+            return;
+        };
+        let item_count = handle.list.item_count();
+        if item_count == 0 {
+            return;
+        }
+        let target = self.split_pane_scrollbar_target_offset(
+            pane_id,
+            target_progress,
+            viewport_height,
+            item_count,
+        );
+        handle.list.scroll_to(target);
+        cx.notify();
+    }
+
+    fn begin_split_pane_scrollbar_drag(
+        &mut self,
+        pane_id: PaneId,
+        pointer_y: f32,
+        cx: &mut Context<Self>,
+    ) {
+        let Some((origin_y, viewport_height, visible_fraction, progress)) =
+            self.split_pane_scrollbar_metrics(pane_id)
+        else {
+            return;
+        };
+        let Some((thumb_top, _)) = vertical_scrollbar_geometry(
+            viewport_height,
+            visible_fraction,
+            progress,
+            SCROLLBAR_MIN_THUMB * self.app.settings.ui_zoom,
+        ) else {
+            return;
+        };
+        if let Some(handle) = self.split_pane_handles.get(&pane_id) {
+            handle.list.scrollbar_drag_started();
+        }
+        self.split_scrollbar_drag = Some(SplitPaneScrollbarDrag {
+            pane_id,
+            pointer_delta: pointer_y - origin_y - thumb_top,
+        });
+        cx.notify();
+    }
+
+    fn jump_split_pane_scrollbar(
+        &mut self,
+        pane_id: PaneId,
+        pointer_y: f32,
+        cx: &mut Context<Self>,
+    ) {
+        let Some((origin_y, viewport_height, visible_fraction, _progress)) =
+            self.split_pane_scrollbar_metrics(pane_id)
+        else {
+            return;
+        };
+        let click_fraction = ((pointer_y - origin_y) / viewport_height).clamp(0.0, 1.0);
+        let target = scrollbar_track_progress(visible_fraction, click_fraction);
+        self.apply_split_pane_scrollbar_progress(pane_id, target, viewport_height, cx);
+    }
+
+    fn update_split_scrollbar_drag(&mut self, event: &MouseMoveEvent, cx: &mut Context<Self>) {
+        let Some(drag) = self.split_scrollbar_drag else {
+            return;
+        };
+        if event.pressed_button != Some(MouseButton::Left) {
+            self.end_split_scrollbar_drag(cx);
+            return;
+        }
+        let Some((origin_y, viewport_height, visible_fraction, progress)) =
+            self.split_pane_scrollbar_metrics(drag.pane_id)
+        else {
+            return;
+        };
+        let Some((_, thumb_height)) = vertical_scrollbar_geometry(
+            viewport_height,
+            visible_fraction,
+            progress,
+            SCROLLBAR_MIN_THUMB * self.app.settings.ui_zoom,
+        ) else {
+            return;
+        };
+        let travel = (viewport_height - thumb_height).max(0.0);
+        if travel <= 0.0 {
+            return;
+        }
+        let thumb_top =
+            (f32::from(event.position.y) - origin_y - drag.pointer_delta).clamp(0.0, travel);
+        let target_progress = (thumb_top / travel).clamp(0.0, 1.0);
+        self.apply_split_pane_scrollbar_progress(
+            drag.pane_id,
+            target_progress,
+            viewport_height,
+            cx,
+        );
+    }
+
+    fn end_split_scrollbar_drag(&mut self, cx: &mut Context<Self>) {
+        let Some(drag) = self.split_scrollbar_drag.take() else {
+            return;
+        };
+        if let Some(handle) = self.split_pane_handles.get(&drag.pane_id) {
+            handle.list.scrollbar_drag_ended();
+        }
+        cx.notify();
     }
 
     fn activate_tab_flow(&mut self, tab_id: TabId) {
@@ -6303,7 +6994,7 @@ impl WorkspaceWindow {
                 .touch_spotlight_file(&path, unix_now_ms());
         }
         self.mark_session_dirty();
-        self.prune_read_aloud_tabs();
+        self.prune_read_aloud_panes();
     }
 
     fn navigate_history(&mut self, back: bool) {
@@ -6315,8 +7006,15 @@ impl WorkspaceWindow {
         if !has_history {
             return;
         }
+        // History obeys the same one-file-per-tab rule as tree navigation (iteration 123
+        // follow-up): stepping onto a file another pane already shows stops with the notice.
+        if let Some(target) = self.vault.active_pane_history_target(back)
+            && self.vault.active_tab_shows_file_in_other_pane(target)
+        {
+            self.show_notice(tr("A file can be opened only once in this tab"));
+            return;
+        }
         if !self.suppress_read_aloud_file_guard
-            && !self.vault.active_tab_is_locked()
             && self
                 .vault
                 .active_document
@@ -6329,17 +7027,6 @@ impl WorkspaceWindow {
     }
 
     fn navigate_history_now(&mut self, back: bool) {
-        // Only warn when the history step would otherwise have happened: a locked tab with nothing
-        // to go back to should stay silent rather than claim the lock is what stopped it.
-        let has_history = if back {
-            self.vault.can_go_back()
-        } else {
-            self.vault.can_go_forward()
-        };
-        if has_history && self.vault.active_tab_is_locked() {
-            self.show_notice(tr("Tab is locked — unlock it first"));
-            return;
-        }
         self.capture_active_view_state();
         self.search.pending_jump = None;
         self.reset_git_view_for_navigation();
@@ -6366,11 +7053,15 @@ impl WorkspaceWindow {
                 .touch_spotlight_file(&path, unix_now_ms());
         }
         self.mark_session_dirty();
-        self.prune_read_aloud_tabs();
+        self.prune_read_aloud_panes();
     }
 
     fn capture_active_view_state(&mut self) {
         self.finish_ime_composition();
+        // Inactive split panes keep their own lists, so their scroll positions are captured here
+        // too: a pane switch, tab switch or close must persist every visible pane, not only the
+        // active one.
+        let _ = self.capture_inactive_split_pane_view_states();
         if self.editor_is_historical_preview() {
             return;
         }
@@ -6456,6 +7147,9 @@ impl WorkspaceWindow {
         if session_changed {
             self.schedule_session_write();
         }
+        // Inactive split panes scroll through their own lists; persist their top rows on the same
+        // throttled tick so a pane switch or restart restores every pane, not only the active one.
+        let _ = self.capture_inactive_split_pane_view_states();
         // Persisting a new top-line anchor is not itself visible UI state. Only the one-time
         // scrolled/top visual transition needs an additional root notification.
         visual_state_changed
@@ -7911,7 +8605,6 @@ impl WorkspaceWindow {
             .editor
             .current_projection()
             .and_then(|map| map.block_index_for_source_line(line));
-        let navigation = !require_current_projection;
         let target_row = target_item.and_then(|item_ix| {
             self.editor_pointer_rows
                 .borrow()
@@ -7952,14 +8645,11 @@ impl WorkspaceWindow {
             None
         };
 
-        // Keyboard navigation has **one** rule, not two: a row that is not wholly inside the
-        // viewport is brought in by the index landing, animated the same way every time. The shaped
-        // pass's sub-row margin used to answer a cut row with a few pixels while the next press
-        // answered the row past it with a block-sized landing, which is the "a little, then a bit
-        // more" the reader saw on a note whose lines alternate with blank ones. Edits keep the
-        // shaped correction: they are typing into the cut row, not crossing it. A tall block is
-        // exempt from the landing and keeps the shaped pass.
-        if viewport_ready && navigation && !target_row_is_tall {
+        // Caret reveal has **one** rule for arrow keys, typing and undo (iteration 123, item 7): a
+        // row that is not wholly inside the viewport is brought in by the exact minimal travel and
+        // the index landing, animated the same way every time. A tall block, taller than the
+        // viewport, is exempt from the row landing and keeps the shaped sub-row pass.
+        if viewport_ready && !target_row_is_tall {
             scroll_delta = None;
         }
 
@@ -7971,7 +8661,6 @@ impl WorkspaceWindow {
         // the fold was never brought in. Force the index-based coarse path whenever the caret's own
         // captured row is entirely outside the viewport (iteration 116, item 4).
         let caret_row_is_offscreen = viewport_ready
-            && !navigation
             && target_row.is_some_and(|(row_top, row_bottom)| {
                 row_bottom <= viewport_top + 0.5 || row_top >= viewport_bottom - 0.5
             });
@@ -7985,33 +8674,17 @@ impl WorkspaceWindow {
         // that really meant "the shaped pass ran", so a frame where the shaped pass was stale and
         // the coarse pass was gated looked exactly like a finished reveal.
         //
-        // Keyboard navigation lands the caret at the viewport edge and lets the next press cross it
-        // (iteration 116, correction). A two-row margin here was right for an edit — it keeps the
-        // character the reader is about to type on screen — but for an arrow key it turned a
-        // one-line crossing into a three-block jump, which is why the same note scrolled "a little,
-        // abruptly" on one press and "a bit more, animated" on the next. The shaped sub-row
-        // correction is animated through the same tween, so both answers read as one scroll.
-        let margin_rows = if require_current_projection {
-            CARET_REVEAL_MARGIN_ROWS as usize
-        } else {
-            0
-        };
+        // A row crossing is brought to the viewport edge with no extra margin rows; the next
+        // keystroke or arrow key crosses the edge again (iteration 116, unified for edits in
+        // iteration 123, item 7). Every travel is animated through the same tween.
         let mut answer = CaretReveal::Unresolved;
         match scroll_delta {
             Some(delta) => {
                 answer = CaretReveal::from_delta(delta);
                 if answer == CaretReveal::Moved {
-                    // The distance is a sub-row correction built from a **current** shaped layout,
-                    // which means the block is painted and therefore measured. An edit applies it
-                    // raw: it is a few pixels under the caret the reader just edited, and animating
-                    // every typed character would be a flicker. Keyboard navigation animates the
-                    // same distance, because it is the first half of the crossing whose second half
-                    // is an index landing, and the two must read the same.
-                    if require_current_projection {
-                        self.editor_list.scroll_by(px(delta));
-                    } else {
-                        self.request_animated_editor_reveal_delta(delta, line);
-                    }
+                    // The shaped sub-row correction is only reached for a tall block; it travels
+                    // through the same animated tween as every other caret reveal.
+                    self.request_animated_editor_reveal_delta(delta, line);
                 }
             }
             None => {
@@ -8045,8 +8718,8 @@ impl WorkspaceWindow {
                 if let Some(item_ix) = target
                     && item_ix < self.editor_list.item_count()
                 {
-                    if navigation && !target_row_is_tall {
-                        // Keyboard navigation travels the **exact** minimum that brings the row
+                    if !target_row_is_tall {
+                        // Caret reveal travels the **exact** minimum that brings the row
                         // wholly inside, and it travels it as a retargetable pixel animation
                         // (iteration 116, correction 3). The three states below are one rule seen
                         // at three levels of knowledge:
@@ -8103,14 +8776,12 @@ impl WorkspaceWindow {
                         }
                     } else if self.editor_pointer_rows_are_current() {
                         if let Some((row_top, row_bottom)) = target_row {
-                            // An edit keeps a little room under the row a reader is typing into.
-                            let coarse_row_height = (row_bottom - row_top).max(1.0);
                             if let Some(delta) = coarse_reveal_scroll_delta(
                                 row_top,
                                 row_bottom,
                                 viewport_top,
                                 viewport_bottom,
-                                margin_rows as f32 * coarse_row_height,
+                                0.0,
                             ) {
                                 answer = CaretReveal::from_delta(delta);
                                 if answer == CaretReveal::Moved
@@ -8119,7 +8790,7 @@ impl WorkspaceWindow {
                                         item_ix,
                                         delta,
                                         window.fully_visible,
-                                        margin_rows,
+                                        0,
                                     )
                                 {
                                     self.request_animated_editor_reveal(target);
@@ -8152,8 +8823,7 @@ impl WorkspaceWindow {
                             // reader can see even though this frame invalidated it; the answer is
                             // then genuinely settled, and the request ends.
                             if let Some(window) = self.editor_painted_window() {
-                                answer = match unpainted_row_landing(item_ix, &window, margin_rows)
-                                {
+                                answer = match unpainted_row_landing(item_ix, &window, 0) {
                                     Some(target) => {
                                         self.request_animated_editor_reveal(target);
                                         CaretReveal::Moved
@@ -16550,7 +17220,7 @@ impl WorkspaceWindow {
         if self.search_accepts_platform_input() {
             self.apply_search_input_history(false);
         } else {
-            self.edit_history(true);
+            self.edit_history(true, cx);
         }
         cx.notify();
     }
@@ -16561,7 +17231,7 @@ impl WorkspaceWindow {
         if self.search_accepts_platform_input() {
             self.apply_search_input_history(true);
         } else {
-            self.edit_history(false);
+            self.edit_history(false, cx);
         }
         cx.notify();
     }
@@ -17242,7 +17912,7 @@ impl WorkspaceWindow {
             cx.notify();
         }
     }
-    fn edit_history(&mut self, undo: bool) {
+    fn edit_history(&mut self, undo: bool, cx: &mut Context<Self>) {
         if self.editor_is_read_only() {
             return;
         }
@@ -17346,6 +18016,13 @@ impl WorkspaceWindow {
             {
                 let _ = document.editor.select(range.start, range.end);
             }
+            // Undo/redo must move the viewport to the restored caret and the changed place, using
+            // the same navigation reveal rule as an arrow key (iteration 123, items 5 and 7).
+            self.sync_reveal_to_active_cursor();
+            if self.ensure_active_caret_visible() != CaretReveal::Settled {
+                self.queue_navigation_caret_reveal_after_layout();
+            }
+            let _ = self.start_pending_editor_scroll_tween(cx);
         }
     }
     /// Close the tabs "Close Others" would close, keeping `anchor`.
@@ -17490,7 +18167,7 @@ impl WorkspaceWindow {
             .tabs
             .iter()
             .find(|tab| tab.id == tab_id)
-            .and_then(|tab| tab.current_file)
+            .and_then(|tab| tab.current_file())
             .and_then(|file_id| self.vault.file_to_document.get(&file_id).copied());
         let Some(document_id) = document_id else {
             self.close_tab(tab_id);
@@ -17539,7 +18216,7 @@ impl WorkspaceWindow {
                     .tabs
                     .iter()
                     .find(|tab| tab.id == tab_id)
-                    .is_some_and(|tab| tab.current_file == Some(file_id))
+                    .is_some_and(|tab| tab.shows_file(file_id))
             });
             if still_points_to_document {
                 self.close_tab(tab_id);
@@ -17886,12 +18563,19 @@ impl WorkspaceWindow {
         if self.vault.active_tab == Some(tab_id) {
             self.capture_active_view_state();
         }
+        let closed_panes = self
+            .vault
+            .panes_of_tab(tab_id)
+            .map(|panes| panes.iter().map(|pane| pane.id).collect::<Vec<_>>())
+            .unwrap_or_default();
         if !self.vault.close_tab(tab_id) {
             return;
         }
         // A plan belongs to its tab. Closing the tab removes the row and the plan, and stops the
         // shared player only if that tab owned it; another tab's plan is never touched (ADR-0286).
-        self.forget_read_aloud_tab(tab_id);
+        for pane_id in closed_panes {
+            self.forget_read_aloud_pane(pane_id);
+        }
         if self.vault.active_file().is_none() {
             let focus_cleared = self
                 .app
@@ -21258,7 +21942,7 @@ impl WorkspaceWindow {
         let mut shown = 0usize;
         for tab in self.vault.tabs.clone() {
             let tab_id = tab.id;
-            let file_id = tab.current_file;
+            let file_id = tab.current_file();
             let active = self.vault.active_tab == Some(tab_id);
             let locked = tab.locked;
             let tab_color = tab.color;
@@ -23488,13 +24172,17 @@ impl WorkspaceWindow {
     /// That spacer was the band of nothing between the top command bar and the tree: the sidebar had
     /// to start below the strip because the strip was drawn over it. The strip is a child of the
     /// editor column now, so there is no spacer and the sidebar's top edge meets the topbar.
-    fn render_tabbar(&mut self, cx: &mut Context<Self>) -> gpui::Div {
+    fn render_tabbar(&mut self, window: &mut Window, cx: &mut Context<Self>) -> gpui::Div {
         // A locked tab says exactly one thing and says it with its padlock: the padlock is drawn in
         // the shell violet, and the tab's ground is left alone. Locking a tab and read-only mode are
         // independent facts -- a tab can be frozen while the vault is writable, and the vault can be
         // read-only with nothing locked -- so a locked tab must not borrow the read-only wash, and
         // the wash must not be gated on a tab's lock. The top bar is the surface that carries
         // read-only, and it carries it on its own.
+        // The tab boxes are flex-sized, so the width a label may use is known only after layout.
+        // Read the width the previous paint recorded; the capture below asks for one follow-up
+        // frame when a box changed, so a first paint or a resize settles on its own.
+        let measured_tab_widths = self.tab_strip_widths.borrow().clone();
         // This frame's rows, for the drag gesture below.
         self.tab_strip_rows.borrow_mut().clear();
         let context_menu_owner = self.context_menu.as_ref().map(|menu| menu.target().clone());
@@ -23544,9 +24232,13 @@ impl WorkspaceWindow {
                     .child(tr("No open flow")),
             );
         } else {
+            let ui_font_family = self.app.settings.ui_font_family.clone();
+            let ui_zoom = self.app.settings.ui_zoom;
+            let label_font_size = ui_text_px(&self.app.settings, 12.5);
+            let label_font_px = f32::from(label_font_size);
             for tab in self.vault.tabs.clone() {
                 let tab_id = tab.id;
-                let file_id = tab.current_file;
+                let file_id = tab.current_file();
                 let active = self.vault.active_tab == Some(tab_id);
                 let locked = tab.locked;
                 let tab_color = tab.color;
@@ -23556,6 +24248,18 @@ impl WorkspaceWindow {
                 // see which of several tabs is speaking when they are looking at another.
                 let spoken = self.read_aloud_tab_marker(tab_id);
                 let label = self.tab_display_label(file_id);
+                let trailing_icons = usize::from(spoken.is_some()) + usize::from(locked);
+                let tab_width = measured_tab_widths
+                    .iter()
+                    .find(|(measured_id, _)| *measured_id == tab_id)
+                    .map(|(_, width)| *width);
+                let label = trailing_ellipsis_to_width(
+                    window,
+                    label.as_ref(),
+                    tab_label_width_budget(ui_zoom, trailing_icons, tab_width),
+                    &ui_font_family,
+                    label_font_px,
+                );
                 let select = div()
                     .id(SharedString::from(format!("tab-select-{}", tab_id.0)))
                     .flex_1()
@@ -23577,11 +24281,15 @@ impl WorkspaceWindow {
                         cx.notify();
                     }))
                     .child(
+                        // One label style for every tab: only the colour and the ground say
+                        // active, so a tab's text never changes size when it becomes inactive.
                         div()
                             .min_w(rems(0.0 / 16.0))
                             .flex_1()
                             .overflow_hidden()
                             .whitespace_nowrap()
+                            .text_size(label_font_size)
+                            .font_family(ui_font_family.clone())
                             .child(label),
                     )
                     // The state glyphs sit *inside* the label's click target. They are decoration, not
@@ -23590,21 +24298,32 @@ impl WorkspaceWindow {
                     // Painting them as siblings of `select` made that middle strip inert even though
                     // it looks like the tab (ADR-0287).
                     .when_some(spoken, |row, audible| {
-                        row.child(div().flex_none().mr_1().flex().items_center().child(
-                            icons::icon(
-                                icons::TTS_SPEAKER,
-                                12.0,
-                                if audible { ACCENT } else { ICON_MUTED },
-                            ),
-                        ))
+                        row.child(
+                            // Every trailing control is the same square box with a centred glyph
+                            // (iteration 123, item 1): the visible gap between speaker, padlock and
+                            // close is then identical instead of depending on each control's own
+                            // padding and margin.
+                            div()
+                                .flex_none()
+                                .size(rems(24.0 / 16.0))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .child(icons::icon(
+                                    icons::TTS_SPEAKER,
+                                    12.0,
+                                    if audible { ACCENT } else { ICON_MUTED },
+                                )),
+                        )
                     })
                     .when(locked, |row| {
                         row.child(
                             div()
                                 .flex_none()
-                                .mr_1()
+                                .size(rems(24.0 / 16.0))
                                 .flex()
                                 .items_center()
+                                .justify_center()
                                 // The padlock itself is the signal: the shell violet at full
                                 // strength, not the bar's 16 % wash and not the muted icon colour.
                                 // It is unaffected by read-only mode -- a frozen tab is frozen on its
@@ -23621,8 +24340,7 @@ impl WorkspaceWindow {
                 // without removing the explanation, and the padlock next to it says why.
                 let close = div()
                     .id(SharedString::from(format!("tab-close-{}", tab_id.0)))
-                    .size(rems(26.0 / 16.0))
-                    .mr_1()
+                    .size(rems(24.0 / 16.0))
                     .rounded_sm()
                     .flex_none()
                     .flex()
@@ -23635,7 +24353,7 @@ impl WorkspaceWindow {
                         button.hover(|style| style.bg(BG_HOVER).text_color(TEXT))
                     })
                     .on_click(cx.listener(move |this, _, _, cx| this.request_close_tab(tab_id, cx)))
-                    .child(icons::icon(icons::CLOSE, 13.0, ICON_MUTED));
+                    .child(icons::icon(icons::CLOSE, 12.0, ICON_MUTED));
                 tabs = tabs.child(
                     div()
                         .id(SharedString::from(format!("tab-{}", tab_id.0)))
@@ -23676,7 +24394,11 @@ impl WorkspaceWindow {
                             tab_id,
                             self.vault.tab_index(tab_id).unwrap_or_default(),
                         ))
-                        .text_size(ui_text_px(&self.app.settings, 12.5))
+                        .child(tab_width_measure_capture(
+                            self.tab_strip_widths.clone(),
+                            tab_id,
+                        ))
+                        .text_size(label_font_size)
                         .text_color(if active { TEXT } else { TEXT_MUTED })
                         // The ground says *where the tab is* and the stripe says *which tab it is*
                         // (iteration 91, item 2). Every tab paints the same pair of theme grounds —
@@ -24559,6 +25281,159 @@ impl WorkspaceWindow {
                 self.cancel_pending_caret_reveal();
             }
         }
+    }
+
+    /// The short header above one split pane (iteration 123, item 9): the file name on the left
+    /// and a close cross in the right corner.
+    fn render_split_pane_header(
+        &self,
+        pane_id: PaneId,
+        file_id: Option<FileId>,
+        active: bool,
+        locked: bool,
+        cx: &mut Context<Self>,
+    ) -> gpui::Stateful<gpui::Div> {
+        let label = self.tab_display_label(file_id);
+        div()
+            .id(SharedString::from(format!(
+                "split-pane-header-{}",
+                pane_id.0
+            )))
+            .h(rems(30.0 / 16.0))
+            .w_full()
+            .flex_none()
+            .flex()
+            .items_center()
+            .gap_1()
+            .px_2()
+            .bg(BG_TAB)
+            .border_b_1()
+            .border_color(BORDER)
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(rems(0.0 / 16.0))
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .text_size(ui_text_px(&self.app.settings, 11.5))
+                    .text_color(if active { TEXT } else { TEXT_MUTED })
+                    .child(label),
+            )
+            .child(
+                div()
+                    .id(SharedString::from(format!(
+                        "split-pane-close-{}",
+                        pane_id.0
+                    )))
+                    .size(rems(22.0 / 16.0))
+                    .flex_none()
+                    .rounded_sm()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .cursor_pointer()
+                    .when(locked, |button| button.opacity(0.35))
+                    .when(!locked, |button| {
+                        button.hover(|style| style.bg(BG_HOVER).text_color(TEXT))
+                    })
+                    .on_click(cx.listener(move |this, _, _, cx| this.close_split_pane(pane_id, cx)))
+                    .child(icons::icon(icons::CLOSE, 12.0, ICON_MUTED)),
+            )
+    }
+
+    /// The editor area below the tab strip: one pane for an ordinary tab, or a horizontal row of
+    /// split panes with the active one editable and each pane keeping its own Read Aloud row
+    /// (iteration 123, item 9).
+    ///
+    /// Every pane renders through the same editor model (iteration 123 follow-up): the active pane
+    /// is the editor the reader types into, and every inactive pane is a persistent read-only
+    /// `EditorSurface` with its own list, projection cache and scrollbar. Inactive surfaces are
+    /// reused across frames so their virtual lists keep their measured rows and scroll position
+    /// while the reader moves between panes.
+    fn render_editor_area(&mut self, window: &mut Window, cx: &mut Context<Self>) -> gpui::Div {
+        let panes = self
+            .vault
+            .active_tab()
+            .map(|tab| tab.panes.clone())
+            .unwrap_or_default();
+        let active_pane = self.vault.active_pane_id();
+        let locked = self.vault.active_tab_is_locked();
+        // Drop per-pane state for panes that left the active tab before deciding what to render,
+        // so a closed pane's surface and list are not kept alive by a single-pane tab.
+        self.prune_split_pane_state();
+        if panes.len() <= 1 {
+            return div()
+                .flex_1()
+                .min_h(rems(0.0 / 16.0))
+                .min_w(rems(0.0 / 16.0))
+                .w_full()
+                .flex()
+                .flex_col()
+                .child(
+                    div()
+                        .flex_1()
+                        .min_h(rems(0.0 / 16.0))
+                        .min_w(rems(0.0 / 16.0))
+                        .w_full()
+                        .child(self.render_editor(cx)),
+                )
+                .child(self.render_read_aloud_player(window, cx));
+        }
+        // Every pane's note must be loaded: an inactive pane renders the same document model as the
+        // active one, not a placeholder. `ensure_note_loaded` is a no-op for a loaded file.
+        for pane in &panes {
+            if let Some(file_id) = pane.current_file {
+                self.ensure_note_loaded(file_id);
+            }
+        }
+        let mut row = div()
+            .flex_1()
+            .min_h(rems(0.0 / 16.0))
+            .min_w(rems(0.0 / 16.0))
+            .w_full()
+            .flex()
+            .flex_row();
+        for (index, pane) in panes.into_iter().enumerate() {
+            let pane_id = pane.id;
+            let file_id = pane.current_file;
+            let is_active = active_pane == Some(pane_id);
+            let body = if is_active {
+                self.render_editor(cx).into_any_element()
+            } else {
+                let surface = self.ensure_split_pane_surface(pane_id, cx);
+                div()
+                    .flex_1()
+                    .min_h(rems(0.0 / 16.0))
+                    .min_w(rems(0.0 / 16.0))
+                    .w_full()
+                    .h_full()
+                    .child(surface)
+                    .into_any_element()
+            };
+            let header = self.render_split_pane_header(pane_id, file_id, is_active, locked, cx);
+            let player = self.render_read_aloud_player_for(Some(pane_id), window, cx);
+            let column = div()
+                .id(SharedString::from(format!("split-pane-{}", pane_id.0)))
+                .flex_1()
+                .min_w(rems(0.0 / 16.0))
+                .h_full()
+                .flex()
+                .flex_col()
+                .when(index > 0, |column| column.border_l_1().border_color(BORDER))
+                .child(header)
+                .child(
+                    div()
+                        .relative()
+                        .flex_1()
+                        .min_h(rems(0.0 / 16.0))
+                        .min_w(rems(0.0 / 16.0))
+                        .w_full()
+                        .child(body),
+                )
+                .child(player);
+            row = row.child(column);
+        }
+        row
     }
 
     fn render_editor(&mut self, cx: &mut Context<Self>) -> gpui::Div {
@@ -28183,6 +29058,12 @@ impl Render for EditorSurface {
         let Some(workspace_entity) = self.workspace.upgrade() else {
             return div().size_full().bg(BG_EDITOR);
         };
+        // An inactive split pane renders through the same editor model, read-only, from its own
+        // surface (iteration 123 follow-up). The active path below stays byte-for-byte the editor
+        // the reader types into.
+        if let Some(pane_id) = self.split_pane_id {
+            return self.render_split_pane_surface(workspace_entity, pane_id, window, cx);
+        }
         let workspace = workspace_entity.read(cx);
         let Some(document_id) = workspace.vault.active_document else {
             return div().size_full().bg(BG_EDITOR);
@@ -29147,6 +30028,519 @@ impl Render for EditorSurface {
     }
 }
 
+impl EditorSurface {
+    /// Render one inactive split pane read-only from the same editor model as the active pane
+    /// (iteration 123 follow-up).
+    ///
+    /// The pane resolves its own file and document, owns its own source/projection cache and
+    /// virtual list, and paints its rows through [`render_editor_block`] — the same projection,
+    /// typography, width cap, tables, code blocks and embedded images the active editor uses. The
+    /// only differences are the two the reader asked for: no caret or selection (so every row is
+    /// the static row the active editor paints when the caret is elsewhere), and no keyboard or
+    /// platform input — editing belongs to the active pane. Wheel scrolling comes from the pane's
+    /// own list. A transparent overlay in front of the rows blocks row clicks and activates the
+    /// pane when clicked while letting scroll through (`block_mouse_except_scroll`), and the pane's
+    /// scrollbar sits in front of that overlay so its thumb stays draggable.
+    fn render_split_pane_surface(
+        &mut self,
+        workspace_entity: Entity<WorkspaceWindow>,
+        pane_id: PaneId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> gpui::Div {
+        let _telemetry_scope = render_telemetry::scope(Stage::EditorSurfaceBuild);
+        let Some(handle) = self.split_handle.clone() else {
+            return div().size_full().bg(BG_EDITOR);
+        };
+        let workspace = workspace_entity.read(cx);
+        let settings = &workspace.app.settings;
+        let file_id = workspace
+            .vault
+            .active_tab()
+            .and_then(|tab| tab.panes.iter().find(|pane| pane.id == pane_id))
+            .and_then(|pane| pane.current_file);
+        let document_id =
+            file_id.and_then(|file_id| workspace.vault.file_to_document.get(&file_id).copied());
+        let document =
+            document_id.and_then(|document_id| workspace.vault.documents.get(&document_id));
+        let (Some(file_id), Some(document_id), Some(document)) = (file_id, document_id, document)
+        else {
+            // No note yet, or an image pane (which has no document by design): a centred muted
+            // label, the same placeholder an empty pane showed before the split became an editor.
+            let label = match file_id {
+                Some(file_id) => workspace.tab_display_label(Some(file_id)),
+                None => SharedString::from(tr("Open a note in this pane")),
+            };
+            return div()
+                .size_full()
+                .overflow_hidden()
+                .bg(BG_EDITOR)
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_size(ui_text_px(settings, 14.0))
+                .text_color(TEXT_MUTED)
+                .child(label);
+        };
+        let revision = document.editor.revision();
+        let source = self.split_source_snapshot(document_id, revision, || document.editor.source());
+        let reading_mode = settings.reading_mode;
+        let show_source = settings.show_markdown_source;
+        let document_language = workspace.document_language_for_path(&document.relative_path);
+        let document_syntax_language = document_language.syntax_language().map(str::to_owned);
+        let document_code_like = document_language.is_code();
+        let map = self.split_projection_snapshot(
+            document_id,
+            revision,
+            &source,
+            &document_language,
+            reading_mode,
+            show_source,
+        );
+        self.prune_revision_caches(document_id, revision);
+
+        let editor_font_size = settings.font_size;
+        let editor_font_family = settings.editor_font_family.clone();
+        let code_font_family = settings.code_font_family.clone();
+        let code_font_size_offset = settings.code_font_size_offset;
+        let code_block_wrap = settings.code_block_wrap;
+        let ui_zoom = settings.ui_zoom;
+        let show_line_numbers = workspace.effective_line_numbers();
+        let code_block_zoom = workspace.code_block_zoom.clone();
+        let code_block_scroll_x = workspace.code_block_scroll_x.clone();
+        let code_block_overflow = workspace.code_block_overflow.clone();
+        let image_source_pin = workspace.image_source_pin;
+        let line_number_gutter_width = if show_line_numbers {
+            let line_number_digits = map.source_line_count.max(1).to_string().len() as f32;
+            let mono_cell = (editor_font_size * 0.58).max(7.0);
+            (12.0 + line_number_digits * mono_cell) * ui_zoom
+        } else {
+            0.0
+        };
+        let row_horizontal_padding = if show_line_numbers {
+            EDITOR_HORIZONTAL_PADDING.max(line_number_gutter_width / ui_zoom + 24.0)
+        } else {
+            EDITOR_HORIZONTAL_PADDING
+        };
+        let (ch_advance, indent_space_advance) =
+            self.editor_text_metrics(workspace, window, document_code_like);
+        let readable_width_cap = readable_content_width(ch_advance);
+        let viewport_width = f32::from(handle.list.viewport_bounds().size.width);
+        let available_content_width = if viewport_width > 1.0 {
+            (viewport_width - 2.0 * row_horizontal_padding * ui_zoom).max(1.0)
+        } else {
+            readable_width_cap
+        };
+        let readable_width = if settings.limit_editor_width {
+            available_content_width.min(readable_width_cap)
+        } else {
+            available_content_width
+        };
+        let column_widths = EditorColumnWidths {
+            resolved: readable_width,
+            cap: settings.limit_editor_width.then_some(readable_width_cap),
+        };
+        let shaped_wrap_columns = editor_wrap_columns(readable_width, ch_advance);
+        let fast_path_width = if viewport_width > 1.0 {
+            readable_width
+        } else {
+            0.0
+        };
+        self.sync_split_list(
+            &handle,
+            workspace,
+            document,
+            document_id,
+            revision,
+            &map,
+            shaped_wrap_columns,
+        );
+
+        let block_count = map.blocks.len();
+        let map_for_list = map.clone();
+        let source_for_list = source.clone();
+        let editor_pointer_rows = handle.pointer_rows.clone();
+        let editor_pointer_rows_reset = Rc::new(Cell::new(false));
+        let editor_pointer_rows_offset = handle.pointer_rows_offset.clone();
+        // Sampled while the list state is not borrowed, for the same reason as the active path:
+        // GPUI holds a mutable borrow of the cell for the whole of `List::prepaint`.
+        let capture_scroll_offset = handle.list.logical_scroll_top();
+        let editor_block_layouts = handle.block_layouts.clone();
+        editor_block_layouts.borrow_mut().clear();
+        let prepared_blocks = self.prepared_blocks.clone();
+        let shaped_lines = self.shaped_lines.clone();
+        let number_lines = self.number_lines.clone();
+        let table_metrics = self.table_metrics.clone();
+        let viewport_scene = self.viewport_scene.clone();
+        viewport_scene.clear();
+        let row_viewport_scene = viewport_scene.clone();
+        let projection_generation = self.projection_generation(&map_for_list);
+        let typography_generation = self.typography_generation(
+            &editor_font_family,
+            &code_font_family,
+            editor_font_size,
+            ui_zoom,
+            reading_mode,
+        );
+        let theme_generation = theme::generation(cx);
+        let row_workspace_weak = self.workspace.clone();
+        let row_workspace_entity = workspace_entity.clone();
+        let copied_block = workspace
+            .code_copied
+            .map(|confirmation| (confirmation.document_id, confirmation.block_index));
+        let table_scroll_x = workspace.table_scroll_x.clone();
+        let inline_image_requests = workspace.inline_image_worker.requests.clone();
+        let inline_image_cache = workspace.inline_image_cache.clone();
+        let encrypted = workspace.vault.storage.kind() == VaultStorageKind::CryptomatorV8;
+        let inline_image_context = InlineImageContext {
+            note_dir: document
+                .backing
+                .native_path()
+                .and_then(Path::parent)
+                .map(Path::to_path_buf),
+            vault_storage: encrypted.then(|| workspace.vault.storage.clone()),
+            vault_note_path: encrypted.then(|| document.relative_path.clone()),
+            vault_namespace: encrypted.then(|| {
+                blake3::hash(workspace.vault.root.native.to_string_lossy().as_bytes())
+                    .to_hex()
+                    .to_string()
+            }),
+            network_images: workspace.image_network_policy(document_id),
+        };
+        let split_list = list(handle.list.clone(), move |index, window, app| {
+            let _telemetry_scope = render_telemetry::scope(Stage::EditorRowMaterialize);
+            render_telemetry::increment(Counter::EditorRowsMaterialized);
+            let Some(block) = map_for_list.blocks.get(index) else {
+                return div().into_any_element();
+            };
+            let line_index = block.line_index;
+            let key = EditorPreparedBlockKey {
+                document_id,
+                revision,
+                projection_generation,
+                block_index: index,
+                theme_generation,
+            };
+            render_telemetry::increment(Counter::EditorPreparedLookups);
+            let prepared = prepared_blocks.borrow_mut().get_or_insert_with(key, || {
+                render_telemetry::increment(Counter::EditorPreparedMisses);
+                let _prepare_scope = render_telemetry::scope(Stage::EditorPreparedCacheMiss);
+                editor_block::prepare_with_document_language(
+                    block,
+                    &editor_block::BlockDecorations::default(),
+                    document_syntax_language.as_deref(),
+                    document_code_like,
+                )
+            });
+            render_telemetry::increment(Counter::EditorRowsStatic);
+            let shaped_line = (fast_path_width > 1.0
+                && editor_block_is_shaped_line_eligible(&prepared))
+            .then(|| {
+                let font_family = if prepared.use_code_font {
+                    code_font_family.as_str()
+                } else {
+                    editor_font_family.as_str()
+                };
+                render_telemetry::increment(Counter::EditorShapeLookups);
+                shaped_lines.borrow_mut().get_or_insert_with(
+                    EditorShapedLineKey {
+                        prepared: key,
+                        typography_generation,
+                    },
+                    || {
+                        render_telemetry::increment(Counter::EditorShapeMisses);
+                        let _shape_scope = render_telemetry::scope(Stage::EditorShapeCacheMiss);
+                        shape_editor_static_line(
+                            &prepared,
+                            font_family,
+                            editor_font_size,
+                            ui_zoom,
+                            reading_mode,
+                            window,
+                        )
+                    },
+                )
+            });
+            let outer_number_line = show_line_numbers.then(|| {
+                let value = block.line_index.saturating_add(1);
+                render_telemetry::increment(Counter::EditorNumberShapeLookups);
+                number_lines.borrow_mut().get_or_insert_with(
+                    EditorNumberShapeKey {
+                        value,
+                        typography_generation,
+                        theme_generation,
+                    },
+                    || {
+                        render_telemetry::increment(Counter::EditorNumberShapeMisses);
+                        let _shape_scope =
+                            render_telemetry::scope(Stage::EditorNumberShapeCacheMiss);
+                        shape_editor_number(
+                            value,
+                            &code_font_family,
+                            editor_font_size,
+                            ui_zoom,
+                            window,
+                        )
+                    },
+                )
+            });
+            let code_number_line = if show_line_numbers {
+                block.code_line_number.map(|value| {
+                    render_telemetry::increment(Counter::EditorNumberShapeLookups);
+                    number_lines.borrow_mut().get_or_insert_with(
+                        EditorNumberShapeKey {
+                            value,
+                            typography_generation,
+                            theme_generation,
+                        },
+                        || {
+                            render_telemetry::increment(Counter::EditorNumberShapeMisses);
+                            let _shape_scope =
+                                render_telemetry::scope(Stage::EditorNumberShapeCacheMiss);
+                            shape_editor_number(
+                                value,
+                                &code_font_family,
+                                editor_font_size,
+                                ui_zoom,
+                                window,
+                            )
+                        },
+                    )
+                })
+            } else {
+                None
+            };
+            if shaped_line.is_some() {
+                render_telemetry::increment(Counter::EditorRowsFastShaped);
+            } else {
+                render_telemetry::increment(Counter::EditorRowsRich);
+            }
+            let (round_top, round_bottom) = code_block_rounding(&map_for_list, index);
+            let copy_range = code_block_copy_range(&map_for_list, &source_for_list, index);
+            let code_group = code_block_group_anchor(&map_for_list, index);
+            let code_zoom = code_group
+                .and_then(|anchor| code_block_zoom.get(&(document_id, anchor)))
+                .copied()
+                .unwrap_or(1.0);
+            // No caret lives in an inactive pane, so no fenced block is the caret's block: the
+            // reader's temporary zoom still paints, the caret-dependent controls do not.
+            let code_controls_active = false;
+            let code_scroll_x = code_group
+                .and_then(|anchor| code_block_scroll_x.get(&(document_id, anchor)))
+                .copied()
+                .unwrap_or(0.0);
+            let code_copy_confirmed = copied_block == Some((document_id, index));
+            let table_last_row = block.table_row.as_ref().is_some_and(|row| {
+                map_for_list
+                    .blocks
+                    .get(index + 1)
+                    .and_then(|next| next.table_row.as_ref())
+                    .is_none_or(|next| next.group != row.group)
+            });
+            let inline_title = (index == 0).then(|| {
+                render_split_inline_title_block(row_workspace_entity.read(app), file_id, pane_id)
+            });
+            let (mut element, text_layout) = render_editor_block(
+                block,
+                &source_for_list,
+                index,
+                block_count,
+                prepared,
+                round_top,
+                round_bottom,
+                copy_range,
+                code_copy_confirmed,
+                &source_for_list,
+                editor_font_size,
+                &editor_font_family,
+                &code_font_family,
+                code_font_size_offset,
+                reading_mode,
+                code_zoom,
+                code_controls_active,
+                code_block_wrap,
+                code_group,
+                code_scroll_x,
+                &code_block_overflow,
+                show_source,
+                table_last_row,
+                image_source_pin == Some((document_id, index)),
+                show_line_numbers,
+                line_number_gutter_width,
+                outer_number_line,
+                code_number_line,
+                row_horizontal_padding,
+                shaped_line,
+                fast_path_width,
+                ui_zoom,
+                indent_space_advance,
+                column_widths,
+                &table_metrics,
+                &table_scroll_x,
+                typography_generation,
+                inline_title,
+                document_id,
+                revision,
+                &inline_image_requests,
+                &inline_image_cache,
+                &inline_image_context,
+                &row_viewport_scene,
+                CursorStyle::IBeam,
+                &row_workspace_weak,
+                window,
+            );
+            let pointer_layout = text_layout
+                .as_ref()
+                .and_then(|pending| pending.layout.clone());
+            let pointer_visible_offset = text_layout
+                .as_ref()
+                .map_or(0, |pending| pending.visible_offset);
+            let pointer_cells = text_layout
+                .as_ref()
+                .map(|pending| pending.cells.clone())
+                .unwrap_or_default();
+            let pointer_image = text_layout
+                .as_ref()
+                .and_then(|pending| pending.image.clone());
+            let pointer_capture_layout = pointer_layout.clone();
+            let ready_layout = pointer_layout;
+            let capture_cells = pointer_cells;
+            let capture_map = map_for_list.clone();
+            let capture_layouts = editor_block_layouts.clone();
+            let capture_pointer_rows = editor_pointer_rows.clone();
+            let capture_pointer_rows_reset = editor_pointer_rows_reset.clone();
+            let capture_pointer_rows_offset = editor_pointer_rows_offset.clone();
+            let row_capture_scroll_offset = capture_scroll_offset;
+            element = element.child(
+                canvas(
+                    move |bounds, _, _| {
+                        let _prepaint_scope = render_telemetry::scope(Stage::EditorPointerPrepaint);
+                        render_telemetry::increment(Counter::EditorPointerRows);
+                        let mut pointer_rows = capture_pointer_rows.borrow_mut();
+                        if !capture_pointer_rows_reset.replace(true) {
+                            pointer_rows.clear();
+                            *capture_pointer_rows_offset.borrow_mut() =
+                                Some(row_capture_scroll_offset);
+                        }
+                        pointer_rows.push(EditorPointerRowLayout {
+                            bounds,
+                            block_index: index,
+                            line_index,
+                            layout: pointer_capture_layout.clone(),
+                            visible_offset: pointer_visible_offset,
+                            cells: capture_cells.clone(),
+                            image: pointer_image.clone(),
+                        });
+                        if let Some(layout) = ready_layout.as_ref() {
+                            capture_layouts.borrow_mut().push(EditorBlockLayout {
+                                map: capture_map.clone(),
+                                block_index: index,
+                                line_index,
+                                layout: layout.clone(),
+                                visible_offset: pointer_visible_offset,
+                            });
+                        }
+                    },
+                    |_, _, _, _| {},
+                )
+                .absolute()
+                .top(rems(0.0 / 16.0))
+                .right(rems(0.0 / 16.0))
+                .bottom(rems(0.0 / 16.0))
+                .left(rems(0.0 / 16.0)),
+            );
+            element.into_any_element()
+        });
+
+        let scrollbar = render_split_pane_scrollbar(workspace, self.workspace.clone(), pane_id);
+        // The overlay makes the pane behave like a read-only editor: rows underneath see no hover
+        // or click, the list still receives the wheel (`block_mouse_except_scroll` keeps the list
+        // hitbox scrollable), and a click on the text activates the pane. A press on the scrollbar
+        // is left to the scrollbar: its hitbox is painted after this overlay and the bounds check
+        // keeps a thumb drag from switching the pane out from under the pointer.
+        let overlay_weak = self.workspace.clone();
+        let overlay_handle = handle.clone();
+        let overlay = div()
+            .id(SharedString::from(format!(
+                "split-pane-overlay-{}",
+                pane_id.0
+            )))
+            .absolute()
+            .top(rems(0.0 / 16.0))
+            .right(rems(0.0 / 16.0))
+            .bottom(rems(0.0 / 16.0))
+            .left(rems(0.0 / 16.0))
+            .block_mouse_except_scroll()
+            .cursor(CursorStyle::IBeam)
+            .on_mouse_down(
+                MouseButton::Left,
+                move |event: &MouseDownEvent, window, app| {
+                    if overlay_handle
+                        .scrollbar_bounds
+                        .borrow()
+                        .as_ref()
+                        .is_some_and(|bounds| bounds.contains(&event.position))
+                    {
+                        return;
+                    }
+                    app.stop_propagation();
+                    let _ = overlay_weak.update(app, |workspace, cx| {
+                        workspace.activate_pane_flow(pane_id);
+                        window.focus(&workspace.focus_handle, cx);
+                        cx.notify();
+                    });
+                },
+            );
+        let shaped_viewport_width = viewport_width;
+        let reflow_canvas = canvas(
+            |_, _, _| (),
+            move |bounds, _, window, _| {
+                let painted_viewport_width = f32::from(bounds.size.width);
+                let width_is_stale = painted_viewport_width > 1.0
+                    && (shaped_viewport_width <= 1.0
+                        || (painted_viewport_width - shaped_viewport_width).abs() > 0.5);
+                if width_is_stale {
+                    window.request_animation_frame();
+                }
+            },
+        )
+        .absolute()
+        .top(rems(0.0 / 16.0))
+        .right(rems(0.0 / 16.0))
+        .bottom(rems(0.0 / 16.0))
+        .left(rems(0.0 / 16.0));
+        let scroll_surface = div()
+            .id(SharedString::from(format!(
+                "split-pane-scroll-surface-{}",
+                pane_id.0
+            )))
+            .relative()
+            .flex_1()
+            .min_w(rems(0.0 / 16.0))
+            .h_full()
+            .bg(BG_EDITOR)
+            .child(split_list.w_full().h_full())
+            .child(reflow_canvas)
+            .child(crate::ui::editor_viewport_paint::overlay(viewport_scene));
+        div()
+            .relative()
+            .size_full()
+            .bg(BG_EDITOR)
+            .child(
+                div()
+                    .id(SharedString::from(format!(
+                        "split-pane-content-row-{}",
+                        pane_id.0
+                    )))
+                    .size_full()
+                    .flex()
+                    .child(scroll_surface),
+            )
+            .child(overlay)
+            .child(scrollbar)
+    }
+}
+
 impl Render for WorkspaceWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let _telemetry_scope = render_telemetry::scope(Stage::WorkspaceBuild);
@@ -29225,11 +30619,11 @@ impl Render for WorkspaceWindow {
             // it would be a second authority for the same question.
             let floating_sidebars = self.app.settings.floating_sidebars && !editor_focus_active;
             let topbar = self.render_topbar(window, cx);
-            let tabbar =
-                (!editor_focus_active && shell.tabs_visible).then(|| self.render_tabbar(cx));
+            let tabbar = (!editor_focus_active && shell.tabs_visible)
+                .then(|| self.render_tabbar(window, cx));
             let sidebar =
                 (!editor_focus_active && shell.sidebar_visible).then(|| self.render_sidebar(cx));
-            let editor = self.render_editor(cx);
+            let editor_area = self.render_editor_area(window, cx);
             // Focus mode owns the whole width, the same way it hides the sidebar and the status bar.
             // The topbar toggle stays visible in focus mode (like the focus control itself, which has
             // to stay reachable to leave the mode); it flips the setting, and the pane appears when
@@ -29260,7 +30654,6 @@ impl Render for WorkspaceWindow {
             // item J): it is built here, next to the other rows, and inserted below the note inside
             // the column, which is what makes it the note's width and what keeps it from lifting the
             // sidebars.
-            let read_aloud_player = self.render_read_aloud_player(window, cx);
             // The network-image question (iteration 82, item H) is a row of the editor column too,
             // but *above* the note: it is asking about what the note is about to load, so it has to
             // be read before the note is.
@@ -29317,18 +30710,10 @@ impl Render for WorkspaceWindow {
                                     // 100%-height sibling next to the tab strip. This makes the
                                     // ListState viewport stop above the status bar, so bottom-line
                                     // caret reveal geometry cannot be hidden underneath it.
-                                    .child(
-                                        div()
-                                            .flex_1()
-                                            .min_h(rems(0.0 / 16.0))
-                                            .min_w(rems(0.0 / 16.0))
-                                            .w_full()
-                                            .child(editor),
-                                    )
-                                    // The player sits *below* the note and above the body row's
-                                    // bottom edge, so it is the editor's width by construction and
-                                    // the find panel (a row of the window's column) stacks under it.
-                                    .child(read_aloud_player),
+                                    // The editor area owns the note and its Read Aloud row(s): for a
+                                    // single pane the row sits below the note at full width; for a split
+                                    // tab each pane column places its own row (iteration 123, item 9).
+                                    .child(editor_area),
                             )
                             .when_some(right_pane, |body, pane| body.child(pane))
                             // The floating panel and its edge sensors are children of the *body*
@@ -29388,6 +30773,7 @@ impl Render for WorkspaceWindow {
             })
             .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, window, cx| {
                 this.update_scrollbar_drag(event, cx);
+                this.update_split_scrollbar_drag(event, cx);
                 this.update_sidebar_resize(event, cx);
                 this.update_right_pane_resize(event, cx);
                 this.update_minimap_drag(event, cx);
@@ -29403,6 +30789,7 @@ impl Render for WorkspaceWindow {
                 MouseButton::Left,
                 cx.listener(|this, event: &MouseUpEvent, _, cx| {
                     this.end_scrollbar_drag(cx);
+                    this.end_split_scrollbar_drag(cx);
                     this.end_sidebar_resize(cx);
                     this.end_right_pane_resize(cx);
                     this.finish_minimap_gesture(Some(f32::from(event.position.y)), cx);
@@ -29428,6 +30815,7 @@ impl Render for WorkspaceWindow {
                 MouseButton::Left,
                 cx.listener(|this, _, _, cx| {
                     this.end_scrollbar_drag(cx);
+                    this.end_split_scrollbar_drag(cx);
                     this.end_sidebar_resize(cx);
                     this.end_right_pane_resize(cx);
                     this.finish_minimap_gesture(None, cx);

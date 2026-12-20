@@ -30,6 +30,36 @@ pub(super) fn shaped_single_line_width(
     )
 }
 
+/// The widest a horizontal tab may grow, in logical pixels before zoom (iteration 123, item 1).
+pub(super) const TAB_MAX_WIDTH: f32 = 250.0;
+/// The tab label's padding, trailing border and state glyph box, in the same units.
+const TAB_LABEL_LEADING: f32 = 12.0;
+const TAB_LABEL_TRAILING: f32 = 4.0;
+const TAB_BORDER: f32 = 1.0;
+const TAB_GLYPH_BOX: f32 = 24.0;
+/// Safety room so a shaped label never lands one pixel into the clipped box (iteration 123).
+const TAB_ELLIPSIS_ROOM: f32 = 1.0;
+
+/// Pixel budget for a horizontal tab label when `trailing_icons` state glyphs sit beside it.
+///
+/// The tab's real width comes from the previous frame's painted row: tabs are flex-sized, so the
+/// box they share depends on the strip width and the tab count. Budgeting against that measured
+/// width (and falling back to [`TAB_MAX_WIDTH`] before the first paint) is what lets a long name end
+/// in `…` instead of clipping mid-glyph when many tabs share a narrow strip. The remaining room is
+/// what the leading padding, the close box, the state glyphs and the border leave.
+#[must_use]
+pub(super) fn tab_label_width_budget(
+    zoom: f32,
+    trailing_icons: usize,
+    measured_tab_width: Option<f32>,
+) -> f32 {
+    let tab_width = measured_tab_width.unwrap_or(TAB_MAX_WIDTH * zoom);
+    let fixed = (TAB_LABEL_LEADING + TAB_LABEL_TRAILING + TAB_BORDER) * zoom
+        + TAB_GLYPH_BOX * zoom * (1.0 + trailing_icons as f32);
+    let budget = tab_width - fixed - TAB_ELLIPSIS_ROOM * zoom;
+    budget.max(16.0)
+}
+
 /// UTF-8-safe trailing ellipsis for the GPUI text-overflow workaround above. The caller
 /// supplies the actual pixel budget; binary search keeps shaping bounded even for deep paths.
 pub(super) fn trailing_ellipsis_to_width(
