@@ -246,3 +246,105 @@ two pre-existing README guards: Iteration 44 Vox Russian phrase and Iteration 11
 link). No interactive GPUI window run was performed on this host (no screenshot capability); wheel
 scrolling, scrollbar visibility and pane switching are verified by code inspection, unit tests and
 the source audit only.
+
+## Debug bridge and screenshot follow-up (in progress)
+
+Reader request after the split-pane follow-up was committed (`6a4766a`):
+
+1. The debug bridge should report **split-pane state** (panes, their files, scroll, scrollbar
+   rectangles) so a probe can see what the split view actually holds.
+2. The debug bridge should have **commands to open a split** (and switch/close panes) so the
+   split-pane work can be driven and measured live instead of argued from code.
+3. **Screenshots must be one abstraction.** The harness is used for screenshots and control on
+   both macOS and Windows, but the screenshot path was a Windows-only branch inside
+   `ux_probe.py`; the reader wants one entry point with the platform-specific mechanisms
+   behind it.
+
+### Recon
+
+- `crates/app/src/debug_bridge.rs` knows `state`, `type`, `key`, `resize`, `click`, `wheel`,
+  `quit`. No split-pane command; `wheel` always aims at the active editor list's centre, so an
+  inactive pane cannot be scrolled from a probe.
+- `crates/app/src/ui/window/debug.rs` snapshot has `window.frames`, `editor.*`, `reveal`,
+  `spotlight`, `find`, `minimap`, `git`, `spelling` — nothing about panes, and `window` carries
+  no identity (pid/title/bounds/scale). The bridge doc comment already claims "the bridge
+  answers the window rectangle so the driver knows what to capture", which the snapshot never
+  did.
+- `tools/ux-probe/ux_probe.py`: `screenshot()` refuses every host except `win32`; the Win32 GDI
+  capture and the PNG encoder live in the same file as the bridge client and the CLI.
+- Host facts measured on this machine: `CGWindowListCopyWindowInfo` works from Python via
+  `ctypes` (windows listed with owner pid/number), while `/usr/sbin/screencapture` fails for
+  every mode (`-l`, `-R`, display) with `could not create image from display` — this host has no
+  screen-capture permission/session. The macOS backend can be implemented and its window
+  discovery verified here; the pixel capture itself must report that OS error honestly.
+
+### Items
+
+| # | Item | State |
+|---|---|---|
+| 1 | Snapshot: `window` identity (pid, title, painted bounds, scale, active) | done — sampled in `WorkspaceWindow::render`, present even on the landing page |
+| 2 | Snapshot: `split` section (active pane, per-pane file, list, scroll top, viewport, scrollbar rectangles/metrics, plan flags) | done — active pane from the editor list, others from `SplitPaneHandle` |
+| 3 | Commands: `open_in_split {path}`, `activate_pane {pane}`, `close_pane {pane}`, `wheel` optional `x`/`y` | done — closed wire vocabulary, parse tests, entity-side flows |
+| 4 | Probe CLI: `open-in-split`, `activate-pane`, `close-pane`, `wheel --x --y`, script steps | done — CLI and `script` forms both exercised |
+| 5 | One screenshot abstraction: `tools/ux-probe/capture.py` with a backend per host (Win32 GDI, macOS CoreGraphics + `screencapture`, honest refusal elsewhere) | done — `capture_window` is the only pixel entry point |
+| 6 | Docs: ADR-0291 (supersedes the screenshot clause of ADR-0169), README, CHANGELOG, report | done |
+| 7 | Guard PY123H pinning bridge fields/commands and the screenshot abstraction | done |
+| 8 | Live verification with a fresh vault: open, split, wheel over the inactive pane, switch panes, screenshot attempt | done — see the live probe section below |
+
+### Design
+
+- **Bridge owns identity, driver owns pixels.** The workspace keeps `unsafe_code` to two
+  audited macOS modules, so the app never captures. `state.window` reports what a capture
+  client needs on every host: `pid`, `title`, `bounds` (the painted window rectangle in logical
+  pixels, sampled in the same frame that shaped the rows), `scale`, `active`. A client matches
+  the window by pid first and title second; no more title-only guessing.
+- **One screenshot interface.** `capture.py` exposes `capture_window(state, path)` — the only
+  entry point — plus a `CaptureBackend` interface (`capture(target, path)` writes a PNG) and
+  one implementation per host: `WindowsGdiBackend` (Win32 `PrintWindow` + `BitBlt` fallback,
+  PNG encoded in the module), `MacScreenCaptureBackend` (CoreGraphics window list filtered by
+  owner pid and layer 0 via `ctypes`, then `/usr/sbin/screencapture -l <id> -o -x -t png`, with
+  a `-R` rectangle fallback from the CoreGraphics bounds), and an honest refusal elsewhere.
+  The shared layer validates the file (PNG signature and IHDR) and returns the uniform answer
+  `{path, width, height, backend, window}`.
+- **Split commands go through the reader's own flows.** `open_in_split` resolves the
+  vault-relative path and calls `open_file_in_split` (the context-menu handler);
+  `activate_pane` calls `activate_pane_flow`; `close_pane` calls `close_split_pane`. The
+  answer reports refusal reasons from the notice the flow raised.
+
+### Live debug-bridge verification (2026-12-20, macOS)
+
+Run with an isolated `HOME` and a fresh scratch vault under `$TMPDIR` on bridge port 7455 — the
+reader's own app/vault were not touched. The binary was rebuilt from this tree. The fixture was two
+notes of 242 painted blocks each (`notes/a.md`, `notes/second.md`); the vault-relative paths were
+opened through `open_in_split`, which in a fresh tab fills the first pane and then adds the second.
+Raw snapshots from every phase: `tmp/iter123-split-samples.json` (gitignored).
+
+| Phase | Result |
+|---|---|
+| Open `notes/a.md` | 1 pane, active, `items = 242`, scrollbar present, `surface = true` |
+| Open `notes/second.md` in split | 2 panes; pane 0 inactive (`notes/a.md`), pane 1 active (`notes/second.md`); both have `items = 242`, painted track/thumb rectangles, `scrollbar.visible_fraction > 0`, `surface = true` and `pointer_rows` captured |
+| Wheel 6 × `dy=-300` at the **active** pane's centre | pane 1 scroll top moved 0 → item 11, offset 2.0; pane 0 stayed at 0 |
+| Wheel 6 × `dy=-300` at the **inactive** pane's centre (x = 730, y = 354.5) | pane 0 scroll top moved 0 → item 11, offset 2.0; pane 1 stayed at 11/2.0 — the wheel reaches the inactive pane's own list through the overlay |
+| `activate_pane 0` | pane 0 becomes active; its editor opens `notes/a.md` at 11/2.0; pane 1 stays inactive at 11/2.0 — neither viewport jumped |
+| `activate_pane 1` | pane 1 active at 11/2.0; pane 0 inactive at 11/2.0 |
+| Click at the inactive pane 0's centre | `activate_pane_flow` ran (`propagate: false`); pane 0 active, scroll kept at 11/2.0 |
+| Wheel 3 × `dy=-300` over the now-inactive pane 1 | pane 1 moved 11 → 17; active pane 0 stayed at 11 — wheel targets the pane under the pointer |
+| `close_pane 1` | 1 pane left, active pane 0, scroll still 11/2.0 |
+| Refusals | duplicate path → `A file can be opened only once in this tab`; missing path → `no file at "notes/nope.md" in this vault`; `activate_pane 5` → `no pane 5 in the active tab`; `close_pane 0` on the last pane → refused; half-aimed wheel → `wheel needs both x and y or neither`; unknown command → `bad request: unknown command "split"` |
+| CLI forms | `wheel --dx 0 --dy -600 --x 730 --y 354.5` moved the active pane 11/2.0 → 14/30.0; `wheel --x 100` without `--y` exits 1 with the same protocol message |
+
+**Screenshot path on this host.** The bridge reported `window.pid = 26962`, `bounds = {left 370,
+top 155, width 1180, height 701}`, `scale = 2`. The macOS backend matched that pid in
+`CGWindowListCopyWindowInfo` to window number 15379, layer 0, with exactly the same bounds. The
+window title was empty in CoreGraphics (this host hides titles without Screen Recording permission),
+which is why pid matching is the primary identity. `shot` then ran
+`screencapture -x -o -l 15379 -t png …` and the `-R` fallback; both failed with
+`could not create image from window` / `could not create image from rect`. The probe printed the OS
+message plus the Screen Recording permission hint and exited 1; no PNG was written and no picture
+is claimed. This is an environment limitation, not an unimplemented path.
+
+**Script steps.** A `script` step file with `open-in-split: notes/a.md`,
+`wheel: 0,-300,730,354.5`, `open-in-split: notes/second.md` and `activate-pane: 0` ran on a fresh
+vault (port 7456) with exit 0: the wheel step moved pane 0 to item 1, the split step added pane 1,
+and the activate step switched back to pane 0 with its scroll intact. Raw output:
+`/tmp/inkvault-lab6.7Rtl2k/script-out.txt` (scratch, not committed).

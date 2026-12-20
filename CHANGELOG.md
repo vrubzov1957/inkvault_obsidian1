@@ -35,6 +35,14 @@
 - **Vertical tabs stay.** The vertical tab list remains a mode of the right pane; its setting and
   Russian localisation state that it is the right pane's vertical tab list, not a second strip.
   ADR-0290.
+- **Development harness: split panes and one screenshot path.** The debug bridge's state now reports
+  the window identity (pid, title, painted bounds, scale) and every pane of the active tab with its
+  own scroll, viewport and painted scrollbar rectangles. New commands open a file in a split,
+  activate or close a pane, and aim a wheel at a chosen window position, so the split layout can be
+  driven and measured live through the reader's own input paths. Screenshots now go through one
+  abstraction (`tools/ux-probe/capture.py`) with a Win32 GDI backend on Windows and a CoreGraphics +
+  `screencapture` backend on macOS, instead of a Windows-only branch in the probe; a host that
+  cannot capture reports the OS's reason. ADR-0291.
 
 ## Iteration 122 — huge vaults open without freezing, indexing reports live, forgotten caches are freed — 2026-12-14
 

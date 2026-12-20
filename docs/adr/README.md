@@ -586,3 +586,8 @@ Changes to the architectural rules in the implementation handbook require an ADR
   tabs stay in the right pane; fenced code draws find outlines; grouped undo reveals the edit; one
   reveal rule for arrows/typing/undo; find field selects all on focus; tabs own ordered split panes
   with per-pane Read Aloud rows and a locked layout.
+- [ADR-0291](0291-iteration-123-the-debug-bridge-reports-split-panes-and-screenshots-share-one-abstraction.md)
+  — the debug bridge reports the painted split panes and drives open/activate/close through the
+  reader's own flows, and screenshots go through one abstraction (`capture.py`) with a Windows GDI
+  and a macOS CoreGraphics + `screencapture` backend behind it; supersedes the Windows-only
+  screenshot clause of ADR-0169.

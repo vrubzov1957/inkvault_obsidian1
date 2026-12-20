@@ -15,6 +15,12 @@
 use super::*;
 use crate::debug_bridge::Command;
 
+/// The main window's title. The workspace sets it on every frame and the snapshot reports it so a
+/// screenshot client can match the window by title after matching it by pid (iteration 123
+/// follow-up). The About and Settings windows have their own titles and are never the capture
+/// target.
+pub(super) const MAIN_WINDOW_TITLE: &str = "InkVault";
+
 /// What the last completed frame painted, for the snapshot.
 ///
 /// Sampled during `render_editor`, because that is the one place the width the glyphs were shaped at
@@ -35,6 +41,14 @@ pub(super) struct DebugFrame {
     pub(super) painted_viewport_width: f32,
     /// The wrap width published to every readout that models wrapping.
     pub(super) wrap_columns: usize,
+    /// The window's frame on screen when the frame was built, in logical pixels of the global
+    /// coordinate space. `None` before the first frame. This is the identity a screenshot client
+    /// reads (with the pid and title) instead of guessing at a window rectangle.
+    pub(super) window_bounds: Option<Bounds<Pixels>>,
+    /// The display scale factor the frame was rendered at.
+    pub(super) window_scale: f32,
+    /// Whether the window was the active (key) window when the frame was built.
+    pub(super) window_active: bool,
 }
 
 /// Apply one input command to the window. Returns the reply the driver receives.
@@ -70,7 +84,13 @@ pub(super) fn apply_window_command(
             window.resize(gpui::size(gpui::px(*width), gpui::px(*height)));
             serde_json::json!({"ok": true})
         }
-        Command::State | Command::Wheel { .. } | Command::Click { .. } | Command::Quit => {
+        Command::State
+        | Command::Wheel { .. }
+        | Command::Click { .. }
+        | Command::OpenInSplit { .. }
+        | Command::ActivatePane { .. }
+        | Command::ClosePane { .. }
+        | Command::Quit => {
             serde_json::json!({"ok": false, "error": "this command is executed on the entity"})
         }
     }
@@ -109,6 +129,188 @@ fn bounds_json(bounds: Option<Bounds<Pixels>>) -> serde_json::Value {
 }
 
 impl WorkspaceWindow {
+    /// One pane of the active tab, as `state.split.panes` reports it (iteration 123 follow-up).
+    ///
+    /// The active pane's numbers come from the window's own editor list and scrollbar slots; an
+    /// inactive pane's come from its persistent read-only surface's handle (`split_pane_handles`).
+    /// Both are the values the renderer paints from, so a probe reading `scroll_top`, the list
+    /// viewport or the painted scrollbar rectangles sees the same numbers a wheel event or a click
+    /// will act on.
+    fn debug_pane_snapshot(
+        &self,
+        index: usize,
+        pane: &crate::models::vault_model::TabPane,
+        active: bool,
+        path: Option<String>,
+    ) -> serde_json::Value {
+        let has_plan = self.read_aloud_pane_plan(pane.id).is_some();
+        let player_visible = self.read_aloud_panel_visible_for(Some(pane.id));
+        let handle = (!active)
+            .then(|| self.split_pane_handles.get(&pane.id))
+            .flatten();
+        let list = if active {
+            Some(self.editor_list.clone())
+        } else {
+            handle.map(|handle| handle.list.clone())
+        };
+        let scrollbar_bounds = if active {
+            *self.editor_scrollbar_bounds.borrow()
+        } else {
+            handle.and_then(|handle| *handle.scrollbar_bounds.borrow())
+        };
+        let thumb_bounds = if active {
+            *self.editor_scrollbar_thumb_bounds.borrow()
+        } else {
+            handle.and_then(|handle| *handle.scrollbar_thumb_bounds.borrow())
+        };
+        let hovered = if active {
+            *self.editor_scrollbar_hovered.borrow()
+        } else {
+            handle.is_some_and(|handle| *handle.scrollbar_hovered.borrow())
+        };
+        let scrollbar = if active {
+            self.scrollbar_metrics(ScrollbarKind::Editor)
+        } else {
+            self.split_pane_scrollbar_metrics(pane.id)
+        };
+        let pointer_rows = if active {
+            self.editor_pointer_rows.borrow().len()
+        } else {
+            handle.map_or(0, |handle| handle.pointer_rows.borrow().len())
+        };
+        let surface = active || self.split_pane_surfaces.contains_key(&pane.id);
+        let viewport = list.as_ref().map(|list| list.viewport_bounds());
+        let top = list.as_ref().map(|list| list.logical_scroll_top());
+        serde_json::json!({
+            "index": index,
+            "id": pane.id.0,
+            "active": active,
+            "path": path,
+            "items": list.as_ref().map_or(0, |list| list.item_count()),
+            "scroll_top": top.map(|top| serde_json::json!({
+                "item": top.item_ix,
+                "offset": f32::from(top.offset_in_item),
+            })),
+            "list_viewport": viewport.map(|viewport| serde_json::json!({
+                "left": f32::from(viewport.origin.x),
+                "right": f32::from(viewport.right()),
+                "width": f32::from(viewport.size.width),
+                "height": f32::from(viewport.size.height),
+                "top": f32::from(viewport.origin.y),
+                "bottom": f32::from(viewport.bottom()),
+            })),
+            "scrollbar_track": bounds_json(scrollbar_bounds),
+            "scrollbar_thumb": bounds_json(thumb_bounds),
+            "scrollbar_hovered": hovered,
+            "scrollbar": scrollbar.map(
+                |(_origin_y, viewport_height, visible_fraction, progress)| serde_json::json!({
+                    "viewport_height": viewport_height,
+                    "visible_fraction": visible_fraction,
+                    "progress": progress,
+                })
+            ),
+            "pointer_rows": pointer_rows,
+            "has_plan": has_plan,
+            "player_visible": player_visible,
+            "surface": surface,
+        })
+    }
+
+    /// `{"cmd":"open_in_split","path":"…"}`: open a vault-relative path in a new pane of the
+    /// active tab through the same [`Self::open_file_in_split`] flow the file list's "Open in
+    /// Split" menu uses. Refusals carry the flow's own notice as the error.
+    pub(super) fn debug_open_in_split(
+        &mut self,
+        path: &str,
+        cx: &mut Context<Self>,
+    ) -> serde_json::Value {
+        let Some(node) = self
+            .vault
+            .tree
+            .by_path(&VaultRelativePath(path.to_owned().into()))
+        else {
+            return serde_json::json!({
+                "ok": false,
+                "error": format!("no file at {path:?} in this vault"),
+            });
+        };
+        let file_id = node.id;
+        let before_panes = self.vault.active_tab().map_or(0, |tab| tab.panes.len());
+        let before_active = self.vault.active_file();
+        let before_notice = self
+            .app
+            .notice
+            .as_ref()
+            .map(|notice| (notice.message.clone(), notice.expires_at));
+        self.open_file_in_split(file_id, cx);
+        let after_panes = self.vault.active_tab().map_or(0, |tab| tab.panes.len());
+        let opened = after_panes > before_panes || self.vault.active_file() != before_active;
+        if opened {
+            return serde_json::json!({"ok": true, "path": path, "panes": after_panes});
+        }
+        let error = self
+            .app
+            .notice
+            .as_ref()
+            .filter(|notice| Some((notice.message.clone(), notice.expires_at)) != before_notice)
+            .map(|notice| notice.message.clone())
+            .unwrap_or_else(|| "the file could not be opened in a split pane".to_owned());
+        serde_json::json!({"ok": false, "error": error})
+    }
+
+    /// `{"cmd":"activate_pane","pane":1}`: focus pane `index` of the active tab through
+    /// [`Self::activate_pane_flow`] — the same path a click on the pane takes.
+    pub(super) fn debug_activate_pane(
+        &mut self,
+        index: usize,
+        cx: &mut Context<Self>,
+    ) -> serde_json::Value {
+        let Some(pane_id) = self
+            .vault
+            .active_tab()
+            .and_then(|tab| tab.panes.get(index))
+            .map(|pane| pane.id)
+        else {
+            return serde_json::json!({
+                "ok": false,
+                "error": format!("no pane {index} in the active tab"),
+            });
+        };
+        self.activate_pane_flow(pane_id);
+        cx.notify();
+        serde_json::json!({"ok": true, "active_pane": index})
+    }
+
+    /// `{"cmd":"close_pane","pane":1}`: close pane `index` of the active tab through
+    /// [`Self::close_split_pane`]. A locked tab and the last remaining pane are refused.
+    pub(super) fn debug_close_pane(
+        &mut self,
+        index: usize,
+        cx: &mut Context<Self>,
+    ) -> serde_json::Value {
+        let Some(pane_id) = self
+            .vault
+            .active_tab()
+            .and_then(|tab| tab.panes.get(index))
+            .map(|pane| pane.id)
+        else {
+            return serde_json::json!({
+                "ok": false,
+                "error": format!("no pane {index} in the active tab"),
+            });
+        };
+        let before = self.vault.active_tab().map_or(0, |tab| tab.panes.len());
+        self.close_split_pane(pane_id, cx);
+        let after = self.vault.active_tab().map_or(0, |tab| tab.panes.len());
+        if after == before {
+            return serde_json::json!({
+                "ok": false,
+                "error": "the pane was not closed (last pane, locked tab or unknown index)",
+            });
+        }
+        serde_json::json!({"ok": true, "panes": after})
+    }
+
     /// The state the window holds, as JSON.
     ///
     /// Deliberately flat and small: this is read by a script and by a person looking at one line of
@@ -274,9 +476,52 @@ impl WorkspaceWindow {
                 }
                 crate::git::GitBinary::Missing { searched } => (None, searched),
             };
+        // The active tab's panes as the renderer paints them (iteration 123 follow-up). The active
+        // pane reads the window's own editor list; every other pane reads its persistent read-only
+        // surface's handle, so the scrollbar rectangles and scroll offsets here are the ones a
+        // wheel event or a click on that pane acts on.
+        let split_active_pane = self.vault.active_tab().and_then(|tab| {
+            let active = tab.active_pane()?;
+            tab.panes.iter().position(|pane| pane.id == active.id)
+        });
+        let split_panes: Vec<serde_json::Value> = self
+            .vault
+            .active_tab()
+            .map(|tab| {
+                tab.panes
+                    .iter()
+                    .enumerate()
+                    .map(|(index, pane)| {
+                        let path = pane
+                            .current_file
+                            .and_then(|file_id| self.vault.path_for_file(file_id))
+                            .map(|path| path.0.to_string());
+                        self.debug_pane_snapshot(
+                            index,
+                            pane,
+                            Some(index) == split_active_pane,
+                            path,
+                        )
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
         serde_json::json!({
             "window": {
                 "frames": frame.frames,
+                // The identity a screenshot client matches the window by (iteration 123
+                // follow-up): the process, the title the workspace sets every frame, and the
+                // painted bounds and scale of the frame that last shaped the rows.
+                "title": MAIN_WINDOW_TITLE,
+                "pid": std::process::id(),
+                "bounds": bounds_json(frame.window_bounds),
+                "scale": frame.window_scale,
+                "active": frame.window_active,
+            },
+            "split": {
+                "active_pane": split_active_pane,
+                "pane_count": split_panes.len(),
+                "panes": split_panes,
             },
             "editor": {
                 "path": path,

@@ -17,10 +17,12 @@
 //!
 //! * It is not compiled into a build a reader runs. `--debug-bridge` is refused in a release build,
 //!   and [`install`] is the only entry point.
-//! * It does not own pixels. A screenshot is taken by the driver (`tools/ux-probe/ux_probe.py`),
-//!   because capturing the window's own framebuffer would need platform FFI and this workspace keeps
-//!   `unsafe_code` to the two audited macOS modules. The bridge answers the *window rectangle* so the
-//!   driver knows what to capture.
+//! * It does not own pixels. A screenshot is taken by the driver (`tools/ux-probe/capture.py`,
+//!   the one screenshot abstraction with a platform backend behind it), because capturing the
+//!   window's own framebuffer would need platform FFI and this workspace keeps `unsafe_code` to
+//!   the two audited macOS modules. The bridge answers the *window identity* — pid, title,
+//!   painted bounds and scale in `state.window` — so the driver knows which window to capture
+//!   and where it is.
 //! * It does not model the app. Every command is one call into the same code path the reader's input
 //!   takes, so a harness run cannot pass on a state the real app cannot reach.
 //!
@@ -34,7 +36,11 @@
 //! {"cmd":"key","stroke":"cmd-z"}
 //! {"cmd":"resize","width":900,"height":700}
 //! {"cmd":"wheel","dx":0,"dy":-120}
+//! {"cmd":"wheel","dx":0,"dy":-120,"x":980,"y":420}
 //! {"cmd":"click","x":640,"y":400}
+//! {"cmd":"open_in_split","path":"notes/second.md"}
+//! {"cmd":"activate_pane","pane":1}
+//! {"cmd":"close_pane","pane":1}
 //! {"cmd":"quit"}
 //! ```
 //!
@@ -87,8 +93,26 @@ pub enum Command {
     /// A wheel event at the editor's own centre, in logical pixels of scroll distance. Positive
     /// `dy` moves towards the top of the document, matching the platform's wheel convention; the
     /// command goes through `Window::dispatch_event`, so it is the same scroll path a trackpad or
-    /// wheel uses rather than a model write.
-    Wheel { dx: f32, dy: f32 },
+    /// wheel uses rather than a model write. With `x` and `y` both given, the event is dispatched
+    /// at that window position instead — which is how a probe scrolls an inactive split pane, the
+    /// same way a real pointer over that pane would.
+    Wheel {
+        dx: f32,
+        dy: f32,
+        x: Option<f32>,
+        y: Option<f32>,
+    },
+    /// Open a vault-relative path in a new pane of the active tab, through the same
+    /// `open_file_in_split` flow the file list's "Open in Split" menu uses (iteration 123
+    /// follow-up). A path already shown in the tab, a locked tab, a full split or an unknown path
+    /// are refused with the flow's own notice as the error.
+    OpenInSplit { path: String },
+    /// Focus pane `pane` (0-based index in the active tab's panes, as `state.split.panes`
+    /// reports it) through `activate_pane_flow` — the same path a click on the pane takes.
+    ActivatePane { pane: usize },
+    /// Close pane `pane` (0-based index in the active tab) through `close_split_pane`; a locked
+    /// tab and the last remaining pane are refused.
+    ClosePane { pane: usize },
     /// Close the application.
     Quit,
 }
@@ -225,11 +249,37 @@ fn serve_connection(stream: TcpStream, sender: Sender<Request>) {
 #[serde(tag = "cmd", rename_all = "snake_case", deny_unknown_fields)]
 enum WireCommand {
     State,
-    Type { text: String },
-    Key { stroke: String },
-    Resize { width: f32, height: f32 },
-    Click { x: f32, y: f32 },
-    Wheel { dx: f32, dy: f32 },
+    Type {
+        text: String,
+    },
+    Key {
+        stroke: String,
+    },
+    Resize {
+        width: f32,
+        height: f32,
+    },
+    Click {
+        x: f32,
+        y: f32,
+    },
+    Wheel {
+        dx: f32,
+        dy: f32,
+        #[serde(default)]
+        x: Option<f32>,
+        #[serde(default)]
+        y: Option<f32>,
+    },
+    OpenInSplit {
+        path: String,
+    },
+    ActivatePane {
+        pane: usize,
+    },
+    ClosePane {
+        pane: usize,
+    },
     Quit,
 }
 
@@ -252,7 +302,9 @@ fn parse_command(line: &str) -> Result<Command, String> {
         "key" => &["cmd", "stroke"],
         "resize" => &["cmd", "width", "height"],
         "click" => &["cmd", "x", "y"],
-        "wheel" => &["cmd", "dx", "dy"],
+        "wheel" => &["cmd", "dx", "dy", "x", "y"],
+        "open_in_split" => &["cmd", "path"],
+        "activate_pane" | "close_pane" => &["cmd", "pane"],
         _ => return Err(format!("bad request: unknown command {command:?}")),
     };
     if let Some(extra) = object
@@ -281,12 +333,39 @@ fn parse_command(line: &str) -> Result<Command, String> {
             }
             Command::Click { x, y }
         }
-        WireCommand::Wheel { dx, dy } => {
+        WireCommand::Wheel { dx, dy, x, y } => {
             if !(dx.is_finite() && dy.is_finite()) {
                 return Err("wheel needs a finite dx and dy".to_owned());
             }
-            Command::Wheel { dx, dy }
+            match (x, y) {
+                (None, None) => Command::Wheel {
+                    dx,
+                    dy,
+                    x: None,
+                    y: None,
+                },
+                (Some(x), Some(y)) => {
+                    if !(x.is_finite() && y.is_finite()) || x < 0.0 || y < 0.0 {
+                        return Err("wheel needs a position inside the window".to_owned());
+                    }
+                    Command::Wheel {
+                        dx,
+                        dy,
+                        x: Some(x),
+                        y: Some(y),
+                    }
+                }
+                _ => return Err("wheel needs both x and y or neither".to_owned()),
+            }
         }
+        WireCommand::OpenInSplit { path } => {
+            if path.trim().is_empty() {
+                return Err("open_in_split needs a vault-relative path".to_owned());
+            }
+            Command::OpenInSplit { path }
+        }
+        WireCommand::ActivatePane { pane } => Command::ActivatePane { pane },
+        WireCommand::ClosePane { pane } => Command::ClosePane { pane },
         WireCommand::Quit => Command::Quit,
     })
 }
@@ -321,8 +400,33 @@ mod tests {
             parse_command(r#"{"cmd":"wheel","dx":0,"dy":-120}"#),
             Ok(Command::Wheel {
                 dx: 0.0,
-                dy: -120.0
+                dy: -120.0,
+                x: None,
+                y: None,
             })
+        );
+        assert_eq!(
+            parse_command(r#"{"cmd":"wheel","dx":0,"dy":-120,"x":980,"y":420}"#),
+            Ok(Command::Wheel {
+                dx: 0.0,
+                dy: -120.0,
+                x: Some(980.0),
+                y: Some(420.0),
+            })
+        );
+        assert_eq!(
+            parse_command(r#"{"cmd":"open_in_split","path":"notes/second.md"}"#),
+            Ok(Command::OpenInSplit {
+                path: "notes/second.md".to_owned()
+            })
+        );
+        assert_eq!(
+            parse_command(r#"{"cmd":"activate_pane","pane":1}"#),
+            Ok(Command::ActivatePane { pane: 1 })
+        );
+        assert_eq!(
+            parse_command(r#"{"cmd":"close_pane","pane":0}"#),
+            Ok(Command::ClosePane { pane: 0 })
         );
         assert_eq!(parse_command(r#"{"cmd":"quit"}"#), Ok(Command::Quit));
     }
@@ -333,6 +437,14 @@ mod tests {
         assert!(parse_command(r#"{"cmd":"state","extra":1}"#).is_err());
         assert!(parse_command(r#"{"cmd":"resize","width":0,"height":700}"#).is_err());
         assert!(parse_command(r#"{"cmd":"wheel","dx":0}"#).is_err());
+        assert!(parse_command(r#"{"cmd":"wheel","dx":0,"dy":-120,"x":980}"#).is_err());
+        assert!(parse_command(r#"{"cmd":"wheel","dx":0,"dy":-120,"x":-4,"y":10}"#).is_err());
+        assert!(parse_command(r#"{"cmd":"open_in_split"}"#).is_err());
+        assert!(parse_command(r#"{"cmd":"open_in_split","path":"  "}"#).is_err());
+        assert!(parse_command(r#"{"cmd":"open_in_split","path":"a.md","extra":1}"#).is_err());
+        assert!(parse_command(r#"{"cmd":"activate_pane"}"#).is_err());
+        assert!(parse_command(r#"{"cmd":"activate_pane","pane":-1}"#).is_err());
+        assert!(parse_command(r#"{"cmd":"close_pane","pane":1.5}"#).is_err());
         assert!(parse_command("not json").is_err());
     }
 

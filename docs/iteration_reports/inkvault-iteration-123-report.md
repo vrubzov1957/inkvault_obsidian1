@@ -8,10 +8,12 @@
 **SUCCESS**
 
 All requested items (1, 2, 4, 5, 6, 7, 8, 9) are implemented; item 3 was cancelled by the reader and
-the vertical tab list stays in the right pane. Automated gates pass; interactive visual checks of the
-GPUI window were not run in this session.
+the vertical tab list stays in the right pane. Automated gates pass, and a live debug-bridge run on
+macOS verified the split-pane behavior (wheel scroll, scrollbar, click activation and scroll
+preservation) through the real window input paths. The other UI changes were verified by code,
+unit tests and the source audit; pixel screenshots cannot be taken on this host.
 
-## What changed
+## What was done
 
 - **Item 1 — tab chrome.** Horizontal tab trailing controls (speaker, padlock, close) are 24 px
   centred boxes with 12 px glyphs; every tab label uses one explicit size/family and active state
@@ -67,8 +69,30 @@ GPUI window were not run in this session.
   (`split_pane_scrollbar_round_trips_visual_rows`,
   `split_pane_scroll_anchor_round_trips_through_the_projection`) and audit guard PY123G pin the
   mapping and the architecture.
+- **Follow-up — debug bridge and one screenshot abstraction.** `state.window` now carries the
+  window identity (pid, title, painted bounds, scale) sampled on every shell frame, and
+  `state.split` carries every pane of the active tab with its own file, list, scroll top, viewport
+  and painted scrollbar rectangles, captured rows and Read Aloud flags. New commands `open_in_split
+  {path}`, `activate_pane {pane}` and `close_pane {pane}` call the same flows the UI calls; `wheel`
+  accepts an optional `x`/`y` to dispatch at a pane's centre. Screenshots moved out of the probe's
+  Windows-only branch into `tools/ux-probe/capture.py`: one `capture_window(state, path)` entry
+  point, a `CaptureBackend` interface and one backend per host (Win32 GDI, macOS CoreGraphics +
+  `screencapture`, honest refusal elsewhere). The client matches the window by pid first and title
+  second, validates the PNG header and returns the same answer shape on every host. Audit guard
+  PY123H pins the bridge fields/commands and the single abstraction. ADR-0291 supersedes the
+  Windows-only screenshot clause of ADR-0169.
 
-## Files changed
+## Key decisions
+
+- ADR-0290 keeps tab chrome, grouped undo, one caret reveal rule, find fixes and split panes in one
+  iteration; the vertical tab list stays in the right pane (item 3 was cancelled by the reader).
+- ADR-0290 D12 makes each inactive split pane the same read-only editor model with its own list,
+  projection and scrollbar; the painted surface is the resolved surface, not the runtime panel.
+- ADR-0291 supersedes the Windows-only screenshot clause of ADR-0169: the bridge owns window
+  identity, the driver owns pixels, and `capture.py` is the one screenshot abstraction with a
+  backend per host. The bridge's development-only install gate is unchanged.
+
+## Changed and new files
 
 | File | Status | Change |
 |---|---|---|
@@ -85,10 +109,16 @@ GPUI window were not run in this session.
 | `crates/app/src/ui/tab_bar.rs` | modified | `tab_width_measure_capture` for label budget and one follow-up frame on change |
 | `crates/app/src/ui/spelling_popup.rs` | modified | Close cross revert-only; keep on correction text; hit-region test helper |
 | `crates/app/src/ui/window/tests.rs` | modified | Split pane model/session test, find field test, split scrollbar round-trip and pane scroll anchor tests |
+| `crates/app/src/debug_bridge.rs` | modified | `open_in_split`, `activate_pane`, `close_pane` and optional wheel position in the closed wire vocabulary, with parse tests |
+| `crates/app/src/ui/window/debug.rs` | modified | `window` identity, `split` pane snapshot and the entity-side split command handlers routed through the UI flows |
+| `tools/ux-probe/capture.py` | new | The one screenshot abstraction: `CaptureBackend`, Win32 GDI / macOS CoreGraphics + `screencapture` / refusal backends, `backend_for_host`, `capture_window` |
+| `tools/ux-probe/ux_probe.py` | modified | Uses `capture_window`; adds `open-in-split`, `activate-pane`, `close-pane`, `wheel --x --y` and their script steps; no platform capture code |
+| `tools/ux-probe/README.md` | modified | Commands, snapshot fields and the one-abstraction screenshot contract |
 | `crates/app/assets/locales/ru.json` | modified | Russian translations for the three new UI strings |
-| `scripts/source-audit.sh` | modified | Guards updated for pane-keyed Read Aloud, layout-only lock, unified reveal, one label function across three views; Iteration 123 docs guard and PY123G split-editor guard |
+| `scripts/source-audit.sh` | modified | Guards updated for pane-keyed Read Aloud, layout-only lock, unified reveal, one label function across three views; Iteration 123 docs guard, PY123G split-editor guard and PY123H bridge/screenshot guard |
 | `docs/adr/0290-iteration-123-tab-chrome-polish-grouped-undo-unified-caret-reveal-find-fixes-and-split-panes.md` | new | Decision record |
-| `docs/adr/README.md` | modified | ADR-0290 index row |
+| `docs/adr/0291-iteration-123-the-debug-bridge-reports-split-panes-and-screenshots-share-one-abstraction.md` | new | Decision record for the bridge and screenshot abstraction |
+| `docs/adr/README.md` | modified | ADR-0290 and ADR-0291 index rows |
 | `docs/architecture/inkvault-implementation-foundation-handbook-v1.md` | modified | §35.44 iteration 123 amendment |
 | `CHANGELOG.md` | modified | Iteration 123 user-visible entries |
 | `docs/working/inkvault-iteration-123-worklog.md` | new/modified | Working log, decisions, verification |
@@ -104,17 +134,54 @@ GPUI window were not run in this session.
 | `bash scripts/audit-encrypted-vault.sh` | passed | SQLCipher/storage audit |
 | `python3 scripts/i18n_catalog.py --check` | passed | 1019 message ids covered |
 | `python3 scripts/project_version.py --check` | passed | `0.1.123`, iteration 123 |
-| `bash scripts/source-audit.sh` | 2 pre-existing README guards fail | Iteration 44 Vox Russian phrase and Iteration 119 README release link; both unrelated to this iteration and present at base |
+| `bash scripts/source-audit.sh` | 2 pre-existing README guards fail | Iteration 44 Vox Russian phrase and Iteration 119 README release link; both unrelated to this iteration and present at base; PY123E/F/G/H pass |
+| `cargo build -p inkvault-app --locked` | passed | debug binary used by the live probe |
+| `cargo check -p inkvault-app --locked` | passed | type-check after the bridge changes |
+| Live debug bridge on macOS — isolated `HOME`, fresh vault, port 7455 | passed | split state, open/activate/close, wheel on active and inactive panes, click activation and scroll preservation; raw samples `tmp/iter123-split-samples.json` |
+| `python3 tools/ux-probe/ux_probe.py shot …` | failed on this host — reported honestly | the macOS backend matched the app's window by pid (CoreGraphics number 15379, bounds equal to `state.window.bounds`, scale 2), then `/usr/sbin/screencapture` refused both `-l` and `-R` with `could not create image from window` / `from rect`; no Screen Recording permission on this host, so no picture is claimed |
 | `cargo deny check` | not run | pre-existing RUSTSEC-2026-0649 serde_json 1.0.154 noted at base |
 
-## Not verified
+## Commands
 
-- No interactive GPUI window run was performed: tab spacing/ellipsis, popup close, find code
-  outline, undo scroll, typing reveal, and split pane layout/header/player placement are verified by
-  code inspection, unit tests and source audit only. Manual visual check is recommended.
+Live commands used on macOS with an isolated `HOME` and a fresh vault (bridge port 7455):
+
+```text
+cargo build -p inkvault-app --locked
+HOME="$LAB/home" ./target/debug/inkvault --debug-bridge 7455 "$LAB/vault"
+python3 tools/ux-probe/ux_probe.py --port 7455 open-in-split notes/a.md
+python3 tools/ux-probe/ux_probe.py --port 7455 open-in-split notes/second.md
+python3 tools/ux-probe/ux_probe.py --port 7455 wheel --dy -300 --x 730 --y 354.5
+python3 tools/ux-probe/ux_probe.py --port 7455 activate-pane 0
+python3 tools/ux-probe/ux_probe.py --port 7455 close-pane 1
+python3 tools/ux-probe/ux_probe.py --port 7455 shot "$LAB/shot.png"
+python3 tools/ux-probe/ux_probe.py --port 7455 quit
+```
+
+`tools/ux-probe/ux_probe.py script` also ran a step file with `open-in-split:`,
+`wheel: 0,-300,730,354.5` and `activate-pane:` on a fresh vault (port 7456, exit 0).
+
+## Not done and limitations
+
+None
+
+## Verification limits
+
+- No pixel screenshot was obtained on this host: `screencapture` fails for every mode even though
+  the window was found by pid. Tab spacing/ellipsis, popup close, find code outline, undo scroll,
+  typing reveal and split header/player placement were not visually inspected; they are verified by
+  code inspection, unit tests and the source audit. Manual visual check is recommended.
 - Direct typing in an unfocused split pane is not supported: clicking a pane activates it first
   (the active pane is the editable editor; inactive panes are the same editor model read-only).
-- The split-pane follow-up (wheel scroll in inactive panes, per-pane scrollbar, per-pane scroll
-  persistence across pane switches) is verified by code inspection, the pure round-trip tests and
-  the source audit; the GPUI wheel/overlay/scrollbar interaction itself was not exercised in a live
-  window on this host (no screenshot capability).
+- Windows GDI capture was not exercised on this macOS host; the Windows backend is the ported
+  existing mechanism and is pinned by the source audit, not by a live Windows run in this session.
+- The live probe used a fresh scratch vault with two 242-item notes; other vault shapes (encrypted
+  vaults, images, locked tabs) were exercised by unit tests and the model guards, not by the live
+  harness.
+
+## Notes for the next iteration
+
+- Pixel verification still needs a host with Screen Recording permission (or a Windows desktop);
+  the harness now makes that a one-command check rather than a per-host script.
+- The remaining tab/chrome/find/undo items would benefit from a human visual pass; the live bridge
+  can drive them but cannot provide pixels on this host.
+

@@ -12,28 +12,34 @@ then, from another shell:
     python tools/ux-probe/ux_probe.py key cmd-z
     python tools/ux-probe/ux_probe.py wheel --dy -120
     python tools/ux-probe/ux_probe.py type "потмо "
+    python tools/ux-probe/ux_probe.py open-in-split notes/second.md
+    python tools/ux-probe/ux_probe.py activate-pane 1
+    python tools/ux-probe/ux_probe.py close-pane 1
     python tools/ux-probe/ux_probe.py shot target/ux/after-resize.png
     python tools/ux-probe/ux_probe.py watch 2.0            # resize latency, one line per frame
     python tools/ux-probe/ux_probe.py script steps.txt     # `key:…`, `type:…`, `wait:ms`, `state`
 
-Only the standard library is used. Screenshots go through Win32 GDI (`PrintWindow`, then a screen
-`BitBlt` when the window does not answer with pixels), which is the one thing the app itself cannot
-do: this workspace keeps `unsafe_code` to two audited macOS modules, so the pixels are captured from
-outside the process. On a host that is not Windows `shot` explains itself instead of pretending.
+Only the standard library is used. Screenshots are taken through `capture.py`, the one
+screenshot abstraction: the bridge's `state.window` names the window (pid, title, painted
+bounds, scale) and the host's backend — Win32 GDI on Windows, CoreGraphics + `screencapture`
+on macOS — turns it into a PNG. This workspace keeps `unsafe_code` to two audited macOS
+modules, so the pixels are captured from outside the process on every host.
 """
 
 from __future__ import annotations
 
 import argparse
 import json
+import os
 import socket
-import struct
 import sys
 import time
-import zlib
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+
+from capture import CaptureError, capture_window  # noqa: E402
 
 DEFAULT_PORT = 7420
-WINDOW_TITLE = "InkVault"
 
 
 # --------------------------------------------------------------------------------------
@@ -71,129 +77,8 @@ def command(bridge: Bridge, payload: dict) -> dict:
 
 
 # --------------------------------------------------------------------------------------
-# Screenshots (Windows GDI)
+# Commands and screenshots
 # --------------------------------------------------------------------------------------
-
-
-def _windows_window():
-    """(hwnd, rect) of the InkVault window owned by this session, or None."""
-    import ctypes
-    from ctypes import wintypes
-
-    user32 = ctypes.WinDLL("user32", use_last_error=True)
-    found: list[int] = []
-
-    @ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
-    def visit(hwnd, _param):  # pragma: no cover - platform callback
-        length = user32.GetWindowTextLengthW(hwnd)
-        if length == 0:
-            return True
-        buffer = ctypes.create_unicode_buffer(length + 1)
-        user32.GetWindowTextW(hwnd, buffer, length + 1)
-        # The app sets its title to "InkVault"; the caption suffix Windows adds (" - InkVault") is
-        # not part of it, so an exact match is what keeps a stale Explorer window out.
-        if buffer.value == WINDOW_TITLE and user32.IsWindowVisible(hwnd):
-            found.append(hwnd)
-            return False
-        return True
-
-    user32.EnumWindows(visit, 0)
-    if not found:
-        return None
-    hwnd = found[0]
-    rect = wintypes.RECT()
-    user32.GetWindowRect(hwnd, ctypes.byref(rect))
-    return hwnd, rect
-
-
-def _capture_bgra(hwnd, rect):
-    import ctypes
-    from ctypes import wintypes
-
-    user32 = ctypes.WinDLL("user32", use_last_error=True)
-    gdi32 = ctypes.WinDLL("gdi32", use_last_error=True)
-    width = rect.right - rect.left
-    height = rect.bottom - rect.top
-    if width <= 0 or height <= 0:
-        raise SystemExit("the window has no visible area to capture")
-
-    window_dc = user32.GetWindowDC(hwnd)
-    memory_dc = gdi32.CreateCompatibleDC(window_dc)
-    bitmap = gdi32.CreateCompatibleBitmap(window_dc, width, height)
-    previous = gdi32.SelectObject(memory_dc, bitmap)
-    try:
-        # PW_RENDERFULLCONTENT (2) is what makes a GPU-composited window answer with its content
-        # instead of a black rectangle on Windows 10+.
-        printed = user32.PrintWindow(hwnd, memory_dc, 2)
-        if not printed:
-            user32.BitBlt(memory_dc, 0, 0, width, height, window_dc, 0, 0, 0x00CC0020)
-
-        class BITMAPINFOHEADER(ctypes.Structure):
-            _fields_ = [
-                ("biSize", wintypes.DWORD),
-                ("biWidth", wintypes.LONG),
-                ("biHeight", wintypes.LONG),
-                ("biPlanes", wintypes.WORD),
-                ("biBitCount", wintypes.WORD),
-                ("biCompression", wintypes.DWORD),
-                ("biSizeImage", wintypes.DWORD),
-                ("biXPelsPerMeter", wintypes.LONG),
-                ("biYPelsPerMeter", wintypes.LONG),
-                ("biClrUsed", wintypes.DWORD),
-                ("biClrImportant", wintypes.DWORD),
-            ]
-
-        header = BITMAPINFOHEADER()
-        header.biSize = ctypes.sizeof(BITMAPINFOHEADER)
-        header.biWidth = width
-        header.biHeight = -height  # top-down: rows come back in screen order
-        header.biPlanes = 1
-        header.biBitCount = 32
-        header.biCompression = 0  # BI_RGB
-        stride = width * 4
-        buffer = ctypes.create_string_buffer(stride * height)
-        copied = gdi32.GetDIBits(
-            memory_dc, bitmap, 0, height, buffer, ctypes.byref(header), 0
-        )
-        if not copied:
-            raise SystemExit("GDI refused to read the captured bitmap")
-        return width, height, buffer.raw
-    finally:
-        gdi32.SelectObject(memory_dc, previous)
-        gdi32.DeleteObject(bitmap)
-        gdi32.DeleteDC(memory_dc)
-        user32.ReleaseDC(hwnd, window_dc)
-
-
-def _png(width: int, height: int, bgra: bytes) -> bytes:
-    """Encode BGRA rows as a PNG. Writing the chunk stream here avoids an image dependency in a
-    tool that is otherwise pure stdlib."""
-
-    def chunk(kind: bytes, payload: bytes) -> bytes:
-        return (
-            struct.pack(">I", len(payload))
-            + kind
-            + payload
-            + struct.pack(">I", zlib.crc32(kind + payload) & 0xFFFFFFFF)
-        )
-
-    raw = bytearray()
-    for row in range(height):
-        raw.append(0)  # filter: none
-        start = row * width * 4
-        line = bgra[start : start + width * 4]
-        # BGRA -> RGBA, and force opaque alpha: PrintWindow leaves the alpha byte at zero, which
-        # would make a correct picture look fully transparent in every viewer.
-        for index in range(0, len(line), 4):
-            b, g, r = line[index], line[index + 1], line[index + 2]
-            raw += bytes((r, g, b, 255))
-    header = struct.pack(">IIBBBBB", width, height, 8, 6, 0, 0, 0)
-    return (
-        b"\x89PNG\r\n\x1a\n"
-        + chunk(b"IHDR", header)
-        + chunk(b"IDAT", zlib.compress(bytes(raw), 6))
-        + chunk(b"IEND", b"")
-    )
 
 
 def click(bridge: Bridge, x: float, y: float) -> dict:
@@ -203,26 +88,56 @@ def click(bridge: Bridge, x: float, y: float) -> dict:
     the click goes through the same hit testing, focus rules and handlers a reader's pointer reaches.
     It works on every host, including macOS, where the previous Windows-only `PostMessage` route was
     unavailable. Coordinates are window logical pixels, the same space the state snapshot reports and
-    the same space `resize` and `wheel` use; `minimap.bounds` and `editor.scrollbar_track` in the
-    snapshot are painted window rectangles, so a probe can aim at them without guessing.
+    the same space `resize` and `wheel` use; `minimap.bounds`, `editor.scrollbar_track` and
+    `split.panes[i].list_viewport` in the snapshot are painted window rectangles, so a probe can aim
+    at them without guessing.
     """
     return command(bridge, {"cmd": "click", "x": float(x), "y": float(y)})
 
 
-def screenshot(path: str) -> dict:
-    if sys.platform != "win32":
-        raise SystemExit(
-            "screenshot capture is implemented for Windows here; on macOS capture the window with "
-            "`screencapture -l <windowid> -o` and on Linux with the compositor's own tool"
-        )
-    target = _windows_window()
-    if target is None:
-        raise SystemExit(f"no visible '{WINDOW_TITLE}' window on this desktop")
-    hwnd, rect = target
-    width, height, pixels = _capture_bgra(hwnd, rect)
-    with open(path, "wb") as handle:
-        handle.write(_png(width, height, pixels))
-    return {"path": path, "width": width, "height": height}
+def wheel(bridge: Bridge, dx: float, dy: float, x: float | None = None, y: float | None = None) -> dict:
+    """Dispatch a wheel event at the active editor's centre, or at `(x, y)` when both are given.
+
+    Aiming at a split pane's `list_viewport` centre from the snapshot is how a probe scrolls an
+    inactive pane: the event goes through the window's own hit testing, so it reaches that pane's
+    list exactly as a real pointer over it would.
+    """
+    payload: dict = {"cmd": "wheel", "dx": float(dx), "dy": float(dy)}
+    if x is not None and y is not None:
+        payload["x"] = float(x)
+        payload["y"] = float(y)
+    return command(bridge, payload)
+
+
+def open_in_split(bridge: Bridge, path: str) -> dict:
+    """Open a vault-relative path in a new pane of the active tab ("Open in Split" flow)."""
+    return command(bridge, {"cmd": "open_in_split", "path": path})
+
+
+def activate_pane(bridge: Bridge, pane: int) -> dict:
+    """Focus pane `pane` (0-based index in the active tab, as `split.panes` reports it)."""
+    return command(bridge, {"cmd": "activate_pane", "pane": int(pane)})
+
+
+def close_pane(bridge: Bridge, pane: int) -> dict:
+    """Close pane `pane` (0-based index in the active tab)."""
+    return command(bridge, {"cmd": "close_pane", "pane": int(pane)})
+
+
+def screenshot(bridge: Bridge, path: str) -> dict:
+    """Take one screenshot through the unified capture abstraction (`capture.py`).
+
+    The window identity comes from the bridge's own state (`window.pid`, `window.title`,
+    `window.bounds`), so the client never guesses which window belongs to this session; the pixel
+    capture itself is one interface with a platform backend per host. The result is
+    `{path, width, height, backend, window}` on every host; a host that cannot capture raises with
+    the OS's own message.
+    """
+    state = command(bridge, {"cmd": "state"})["state"]
+    try:
+        return capture_window(state, path)
+    except CaptureError as error:
+        raise SystemExit(f"shot failed: {error}")
 
 
 # --------------------------------------------------------------------------------------
@@ -271,8 +186,20 @@ def run_script(bridge: Bridge, path: str) -> None:
             elif kind == "key":
                 print(command(bridge, {"cmd": "key", "stroke": value}))
             elif kind == "wheel":
-                dx, _, dy = value.partition(",")
-                print(command(bridge, {"cmd": "wheel", "dx": float(dx or 0), "dy": float(dy or 0)}))
+                # `dx,dy` or `dx,dy,x,y` (the four-value form aims at a window position).
+                parts = [float(part or 0) for part in value.split(",")]
+                if len(parts) == 2:
+                    print(wheel(bridge, parts[0], parts[1]))
+                elif len(parts) == 4:
+                    print(wheel(bridge, parts[0], parts[1], parts[2], parts[3]))
+                else:
+                    raise SystemExit(f"wheel step needs dx,dy or dx,dy,x,y in {path}")
+            elif kind == "open-in-split":
+                print(open_in_split(bridge, value))
+            elif kind == "activate-pane":
+                print(activate_pane(bridge, int(value)))
+            elif kind == "close-pane":
+                print(close_pane(bridge, int(value)))
             elif kind == "resize":
                 width, height = value.split()
                 print(command(bridge, {"cmd": "resize", "width": float(width), "height": float(height)}))
@@ -284,7 +211,7 @@ def run_script(bridge: Bridge, path: str) -> None:
             elif kind == "state":
                 print(json.dumps(command(bridge, {"cmd": "state"})["state"], ensure_ascii=False, indent=2))
             elif kind == "shot":
-                print(json.dumps(screenshot(value)))
+                print(json.dumps(screenshot(bridge, value)))
             else:
                 raise SystemExit(f"unknown step {kind!r} in {path}")
 
@@ -302,6 +229,14 @@ def main(argv: list[str]) -> int:
     wheel_parser = sub.add_parser("wheel")
     wheel_parser.add_argument("--dx", type=float, default=0.0)
     wheel_parser.add_argument("--dy", type=float, default=0.0)
+    wheel_parser.add_argument("--x", type=float, default=None, help="window x to dispatch at (needs --y)")
+    wheel_parser.add_argument("--y", type=float, default=None, help="window y to dispatch at (needs --x)")
+    open_split_parser = sub.add_parser("open-in-split")
+    open_split_parser.add_argument("path", help="vault-relative path of the file to open in a new pane")
+    activate_parser = sub.add_parser("activate-pane")
+    activate_parser.add_argument("pane", type=int, help="0-based pane index in the active tab")
+    close_parser = sub.add_parser("close-pane")
+    close_parser.add_argument("pane", type=int, help="0-based pane index in the active tab")
     resize_parser = sub.add_parser("resize")
     resize_parser.add_argument("width", type=float)
     resize_parser.add_argument("height", type=float)
@@ -331,13 +266,21 @@ def main(argv: list[str]) -> int:
         elif args.action == "key":
             print(command(bridge, {"cmd": "key", "stroke": args.stroke}))
         elif args.action == "wheel":
-            print(command(bridge, {"cmd": "wheel", "dx": args.dx, "dy": args.dy}))
+            if (args.x is None) != (args.y is None):
+                raise SystemExit("wheel needs both --x and --y, or neither")
+            print(wheel(bridge, args.dx, args.dy, args.x, args.y))
+        elif args.action == "open-in-split":
+            print(open_in_split(bridge, args.path))
+        elif args.action == "activate-pane":
+            print(activate_pane(bridge, args.pane))
+        elif args.action == "close-pane":
+            print(close_pane(bridge, args.pane))
         elif args.action == "resize":
             print(command(bridge, {"cmd": "resize", "width": args.width, "height": args.height}))
         elif args.action == "click":
             print(json.dumps(click(bridge, args.x, args.y)))
         elif args.action == "shot":
-            print(json.dumps(screenshot(args.path)))
+            print(json.dumps(screenshot(bridge, args.path)))
         elif args.action == "watch":
             watch(bridge, args.seconds, args.interval)
         elif args.action == "script":

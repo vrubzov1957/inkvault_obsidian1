@@ -3714,15 +3714,23 @@ impl WorkspaceWindow {
                             let _ = this.update(cx, |_, cx| cx.quit());
                             serde_json::json!({ "ok": true })
                         }
-                        crate::debug_bridge::Command::Wheel { dx, dy } => {
-                            // A wheel event is dispatched at the editor list's own centre: the
-                            // command names a distance, not a window point, so a probe cannot
-                            // accidentally scroll the sidebar by aiming at stale coordinates.
-                            let center = this.update(cx, |workspace, _| {
-                                workspace.editor_list.viewport_bounds().center()
-                            });
-                            match center {
-                                Ok(position) => {
+                        crate::debug_bridge::Command::Wheel { dx, dy, x, y } => {
+                            // A wheel event is dispatched at the editor list's own centre unless
+                            // the command names a position: the bare form names a distance, not a
+                            // window point, so a probe cannot accidentally scroll the sidebar by
+                            // aiming at stale coordinates. With `x` and `y` the event lands at that
+                            // window position — how a probe scrolls an inactive split pane, through
+                            // the same hit testing a real pointer over that pane gets.
+                            let position = match (x, y) {
+                                (Some(x), Some(y)) => Some(point(px(*x), px(*y))),
+                                _ => this
+                                    .update(cx, |workspace, _| {
+                                        workspace.editor_list.viewport_bounds().center()
+                                    })
+                                    .ok(),
+                            };
+                            match position {
+                                Some(position) => {
                                     let dx = *dx;
                                     let dy = *dy;
                                     match cx.update_window(debug_window, move |_root, window, cx| {
@@ -3745,6 +3753,36 @@ impl WorkspaceWindow {
                                         }
                                     }
                                 }
+                                None => {
+                                    serde_json::json!({ "ok": false, "error": "the editor list has no viewport yet" })
+                                }
+                            }
+                        }
+                        crate::debug_bridge::Command::OpenInSplit { path } => {
+                            match this.update(cx, |workspace, cx| {
+                                workspace.debug_open_in_split(path, cx)
+                            }) {
+                                Ok(answer) => answer,
+                                Err(error) => {
+                                    serde_json::json!({ "ok": false, "error": error.to_string() })
+                                }
+                            }
+                        }
+                        crate::debug_bridge::Command::ActivatePane { pane } => {
+                            match this.update(cx, |workspace, cx| {
+                                workspace.debug_activate_pane(*pane, cx)
+                            }) {
+                                Ok(answer) => answer,
+                                Err(error) => {
+                                    serde_json::json!({ "ok": false, "error": error.to_string() })
+                                }
+                            }
+                        }
+                        crate::debug_bridge::Command::ClosePane { pane } => {
+                            match this.update(cx, |workspace, cx| {
+                                workspace.debug_close_pane(*pane, cx)
+                            }) {
+                                Ok(answer) => answer,
                                 Err(error) => {
                                     serde_json::json!({ "ok": false, "error": error.to_string() })
                                 }
@@ -29310,6 +29348,9 @@ impl Render for EditorSurface {
             viewport_width,
             painted_viewport_width: previous_frame.painted_viewport_width,
             wrap_columns: shaped_wrap_columns,
+            window_bounds: previous_frame.window_bounds,
+            window_scale: previous_frame.window_scale,
+            window_active: previous_frame.window_active,
         });
         let fast_path_width = if viewport_width > 1.0 {
             readable_width
@@ -30546,6 +30587,14 @@ impl Render for WorkspaceWindow {
         let _telemetry_scope = render_telemetry::scope(Stage::WorkspaceBuild);
         render_telemetry::increment(Counter::WorkspaceFrames);
         theme::sync_selection_color_tokens(cx, &self.app.settings.theme);
+        // The window's own identity for screenshot clients (iteration 123 follow-up). Sampled on
+        // every shell frame — not only when the editor surface renders — so `state.window` knows
+        // the pid, title, painted bounds and scale even while the landing page is showing.
+        let mut debug_frame = self.debug_frame.get();
+        debug_frame.window_bounds = Some(window.bounds());
+        debug_frame.window_scale = window.scale_factor();
+        debug_frame.window_active = window.is_window_active();
+        self.debug_frame.set(debug_frame);
         // The shell composition is resolved once per frame, before anything reads it. Every input it
         // depends on — the profile id, the ordinary preferences, the soft overrides, the session's
         // follow flag, the runtime panel, the focus layer — can change from a path that has no idea a

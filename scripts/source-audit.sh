@@ -15369,6 +15369,76 @@ assert "split_pane_scrollbar_round_trips_visual_rows" in window
 assert "split_pane_scroll_anchor_round_trips_through_the_projection" in window
 PY123G'
 
+check "Iteration 123 the debug bridge reports and drives split panes and screenshots share one abstraction" bash -c 'python3 -S - <<"PY123H"
+from pathlib import Path
+bridge = Path("crates/app/src/debug_bridge.rs").read_text()
+assert "OpenInSplit { path: String }" in bridge
+assert "ActivatePane { pane: usize }" in bridge
+assert "ClosePane { pane: usize }" in bridge
+assert "\"open_in_split\" => &[\"cmd\", \"path\"]" in bridge
+assert "\"activate_pane\" | \"close_pane\" => &[\"cmd\", \"pane\"]" in bridge
+assert "\"wheel\" => &[\"cmd\", \"dx\", \"dy\", \"x\", \"y\"]" in bridge
+assert "open_in_split needs a vault-relative path" in bridge
+assert "wheel needs both x and y or neither" in bridge
+parses = bridge[bridge.index("fn every_documented_request_parses"):]
+assert "open_in_split" in parses and "activate_pane" in parses and "close_pane" in parses
+assert "x: Some(980.0)" in parses
+debug = Path("crates/app/src/ui/window/debug.rs").read_text()
+assert "pub(super) const MAIN_WINDOW_TITLE: &str = \"InkVault\";" in debug
+assert "window_bounds: Option<Bounds<Pixels>>" in debug
+for field in ("\"title\": MAIN_WINDOW_TITLE", "\"pid\": std::process::id()", "\"bounds\": bounds_json(frame.window_bounds)", "\"scale\": frame.window_scale"):
+    assert field in debug, field
+assert "\"split\": {" in debug and "\"panes\": split_panes" in debug
+assert "fn debug_pane_snapshot(" in debug
+assert "\"scrollbar_track\": bounds_json(scrollbar_bounds)" in debug
+assert "\"has_plan\": has_plan" in debug
+open_body = debug[debug.index("fn debug_open_in_split("):]
+open_body = open_body[: open_body.index("\n    /// ", 10)]
+assert "open_file_in_split(file_id, cx)" in open_body, "the bridge uses the context menu flow"
+activate_body = debug[debug.index("fn debug_activate_pane("):]
+activate_body = activate_body[: activate_body.index("\n    /// ", 10)]
+assert "activate_pane_flow(pane_id)" in activate_body
+close_body = debug[debug.index("fn debug_close_pane("):]
+close_body = close_body[: close_body.index("\n    /// ", 10)]
+assert "close_split_pane(pane_id, cx)" in close_body
+window = __import__("window_source").text()
+pump = window[window.index("crate::debug_bridge::Command::Wheel { dx, dy, x, y } => {"):]
+pump = pump[: pump.index("crate::debug_bridge::Command::Click")]
+assert "point(px(*x), px(*y))" in pump, "a wheel aimed at a pane is dispatched at that point"
+assert "Command::OpenInSplit { path }" in pump
+assert "Command::ActivatePane { pane }" in pump
+assert "Command::ClosePane { pane }" in pump
+assert "debug_frame.window_bounds = Some(window.bounds())" in window
+assert "debug_frame.window_scale = window.scale_factor()" in window
+assert "debug_frame.window_active = window.is_window_active()" in window
+assert "window.set_window_title(\"InkVault\");" in window
+capture = Path("tools/ux-probe/capture.py").read_text()
+assert "class CaptureBackend" in capture
+assert "class WindowsGdiBackend(CaptureBackend)" in capture
+assert "class MacScreenCaptureBackend(CaptureBackend)" in capture
+assert "class UnsupportedBackend(CaptureBackend)" in capture
+assert "def backend_for_host(platform: str | None = None) -> CaptureBackend:" in capture
+entry = capture[capture.index("def capture_window(state: dict, path: str) -> dict:"):]
+assert "WindowTarget.from_state(state)" in entry
+assert "backend = backend_for_host()" in entry
+assert "_png_dimensions(path)" in entry
+assert "CGWindowListCopyWindowInfo" in capture and "screencapture" in capture
+assert "PrintWindow" in capture and "BitBlt" in capture
+probe = Path("tools/ux-probe/ux_probe.py").read_text()
+assert "from capture import CaptureError, capture_window" in probe
+assert "def screenshot(bridge: Bridge, path: str) -> dict:" in probe
+shot = probe[probe.index("def screenshot(bridge: Bridge, path: str) -> dict:"):]
+shot = shot[: shot.index("\n# ---", 10)]
+assert "capture_window(state, path)" in shot
+assert "PrintWindow" not in probe and "_capture_bgra" not in probe, "the client owns no platform capture code"
+assert "implemented for Windows" not in probe
+for command in ("def open_in_split(", "def activate_pane(", "def close_pane(", "def wheel("):
+    assert command in probe, command
+readme = Path("tools/ux-probe/README.md").read_text()
+assert "capture.py" in readme
+assert "open-in-split" in readme and "activate-pane" in readme and "close-pane" in readme
+PY123H'
+
 check "Iteration 123 the decision records, worklog and report are bundled" bash -c 'python3 -S - <<"PY123E"
 from pathlib import Path
 import re
