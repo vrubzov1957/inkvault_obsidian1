@@ -557,6 +557,19 @@ pub(super) fn unpainted_row_landing(
     }
 }
 
+/// Whether an unpainted target is the next row outside the visible window, in either direction.
+///
+/// This is the one case where a one-row estimate is honest: the target is one block beyond the
+/// rows the last frame showed, so one painted row's height is the best first step and the next
+/// frame's measurement corrects it. A target farther away (a paste, a cleanup apply, an undo jump)
+/// must use [`unpainted_row_landing`] once instead: stepping towards it one estimated row at a time
+/// made several micro-corrections and could still stop with the caret off screen (iteration 124).
+#[must_use]
+pub(super) fn unpainted_row_is_adjacent(target_ix: usize, window: &EditorPaintedWindow) -> bool {
+    target_ix == window.last_ix.saturating_add(1)
+        || (window.first_ix > 0 && target_ix.saturating_add(1) == window.first_ix)
+}
+
 /// Where the viewport must **land** to reveal row `target_ix`, as a list offset rather than a
 /// distance (iteration 91, item 4; the row count it keeps is measured since the second correction).
 ///

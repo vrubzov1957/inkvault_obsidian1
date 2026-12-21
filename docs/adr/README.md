@@ -591,3 +591,9 @@ Changes to the architectural rules in the implementation handbook require an ADR
   reader's own flows, and screenshots go through one abstraction (`capture.py`) with a Windows GDI
   and a macOS CoreGraphics + `screencapture` backend behind it; supersedes the Windows-only
   screenshot clause of ADR-0169.
+- [ADR-0292](0292-iteration-124-caret-reveal-distinguishes-adjacent-crossing-from-far-landing-and-spotlight-servicing-is-window-level.md)
+  — one caret reveal rule: the one-row estimate is used only for an unpainted row adjacent to the
+  visible window, far unpainted targets land once by index, and stale captures or an in-flight
+  landing are not re-measured; search-field drag/release is serviced by a window-level mouse
+  listener so Spotlight selection works through the occluding card; the debug bridge gains `paste`
+  and `drag` and reports Spotlight selection/caret/bounds.

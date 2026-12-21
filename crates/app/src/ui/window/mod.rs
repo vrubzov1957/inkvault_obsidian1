@@ -3788,6 +3788,91 @@ impl WorkspaceWindow {
                                 }
                             }
                         }
+                        crate::debug_bridge::Command::Paste { text } => {
+                            let text = text.clone();
+                            match this.update(cx, |workspace, cx| {
+                                let previous = cx.read_from_clipboard();
+                                cx.write_to_clipboard(ClipboardItem::new_string(text));
+                                let pasted = workspace.paste_editor_clipboard(cx);
+                                match previous {
+                                    Some(item) => cx.write_to_clipboard(item),
+                                    None => cx
+                                        .write_to_clipboard(ClipboardItem::new_string(String::new())),
+                                }
+                                pasted
+                            }) {
+                                Ok(pasted) => serde_json::json!({"ok": true, "pasted": pasted}),
+                                Err(error) => {
+                                    serde_json::json!({"ok": false, "error": error.to_string()})
+                                }
+                            }
+                        }
+                        crate::debug_bridge::Command::Drag {
+                            from_x,
+                            from_y,
+                            to_x,
+                            to_y,
+                        } => {
+                            // A real pointer drag through the window's own hit testing: move to
+                            // the press point, press, move with the button held, release. The
+                            // intermediate moves are what a drag-selection handler extends on.
+                            let from = point(px(*from_x), px(*from_y));
+                            let to = point(px(*to_x), px(*to_y));
+                            match cx.update_window(debug_window, move |_root, window, cx| {
+                                window.dispatch_event(
+                                    gpui::PlatformInput::MouseMove(MouseMoveEvent {
+                                        position: from,
+                                        pressed_button: None,
+                                        modifiers: gpui::Modifiers::default(),
+                                    }),
+                                    cx,
+                                );
+                                let press = window.dispatch_event(
+                                    gpui::PlatformInput::MouseDown(MouseDownEvent {
+                                        button: MouseButton::Left,
+                                        position: from,
+                                        modifiers: gpui::Modifiers::default(),
+                                        click_count: 1,
+                                        first_mouse: false,
+                                    }),
+                                    cx,
+                                );
+                                for step in 1..=4_u8 {
+                                    let t = f32::from(step) / 4.0;
+                                    let position = point(
+                                        px(*from_x + (*to_x - *from_x) * t),
+                                        px(*from_y + (*to_y - *from_y) * t),
+                                    );
+                                    window.dispatch_event(
+                                        gpui::PlatformInput::MouseMove(MouseMoveEvent {
+                                            position,
+                                            pressed_button: Some(MouseButton::Left),
+                                            modifiers: gpui::Modifiers::default(),
+                                        }),
+                                        cx,
+                                    );
+                                }
+                                window.dispatch_event(
+                                    gpui::PlatformInput::MouseUp(MouseUpEvent {
+                                        button: MouseButton::Left,
+                                        position: to,
+                                        modifiers: gpui::Modifiers::default(),
+                                        click_count: 1,
+                                    }),
+                                    cx,
+                                );
+                                serde_json::json!({
+                                    "ok": true,
+                                    "propagate": press.propagate,
+                                    "default_prevented": press.default_prevented,
+                                })
+                            }) {
+                                Ok(answer) => answer,
+                                Err(error) => {
+                                    serde_json::json!({"ok": false, "error": error.to_string()})
+                                }
+                            }
+                        }
                         crate::debug_bridge::Command::Click { x, y } => {
                             // A pointer click through the window's own hit testing. The bridge sends
                             // the move first because GPUI resolves a press against the element left
@@ -8756,26 +8841,35 @@ impl WorkspaceWindow {
                 if let Some(item_ix) = target
                     && item_ix < self.editor_list.item_count()
                 {
-                    if !target_row_is_tall {
+                    // A landing tween the reveal started already owns the viewport. Its
+                    // intermediate frames describe rows the animation has not reached yet;
+                    // re-measuring them would cancel or retarget the move every frame.
+                    if self.editor_reveal_landing_in_flight() {
+                        answer = CaretReveal::Moved;
+                    } else if !target_row_is_tall {
                         // Caret reveal travels the **exact** minimum that brings the row
                         // wholly inside, and it travels it as a retargetable pixel animation
-                        // (iteration 116, correction 3). The three states below are one rule seen
-                        // at three levels of knowledge:
+                        // (iteration 116, correction 3). The states below are one rule seen at
+                        // three levels of knowledge (iteration 124):
                         //
                         //  * the row was painted and the capture belongs to this screen: the
                         //    distance is a measurement, so it replaces whatever the travel still
                         //    owed;
-                        //  * the row was not painted: one painted row of the direction of travel is
-                        //    the only measurement there is, and it decides the first step while the
-                        //    next frame's measurement replaces the remainder;
-                        //  * nothing is measured at all: land by index against the fully visible
-                        //    window, the pre-116 answer, which needs no pixels.
+                        //  * the row was not painted and is **adjacent** to the visible window:
+                        //    one painted row of the direction of travel is the only measurement
+                        //    there is, and it decides the first step while the next frame's
+                        //    measurement replaces the remainder;
+                        //  * the row was not painted and is farther away: land once by index
+                        //    against the fully visible window. Repeating the one-row estimate here
+                        //    was the paste/cleanup artifact: several small corrections that stopped
+                        //    with the caret still outside.
                         let travelling = self
                             .editor_reveal_travel
                             .as_ref()
                             .is_some_and(|travel| travel.line == line);
+                        let rows_current = self.editor_pointer_rows_are_current();
                         if let Some((row_top, row_bottom)) = target_row
-                            && self.editor_pointer_rows_are_current()
+                            && rows_current
                         {
                             let delta = minimal_reveal_scroll_delta(
                                 row_top,
@@ -8785,24 +8879,35 @@ impl WorkspaceWindow {
                             );
                             self.request_animated_editor_reveal_delta(delta, line);
                             answer = CaretReveal::from_delta(delta);
-                        } else if let Some(delta) = self.editor_unpainted_reveal_travel(
-                            item_ix,
-                            viewport_top,
-                            viewport_bottom,
-                        ) {
-                            // Only the first ask starts a step. Re-asking with the same estimate on
-                            // every frame of the travel would keep resetting what it owes and turn
-                            // the ease-out into a constant crawl; the measurement after it arrives
-                            // is what corrects the estimate.
-                            if !travelling {
-                                self.request_animated_editor_reveal_delta(delta, line);
+                        } else if !rows_current {
+                            // The capture belongs to a previous scroll offset (a travel step or
+                            // tween lands this frame). Wait for it instead of estimating from stale
+                            // geometry; a travel in flight still needs its driver frame.
+                            answer = if travelling {
+                                CaretReveal::Moved
+                            } else {
+                                CaretReveal::Unresolved
+                            };
+                        } else if self
+                            .editor_painted_window()
+                            .is_some_and(|window| unpainted_row_is_adjacent(item_ix, &window))
+                        {
+                            if let Some(delta) = self.editor_unpainted_reveal_travel(
+                                item_ix,
+                                viewport_top,
+                                viewport_bottom,
+                            ) {
+                                // Only the first ask starts a step. Re-asking with the same
+                                // estimate on every frame of the travel would keep resetting what
+                                // it owes and turn the ease-out into a constant crawl; the
+                                // measurement after it arrives corrects the estimate.
+                                if !travelling {
+                                    self.request_animated_editor_reveal_delta(delta, line);
+                                }
+                                answer = CaretReveal::Moved;
+                            } else if travelling {
+                                answer = CaretReveal::Moved;
                             }
-                            answer = CaretReveal::Moved;
-                        } else if travelling {
-                            // The capture is one frame behind the last step. The travel is still
-                            // moving towards this line, so this frame owes it a frame — answering
-                            // `Unresolved` here would leave the request alive but stop the motion.
-                            answer = CaretReveal::Moved;
                         } else if let Some(window) = self.editor_fully_visible_window() {
                             answer = match unpainted_row_landing(item_ix, &window, 0) {
                                 Some(target) => {
@@ -10526,6 +10631,35 @@ impl WorkspaceWindow {
 
     fn end_search_input_drag(&mut self) {
         self.search_mouse_selection_anchor_utf16 = None;
+    }
+
+    /// Service search-field drag and release at window level.
+    ///
+    /// The Spotlight card has `.occlude()`, so GPUI's hit test stops at the card and the root's
+    /// `on_mouse_move`/`on_mouse_up` never see events over it. That left a drag in Cmd+P unable to
+    /// extend the selection (iteration 124). A window mouse listener registered from the input's
+    /// paint closure sees every event regardless of which hitbox is hovered; the drag state makes
+    /// it a no-op outside a search-field press, and `search_input_utf16_for_point` clamps the caret
+    /// to the field's ends when the pointer leaves it. Both the sidebar global search and the
+    /// Spotlight palette install the same listener, so one rule services both surfaces.
+    fn install_search_input_pointer_events(entity: Entity<Self>, window: &mut Window) {
+        let move_entity = entity.clone();
+        window.on_mouse_event(move |event: &MouseMoveEvent, phase, window, cx| {
+            if phase != DispatchPhase::Capture {
+                return;
+            }
+            move_entity.update(cx, |workspace, cx| {
+                workspace.update_search_input_drag(event, window, cx);
+            });
+        });
+        window.on_mouse_event(move |event: &MouseUpEvent, phase, _window, cx| {
+            if phase != DispatchPhase::Capture || event.button != MouseButton::Left {
+                return;
+            }
+            entity.update(cx, |workspace, _cx| {
+                workspace.end_search_input_drag();
+            });
+        });
     }
 
     // ---- The list filters ---------------------------------------------------------------------
@@ -13492,6 +13626,14 @@ impl WorkspaceWindow {
     /// tween's first frame repeated rather than a scroll. The guard is "the same landing is already
     /// queued": a *different* landing is a different scroll and replaces it, which is what a caret
     /// that moved again mid-animation deserves.
+    fn editor_reveal_landing_in_flight(&self) -> bool {
+        self.editor_scroll_tween_landing.is_some()
+            || self
+                .editor_scroll_tween_request
+                .as_ref()
+                .is_some_and(|request| request.landing.is_some())
+    }
+
     fn request_animated_editor_reveal(&mut self, target: ListOffset) {
         // `ListOffset` is not `PartialEq` (it is gpui's own type), so the comparison is spelled out
         // on its two fields.
@@ -23680,6 +23822,10 @@ impl WorkspaceWindow {
                                             ElementInputHandler::new(bounds, input_entity.clone()),
                                             app,
                                         );
+                                        Self::install_search_input_pointer_events(
+                                            input_entity.clone(),
+                                            window,
+                                        );
                                     },
                                 )
                                 .absolute()
@@ -26618,6 +26764,10 @@ impl WorkspaceWindow {
                                                         input_entity.clone(),
                                                     ),
                                                     app,
+                                                );
+                                                Self::install_search_input_pointer_events(
+                                                    input_entity.clone(),
+                                                    window,
                                                 );
                                             },
                                         )

@@ -95,6 +95,25 @@ def click(bridge: Bridge, x: float, y: float) -> dict:
     return command(bridge, {"cmd": "click", "x": float(x), "y": float(y)})
 
 
+def paste(bridge: Bridge, text: str) -> dict:
+    """Paste `text` into the active editor through the same clipboard path the reader uses."""
+    return command(bridge, {"cmd": "paste", "text": text})
+
+
+def drag(bridge: Bridge, from_x: float, from_y: float, to_x: float, to_y: float) -> dict:
+    """Drag the left button from one logical window position to another."""
+    return command(
+        bridge,
+        {
+            "cmd": "drag",
+            "from_x": float(from_x),
+            "from_y": float(from_y),
+            "to_x": float(to_x),
+            "to_y": float(to_y),
+        },
+    )
+
+
 def wheel(bridge: Bridge, dx: float, dy: float, x: float | None = None, y: float | None = None) -> dict:
     """Dispatch a wheel event at the active editor's centre, or at `(x, y)` when both are given.
 
@@ -206,6 +225,11 @@ def run_script(bridge: Bridge, path: str) -> None:
             elif kind == "click":
                 x, y = value.split()
                 print(json.dumps(click(bridge, float(x), float(y))))
+            elif kind == "paste":
+                print(json.dumps(paste(bridge, value)))
+            elif kind == "drag":
+                from_x, from_y, to_x, to_y = value.split()
+                print(json.dumps(drag(bridge, float(from_x), float(from_y), float(to_x), float(to_y))))
             elif kind == "wait":
                 time.sleep(float(value) / 1000.0)
             elif kind == "state":
@@ -243,6 +267,13 @@ def main(argv: list[str]) -> int:
     click_parser = sub.add_parser("click")
     click_parser.add_argument("x", type=float)
     click_parser.add_argument("y", type=float)
+    paste_parser = sub.add_parser("paste")
+    paste_parser.add_argument("text")
+    drag_parser = sub.add_parser("drag")
+    drag_parser.add_argument("from_x", type=float)
+    drag_parser.add_argument("from_y", type=float)
+    drag_parser.add_argument("to_x", type=float)
+    drag_parser.add_argument("to_y", type=float)
     shot_parser = sub.add_parser("shot")
     shot_parser.add_argument("path")
     watch_parser = sub.add_parser("watch")
@@ -279,6 +310,10 @@ def main(argv: list[str]) -> int:
             print(command(bridge, {"cmd": "resize", "width": args.width, "height": args.height}))
         elif args.action == "click":
             print(json.dumps(click(bridge, args.x, args.y)))
+        elif args.action == "paste":
+            print(json.dumps(paste(bridge, args.text)))
+        elif args.action == "drag":
+            print(json.dumps(drag(bridge, args.from_x, args.from_y, args.to_x, args.to_y)))
         elif args.action == "shot":
             print(json.dumps(screenshot(bridge, args.path)))
         elif args.action == "watch":

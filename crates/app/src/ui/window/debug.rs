@@ -87,6 +87,8 @@ pub(super) fn apply_window_command(
         Command::State
         | Command::Wheel { .. }
         | Command::Click { .. }
+        | Command::Paste { .. }
+        | Command::Drag { .. }
         | Command::OpenInSplit { .. }
         | Command::ActivatePane { .. }
         | Command::ClosePane { .. }
@@ -666,6 +668,20 @@ impl WorkspaceWindow {
                 "selected": self.search.selected,
                 "paths": self.search.spotlight_paths.len(),
                 "recent": self.search.spotlight_recent_files.len(),
+                // The field's selection and caret in UTF-16 units (iteration 124): a probe can
+                // tell a drag that selected text from a click that only placed the caret.
+                "selection": {
+                    "start": self
+                        .normalized_search_input_utf16_range(&self.search.input_selection_utf16)
+                        .map_or(0, |range| range.start),
+                    "end": self
+                        .normalized_search_input_utf16_range(&self.search.input_selection_utf16)
+                        .map_or(0, |range| range.end),
+                    "reversed": self.search.input_selection_reversed,
+                },
+                "caret": self.search_input_caret_utf16(),
+                "drag_anchor": self.search_mouse_selection_anchor_utf16,
+                "input_bounds": bounds_json(*self.search_input_bounds.borrow()),
             },
             // The find bar's navigation state (iteration 115, correction pass). The UX probe drives
             // `cmd-f`, types a query and presses the steppers; without these four numbers it could

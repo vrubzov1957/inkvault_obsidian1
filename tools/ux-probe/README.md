@@ -29,6 +29,8 @@ python tools/ux-probe/ux_probe.py wheel --dy -120
 python tools/ux-probe/ux_probe.py wheel --dy -120 --x 980 --y 420
 python tools/ux-probe/ux_probe.py resize 1180 820
 python tools/ux-probe/ux_probe.py click 640 400
+python tools/ux-probe/ux_probe.py paste "two\nlines"
+python tools/ux-probe/ux_probe.py drag 420 345 620 345
 python tools/ux-probe/ux_probe.py open-in-split notes/second.md
 python tools/ux-probe/ux_probe.py activate-pane 1
 python tools/ux-probe/ux_probe.py close-pane 1
@@ -55,6 +57,11 @@ python tools/ux-probe/ux_probe.py quit
 - `activate-pane N` and `close-pane N` take the 0-based pane index of the active tab, exactly as
   `split.panes[i].index` reports it. They call the same `activate_pane_flow` / `close_split_pane`
   the UI calls; closing a locked tab's pane or the last pane is refused.
+- `paste "TEXT"` calls the active editor's paste path with a temporary clipboard item and
+  restores the previous clipboard afterwards.
+- `drag FROM_X FROM_Y TO_X TO_Y` dispatches a mouse move, press, moves with the left button held
+  and release at logical window positions (iteration 124). Use it to exercise pointer selection in
+  the Spotlight input; `state.spotlight.selection` / `caret` / `drag_anchor` report the result.
 - `resize` sets the window size in logical pixels.
 - `shot PATH` takes one screenshot through the unified capture abstraction (see below). The result
   is `{path, width, height, backend, window}` on every host.
@@ -62,8 +69,8 @@ python tools/ux-probe/ux_probe.py quit
   reflow latency, a disappearing scrollbar or a minimap row-count blink.
 - `script PATH` runs a step file. Blank lines and `#` comments are skipped; the syntax is
   `key: cmd-z`, `type: text`, `wheel: 0,-120` or `wheel: 0,-120,980,420`, `wait: 120`,
-  `resize: 1180 820`, `click: 640 400`, `open-in-split: notes/second.md`, `activate-pane: 1`,
-  `close-pane: 1`, `shot: path`, `state`.
+  `resize: 1180 820`, `click: 640 400`, `paste: text`, `drag: 420 345 620 345`,
+  `open-in-split: notes/second.md`, `activate-pane: 1`, `close-pane: 1`, `shot: path`, `state`.
 
 `quit` asks the app to exit after replying. The `Bridge` class drops its socket on exit.
 
@@ -136,6 +143,8 @@ One UTF-8 JSON object per line, one JSON reply per request:
 {"cmd": "key", "stroke": "cmd-z"}
 {"cmd": "resize", "width": 1180, "height": 820}
 {"cmd": "click", "x": 640, "y": 400}
+{"cmd": "paste", "text": "two\nlines"}
+{"cmd": "drag", "from_x": 420, "from_y": 345, "to_x": 620, "to_y": 345}
 {"cmd": "wheel", "dx": 0, "dy": -120}
 {"cmd": "wheel", "dx": 0, "dy": -120, "x": 980, "y": 420}
 {"cmd": "open_in_split", "path": "notes/second.md"}

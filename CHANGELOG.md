@@ -1,5 +1,23 @@
 # Changelog
 
+## Iteration 124 — one reveal rule for paste, and Spotlight mouse selection — 2026-12-21
+
+- **Caret reveal after paste and cleanup apply.** The unified reveal rule keeps its exact minimal
+  animated travel for a measured row, but an unpainted target is estimated one row at a time only
+  when it is the next row outside the visible window (an arrow crossing). A far unpainted target —
+  a multi-line paste, a markdown-cleanup apply — lands once by index through the measured visible
+  window and settles on the caret row, instead of repeating one-row corrections until the deadline.
+  Stale captured rows and an in-flight landing are no longer re-measured or retargeted. ADR-0292.
+- **Spotlight mouse selection.** Dragging in the Cmd+P input now extends the selection forward and
+  backward, even when the pointer leaves the field; release ends the drag. The root handlers could
+  not see events over the Spotlight card because the card occludes hit testing, so search-field
+  pointer drag/release is now serviced by a window-level listener shared with the sidebar global
+  search. Click, double/triple click, Shift-click, arrow keys and Cmd+C/V/X/A keep their existing
+  routing. ADR-0292.
+- **Development harness: paste, drag and Spotlight selection state.** The debug bridge gains `paste`
+  and `drag` commands, and `state.spotlight` reports `selection`, `caret`, `drag_anchor` and
+  `input_bounds`; the probe CLI and script file expose `paste` and `drag`. ADR-0292.
+
 ## Iteration 123 — tab chrome polish, grouped undo, one caret reveal rule, find fixes and split panes — 2026-12-20
 
 - **Split panes inside a tab.** A tab now holds ordered panes side by side, each with a short header

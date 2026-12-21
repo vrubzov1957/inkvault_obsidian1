@@ -86,6 +86,19 @@ pub enum Command {
     Key { stroke: String },
     /// A window resize, in logical pixels.
     Resize { width: f32, height: f32 },
+    /// A paste of `text` into the active editor through `paste_editor_clipboard` (iteration 124).
+    /// The previous clipboard item is restored after the paste, so a probe does not disturb the
+    /// reader's clipboard.
+    Paste { text: String },
+    /// A left-button drag from one window position to another, in logical pixels, delivered as
+    /// mouse move, press, intermediate moves with the button held, and release. This is how a
+    /// probe checks drag selection in the Spotlight input and the editor (iteration 124).
+    Drag {
+        from_x: f32,
+        from_y: f32,
+        to_x: f32,
+        to_y: f32,
+    },
     /// A left click at a window position, in logical pixels: press and release, through the same
     /// hit-testing a real pointer gets. This is how a script opens a note, moves the caret by
     /// clicking a line, or presses a button in the chrome.
@@ -263,6 +276,15 @@ enum WireCommand {
         x: f32,
         y: f32,
     },
+    Paste {
+        text: String,
+    },
+    Drag {
+        from_x: f32,
+        from_y: f32,
+        to_x: f32,
+        to_y: f32,
+    },
     Wheel {
         dx: f32,
         dy: f32,
@@ -302,6 +324,8 @@ fn parse_command(line: &str) -> Result<Command, String> {
         "key" => &["cmd", "stroke"],
         "resize" => &["cmd", "width", "height"],
         "click" => &["cmd", "x", "y"],
+        "paste" => &["cmd", "text"],
+        "drag" => &["cmd", "from_x", "from_y", "to_x", "to_y"],
         "wheel" => &["cmd", "dx", "dy", "x", "y"],
         "open_in_split" => &["cmd", "path"],
         "activate_pane" | "close_pane" => &["cmd", "pane"],
@@ -332,6 +356,33 @@ fn parse_command(line: &str) -> Result<Command, String> {
                 return Err("click needs a position inside the window".to_owned());
             }
             Command::Click { x, y }
+        }
+        WireCommand::Paste { text } => {
+            if text.is_empty() {
+                return Err("paste needs non-empty text".to_owned());
+            }
+            Command::Paste { text }
+        }
+        WireCommand::Drag {
+            from_x,
+            from_y,
+            to_x,
+            to_y,
+        } => {
+            if !(from_x.is_finite() && from_y.is_finite() && to_x.is_finite() && to_y.is_finite())
+                || from_x < 0.0
+                || from_y < 0.0
+                || to_x < 0.0
+                || to_y < 0.0
+            {
+                return Err("drag needs positions inside the window".to_owned());
+            }
+            Command::Drag {
+                from_x,
+                from_y,
+                to_x,
+                to_y,
+            }
         }
         WireCommand::Wheel { dx, dy, x, y } => {
             if !(dx.is_finite() && dy.is_finite()) {
@@ -429,6 +480,35 @@ mod tests {
             Ok(Command::ClosePane { pane: 0 })
         );
         assert_eq!(parse_command(r#"{"cmd":"quit"}"#), Ok(Command::Quit));
+    }
+
+    #[test]
+    fn paste_and_drag_parse_and_refuse_bad_positions() {
+        assert_eq!(
+            parse_command(r#"{"cmd":"paste","text":"one\ntwo"}"#),
+            Ok(Command::Paste {
+                text: "one\ntwo".to_owned()
+            })
+        );
+        assert_eq!(
+            parse_command(r#"{"cmd":"drag","from_x":10,"from_y":20,"to_x":140,"to_y":20}"#),
+            Ok(Command::Drag {
+                from_x: 10.0,
+                from_y: 20.0,
+                to_x: 140.0,
+                to_y: 20.0,
+            })
+        );
+        assert!(parse_command(r#"{"cmd":"paste"}"#).is_err());
+        assert!(parse_command(r#"{"cmd":"paste","text":""}"#).is_err());
+        assert!(
+            parse_command(r#"{"cmd":"drag","from_x":-1,"from_y":0,"to_x":1,"to_y":1}"#).is_err()
+        );
+        assert!(parse_command(r#"{"cmd":"drag","from_x":0,"from_y":0,"to_x":1}"#).is_err());
+        assert!(
+            parse_command(r#"{"cmd":"drag","from_x":0,"from_y":0,"to_x":1,"to_y":1,"extra":2}"#)
+                .is_err()
+        );
     }
 
     #[test]

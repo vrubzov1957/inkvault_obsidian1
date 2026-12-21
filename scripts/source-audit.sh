@@ -8046,7 +8046,7 @@ assert "map.block_index_for_source_line(line)" in reveal
 assert "&& item_ix < self.editor_list.item_count()" in reveal, (
     "an unresolvable or out-of-range row leaves the viewport alone"
 )
-assert "&& self.editor_pointer_rows_are_current()" in reveal, (
+assert "self.editor_pointer_rows_are_current()" in reveal, (
     "a capture from another scroll offset describes rows that have moved"
 )
 assert "coarse_reveal_scroll_delta(" in reveal, (
@@ -15451,6 +15451,88 @@ report = Path("docs/iteration_reports/inkvault-iteration-123-report.md").read_te
 assert "## Status" in report and re.search(r"\*\*(SUCCESS|PARTIAL|BLOCKED)\*\*", report)
 PY123E'
 
+
+check "Iteration 124 caret reveal separates adjacent crossing from far landing and Spotlight input is window-serviced" bash -c 'python3 -S - <<"PY124A"
+from pathlib import Path
+import re
+
+window = __import__("window_source").text()
+
+
+def body(name):
+    start = window.index("fn " + name + "(")
+    rest = window[start + 1 :]
+    end = min(
+        [found for marker in ("\n    fn ", "\n    pub fn ", "\n    pub(super) fn ")
+         if (found := rest.find(marker)) != -1] or [len(rest)]
+    )
+    chunk = window[start : start + 1 + end]
+    return chunk[: chunk.rindex("}") + 1]
+
+
+reveal = body("reveal_active_caret")
+assert "unpainted_row_is_adjacent(item_ix, &window)" in reveal, (
+    "the one-row estimate is gated on adjacency to the visible window"
+)
+assert "editor_reveal_landing_in_flight()" in reveal, (
+    "an in-flight landing must not be re-measured or retargeted"
+)
+assert "let rows_current = self.editor_pointer_rows_are_current();" in reveal
+assert "} else if !rows_current {" in reveal, (
+    "a stale capture waits instead of starting a new correction"
+)
+assert reveal.count("request_animated_editor_reveal_delta(delta, line)") == 3
+assert reveal.count("self.request_animated_editor_reveal(target);") == 3
+assert "unpainted_row_landing(item_ix, &window, 0)" in reveal
+in_flight = body("editor_reveal_landing_in_flight")
+assert "editor_scroll_tween_landing.is_some()" in in_flight
+assert "request.landing.is_some()" in in_flight
+
+scroll = Path("crates/app/src/ui/window/editor_scroll.rs").read_text(encoding="utf-8")
+adjacent = scroll[scroll.index("fn unpainted_row_is_adjacent") :]
+adjacent = adjacent[: adjacent.index("\n}") + 2]
+assert "window.last_ix.saturating_add(1)" in adjacent
+assert "target_ix.saturating_add(1) == window.first_ix" in adjacent
+assert "window.first_ix > 0" in adjacent, "there is no row above block zero"
+
+tests = Path("crates/app/src/ui/window/tests.rs").read_text(encoding="utf-8")
+assert "an_unpainted_row_uses_the_one_row_estimate_only_when_it_is_adjacent" in tests
+
+pointer = body("install_search_input_pointer_events")
+assert "window.on_mouse_event" in pointer
+assert "update_search_input_drag(event, window, cx)" in pointer
+assert "workspace.end_search_input_drag()" in pointer
+assert "phase != DispatchPhase::Capture" in pointer
+assert window.count("Self::install_search_input_pointer_events(") == 2, (
+    "both the sidebar global search and the Spotlight input install the listener"
+)
+render = window[window.index("fn render_spotlight") : window.index("fn render_vault_switcher", window.index("fn render_spotlight"))]
+assert "Self::install_search_input_pointer_events(" in render
+
+bridge = Path("crates/app/src/debug_bridge.rs").read_text(encoding="utf-8")
+assert "Paste { text: String }" in bridge and "Drag {" in bridge
+assert "paste_and_drag_parse_and_refuse_bad_positions" in bridge
+assert "\"paste\" => &[\"cmd\", \"text\"]" in bridge
+assert "\"drag\" => &[\"cmd\", \"from_x\", \"from_y\", \"to_x\", \"to_y\"]" in bridge
+debug = Path("crates/app/src/ui/window/debug.rs").read_text(encoding="utf-8")
+assert "\"selection\":" in debug and "\"drag_anchor\":" in debug and "\"input_bounds\":" in debug
+assert "Command::Paste" in debug and "Command::Drag" in debug
+probe = Path("tools/ux-probe/ux_probe.py").read_text(encoding="utf-8")
+for command in ("def paste(", "def drag("):
+    assert command in probe, command
+assert "\"paste\"" in probe and "\"drag\"" in probe
+readme = Path("tools/ux-probe/README.md").read_text(encoding="utf-8")
+assert "paste" in readme and "drag" in readme
+
+adr = "0292-iteration-124-caret-reveal-distinguishes-adjacent-crossing-from-far-landing-and-spotlight-servicing-is-window-level.md"
+assert Path("docs/adr/" + adr).is_file()
+assert adr in Path("docs/adr/README.md").read_text(encoding="utf-8")
+assert "## Iteration 124 " in Path("CHANGELOG.md").read_text(encoding="utf-8")
+assert Path("docs/working/inkvault-iteration-124-worklog.md").is_file()
+report = Path("docs/iteration_reports/inkvault-iteration-124-report.md").read_text(encoding="utf-8")
+assert "## Status" in report and re.search(r"\*\*(SUCCESS|PARTIAL|BLOCKED)\*\*", report)
+print("ok")
+PY124A'
 
 # --- Worker: report and stop -------------------------------------------------
 #

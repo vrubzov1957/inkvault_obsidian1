@@ -1689,6 +1689,54 @@ fn an_unpainted_row_lands_by_the_painted_window_and_is_settled_inside_it() {
     );
 }
 
+/// Iteration 124: an unpainted target is estimated one row at a time only when it is the next row
+/// outside the visible window; a farther target (a paste, a cleanup apply) lands once by index.
+///
+/// The defect this pins: iteration 123 routed every unpainted target through the one-row estimate,
+/// so a paste far below the viewport started a small travel, finished it, asked again, and repeated
+/// that until the reveal deadline while the caret stayed off screen. Adjacency separates the two
+/// honest cases without splitting the rule: local navigation crosses one row, a far jump lands.
+#[test]
+fn an_unpainted_row_uses_the_one_row_estimate_only_when_it_is_adjacent() {
+    let window = EditorPaintedWindow {
+        first_ix: 100,
+        last_ix: 107,
+        fully_visible: 8,
+    };
+    // The next row below the visible run, and the next row above it, are adjacent crossings.
+    assert!(unpainted_row_is_adjacent(108, &window));
+    assert!(unpainted_row_is_adjacent(99, &window));
+    // A row farther below or above is a landing, not a one-row step.
+    assert!(!unpainted_row_is_adjacent(109, &window));
+    assert!(!unpainted_row_is_adjacent(120, &window));
+    assert!(!unpainted_row_is_adjacent(90, &window));
+    // Rows inside the visible run are measured or settled, never estimated.
+    assert!(!unpainted_row_is_adjacent(100, &window));
+    assert!(!unpainted_row_is_adjacent(107, &window));
+    // There is no row above the first block: the window start is not a negative index.
+    let top = EditorPaintedWindow {
+        first_ix: 0,
+        last_ix: 7,
+        fully_visible: 8,
+    };
+    assert!(!unpainted_row_is_adjacent(usize::MAX, &top));
+    assert!(unpainted_row_is_adjacent(8, &top));
+    // The far case lands once against the fully visible window, not by repeated estimates.
+    assert_eq!(
+        unpainted_row_landing(
+            120,
+            &EditorPaintedWindow {
+                first_ix: 100,
+                last_ix: 107,
+                fully_visible: 8,
+            },
+            0
+        )
+        .map(|offset| offset.item_ix),
+        Some(113)
+    );
+}
+
 /// Iteration 91, item 4: the reveal lands on an **index**, and that is what makes it exact.
 ///
 /// The defect the delta alone could not fix: `ListState::scroll_by` resolves its distance through the
