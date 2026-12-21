@@ -83,13 +83,13 @@ regex = "1"
 # `hunspell-rs` (C++ FFI) and `zspell` (no Hunspell affix support). Pinned exactly because 0.4.x is a
 # young release line: see ADR-0089 and `docs/architecture/…-spelling-…-handbook-v1.md` §20.1.
 spellbook = "=0.4.2"
-# 48.0.11 is the patched patch of the 48 line: it carries every fix in the 2026-10 and 2026-12
+# 48.0.12 is the patched patch of the 48 line: it carries every fix in the 2026-10 and 2026-12
 # advisory batches — including RUSTSEC-2026-0379 (aarch64 Cranelift `br_table` jumping to the wrong
 # target, 9.9), RUSTSEC-2026-0352 (`wasmtime-wasi` filesystem sandbox escape via symlink rename,
-# 8.8) and the 2026-12 component/cranelift batch. The line is kept rather than moving to 49/50: a
-# runtime generation is its own migration.
-wasmtime = { version = "=48.0.11", default-features = false, features = ["std", "runtime", "component-model", "cranelift", "pulley"] }
-wasmtime-wasi = { version = "=48.0.11", default-features = false, features = ["p2"] }
+# 8.8) and RUSTSEC-2026-0691/0692/0693 (nested-fiber, Winch and GC-root fixes). The line is kept
+# rather than moving to 49/50: a runtime generation is its own migration.
+wasmtime = { version = "=48.0.12", default-features = false, features = ["std", "runtime", "component-model", "cranelift", "pulley"] }
+wasmtime-wasi = { version = "=48.0.12", default-features = false, features = ["p2"] }
 # 0.13.5 fixes RUSTSEC-2026-0414 (exponential event growth with `ENABLE_WIKILINKS`, 7.5). The pin
 # stays inside the 0.13 line it was chosen for: patch releases of a pull parser do not move the
 # AST/renderer contract the editor is written against.
