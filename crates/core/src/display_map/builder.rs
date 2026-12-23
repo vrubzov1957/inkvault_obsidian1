@@ -1,8 +1,8 @@
 use super::{
     CodeBlockPart, DisplayMap, EmbeddedImageContentKey, MarkdownTableAlignment, MarkdownTableCell,
-    MarkdownTableColumn, MarkdownTableColumns, MarkdownTableRow, MarkdownTableRowKind, TextStyleId,
-    VisualBlock, VisualFormula, VisualRun, display_width_proxy, image_content_key,
-    longest_unbreakable_token,
+    MarkdownTableColumn, MarkdownTableColumns, MarkdownTableMetricPart, MarkdownTableRow,
+    MarkdownTableRowKind, TextStyleId, VisualBlock, VisualFormula, VisualRun, display_width_proxy,
+    image_content_key, longest_unbreakable_token,
 };
 use crate::{
     Revision, SourceOffset,
@@ -1110,10 +1110,11 @@ fn attach_table_column_metrics(blocks: &mut [VisualBlock]) {
             if index >= columns.len() {
                 columns.resize_with(index + 1, || None);
             }
+            let parts = table_cell_metric_parts(&block.runs, &cell.visible);
             if let Some(metrics) = columns[index].as_mut() {
-                metrics.observe(&cell.text);
+                metrics.observe(&cell.text, parts);
             } else {
-                columns[index] = Some(TableColumnMetrics::from_cell(&cell.text));
+                columns[index] = Some(TableColumnMetrics::from_cell(&cell.text, parts));
             }
         }
     }
@@ -1147,12 +1148,13 @@ struct TableColumnMetrics {
     longest_token_width: usize,
     longest_cell: String,
     longest_cell_width: usize,
+    metric_cells: Vec<Vec<MarkdownTableMetricPart>>,
 }
 
 impl TableColumnMetrics {
-    fn from_cell(text: &str) -> Self {
+    fn from_cell(text: &str, parts: Vec<MarkdownTableMetricPart>) -> Self {
         let mut metrics = Self::default();
-        metrics.observe(text);
+        metrics.observe(text, parts);
         metrics
     }
 
@@ -1161,7 +1163,8 @@ impl TableColumnMetrics {
     /// Candidates are ranked by [`display_width_proxy`] rather than by `char` count, because the
     /// winner is later measured exactly: a full-width CJK cell of eight characters is wider than ten
     /// Latin ones, and picking the Latin cell would reserve a column that is too narrow.
-    fn observe(&mut self, text: &str) {
+    fn observe(&mut self, text: &str, parts: Vec<MarkdownTableMetricPart>) {
+        self.metric_cells.push(parts);
         let token = longest_unbreakable_token(text);
         let token_width = display_width_proxy(token);
         if token_width > self.longest_token_width {
@@ -1181,8 +1184,51 @@ impl TableColumnMetrics {
         MarkdownTableColumn {
             longest_token: self.longest_token,
             longest_cell: self.longest_cell,
+            metric_cells: self.metric_cells,
         }
     }
+}
+
+/// Split one rendered table cell's visible bytes into metric parts.
+///
+/// The cell's visible range points into the row's visible text, which is exactly the runs'
+/// rendered text concatenated. A Math run becomes [`MarkdownTableMetricPart::Math`] so the
+/// renderer can swap its source for a rendered-width placeholder during column measurement;
+/// everything else is plain text (including replacement labels such as an escaped pipe or a
+/// `<br>` newline).
+fn table_cell_metric_parts(
+    runs: &[VisualRun],
+    visible: &std::ops::Range<usize>,
+) -> Vec<MarkdownTableMetricPart> {
+    let mut parts: Vec<MarkdownTableMetricPart> = Vec::new();
+    let mut cursor = 0usize;
+    for run in runs {
+        let (label, is_math): (&str, bool) = match run {
+            VisualRun::Text { text, style, .. } => (text.as_str(), *style == TextStyleId::Math),
+            VisualRun::Replacement { label, .. } | VisualRun::Image { label, .. } => {
+                (label.as_str(), false)
+            }
+            VisualRun::Hidden { .. } | VisualRun::HiddenHighlight { .. } => continue,
+        };
+        let run_end = cursor + label.len();
+        let start = cursor.max(visible.start);
+        let end = run_end.min(visible.end);
+        if start < end {
+            let slice = &label[start - cursor..end - cursor];
+            if is_math {
+                parts.push(MarkdownTableMetricPart::Math(slice.to_owned()));
+            } else if let Some(MarkdownTableMetricPart::Text(existing)) = parts.last_mut() {
+                existing.push_str(slice);
+            } else {
+                parts.push(MarkdownTableMetricPart::Text(slice.to_owned()));
+            }
+        }
+        cursor = run_end;
+        if cursor >= visible.end {
+            break;
+        }
+    }
+    parts
 }
 
 fn visible_run_text(runs: &[VisualRun]) -> String {

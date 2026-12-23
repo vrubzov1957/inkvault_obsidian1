@@ -142,29 +142,38 @@ fn table_column_metrics_are_cached_per_table_and_typography() {
         columns: vec![inkvault_core::display_map::MarkdownTableColumn {
             longest_token: "token".into(),
             longest_cell: "a much longer cell".into(),
+            metric_cells: Vec::new(),
         }],
     });
     let second = Arc::new(MarkdownTableColumns {
         columns: vec![inkvault_core::display_map::MarkdownTableColumn {
             longest_token: "other".into(),
             longest_cell: "another cell".into(),
+            metric_cells: Vec::new(),
         }],
     });
-    assert!(cache.get(&first, 1).is_none());
+    assert!(cache.get(&first, 1, 0, 0).is_none());
     cache.insert(
         first.clone(),
         1,
+        0,
+        0,
         Arc::new(EditorTableMetrics {
             min: vec![10.0],
             max: vec![90.0],
         }),
     );
-    let hit = cache.get(&first, 1).expect("same table, same typography");
+    let hit = cache
+        .get(&first, 1, 0, 0)
+        .expect("same table, same typography");
     assert!(close(hit.min[0], 10.0) && close(hit.max[0], 90.0));
     // Same table, new typography: a miss, so the widths get re-measured for the new font.
-    assert!(cache.get(&first, 2).is_none());
+    assert!(cache.get(&first, 2, 0, 0).is_none());
+    // A new inline-math generation or editor width re-measures formula columns.
+    assert!(cache.get(&first, 1, 1, 0).is_none());
+    assert!(cache.get(&first, 1, 0, 1).is_none());
     // A different table is never served the first table's widths.
-    assert!(cache.get(&second, 1).is_none());
+    assert!(cache.get(&second, 1, 0, 0).is_none());
 }
 
 /// A table that fits has nothing to scroll, and one that does not has exactly its surplus.

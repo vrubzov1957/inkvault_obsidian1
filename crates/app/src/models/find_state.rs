@@ -380,7 +380,10 @@ impl FindState {
             self.set_focused_caret(collapsed);
             return;
         }
-        let caret = selection.end.min(self.focused_text().len());
+        // Extend from the moving caret, not from the normalized right edge: a reversed selection
+        // (caret at the left edge after Shift+Left) must keep moving left, otherwise Shift+Left
+        // collapses it to one character instead of extending it (iteration 125, item 11).
+        let caret = self.focused_caret().min(self.focused_text().len());
         let next = if forward {
             next_char_boundary(self.focused_text(), caret)
         } else {
@@ -541,11 +544,29 @@ mod tests {
         state.move_caret_by(true, false);
         assert_eq!(state.focused_selection(), 4..4);
 
-        // Shift keeps the anchor and moves only the caret.
+        // Shift keeps the anchor and moves only the caret, including when the caret is on the
+        // left side of a reversed selection (Shift+Left must extend, not collapse to one char).
         state.set_focused_caret(2);
         state.move_caret_by(true, true);
         state.move_caret_by(true, true);
         assert_eq!(state.focused_selection(), 2..4);
+        state.move_caret_by(false, true);
+        state.move_caret_by(false, true);
+        state.move_caret_by(false, true);
+        state.move_caret_by(false, true);
+        assert_eq!(
+            state.focused_selection(),
+            0..2,
+            "Shift+Left extends through the anchor"
+        );
+        state.set_focused_selection(4, 1);
+        state.move_caret_by(false, true);
+        assert_eq!(
+            state.focused_selection(),
+            0..4,
+            "reversed selection extends from the caret"
+        );
+        state.set_focused_selection(2, 4);
         state.caret_to_edge(true, true);
         assert_eq!(state.focused_selection(), 2..6);
         state.caret_to_edge(false, true);

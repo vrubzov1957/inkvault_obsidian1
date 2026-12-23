@@ -229,6 +229,7 @@
   "Editor width": "Ширина редактора",
   "Editor width limited to 83 columns": "Ширина редактора ограничена 83 колонками",
   "Embed a {edge} px preview as base64": "Встроить превью {edge} px как base64",
+  "Embed the SVG as base64 (vector)": "Встроить SVG как base64 (вектор)",
   "Embedded a {width} px preview ({size})": "Встроено превью {width} px ({size})",
   "Enable": "Включить",
   "Enable the TTS plugin before configuring Read Aloud.": "Включите TTS-плагин перед настройкой чтения вслух.",
@@ -436,7 +437,7 @@
   "Match case": "Учитывать регистр",
   "Match in {file_name}": "Совпадение в {file_name}",
   "Match whole word": "Слово целиком",
-  "Media copies are capped at {edge} px. Auto picks WebP for transparency and JPEG otherwise.": "Копии медиа ограничены {edge} px. «Авто» выбирает WebP для прозрачности и JPEG в остальных случаях.",
+  "Media copies are capped at {edge} px. Auto keeps SVG as vector, picks WebP for transparency and JPEG otherwise; PNG/WebP/JPEG rasterise an SVG.": "Копии медиа ограничены {edge} px. «Авто» сохраняет SVG векторным, выбирает WebP для прозрачности и JPEG в остальных случаях; PNG/WebP/JPEG растрируют SVG.",
   "Media in automatic commits": "Медиа в автоматических коммитах",
   "Media will not be stored in history until Git LFS is installed.": "Медиа не попадёт в историю, пока Git LFS не установлен.",
   "Minimap": "Миникарта",
@@ -1016,6 +1017,9 @@
   "“{word}” removed.": "«{word}» удалено.",
   "“{word}” was already in the dictionary": "«{word}» уже было в словаре",
   "“{word}” was not in the dictionary.": "«{word}» отсутствовало в словаре.",
+  "Insert Markdown Link": "Вставить ссылку Markdown",
+  "PNG": "PNG",
+  "SVG": "SVG",
   "↑/↓ previews revisions · ▶ restores locally": "↑/↓ — просмотр ревизий · ▶ — восстановить локально",
   "↑↓ select   Enter open   Tab narrow": "↑↓ выбор   Enter открыть   Tab сузить"
 }

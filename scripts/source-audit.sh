@@ -4365,9 +4365,14 @@ field = source[start:min(end for end in ends if end != -1)]
 # crossed it. The slot is now zero-width with the bar painted absolutely inside it, which is the
 # shape the app four other single-line fields already use. What must not come back is a caret that
 # occupies layout space in any form.
-assert "caret_slot(" in field, "the caret is the shared zero-width slot (ADR-0208)"
+# Iteration 125 replaced the head/selected/tail split with one StyledText run and paints the caret
+# and selection as quads that take no layout space (ADR-0293). The zero-layout guarantee is now
+# asserted directly: the bar is a 1 px painted quad inside an absolutely positioned canvas.
+assert "find_field_text_run(&displayed, shade)" in field, "the field is one fixed layout run"
+assert "caret_slot(" not in field, "no in-flow caret slot may return to the find field"
+assert "window.paint_quad(" in field and "size(px(1.0), px(height))" in field, "the caret is a painted one-pixel quad"
 assert "rems(1.0 / 16.0)" not in field, "and no fixed-width slot may replace it"
-assert field.index("caret_slot(") < field.index("if empty { placeholder } else { &tail }"), "the slot precedes the placeholder"
+assert "if empty { placeholder } else { &tail }" not in field, "the old split layout must not return"
 PY54L'
 check "Iteration 54 the find bar has its own outlined match colour role" bash -c 'gq -Fq "SearchMatchOutline," crates/app/src/theme/mod.rs && gq -Fq "pub search_match_outline: Rgba," crates/app/src/theme/model.rs && gq -Fq "pub const SEARCH_MATCH_OUTLINE" crates/app/src/ui/shell.rs && gq -Fq "pub find_matches: Arc<[Range<SourceOffset>]>," crates/app/src/ui/editor_block.rs && gq -Fq "pub find_match_ranges: Vec<Range<usize>>," crates/app/src/ui/editor_block.rs && gq -Fq "pub active_find_match: Option<Range<usize>>," crates/app/src/ui/editor_block.rs && gq -Fq "const FIND_MATCH_OUTLINE_WIDTH: f32 = 1.0;" crates/app/src/ui/window && gq -Fq "const FIND_MATCH_CORNER_RADIUS: f32 = 1.5;" crates/app/src/ui/window && python3 -S - <<"PY54G"
 from pathlib import Path
@@ -4419,7 +4424,7 @@ def body(name):
 # ranking is no longer two `Hsla` lookups inside one composition helper -- it is the order of the
 # pushes, where later is painted over earlier. Asserting the three positions makes a reordered push
 # fail, which a presence check would not.
-layers = body("prepare_with_document_language")
+layers = body("prepare_with_document_language_and_inline_math")
 plain = layers.index("DecorationKind::SearchMatch")
 active = layers.index("DecorationKind::ActiveSearchMatch")
 selection = layers.index("DecorationKind::Selection")
@@ -13380,13 +13385,17 @@ assert ".w(px(1.0))" in slot and ".bg(TEXT)" in slot, "the caret is no longer a 
 # One call per field, and the count is pinned so a field that goes back to its own caret fails here.
 fields = {
     "ui/window/mod.rs": 4,      # spotlight, global search, filter fields, vault switcher
-    "ui/window/find.rs": 1,
+    "ui/window/find.rs": 0,  # single StyledText run with an absolutely painted caret quad (iteration 125)
     "ui/window/settings.rs": 1,
     "ui/window/landing.rs": 1,  # the create-protected-vault wizard
 }
 for name, expected in fields.items():
     text = (root / name).read_text(encoding="utf-8")
     assert text.count("caret_slot(") == expected, name + ": a field paints its caret some other way"
+    if name == "ui/window/find.rs":
+        assert "find_field_text_run(&displayed, shade)" in text and "window.paint_quad(" in text, (
+            "the find field paints its caret as a zero-layout quad"
+        )
     for line in text.splitlines():
         if "\u258f" in line:
             assert line.lstrip().startswith("//"), (
@@ -14329,8 +14338,11 @@ assert "crate::inline_image::MAX_DECODED_IMAGE_BYTES" in src, (
     "a crafted payload must not ask for an unbounded bitmap on the paste thread"
 )
 paste = read("crates/app/src/ui/window/image_paste.rs")
-assert "preview_for_embedding(&image.bytes, image.format)" in paste, (
-    "the paste path embeds the preview, not the picture the reader copied"
+assert "embed_preview(" in paste and "image.format," in paste, (
+    "the paste path embeds the chosen preview (SVG may stay vector), not the raw picture"
+)
+assert "ImageIngestFormat::Svg" in paste and "from_svg_data_uri" in paste, (
+    "validated SVG is a paste source with a vector/raster choice (ADR-0293)"
 )
 assert "bytes.len() > MAX_BASE64_EMBED_BYTES" in paste, (
     "the 2 MB ceiling is measured on what really enters the note"
@@ -15533,6 +15545,92 @@ report = Path("docs/iteration_reports/inkvault-iteration-124-report.md").read_te
 assert "## Status" in report and re.search(r"\*\*(SUCCESS|PARTIAL|BLOCKED)\*\*", report)
 print("ok")
 PY124A'
+
+check "Iteration 125 caret reveal, rename drag, grouped undo, link chord, SVG import, find field and scrollbar freeze are pinned" bash -c 'python3 -S - <<"PY125A"
+from pathlib import Path
+import re
+adapter = Path("crates/core/src/document/editor_adapter.rs").read_text(encoding="utf-8")
+assert "pub fn replace_platform_input(" in adapter
+assert "UNDO_GROUP_MAX_AGE" in adapter
+assert "pub fn insert_markdown_link(" in adapter
+keymap = Path("crates/app/src/keymap.rs").read_text(encoding="utf-8")
+assert "cmd-shift-k" in keymap and "ctrl-shift-k" in keymap
+assert "insert_link_does_not_take_the_case_transform_chord_prefix" in keymap
+assert "\"cmd-k\" =>" not in keymap, "plain Cmd+K stays the case-transform chord prefix"
+window = Path("crates/app/src/ui/window/mod.rs").read_text(encoding="utf-8")
+assert "target_row_is_wrapped" in window
+assert "install_rename_pointer_events" in window
+assert "EditorScrollHeightFreeze" in window and "freeze_editor_scroll_heights" in window
+assert "from_svg_data_uri" in window
+assert "reveal_active_caret" in window and "editor_reveal_landing_in_flight()" in window
+preview = Path("crates/app/src/image_preview.rs").read_text(encoding="utf-8")
+assert "Png," in preview and "Svg," in preview and "rasterized_svg" in preview
+paste = Path("crates/app/src/ui/window/image_paste.rs").read_text(encoding="utf-8")
+assert "from_svg_data_uri" in paste and "ImageFormat::Svg" in paste
+inline = Path("crates/app/src/ui/window/inline_math.rs").read_text(encoding="utf-8")
+assert "fn inline_formula_bleed_sides(" in inline and "delimiter_len: usize" in inline
+find = Path("crates/app/src/models/find_state.rs").read_text(encoding="utf-8")
+assert "self.focused_caret().min(self.focused_text().len())" in find
+find_ui = Path("crates/app/src/ui/window/find.rs").read_text(encoding="utf-8")
+assert "render_find_field" in find_ui and "StyledText" in find_ui
+adr = "0293-iteration-125-caret-reveal-rename-undo-links-formulas-svg-find-and-scrollbar.md"
+assert Path("docs/adr/" + adr).is_file()
+assert adr in Path("docs/adr/README.md").read_text(encoding="utf-8")
+assert "## Iteration 125 " in Path("CHANGELOG.md").read_text(encoding="utf-8")
+assert Path("docs/working/inkvault-iteration-125-worklog.md").is_file()
+report = Path("docs/iteration_reports/inkvault-iteration-125-report.md").read_text(encoding="utf-8")
+assert "## Status" in report and re.search(r"\*\*(SUCCESS|PARTIAL|BLOCKED)\*\*", report)
+print("ok")
+PY125A'
+
+check "Iteration 126 inline formulas reflow to their rendered width with a byte-preserving placeholder" bash -c 'python3 -S - <<"PY126A"
+from pathlib import Path
+import re
+block = Path("crates/app/src/ui/editor_block.rs").read_text(encoding="utf-8")
+assert "pub const INLINE_MATH_PLACEHOLDER_ASCII" in block
+assert "pub struct InlineMathPrepare<" in block
+assert "pub fn block_has_inline_math(" in block
+assert "pub fn inline_math_placeholder(" in block
+assert "pub fn prepare_with_document_language_and_inline_math(" in block
+assert "collapsed: bool," in block
+assert "block.table_row.is_none()" not in block, "table cells now collapse like prose"
+assert "inline_formula_placeholder_keeps_bytes_and_approaches_the_rendered_width" in block
+assert "a_collapsed_formula_keeps_its_byte_span_and_is_marked" in block
+assert "a_display_formula_is_unchanged_and_a_table_formula_collapses" in block
+builder = Path("crates/core/src/display_map/builder.rs").read_text(encoding="utf-8")
+assert "fn table_cell_metric_parts(" in builder
+assert "MarkdownTableMetricPart::Math" in builder
+model = Path("crates/core/src/display_map/model.rs").read_text(encoding="utf-8")
+assert "pub enum MarkdownTableMetricPart" in model
+assert "pub metric_cells: Vec<Vec<MarkdownTableMetricPart>>" in model
+table_layout = Path("crates/app/src/ui/window/table_layout.rs").read_text(encoding="utf-8")
+assert "fn table_metric_cell_text(" in table_layout
+assert "metric_cells.is_empty()" in table_layout
+assert "a_formula_metric_cell_uses_a_rendered_width_placeholder" in table_layout
+inline = Path("crates/app/src/ui/window/inline_math.rs").read_text(encoding="utf-8")
+assert "pub(super) fn inline_formula_picture_left(" in inline
+assert "pub(super) fn inline_formula_max_width(" in inline
+assert "collapsed: span.collapsed" in inline
+assert "a_collapsed_picture_is_left_aligned_in_its_placeholder_span" in inline
+render = Path("crates/app/src/ui/window/editor_render.rs").read_text(encoding="utf-8")
+assert "pub(super) fn prepare_editor_row(" in render
+assert "editor_block::InlineMathPrepare" in render
+assert "inline_formula_max_width(" in render
+window = Path("crates/app/src/ui/window/mod.rs").read_text(encoding="utf-8")
+assert "inline_image_generation: u64" in window
+assert "inline_math_generation: if editor_block::block_has_inline_math(block)" in window
+assert "prepare_editor_row(" in window
+assert "editor_width_px" in window
+adr = "0294-iteration-126-inline-formula-reflow-placeholder.md"
+assert Path("docs/adr/" + adr).is_file()
+assert adr in Path("docs/adr/README.md").read_text(encoding="utf-8")
+assert "## Iteration 126 " in Path("CHANGELOG.md").read_text(encoding="utf-8")
+assert Path("docs/working/inkvault-iteration-126-worklog.md").is_file()
+report = Path("docs/iteration_reports/inkvault-iteration-126-report.md").read_text(encoding="utf-8")
+assert "## Status" in report and re.search(r"\*\*(SUCCESS|PARTIAL|BLOCKED)\*\*", report)
+assert "0.1.126" in Path("Cargo.toml").read_text(encoding="utf-8")
+print("ok")
+PY126A'
 
 # --- Worker: report and stop -------------------------------------------------
 #

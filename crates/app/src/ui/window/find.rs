@@ -1127,19 +1127,47 @@ impl WorkspaceWindow {
         } else {
             caret..caret
         };
-        let head = text[..selection.start].to_owned();
-        let selected = text[selection.start..selection.end].to_owned();
-        let tail = text[selection.end..].to_owned();
         let empty = text.is_empty();
+        // One shaped run for the whole field (iteration 125, item 11). The previous split into
+        // head/selected/tail shaped each piece on its own, so every caret move or selection change
+        // reshaped the field and the glyphs shifted by a couple of pixels. The selection ground and
+        // the caret bar are painted quads behind/over that one run, at x positions measured from
+        // the same per-character advances the pointer hit-test uses.
+        let displayed = if empty {
+            placeholder.to_owned()
+        } else {
+            text.to_owned()
+        };
         // Only the query field holds a pattern, and only in regex mode: with regex off a `[` is a
         // literal `[`, and shading it would claim a meaning it does not have.
-        let shade = field == FindField::Query && self.find.options.regex;
+        let shade = field == FindField::Query && self.find.options.regex && !empty;
         let id = match field {
             FindField::Query => "find-in-file-input",
             FindField::Replace => "find-in-file-replace-input",
         };
         let input_bounds = self.find_input_bounds.clone();
         let slot = find_field_slot(field);
+        let font_family = self.app.settings.ui_font_family.clone();
+        let font_size = ui_text_px(&self.app.settings, FIND_FIELD_FONT_BASE);
+        let measured_text = text.to_owned();
+        let selection_for_paint = selection.clone();
+        let selection_family = font_family.clone();
+        let caret_for_paint = caret;
+        let caret_text = text.to_owned();
+        let caret_family = font_family.clone();
+        let pixel_size = f32::from(font_size);
+        let text_width = move |window: &mut Window, family: &str, source: &str| -> f32 {
+            let ui_font = font(family.to_owned());
+            let font_id = window.text_system().resolve_font(&ui_font);
+            source.chars().fold(0.0_f32, |width, ch| {
+                width
+                    + window
+                        .text_system()
+                        .advance(font_id, font_size, ch)
+                        .map(|advance| f32::from(advance.width))
+                        .unwrap_or(pixel_size * 0.5)
+            })
+        };
         div()
             .id(id)
             .relative()
@@ -1181,41 +1209,71 @@ impl WorkspaceWindow {
                     this.update_find_field_drag(field, event, window, cx);
                 }),
             )
-            .child(div().flex_none().child(find_field_text_run(&head, shade)))
-            // The caret is painted, never laid out (iteration 94, item 2), and it is painted by the
-            // one helper every single-line field in the window shares (iteration 101, item 3).
-            //
-            // It used to be a 1 px slot *in flow*, between the run before the caret and the run
-            // after it. That is a caret whose width belongs to the text: every glyph to its right sat
-            // one pixel off, and each time the caret crossed a glyph that glyph stepped sideways.
-            // The reader saw exactly that — the text shifting by a pixel or two as they typed — and
-            // then saw it again in the palette, which was painting a `▏` glyph rather than this bar.
-            // The rule is one rule: a caret occupies no space and is a quad, because a caret is an
-            // annotation on a position, not a character.
-            .child(caret_slot(
-                show_caret && selection.is_empty(),
-                px(CARET_SLOT_HEIGHT * zoom),
-            ))
-            .when(!selected.is_empty(), |row| {
+            // Selection ground, behind the single text run. It never participates in layout.
+            .child(
+                canvas(
+                    |_, _, _| (),
+                    move |bounds, _, window, _| {
+                        if selection_for_paint.is_empty() {
+                            return;
+                        }
+                        let start = text_width(
+                            window,
+                            &selection_family,
+                            &measured_text[..selection_for_paint.start.min(measured_text.len())],
+                        );
+                        let end = text_width(
+                            window,
+                            &selection_family,
+                            &measured_text[..selection_for_paint.end.min(measured_text.len())],
+                        );
+                        let top = f32::from(bounds.origin.y) + 5.0 * zoom;
+                        let height = (f32::from(bounds.size.height) - 10.0 * zoom).max(1.0);
+                        window.paint_quad(fill(
+                            gpui::Bounds::new(
+                                Point::new(px(f32::from(bounds.origin.x) + start), px(top)),
+                                size(px((end - start).max(1.0)), px(height)),
+                            ),
+                            EDITOR_SELECTION_BG.rgba(),
+                        ));
+                    },
+                )
+                .absolute()
+                .top(rems(0.0 / 16.0))
+                .right(rems(8.0 / 16.0))
+                .bottom(rems(0.0 / 16.0))
+                .left(rems(8.0 / 16.0)),
+            )
+            .child(find_field_text_run(&displayed, shade))
+            // Caret bar over the text, visible only on an empty selection, as before.
+            .when(show_caret && selection.is_empty(), |row| {
                 row.child(
-                    div()
-                        .flex_none()
-                        .rounded_sm()
-                        .bg(EDITOR_SELECTION_BG)
-                        .child(find_field_text_run(&selected, shade)),
+                    canvas(
+                        |_, _, _| (),
+                        move |bounds, _, window, _| {
+                            let x = text_width(
+                                window,
+                                &caret_family,
+                                &caret_text[..caret_for_paint.min(caret_text.len())],
+                            );
+                            let top = f32::from(bounds.origin.y) + 5.0 * zoom;
+                            let height = (f32::from(bounds.size.height) - 10.0 * zoom).max(1.0);
+                            window.paint_quad(fill(
+                                gpui::Bounds::new(
+                                    Point::new(px(f32::from(bounds.origin.x) + x), px(top)),
+                                    size(px(1.0), px(height)),
+                                ),
+                                TEXT.rgba(),
+                            ));
+                        },
+                    )
+                    .absolute()
+                    .top(rems(0.0 / 16.0))
+                    .right(rems(8.0 / 16.0))
+                    .bottom(rems(0.0 / 16.0))
+                    .left(rems(8.0 / 16.0)),
                 )
             })
-            .child(
-                div()
-                    .flex_1()
-                    .min_w(rems(0.0 / 16.0))
-                    .overflow_hidden()
-                    .whitespace_nowrap()
-                    .child(find_field_text_run(
-                        if empty { placeholder } else { &tail },
-                        shade && !empty,
-                    )),
-            )
             .child(
                 canvas(
                     move |bounds, _, _| {

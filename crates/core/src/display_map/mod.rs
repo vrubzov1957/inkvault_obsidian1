@@ -16,7 +16,7 @@ pub use hit_test::{
 pub use model::{
     CodeBlockPart, DisplayMap, EmbeddedImageContentKey, LIST_BULLET_LABEL,
     LIST_BULLET_SUBSTITUTION, MarkdownTableAlignment, MarkdownTableCell, MarkdownTableColumn,
-    MarkdownTableColumns, MarkdownTableRow, MarkdownTableRowKind, TextStyleId, VisualBlock,
-    VisualFormula, VisualRun, image_content_key,
+    MarkdownTableColumns, MarkdownTableMetricPart, MarkdownTableRow, MarkdownTableRowKind,
+    TextStyleId, VisualBlock, VisualFormula, VisualRun, image_content_key,
 };
 pub use table::{display_width_proxy, distribute_table_column_widths, longest_unbreakable_token};

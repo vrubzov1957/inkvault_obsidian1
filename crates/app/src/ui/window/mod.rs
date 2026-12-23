@@ -754,6 +754,18 @@ struct RenameEdit {
     focus_editor_after_commit: bool,
 }
 
+/// One in-flight mouse drag in a sidebar rename lane (iteration 125, item 2).
+///
+/// Stores the lane's shaped layout so pointer movement maps to a byte even when the pointer is
+/// outside the field, and the fixed selection anchor the drag started from.
+#[derive(Clone)]
+struct RenameDragState {
+    file_id: FileId,
+    surface: RenameSurface,
+    anchor: usize,
+    layout: TextLayout,
+}
+
 #[derive(Clone, Debug)]
 struct ExpectedSelfRename {
     from: VaultRelativePath,
@@ -1825,6 +1837,13 @@ struct EditorPreparedBlockKey {
     projection_generation: u64,
     block_index: usize,
     theme_generation: u64,
+    /// Font/zoom/reading-mode generation: the inline-formula placeholder widths depend on it.
+    typography_generation: u64,
+    /// Bumped whenever an inline formula/image decode lands, so a pending formula is prepared again
+    /// with its rendered width as soon as the picture is ready (iteration 126).
+    inline_math_generation: u64,
+    /// The editor column width in whole pixels: a formula's placeholder is capped by it.
+    editor_width_px: u32,
 }
 
 struct EditorPreparedBlockCacheEntry {
@@ -1886,6 +1905,8 @@ struct EditorTableMetrics {
 struct EditorTableMetricsEntry {
     columns: Arc<MarkdownTableColumns>,
     typography_generation: u64,
+    inline_math_generation: u64,
+    editor_width_px: u32,
     metrics: Arc<EditorTableMetrics>,
 }
 
@@ -1906,11 +1927,15 @@ impl EditorTableMetricsCache {
         &self,
         columns: &Arc<MarkdownTableColumns>,
         typography_generation: u64,
+        inline_math_generation: u64,
+        editor_width_px: u32,
     ) -> Option<Arc<EditorTableMetrics>> {
         self.entries
             .iter()
             .find(|entry| {
                 entry.typography_generation == typography_generation
+                    && entry.inline_math_generation == inline_math_generation
+                    && entry.editor_width_px == editor_width_px
                     && Arc::ptr_eq(&entry.columns, columns)
             })
             .map(|entry| entry.metrics.clone())
@@ -1920,6 +1945,8 @@ impl EditorTableMetricsCache {
         &mut self,
         columns: Arc<MarkdownTableColumns>,
         typography_generation: u64,
+        inline_math_generation: u64,
+        editor_width_px: u32,
         metrics: Arc<EditorTableMetrics>,
     ) {
         if self.entries.len() >= EDITOR_TABLE_METRICS_CACHE_LIMIT {
@@ -1930,6 +1957,8 @@ impl EditorTableMetricsCache {
         self.entries.push(EditorTableMetricsEntry {
             columns,
             typography_generation,
+            inline_math_generation,
+            editor_width_px,
             metrics,
         });
     }
@@ -2725,6 +2754,21 @@ struct EditorScrollRequest {
     path: Option<EditorPagePath>,
 }
 
+/// Block heights frozen for one scrollbar gesture (iteration 125, item 8).
+///
+/// The scrollbar maps progress to a list offset through each block's painted height. In a file
+/// with formulas or images those heights arrive asynchronously — an unpainted block uses the row
+/// estimate, then the block is measured, then an image or formula settles — so while a track click
+/// animates or a thumb drag runs, the same progress can suddenly map hundreds of pixels further.
+/// The reader sees that as one to three unanimated jumps. Freezing the measured heights for the
+/// duration of the gesture keeps the mapping continuous; the next gesture uses the settled heights.
+#[derive(Clone, Debug)]
+struct EditorScrollHeightFreeze {
+    generation: u64,
+    /// `None` entries were unmeasured at gesture start and stay pinned to the row estimate.
+    heights: Vec<Option<f32>>,
+}
+
 /// A caret reveal that is being animated, in the list's own continuous scroll axis
 /// (iteration 116, correction 3).
 ///
@@ -2910,6 +2954,9 @@ pub struct WorkspaceWindow {
     minimap_worker: MinimapWorker,
     inline_image_worker: InlineImageWorker,
     inline_image_cache: Rc<RefCell<InlineImageCache>>,
+    /// Incremented whenever an inline-image result is applied; row preparation keys include it so a
+    /// formula that was pending at prepare time is rebuilt with its measured width.
+    inline_image_generation: u64,
     /// Network images (iteration 82, item H): one worker that fetches a note's remote targets and
     /// writes them beside the vault, and the per-note answers that decide whether it may.
     image_localise_worker: LocaliseWorker,
@@ -3031,6 +3078,10 @@ pub struct WorkspaceWindow {
     /// screen at a time and only one rename is ever active, so one cell is enough; it is the same
     /// seam `inline_title_bounds` already uses for the editor's own rename lane.
     rename_lane_bounds: Rc<RefCell<Option<Bounds<Pixels>>>>,
+    /// Active mouse drag in a sidebar rename lane, shared so each repaint refreshes its layout.
+    rename_drag: Rc<RefCell<Option<RenameDragState>>>,
+    /// Window-level pointer listeners for rename drags are installed once per window.
+    rename_pointer_listener_installed: bool,
     minimap_pointer_gesture: Option<MinimapPointerGesture>,
     minimap_scroll_generation: u64,
     font_catalog: FontCatalogWorker,
@@ -3459,6 +3510,8 @@ pub struct WorkspaceWindow {
     /// before the pump ever started it. A held arrow key then walked the caret off screen while the
     /// viewport stood still.
     editor_scroll_tween_landing: Option<ListOffset>,
+    /// Block heights pinned for the scrollbar gesture in flight (iteration 125, item 8).
+    editor_scroll_height_freeze: Option<EditorScrollHeightFreeze>,
     /// The pixel travel of the caret reveal that is **in flight** (iteration 116, correction 3).
     ///
     /// This replaces the one-shot `pixel_delta` request for keyboard navigation. A reveal is not a
@@ -4094,6 +4147,7 @@ impl WorkspaceWindow {
             minimap_worker,
             inline_image_worker,
             inline_image_cache: Rc::new(RefCell::new(InlineImageCache::default())),
+            inline_image_generation: 0,
             image_localise_worker,
             image_network_policy: RefCell::new(HashMap::new()),
             image_localise_pending: None,
@@ -4162,6 +4216,8 @@ impl WorkspaceWindow {
             editor_scrollbar_thumb_bounds: Rc::new(RefCell::new(None)),
             inline_title_bounds: Rc::new(RefCell::new(None)),
             rename_lane_bounds: Rc::new(RefCell::new(None)),
+            rename_drag: Rc::new(RefCell::new(None)),
+            rename_pointer_listener_installed: false,
             minimap_pointer_gesture: None,
             minimap_scroll_generation: 0,
             font_catalog,
@@ -4305,6 +4361,7 @@ impl WorkspaceWindow {
             editor_scroll_tween_generation: 0,
             editor_scroll_tween_request: None,
             editor_scroll_tween_landing: None,
+            editor_scroll_height_freeze: None,
             editor_reveal_travel: None,
             editor_reveal_driver_needed: false,
             pending_tab_close: HashMap::new(),
@@ -4643,6 +4700,7 @@ impl WorkspaceWindow {
             changed |= self.apply_minimap_result(result);
         }
         while let Ok(result) = self.inline_image_worker.results.try_recv() {
+            self.inline_image_generation = self.inline_image_generation.wrapping_add(1).max(1);
             let waiters = self.inline_image_cache.borrow_mut().apply_result(result);
             for owner in waiters {
                 if self.vault.active_document == Some(owner.document_id)
@@ -8204,12 +8262,14 @@ impl WorkspaceWindow {
                 self.cancel_pending_caret_reveal();
             }
             self.sync_reveal_to_active_cursor();
-            if edited && key == "enter" {
+            if edited {
                 // A caret that was deliberately scrolled far outside the viewport gets the one
-                // animated edit-driven reveal allowed by ADR-0032. The insertion itself already
-                // happened above; this changes only viewport response. Near/visible carets keep
-                // the existing immediate bounded reveal semantics.
-                if far_offscreen_enter {
+                // animated edit-driven reveal allowed by ADR-0032. The edit itself already
+                // happened above; this changes only viewport response. Every edit key — Enter,
+                // Backspace, Delete and Tab — queues the post-layout reveal, so deleting a large
+                // multi-line selection brings the wrapped caret row back into view (iteration 125,
+                // item 6).
+                if key == "enter" && far_offscreen_enter {
                     self.animate_far_offscreen_enter_to_caret(cx);
                 } else {
                     self.queue_active_caret_reveal_after_layout();
@@ -8706,6 +8766,13 @@ impl WorkspaceWindow {
     }
 
     fn reveal_active_caret(&mut self, require_current_projection: bool) -> CaretReveal {
+        // A landing tween already owns the viewport (iteration 125, item 7). Measuring the shaped
+        // caret against frames of that animation used to request a second reveal travel while the
+        // first was still moving — the reader saw two waves of correction after a paste. Let the
+        // landing finish, then the deferred pass answers once against the settled frame.
+        if self.editor_reveal_landing_in_flight() {
+            return CaretReveal::Moved;
+        }
         let Some(document_id) = self.vault.active_document else {
             return CaretReveal::Unresolved;
         };
@@ -8740,9 +8807,9 @@ impl WorkspaceWindow {
         // top edge, and the caret may sit several rows inside it. The shaped pass owns that case.
         let target_row_is_tall =
             target_row.is_some_and(|(top, bottom)| bottom - top >= viewport_height - 1.0);
-        let mut scroll_delta = if viewport_ready {
+        let (mut scroll_delta, shaped_line_height) = if viewport_ready {
             let layouts = self.editor_block_layouts.borrow();
-            editor_block_layout_for_line(&layouts, line).and_then(|current| {
+            let shaped = editor_block_layout_for_line(&layouts, line).and_then(|current| {
                 if require_current_projection && !self.editor.is_current_projection(&current.map) {
                     return None;
                 }
@@ -8757,22 +8824,36 @@ impl WorkspaceWindow {
                 );
                 let position = current.layout.caret_position_for_index(local)?;
                 let line_height = f32::from(current.layout.line_height()).max(1.0);
-                Some(caret_visibility_scroll_delta(
+                let delta = caret_visibility_scroll_delta(
                     f32::from(position.y),
                     line_height,
                     viewport_top,
                     viewport_bottom - 4.0 * self.app.settings.ui_zoom,
-                ))
-            })
+                );
+                Some((delta, line_height))
+            });
+            match shaped {
+                Some((delta, line_height)) => (Some(delta), Some(line_height)),
+                None => (None, None),
+            }
         } else {
-            None
+            (None, None)
         };
 
         // Caret reveal has **one** rule for arrow keys, typing and undo (iteration 123, item 7): a
         // row that is not wholly inside the viewport is brought in by the exact minimal travel and
         // the index landing, animated the same way every time. A tall block, taller than the
         // viewport, is exempt from the row landing and keeps the shaped sub-row pass.
-        if viewport_ready && !target_row_is_tall {
+        //
+        // A soft-wrapped block is exempt for the same reason (iteration 125, item 1): the block's
+        // top can be above the viewport while the caret's own visual row is fully visible. Using
+        // the whole block bounds there scrolled to the top of the paragraph and exposed rows the
+        // reader did not need. The shaped caret geometry already answers with exactly the travel
+        // the caret's row needs.
+        let target_row_is_wrapped = target_row.zip(shaped_line_height).is_some_and(
+            |((row_top, row_bottom), line_height)| row_bottom - row_top > line_height * 1.5,
+        );
+        if viewport_ready && !target_row_is_tall && !target_row_is_wrapped {
             scroll_delta = None;
         }
 
@@ -9145,7 +9226,64 @@ impl WorkspaceWindow {
             surface,
             focus_editor_after_commit: false,
         });
+        self.rename_drag.borrow_mut().take();
         self.reset_caret_blink();
+    }
+
+    /// Service rename-lane drag selection at window level (iteration 125, item 2).
+    ///
+    /// The lane's own `on_mouse_move` stops firing when the pointer leaves the row. A window
+    /// listener sees every move and release while the drag state is armed, and maps the pointer
+    /// through the lane's latest shaped layout, clamped to either end of the name.
+    fn install_rename_pointer_events(entity: Entity<Self>, window: &mut Window) {
+        let move_entity = entity.clone();
+        window.on_mouse_event(move |event: &MouseMoveEvent, phase, _window, cx| {
+            if phase != DispatchPhase::Capture || event.pressed_button != Some(MouseButton::Left) {
+                return;
+            }
+            move_entity.update(cx, |workspace, cx| {
+                workspace.update_rename_drag(event, cx);
+            });
+        });
+        window.on_mouse_event(move |event: &MouseUpEvent, phase, _window, cx| {
+            if phase != DispatchPhase::Capture || event.button != MouseButton::Left {
+                return;
+            }
+            entity.update(cx, |workspace, cx| {
+                workspace.end_rename_drag(cx);
+            });
+        });
+    }
+
+    fn update_rename_drag(&mut self, event: &MouseMoveEvent, cx: &mut Context<Self>) {
+        let Some(drag) = self.rename_drag.borrow().clone() else {
+            return;
+        };
+        let Some(edit) = self
+            .rename_edit
+            .as_mut()
+            .filter(|edit| edit.file_id == drag.file_id && edit.surface == drag.surface)
+        else {
+            self.rename_drag.borrow_mut().take();
+            return;
+        };
+        let cursor = drag
+            .layout
+            .index_for_position(event.position)
+            .unwrap_or_else(|nearest| nearest)
+            .min(drag.layout.len());
+        let before = (edit.cursor, edit.selection_anchor);
+        apply_rename_pointer_drag(edit, cursor, drag.anchor);
+        if before != (edit.cursor, edit.selection_anchor) {
+            self.reset_caret_blink();
+            cx.notify();
+        }
+    }
+
+    fn end_rename_drag(&mut self, cx: &mut Context<Self>) {
+        if self.rename_drag.borrow_mut().take().is_some() {
+            cx.notify();
+        }
     }
 
     fn handle_rename_key(&mut self, event: &KeyDownEvent, cx: &mut Context<Self>) {
@@ -10946,6 +11084,9 @@ impl WorkspaceWindow {
         if target == FilterTarget::ReadAloudProxy {
             self.sync_read_aloud_proxy();
         }
+        if changed {
+            self.follow_sidebar_after_filter_change(target);
+        }
         self.reset_caret_blink();
         changed
     }
@@ -10956,9 +11097,28 @@ impl WorkspaceWindow {
             if target == FilterTarget::ReadAloudProxy {
                 self.sync_read_aloud_proxy();
             }
+            self.follow_sidebar_after_filter_change(target);
             self.reset_caret_blink();
         }
         removed
+    }
+
+    /// Keep the active file in view when the sidebar filter changes while follow is on
+    /// (iteration 125, item 5).
+    fn follow_sidebar_after_filter_change(&mut self, target: FilterTarget) {
+        if target != FilterTarget::Sidebar || !self.effective_follow_active_file() {
+            return;
+        }
+        let Some(file_id) = self.vault.active_file() else {
+            return;
+        };
+        if matches!(self.sidebar_panel_mode, SidebarPanelMode::Tree) {
+            self.expand_tree_ancestors_for_file(file_id);
+        }
+        self.pending_sidebar_reveal = Some(SidebarReveal {
+            file_id,
+            strategy: RevealStrategy::CentreIfOffscreen,
+        });
     }
 
     /// The cross on the right of a field: empty it, keep the keyboard.
@@ -10969,6 +11129,7 @@ impl WorkspaceWindow {
         if target == FilterTarget::ReadAloudProxy {
             self.sync_read_aloud_proxy();
         }
+        self.follow_sidebar_after_filter_change(target);
         self.reset_caret_blink();
         cx.notify();
     }
@@ -13569,6 +13730,7 @@ impl WorkspaceWindow {
     fn cancel_editor_scroll_tween(&mut self) {
         self.editor_scroll_tween_request = None;
         self.editor_scroll_tween_landing = None;
+        self.editor_scroll_height_freeze = None;
         self.editor_reveal_travel = None;
         self.editor_reveal_driver_needed = false;
         self.editor_scroll_tween_generation = self.editor_scroll_tween_generation.wrapping_add(1);
@@ -16405,11 +16567,44 @@ impl WorkspaceWindow {
     /// top; the next frame, once the block was measured, the thumb snapped back. See
     /// [`block_height_or_estimate`].
     fn editor_block_height(&self, block_index: usize, span: f32) -> f32 {
-        block_height_or_estimate(
-            self.editor_block_line_height(block_index),
-            self.editor_scrollbar_row_height(),
-            span,
-        )
+        let row_height = self.editor_scrollbar_row_height();
+        if let Some(freeze) = &self.editor_scroll_height_freeze
+            && block_index < freeze.heights.len()
+        {
+            return block_height_or_estimate(freeze.heights[block_index], row_height, span);
+        }
+        block_height_or_estimate(self.editor_block_line_height(block_index), row_height, span)
+    }
+
+    /// Pin the painted block heights for the scrollbar gesture owned by `generation`.
+    fn freeze_editor_scroll_heights(&mut self, generation: u64) {
+        let Some(block_count) = self
+            .editor_visual_rows
+            .as_ref()
+            .map(|model| model.block_rows.len())
+            .filter(|count| *count > 0)
+        else {
+            self.editor_scroll_height_freeze = None;
+            return;
+        };
+        let heights = (0..block_count)
+            .map(|block_index| self.editor_block_line_height(block_index))
+            .collect();
+        self.editor_scroll_height_freeze = Some(EditorScrollHeightFreeze {
+            generation,
+            heights,
+        });
+    }
+
+    /// Release a frozen height table only if it still belongs to `generation`.
+    fn clear_editor_scroll_height_freeze(&mut self, generation: u64) {
+        if self
+            .editor_scroll_height_freeze
+            .as_ref()
+            .is_some_and(|freeze| freeze.generation == generation)
+        {
+            self.editor_scroll_height_freeze = None;
+        }
     }
 
     /// The document-wide visual-row model that matches `item_count`, if there is one.
@@ -16909,6 +17104,8 @@ impl WorkspaceWindow {
             }
             ScrollbarKind::Editor => {
                 self.disable_read_aloud_follow_for_manual_scroll();
+                self.cancel_editor_scroll_tween();
+                self.freeze_editor_scroll_heights(self.editor_scroll_tween_generation);
                 self.editor_list.scrollbar_drag_started();
             }
             ScrollbarKind::GitHistory => self.git_history_list.scrollbar_drag_started(),
@@ -17074,7 +17271,9 @@ impl WorkspaceWindow {
         // which is also what bumps the generation this tween is about to be keyed on. It has to happen
         // *before* the generation is read, or the new tween would cancel itself on its first frame.
         self.disable_read_aloud_follow_for_manual_scroll();
+        self.cancel_editor_scroll_tween();
         let generation = self.editor_scroll_tween_generation;
+        self.freeze_editor_scroll_heights(generation);
         let frames = EDITOR_SCROLL_TWEEN_FRAMES;
         cx.spawn(async move |this, cx| {
             for step in 1..=frames {
@@ -17094,6 +17293,9 @@ impl WorkspaceWindow {
                         cx,
                     );
                     workspace.sync_editor_top_anchor();
+                    if step == frames {
+                        workspace.clear_editor_scroll_height_freeze(generation);
+                    }
                 });
             }
         })
@@ -17139,7 +17341,10 @@ impl WorkspaceWindow {
         match drag.kind {
             ScrollbarKind::Tree => self.tree_list.scrollbar_drag_ended(),
             ScrollbarKind::Flat => self.flat_list.scrollbar_drag_ended(),
-            ScrollbarKind::Editor => self.editor_list.scrollbar_drag_ended(),
+            ScrollbarKind::Editor => {
+                self.editor_list.scrollbar_drag_ended();
+                self.clear_editor_scroll_height_freeze(self.editor_scroll_tween_generation);
+            }
             ScrollbarKind::GitHistory => self.git_history_list.scrollbar_drag_ended(),
             ScrollbarKind::RightPane => self.outline_list.scrollbar_drag_ended(),
             ScrollbarKind::GitChanges => self.git_changes_list.scrollbar_drag_ended(),
@@ -17479,6 +17684,38 @@ impl WorkspaceWindow {
         }
     }
 
+    /// `Cmd/Ctrl+Shift+K`: turn the selection into a Markdown link (iteration 125, item 4).
+    /// Plain `Cmd/Ctrl+K` stays the case-transform chord prefix.
+    ///
+    /// The clipboard is read once here so the adapter stays independent of the window. The adapter
+    /// owns the exact shape and caret placement.
+    fn apply_markdown_link(&mut self, cx: &mut Context<Self>) {
+        let Some(document_id) = self.markdown_formatting_document() else {
+            return;
+        };
+        let clipboard = cx.read_from_clipboard().and_then(|item| item.text());
+        let edited = self
+            .vault
+            .documents
+            .get_mut(&document_id)
+            .is_some_and(|document| {
+                let edited = document
+                    .editor
+                    .insert_markdown_link(clipboard.as_deref())
+                    .is_ok();
+                if edited {
+                    document.mark_edited();
+                }
+                edited
+            });
+        if edited {
+            self.editor.dirty_since.insert(document_id, Instant::now());
+            self.editor.invalidate_projection();
+            self.sync_reveal_to_active_cursor();
+            cx.notify();
+        }
+    }
+
     /// `Cmd+Alt+H`: insert a thematic break as its own paragraph, with a blank line above and
     /// below. The editor adapter owns the shape; this handler owns the same target rules every
     /// other formatting command uses.
@@ -17700,6 +17937,15 @@ impl WorkspaceWindow {
     fn on_insert_separator(&mut self, _: &InsertSeparator, _: &mut Window, cx: &mut Context<Self>) {
         self.apply_markdown_separator(cx);
     }
+
+    fn on_insert_markdown_link(
+        &mut self,
+        _: &InsertMarkdownLink,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.apply_markdown_link(cx);
+    }
     fn copy_editor_selection(&mut self, cx: &mut Context<Self>) -> bool {
         if self.editor_is_historical_preview() {
             return false;
@@ -17905,6 +18151,12 @@ impl WorkspaceWindow {
         };
         if plain_text.is_empty() {
             return false;
+        }
+        // A copied `data:image/svg+xml;base64,...` URI is an SVG import, not note text (iteration
+        // 125, item 10). The literal plain-text paste keeps inserting the raw string.
+        if convert && let Some(svg) = PastedImage::from_svg_data_uri(&plain_text) {
+            self.begin_image_paste(vec![svg], cx);
+            return true;
         }
         // Preserve every blank line and only canonicalize CRLF/CR; the Markdown path returns
         // already-normalized text because it is assembled from parsed nodes rather than sliced out
@@ -19923,6 +20175,7 @@ impl WorkspaceWindow {
         let rename_edit = self.rename_edit.clone();
         let pending_rename = self.pending_rename_preview.clone();
         let rename_lane_bounds = self.rename_lane_bounds.clone();
+        let rename_drag = self.rename_drag.clone();
         // A name that is already taken beside this note is painted in the theme's error colour while
         // the reader is still typing it (iteration 93, item 2). One answer for the frame: there is
         // at most one lane open, and every row of a frame must agree about it.
@@ -20070,6 +20323,13 @@ impl WorkspaceWindow {
                         .unwrap_or_default();
                     let text = StyledText::new(edit.value.clone()).with_highlights(highlights);
                     let layout = text.layout().clone();
+                    if let Some(drag) = rename_drag
+                        .borrow_mut()
+                        .as_mut()
+                        .filter(|drag| drag.file_id == id && drag.surface == RenameSurface::Tree)
+                    {
+                        drag.layout = layout.clone();
+                    }
                     let caret_layout = layout.clone();
                     let click_layout = layout;
                     let fixed_width = 4.0
@@ -20166,6 +20426,13 @@ impl WorkspaceWindow {
                                         // (iteration 109, item 1).
                                         apply_rename_pointer_press(edit, cursor, event);
                                         rename_finish_pointer_selection(edit);
+                                        let anchor = edit.selection_anchor.unwrap_or(edit.cursor);
+                                        *this.rename_drag.borrow_mut() = Some(RenameDragState {
+                                            file_id: id,
+                                            surface: RenameSurface::Tree,
+                                            anchor,
+                                            layout: click_layout.clone(),
+                                        });
                                         this.reset_caret_blink();
                                     }
                                     window.focus(&this.focus_handle, cx);
@@ -20533,6 +20800,7 @@ impl WorkspaceWindow {
         let rename_edit = self.rename_edit.clone();
         let pending_rename = self.pending_rename_preview.clone();
         let rename_lane_bounds = self.rename_lane_bounds.clone();
+        let rename_drag = self.rename_drag.clone();
         // A name that is already taken beside this note is painted in the theme's error colour while
         // the reader is still typing it (iteration 93, item 2). One answer for the frame: there is
         // at most one lane open, and every row of a frame must agree about it.
@@ -20668,6 +20936,13 @@ impl WorkspaceWindow {
                     .unwrap_or_default();
                 let text = StyledText::new(edit.value.clone()).with_highlights(highlights);
                 let layout = text.layout().clone();
+                if let Some(drag) = rename_drag
+                    .borrow_mut()
+                    .as_mut()
+                    .filter(|drag| drag.file_id == id && drag.surface == RenameSurface::Flat)
+                {
+                    drag.layout = layout.clone();
+                }
                 let caret_layout = layout.clone();
                 let click_layout = layout;
                 // During Flat rename the folder suffix is hidden, leaving the filename editor the
@@ -20753,6 +21028,13 @@ impl WorkspaceWindow {
                                     // Same rule as the tree lane (iteration 109, item 1).
                                     apply_rename_pointer_press(edit, cursor, event);
                                     rename_finish_pointer_selection(edit);
+                                    let anchor = edit.selection_anchor.unwrap_or(edit.cursor);
+                                    *this.rename_drag.borrow_mut() = Some(RenameDragState {
+                                        file_id: id,
+                                        surface: RenameSurface::Flat,
+                                        anchor,
+                                        layout: click_layout.clone(),
+                                    });
                                     this.reset_caret_blink();
                                 }
                                 window.focus(&this.focus_handle, cx);
@@ -28884,7 +29166,10 @@ impl EntityInputHandler for WorkspaceWindow {
                         .editor
                         .replace_and_finish_composition(range, new_text)
                         .ok()?,
-                    None => document.editor.replace(range, new_text).ok()?,
+                    None => document
+                        .editor
+                        .replace_platform_input(range, new_text)
+                        .ok()?,
                 };
                 document.mark_edited();
                 Some(outcome)
@@ -29537,6 +29822,8 @@ impl Render for EditorSurface {
             reading_mode,
         );
         let theme_generation = theme::generation(cx);
+        let inline_math_generation = workspace.inline_image_generation;
+        let editor_width_px = readable_width.round().max(0.0) as u32;
         let row_workspace_weak = workspace_weak.clone();
         let row_workspace_entity = workspace_entity.clone();
         // The code block whose copy control is still confirming, as a plain pair, so the row closure
@@ -29587,11 +29874,25 @@ impl Render for EditorSurface {
                 };
                 let prepared = {
                     let _prepare_scope = render_telemetry::scope(Stage::EditorDynamicPrepare);
-                    editor_block::prepare_with_document_language(
-                        block,
-                        &decorations,
-                        document_syntax_language.as_deref(),
-                        document_code_like,
+                    prepare_editor_row(
+                        PreparedRowInputs {
+                            block,
+                            decorations: &decorations,
+                            document_syntax_language: document_syntax_language.as_deref(),
+                            document_code_like,
+                            source: &source_for_list,
+                            document_id,
+                            revision,
+                            line_index,
+                            reading_mode,
+                            editor_font_family: &editor_font_family,
+                            editor_font_size,
+                            ui_zoom,
+                            readable_width,
+                            inline_image_requests: &inline_image_requests,
+                            inline_image_cache: &inline_image_cache,
+                        },
+                        window,
                     )
                 };
                 (Arc::new(prepared), None)
@@ -29603,16 +29904,37 @@ impl Render for EditorSurface {
                     projection_generation,
                     block_index: index,
                     theme_generation,
+                    typography_generation,
+                    inline_math_generation: if editor_block::block_has_inline_math(block) {
+                        inline_math_generation
+                    } else {
+                        0
+                    },
+                    editor_width_px,
                 };
                 render_telemetry::increment(Counter::EditorPreparedLookups);
                 let prepared = prepared_blocks.borrow_mut().get_or_insert_with(key, || {
                     render_telemetry::increment(Counter::EditorPreparedMisses);
                     let _prepare_scope = render_telemetry::scope(Stage::EditorPreparedCacheMiss);
-                    editor_block::prepare_with_document_language(
-                        block,
-                        &editor_block::BlockDecorations::default(),
-                        document_syntax_language.as_deref(),
-                        document_code_like,
+                    prepare_editor_row(
+                        PreparedRowInputs {
+                            block,
+                            decorations: &editor_block::BlockDecorations::default(),
+                            document_syntax_language: document_syntax_language.as_deref(),
+                            document_code_like,
+                            source: &source_for_list,
+                            document_id,
+                            revision,
+                            line_index,
+                            reading_mode,
+                            editor_font_family: &editor_font_family,
+                            editor_font_size,
+                            ui_zoom,
+                            readable_width,
+                            inline_image_requests: &inline_image_requests,
+                            inline_image_cache: &inline_image_cache,
+                        },
+                        window,
                     )
                 });
                 (prepared, Some(key))
@@ -29775,6 +30097,7 @@ impl Render for EditorSurface {
                 &table_metrics,
                 &table_scroll_x,
                 typography_generation,
+                inline_math_generation,
                 inline_title,
                 document_id,
                 revision,
@@ -30374,6 +30697,8 @@ impl EditorSurface {
             reading_mode,
         );
         let theme_generation = theme::generation(cx);
+        let inline_math_generation = workspace.inline_image_generation;
+        let editor_width_px = readable_width.round().max(0.0) as u32;
         let row_workspace_weak = self.workspace.clone();
         let row_workspace_entity = workspace_entity.clone();
         let copied_block = workspace
@@ -30411,16 +30736,37 @@ impl EditorSurface {
                 projection_generation,
                 block_index: index,
                 theme_generation,
+                typography_generation,
+                inline_math_generation: if editor_block::block_has_inline_math(block) {
+                    inline_math_generation
+                } else {
+                    0
+                },
+                editor_width_px,
             };
             render_telemetry::increment(Counter::EditorPreparedLookups);
             let prepared = prepared_blocks.borrow_mut().get_or_insert_with(key, || {
                 render_telemetry::increment(Counter::EditorPreparedMisses);
                 let _prepare_scope = render_telemetry::scope(Stage::EditorPreparedCacheMiss);
-                editor_block::prepare_with_document_language(
-                    block,
-                    &editor_block::BlockDecorations::default(),
-                    document_syntax_language.as_deref(),
-                    document_code_like,
+                prepare_editor_row(
+                    PreparedRowInputs {
+                        block,
+                        decorations: &editor_block::BlockDecorations::default(),
+                        document_syntax_language: document_syntax_language.as_deref(),
+                        document_code_like,
+                        source: &source_for_list,
+                        document_id,
+                        revision,
+                        line_index,
+                        reading_mode,
+                        editor_font_family: &editor_font_family,
+                        editor_font_size,
+                        ui_zoom,
+                        readable_width,
+                        inline_image_requests: &inline_image_requests,
+                        inline_image_cache: &inline_image_cache,
+                    },
+                    window,
                 )
             });
             render_telemetry::increment(Counter::EditorRowsStatic);
@@ -30569,6 +30915,7 @@ impl EditorSurface {
                 &table_metrics,
                 &table_scroll_x,
                 typography_generation,
+                inline_math_generation,
                 inline_title,
                 document_id,
                 revision,
@@ -30736,6 +31083,10 @@ impl Render for WorkspaceWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let _telemetry_scope = render_telemetry::scope(Stage::WorkspaceBuild);
         render_telemetry::increment(Counter::WorkspaceFrames);
+        if !self.rename_pointer_listener_installed {
+            self.rename_pointer_listener_installed = true;
+            Self::install_rename_pointer_events(cx.entity(), window);
+        }
         theme::sync_selection_color_tokens(cx, &self.app.settings.theme);
         // The window's own identity for screenshot clients (iteration 123 follow-up). Sampled on
         // every shell frame — not only when the editor surface renders — so `state.window` knows
@@ -31064,6 +31415,7 @@ impl Render for WorkspaceWindow {
             .on_action(cx.listener(Self::on_toggle_heading_2))
             .on_action(cx.listener(Self::on_toggle_heading_3))
             .on_action(cx.listener(Self::on_insert_separator))
+            .on_action(cx.listener(Self::on_insert_markdown_link))
             .on_action(cx.listener(Self::on_toggle_read_aloud))
             .on_action(cx.listener(Self::on_toggle_read_aloud_panel))
             .on_action(cx.listener(Self::on_read_aloud_previous))

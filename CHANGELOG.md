@@ -1,5 +1,50 @@
 # Changelog
 
+## Iteration 126 — inline formulas reflow to their rendered width — 2026-12-23
+
+- **Inline formula reflow.** A collapsed inline formula (picture rasterised, caret not touching
+  the formula) now replaces its Math run text with a byte-preserving, unbreakable placeholder
+  sized to the rendered picture width. Paragraphs wrap around the rendered formula instead of
+  reserving the LaTeX source width, so `$\rightarrow$` arrows and other short commands no longer
+  leave large side gaps and a long command no longer wraps as source across two rows with an
+  empty second row. The row still never grows taller than one line, and editing near the formula
+  reveals the LaTeX source as before. Formula rows re-prepare when the picture arrives, typography
+  changes or the column width changes. Table cells and raw-source mode keep the old presentation
+  (tables measure columns from   source text); table-cell formulas reflow the same way and table columns measure rendered formula
+  widths instead of LaTeX source. Display formula rows keep their whole-row picture path. Paste
+  caret correction was investigated but left unchanged; the remaining two-wave case is recorded
+  for a future iteration. ADR-0294.
+
+## Iteration 125 — caret reveal, rename drag, grouped undo, links, SVG, find fields and scrollbar freeze — 2026-12-23
+
+- **Caret reveal on wrapped blocks and edits.** A wrapped block uses the shaped caret delta for
+  its own visual row instead of revealing the block's top; all edited keys, not only Enter, queue
+  the post-layout reveal. A landing tween in flight owns the viewport, so a paste no longer gets a
+  second correction wave. ADR-0293.
+- **Rename drag selection.** Tree and flat rename lanes extend selection forward and backward with
+  the pointer held, including outside the field, through a window-level pointer listener. ADR-0293.
+- **Grouped platform typing.** Platform input routes single-character inserts at the caret through
+  the grouped undo path, capped at 2 s per burst while keeping the 1.2 s pause split. ADR-0293.
+- **Markdown link shortcut.** `Cmd/Ctrl+Shift+K` turns the selection or clipboard URL into
+  `[label](url)` / `[label]()` / `[](url)` / `[]()` with context-aware caret placement, an Edit
+  menu entry and keymap test. Plain `Cmd/Ctrl+K` stays the existing case-transform chord prefix
+  (`Cmd+K`, then `Cmd+L`/`Cmd+U`). ADR-0293.
+- **Sidebar filter follow.** Editing, deleting or clearing the sidebar filter with follow enabled
+  expands and reveals the active file in the filtered view. ADR-0293.
+- **Scrollbar height freeze.** Editor scrollbar drags and track-click animations pin block heights
+  for the gesture, preventing async formula/image measurements from re-mapping progress and causing
+  unanimated jumps. ADR-0293.
+- **Formula cover and block row.** Inline formula cover bleed now checks neighbours beyond the
+  `$`/`$$` markers so source ink does not protrude beside the SVG; block formula rows take the
+  rendered height in both modes (one-line floor, four-line cap). Inline formulas remain centered
+  in their source span (no full reflow). ADR-0293.
+- **SVG import.** Validated SVG from clipboard, file or `data:image/svg+xml;base64,...` paste opens
+  the paste prompt; Save as offers Auto/PNG/WebP/JPEG (and SVG for SVG sources), keeping vector
+  `.svg`/`image/svg+xml` or rasterising into `media/` or base64. Invalid SVG is refused. ADR-0293.
+- **Find fields.** `Shift+Left` after a reversed selection selects one character, and the find
+  field is laid out as one `StyledText` run with painted selection/caret, so caret and selection
+  changes no longer reflow the text. ADR-0293.
+
 ## Iteration 124 — one reveal rule for paste, and Spotlight mouse selection — 2026-12-21
 
 - **Caret reveal after paste and cleanup apply.** The unified reveal rule keeps its exact minimal

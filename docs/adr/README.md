@@ -597,3 +597,17 @@ Changes to the architectural rules in the implementation handbook require an ADR
   landing are not re-measured; search-field drag/release is serviced by a window-level mouse
   listener so Spotlight selection works through the occluding card; the debug bridge gains `paste`
   and `drag` and reports Spotlight selection/caret/bounds.
+- [ADR-0293](0293-iteration-125-caret-reveal-rename-undo-links-formulas-svg-find-and-scrollbar.md)
+  — wrapped blocks reveal by shaped caret geometry, all edited keys queue a reveal, and a paste
+  landing owns the viewport while in flight; rename lanes drag-select through a window pointer
+  listener; platform typing uses grouped undo with a 2 s cap; link insertion is `Cmd/Ctrl+Shift+K`
+  so plain `Cmd+K` keeps the case-transform chord; sidebar filter changes follow the active file;
+  editor scrollbar gestures freeze block heights; formula cover bleed skips delimiters and block
+  formula rows take the raster height; SVG is validated and kept vector or rasterised to
+  PNG/WebP/JPEG for media and base64; find fields use the focused caret side and one fixed
+  `StyledText` layout.
+- [ADR-0294](0294-iteration-126-inline-formula-reflow-placeholder.md)
+  — inline formulas collapse to a byte-preserving, unbreakable width placeholder sized to the
+  rendered picture when the caret does not touch them, so prose wraps around the rendered formula
+  without side gaps or a blank second row; formula rows re-prepare when an image result lands,
+  typography or column width changes; tables and raw-source mode keep the old presentation.

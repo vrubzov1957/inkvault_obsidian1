@@ -1166,6 +1166,27 @@ fn reading_mode_tables_carry_the_same_column_metrics() {
     assert!(std::sync::Arc::ptr_eq(&header.columns, &body.columns));
 }
 
+/// Iteration 126: a table cell's inline formula is kept as a Math metric part, so the renderer can
+/// measure the rendered-width placeholder instead of reserving the LaTeX source width.
+#[test]
+fn table_column_metric_cells_keep_inline_formula_parts() {
+    let source = "| Mass | Formula |\n| --- | --- |\n| 46 kg | $\\pi_k \\approx 5{,}5$ |\n";
+    let map = build_display_map(source, Revision(48), usize::MAX);
+    let header = map.blocks[0].table_row.as_ref().expect("rendered header");
+    let parts = &header.columns.columns[1].metric_cells;
+    assert_eq!(parts.len(), 2, "header and body cells are both recorded");
+    let has_math = parts.iter().any(|cell| {
+        cell.iter().any(|part| {
+            matches!(
+                part,
+                inkvault_core::display_map::MarkdownTableMetricPart::Math(latex)
+                    if latex == "\\pi_k \\approx 5{,}5"
+            )
+        })
+    });
+    assert!(has_math, "the formula cell lost its Math part: {parts:?}");
+}
+
 /// A collapsed list marker is either the literal `-`/`*`/`+` or the typographic bullet, and exactly
 /// one compile-time constant decides which (iteration 86, item 2).
 ///

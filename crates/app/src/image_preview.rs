@@ -62,16 +62,21 @@ pub const MEDIA_MAX_EDGE: u32 = 1536;
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum ImageIngestFormat {
     /// WebP for transparency, JPEG otherwise, and the source bytes when it already fits.
+    /// For an SVG source this keeps the vector document as `.svg`.
     #[default]
     Auto,
+    /// PNG, losslessly. For an SVG source it rasterises the document at the ceiling.
+    Png,
     /// Lossless WebP: the only WebP container this build can write.
     Webp,
     /// JPEG at [`JPEG_QUALITY`]. Transparency is flattened onto white, because JPEG has no alpha.
     Jpeg,
+    /// Keep an SVG document unchanged as `.svg` (or `image/svg+xml` base64). Ignored for rasters.
+    Svg,
 }
 
 impl ImageIngestFormat {
-    pub const ALL: [Self; 3] = [Self::Auto, Self::Webp, Self::Jpeg];
+    pub const ALL: [Self; 5] = [Self::Auto, Self::Png, Self::Webp, Self::Jpeg, Self::Svg];
 }
 
 /// The JPEG quality a photographic preview is written at.
@@ -107,6 +112,7 @@ impl ImagePreview {
             ImageFormat::Jpeg => "image/jpeg",
             ImageFormat::Webp => "image/webp",
             ImageFormat::Gif => "image/gif",
+            ImageFormat::Svg => "image/svg+xml",
             _ => "image/png",
         }
     }
@@ -143,15 +149,74 @@ pub fn convert_for_media(
     format: ImageFormat,
     target: ImageIngestFormat,
 ) -> Option<ImagePreview> {
+    if format == ImageFormat::Svg {
+        return match target {
+            ImageIngestFormat::Auto | ImageIngestFormat::Svg => svg_unchanged(bytes),
+            ImageIngestFormat::Png | ImageIngestFormat::Webp | ImageIngestFormat::Jpeg => {
+                rasterized_svg(bytes, target, MEDIA_MAX_EDGE)
+            }
+        };
+    }
     match target {
         ImageIngestFormat::Auto => media_copy(bytes, format),
-        ImageIngestFormat::Webp | ImageIngestFormat::Jpeg => reencoded_as(bytes, format, target),
+        ImageIngestFormat::Png | ImageIngestFormat::Webp | ImageIngestFormat::Jpeg => {
+            reencoded_as(bytes, format, target, MEDIA_MAX_EDGE)
+        }
+        // An SVG target has no meaning for a raster source; keep the raster's own bytes.
+        ImageIngestFormat::Svg => media_copy(bytes, format),
     }
+}
+
+/// The base64 payload a pasted picture is embedded as, honouring the chosen save format
+/// (iteration 125, item 10). `None` means the caller uses the source's own bytes and MIME type —
+/// which is exactly what an unchanged SVG does.
+#[must_use]
+pub fn embed_preview(
+    bytes: &[u8],
+    format: ImageFormat,
+    target: ImageIngestFormat,
+) -> Option<ImagePreview> {
+    if format == ImageFormat::Svg {
+        return match target {
+            ImageIngestFormat::Auto | ImageIngestFormat::Svg => None,
+            ImageIngestFormat::Png | ImageIngestFormat::Webp | ImageIngestFormat::Jpeg => {
+                rasterized_svg(bytes, target, PREVIEW_MAX_EDGE)
+            }
+        };
+    }
+    match target {
+        ImageIngestFormat::Auto | ImageIngestFormat::Svg => preview_for_embedding(bytes, format),
+        ImageIngestFormat::Png | ImageIngestFormat::Webp | ImageIngestFormat::Jpeg => {
+            reencoded_as(bytes, format, target, PREVIEW_MAX_EDGE)
+        }
+    }
+}
+
+/// An SVG document that is already valid: keep its vector bytes unchanged.
+fn svg_unchanged(bytes: &[u8]) -> Option<ImagePreview> {
+    let (width, height) = crate::inline_image::svg_dimensions(bytes)?;
+    Some(ImagePreview {
+        bytes: bytes.to_vec(),
+        format: ImageFormat::Svg,
+        width,
+        height,
+        reencoded: false,
+    })
+}
+
+/// Render an SVG to the chosen raster container, capped at `max_edge`.
+fn rasterized_svg(bytes: &[u8], target: ImageIngestFormat, max_edge: u32) -> Option<ImagePreview> {
+    let (pixels, width, height) = crate::inline_image::rasterize_svg_rgba(bytes, max_edge)?;
+    let rgba = image::RgbaImage::from_raw(width, height, pixels)?;
+    encode_decoded(&image::DynamicImage::ImageRgba8(rgba), target, true)
 }
 
 /// The `image` format name for a payload's magic bytes, when this build can decode it.
 #[must_use]
 pub fn sniff_format(bytes: &[u8]) -> Option<ImageFormat> {
+    if crate::inline_image::svg_dimensions(bytes).is_some() {
+        return Some(ImageFormat::Svg);
+    }
     match image::guess_format(bytes).ok()? {
         image::ImageFormat::Png => Some(ImageFormat::Png),
         image::ImageFormat::Jpeg => Some(ImageFormat::Jpeg),
@@ -169,6 +234,9 @@ pub fn sniff_format(bytes: &[u8]) -> Option<ImageFormat> {
 /// without the editor ever proving it is a picture.
 #[must_use]
 pub fn image_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
+    if let Some(dimensions) = crate::inline_image::svg_dimensions(bytes) {
+        return Some(dimensions);
+    }
     probe_dimensions(bytes)
 }
 
@@ -180,6 +248,7 @@ pub fn extension_for(format: ImageFormat) -> &'static str {
         ImageFormat::Jpeg => "jpg",
         ImageFormat::Webp => "webp",
         ImageFormat::Gif => "gif",
+        ImageFormat::Svg => "svg",
         _ => "png",
     }
 }
@@ -188,13 +257,19 @@ fn reencoded_as(
     bytes: &[u8],
     format: ImageFormat,
     target: ImageIngestFormat,
+    max_edge: u32,
 ) -> Option<ImagePreview> {
+    if format == ImageFormat::Svg {
+        return rasterized_svg(bytes, target, max_edge);
+    }
     let image_format = image_format_of(format)?;
     let (width, height) = probe_dimensions(bytes)?;
-    let fits = width.max(height) <= MEDIA_MAX_EDGE;
+    let fits = width.max(height) <= max_edge;
     let already_target = matches!(
         (target, format),
-        (ImageIngestFormat::Webp, ImageFormat::Webp) | (ImageIngestFormat::Jpeg, ImageFormat::Jpeg)
+        (ImageIngestFormat::Png, ImageFormat::Png)
+            | (ImageIngestFormat::Webp, ImageFormat::Webp)
+            | (ImageIngestFormat::Jpeg, ImageFormat::Jpeg)
     );
     if fits && already_target {
         return Some(ImagePreview {
@@ -209,18 +284,37 @@ fn reencoded_as(
     let resized = if fits {
         decoded
     } else {
-        decoded.resize(
-            MEDIA_MAX_EDGE,
-            MEDIA_MAX_EDGE,
-            image::imageops::FilterType::Triangle,
-        )
+        decoded.resize(max_edge, max_edge, image::imageops::FilterType::Triangle)
     };
+    encode_decoded(&resized, target, true)
+}
+
+/// Encode an already-decoded picture as the chosen raster container.
+fn encode_decoded(
+    resized: &image::DynamicImage,
+    target: ImageIngestFormat,
+    reencoded: bool,
+) -> Option<ImagePreview> {
     let width = resized.width();
     let height = resized.height();
     if width == 0 || height == 0 {
         return None;
     }
-    let encoded = match target {
+    let (bytes, format) = match target {
+        ImageIngestFormat::Png => {
+            let rgba = resized.to_rgba8();
+            let mut png = Vec::new();
+            image::codecs::png::PngEncoder::new(&mut png)
+                .write_image(
+                    rgba.as_raw(),
+                    width,
+                    height,
+                    image::ExtendedColorType::Rgba8,
+                )
+                .ok()
+                .filter(|()| !png.is_empty())?;
+            (png, ImageFormat::Png)
+        }
         // Lossless only: this crate writes VP8L and nothing else, so an explicit WebP is exact.
         ImageIngestFormat::Webp => {
             let rgba = resized.to_rgba8();
@@ -234,16 +328,10 @@ fn reencoded_as(
                 )
                 .ok()
                 .filter(|()| !webp.is_empty())?;
-            ImagePreview {
-                bytes: webp,
-                format: ImageFormat::Webp,
-                width,
-                height,
-                reencoded: true,
-            }
+            (webp, ImageFormat::Webp)
         }
         ImageIngestFormat::Jpeg => {
-            let rgb = flatten_onto_white(&resized);
+            let rgb = flatten_onto_white(resized);
             let mut jpeg = Vec::new();
             image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpeg, JPEG_QUALITY)
                 .encode(rgb.as_raw(), width, height, image::ExtendedColorType::Rgb8)
@@ -251,19 +339,18 @@ fn reencoded_as(
             if jpeg.is_empty() {
                 return None;
             }
-            ImagePreview {
-                bytes: jpeg,
-                format: ImageFormat::Jpeg,
-                width,
-                height,
-                reencoded: true,
-            }
+            (jpeg, ImageFormat::Jpeg)
         }
-        // Handled by the `match target` above; listed so a new variant cannot silently take this
-        // branch without its own encoding rule.
-        ImageIngestFormat::Auto => return None,
+        // Not raster containers; the callers handle Auto/Svg before reaching the encoder.
+        ImageIngestFormat::Auto | ImageIngestFormat::Svg => return None,
     };
-    Some(encoded)
+    Some(ImagePreview {
+        bytes,
+        format,
+        width,
+        height,
+        reencoded,
+    })
 }
 
 /// JPEG has no alpha channel, so transparency is composited onto white rather than dropped: a
@@ -368,6 +455,9 @@ fn image_format_of(format: ImageFormat) -> Option<image::ImageFormat> {
 
 /// The picture's dimensions, read from its header without decoding the pixels.
 fn probe_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
+    if let Some(dimensions) = crate::inline_image::svg_dimensions(bytes) {
+        return Some(dimensions);
+    }
     let reader = image::ImageReader::new(Cursor::new(bytes))
         .with_guessed_format()
         .ok()?;
@@ -614,5 +704,48 @@ mod tests {
         let source = png_of(300, 1600, false);
         let preview = preview_for_embedding(&source, ImageFormat::Png).expect("a preview");
         assert_eq!((preview.width, preview.height), (180, 960));
+    }
+
+    const SVG: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" width="12" height="6"><rect width="12" height="6" fill="#0f0"/></svg>"##;
+
+    #[test]
+    fn svg_media_keeps_vector_or_rasterises_to_the_chosen_container() {
+        let vector =
+            convert_for_media(SVG, ImageFormat::Svg, ImageIngestFormat::Auto).expect("vector copy");
+        assert_eq!(vector.format, ImageFormat::Svg);
+        assert_eq!(vector.extension(), "svg");
+        assert_eq!((vector.width, vector.height), (12, 6));
+        assert_eq!(vector.bytes, SVG);
+        for target in [
+            ImageIngestFormat::Png,
+            ImageIngestFormat::Webp,
+            ImageIngestFormat::Jpeg,
+        ] {
+            let copy = convert_for_media(SVG, ImageFormat::Svg, target).expect("raster copy");
+            assert!(copy.reencoded);
+            assert_eq!(
+                copy.format,
+                match target {
+                    ImageIngestFormat::Png => ImageFormat::Png,
+                    ImageIngestFormat::Webp => ImageFormat::Webp,
+                    ImageIngestFormat::Jpeg => ImageFormat::Jpeg,
+                    _ => unreachable!(),
+                }
+            );
+            let decoded = decode_preview(&copy);
+            assert_eq!((decoded.width(), decoded.height()), (12, 6));
+        }
+    }
+
+    #[test]
+    fn svg_embedding_stays_vector_for_auto_and_rasterises_for_explicit_targets() {
+        assert!(embed_preview(SVG, ImageFormat::Svg, ImageIngestFormat::Auto).is_none());
+        assert!(embed_preview(SVG, ImageFormat::Svg, ImageIngestFormat::Svg).is_none());
+        let png =
+            embed_preview(SVG, ImageFormat::Svg, ImageIngestFormat::Png).expect("raster preview");
+        assert_eq!(png.format, ImageFormat::Png);
+        assert!(png.reencoded);
+        assert!(image_dimensions(SVG).is_some());
+        assert_eq!(sniff_format(SVG), Some(ImageFormat::Svg));
     }
 }

@@ -25,8 +25,8 @@
 use super::*;
 use crate::image_media::{MEDIA_DIRECTORY, relative_vault_link};
 use crate::image_preview::{
-    ImageIngestFormat, MEDIA_MAX_EDGE, PREVIEW_MAX_EDGE, convert_for_media, image_dimensions,
-    preview_for_embedding,
+    ImageIngestFormat, MEDIA_MAX_EDGE, PREVIEW_MAX_EDGE, convert_for_media, embed_preview,
+    image_dimensions,
 };
 use gpui::ImageFormat;
 use inkvault_core::vault::{
@@ -106,20 +106,40 @@ const MAX_BASE64_EMBED_BYTES: usize = 2 * 1024 * 1024;
 impl PastedImage {
     /// The image if the editor's decoder can draw it, or `None`.
     ///
-    /// The clipboard can carry BMP, TIFF and SVG, none of which the inline-image worker decodes
-    /// (`image` is built with png/jpeg/webp/gif, and SVG is not a raster format at all). Refusing
-    /// them at the prompt is honest: a pasted file that would only ever paint "preview unavailable"
-    /// is worse than a paste that says it cannot be used.
+    /// PNG, JPEG, WebP, GIF and validated SVG are accepted (iteration 125, item 10). An SVG is
+    /// accepted only when `usvg` parses it; a malformed payload labelled SVG is refused here.
     pub(super) fn from_clipboard(image: &gpui::Image, source_name: Option<String>) -> Option<Self> {
         let format = image.format;
-        matches!(
-            format,
-            ImageFormat::Png | ImageFormat::Jpeg | ImageFormat::Webp | ImageFormat::Gif
-        )
-        .then_some(Self {
+        let accepted = match format {
+            ImageFormat::Png | ImageFormat::Jpeg | ImageFormat::Webp | ImageFormat::Gif => true,
+            ImageFormat::Svg => crate::inline_image::svg_dimensions(&image.bytes).is_some(),
+            _ => false,
+        };
+        accepted.then_some(Self {
             bytes: image.bytes.clone(),
             format,
             source_name,
+            source_path: None,
+        })
+    }
+
+    /// Decode a pasted `data:image/svg+xml;base64,...` URI into a validated SVG paste
+    /// (iteration 125, item 10). `None` when the text is not an SVG data URI or does not parse.
+    pub(super) fn from_svg_data_uri(text: &str) -> Option<Self> {
+        let trimmed = text.trim();
+        let header = trimmed.get(..24).unwrap_or(trimmed).to_ascii_lowercase();
+        if !header.starts_with("data:image/svg+xml") {
+            return None;
+        }
+        let bytes = crate::inline_image::decode_data_uri_image(trimmed).ok()?;
+        if bytes.is_empty() || bytes.len() as u64 > MAX_PASTED_FILE_BYTES {
+            return None;
+        }
+        crate::inline_image::svg_dimensions(&bytes)?;
+        Some(Self {
+            bytes,
+            format: ImageFormat::Svg,
+            source_name: None,
             source_path: None,
         })
     }
@@ -144,8 +164,12 @@ impl PastedImage {
         }
         let bytes = std::fs::read(path)
             .map_err(|error| format!("could not read {}: {error}", path.display()))?;
-        let format = detect_image_format(&bytes)
-            .ok_or_else(|| format!("{} is not a PNG, JPEG, WebP or GIF image", path.display()))?;
+        let format = detect_image_format(&bytes).ok_or_else(|| {
+            format!(
+                "{} is not a PNG, JPEG, WebP, GIF or SVG image",
+                path.display()
+            )
+        })?;
         Ok(Self {
             bytes,
             format,
@@ -162,6 +186,7 @@ impl PastedImage {
             ImageFormat::Jpeg => "jpg",
             ImageFormat::Webp => "webp",
             ImageFormat::Gif => "gif",
+            ImageFormat::Svg => "svg",
             _ => "png",
         }
     }
@@ -172,6 +197,7 @@ impl PastedImage {
             ImageFormat::Jpeg => "image/jpeg",
             ImageFormat::Webp => "image/webp",
             ImageFormat::Gif => "image/gif",
+            ImageFormat::Svg => "image/svg+xml",
             _ => "image/png",
         }
     }
@@ -343,15 +369,15 @@ impl WorkspaceWindow {
                 prompt
                     .images
                     .iter()
-                    .map(
-                        |image| match preview_for_embedding(&image.bytes, image.format) {
+                    .map(|image| {
+                        match embed_preview(&image.bytes, image.format, self.image_ingest_format) {
                             Some(preview) => {
                                 let mime = preview.mime();
                                 (preview.bytes, mime, preview.reencoded, preview.width)
                             }
                             None => (image.bytes.clone(), image.mime(), false, 0),
-                        },
-                    )
+                        }
+                    })
                     .collect()
             } else {
                 Vec::new()
@@ -602,6 +628,12 @@ impl WorkspaceWindow {
     /// wants JPEG for every screenshot answers once. `Auto` is the default and the behaviour the
     /// paste had before the control existed, which is why it is first.
     fn render_image_format_row(&mut self, cx: &mut Context<Self>) -> gpui::Div {
+        let has_svg = self.image_paste_prompt.as_ref().is_some_and(|prompt| {
+            prompt
+                .images
+                .iter()
+                .any(|image| image.format == ImageFormat::Svg)
+        });
         let mut choices = div().flex().flex_wrap().items_center().gap_2().child(
             div()
                 .text_size(ui_text_px(&self.app.settings, 11.0))
@@ -609,6 +641,9 @@ impl WorkspaceWindow {
                 .child(tr("Save as")),
         );
         for format in ImageIngestFormat::ALL {
+            if format == ImageIngestFormat::Svg && !has_svg {
+                continue;
+            }
             let selected = format == self.image_ingest_format;
             choices = choices.child(
                 div()
@@ -640,7 +675,7 @@ impl WorkspaceWindow {
                     .text_size(ui_text_px(&self.app.settings, 10.5))
                     .text_color(TEXT_MUTED)
                     .child(tr_args(
-                        "Media copies are capped at {edge} px. Auto picks WebP for transparency and JPEG otherwise.",
+                        "Media copies are capped at {edge} px. Auto keeps SVG as vector, picks WebP for transparency and JPEG otherwise; PNG/WebP/JPEG rasterise an SVG.",
                         &[("edge", &MEDIA_MAX_EDGE.to_string())],
                     )),
             )
@@ -663,6 +698,12 @@ impl WorkspaceWindow {
                 prompt.original_warning,
             )
         };
+        let has_svg = self.image_paste_prompt.as_ref().is_some_and(|prompt| {
+            prompt
+                .images
+                .iter()
+                .any(|image| image.format == ImageFormat::Svg)
+        });
         if warning {
             return Some(self.render_original_warning_card(count, bytes, cx));
         }
@@ -770,10 +811,19 @@ impl WorkspaceWindow {
                             // is itself over the ceiling.
                             row(
                                 "image-paste-base64",
-                                &tr_args(
-                                    "Embed a {edge} px preview as base64",
-                                    &[("edge", &PREVIEW_MAX_EDGE.to_string())],
-                                ),
+                                &if has_svg
+                                    && matches!(
+                                        self.image_ingest_format,
+                                        ImageIngestFormat::Auto | ImageIngestFormat::Svg
+                                    )
+                                {
+                                    tr("Embed the SVG as base64 (vector)").to_owned()
+                                } else {
+                                    tr_args(
+                                        "Embed a {edge} px preview as base64",
+                                        &[("edge", &PREVIEW_MAX_EDGE.to_string())],
+                                    )
+                                },
                                 true,
                             )
                             .on_click(cx.listener(|this, _, _, cx| {
@@ -951,16 +1001,20 @@ impl WorkspaceWindow {
 pub(super) fn image_ingest_label(format: ImageIngestFormat) -> &'static str {
     match format {
         ImageIngestFormat::Auto => tr("Auto"),
+        ImageIngestFormat::Png => tr("PNG"),
         ImageIngestFormat::Webp => tr("WebP"),
         ImageIngestFormat::Jpeg => tr("JPEG"),
+        ImageIngestFormat::Svg => tr("SVG"),
     }
 }
 
 fn format_id(format: ImageIngestFormat) -> &'static str {
     match format {
         ImageIngestFormat::Auto => "image-paste-format-auto",
+        ImageIngestFormat::Png => "image-paste-format-png",
         ImageIngestFormat::Webp => "image-paste-format-webp",
         ImageIngestFormat::Jpeg => "image-paste-format-jpeg",
+        ImageIngestFormat::Svg => "image-paste-format-svg",
     }
 }
 
@@ -970,6 +1024,9 @@ fn format_id(format: ImageIngestFormat) -> &'static str {
 /// with `image/jpeg` in a data URI, and the decoder chooses by bytes anyway. `None` is a file the
 /// editor cannot draw, which is refused before the prompt opens.
 fn detect_image_format(bytes: &[u8]) -> Option<ImageFormat> {
+    if crate::inline_image::svg_dimensions(bytes).is_some() {
+        return Some(ImageFormat::Svg);
+    }
     if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
         return Some(ImageFormat::Png);
     }
@@ -1116,5 +1173,38 @@ mod tests {
             Some(ImageFormat::Webp)
         );
         assert_eq!(detect_image_format(b"not an image"), None);
+    }
+
+    const SVG: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" width="10" height="8"><rect width="10" height="8" fill="#f00"/></svg>"##;
+
+    #[test]
+    fn a_valid_svg_is_detected_and_an_invalid_one_is_refused() {
+        assert_eq!(detect_image_format(SVG.as_bytes()), Some(ImageFormat::Svg));
+        assert_eq!(
+            detect_image_format(b"<svg xmlns=\"http://www.w3.org/2000/svg\"><broken"),
+            None
+        );
+        assert_eq!(
+            detect_image_format(b"<html><body>not an svg document</body></html>"),
+            None
+        );
+    }
+
+    #[test]
+    fn an_svg_data_uri_decodes_and_malformed_svg_is_rejected() {
+        let uri = format!(
+            "data:image/svg+xml;base64,{}",
+            encode_base64(SVG.as_bytes())
+        );
+        let pasted = PastedImage::from_svg_data_uri(&uri).expect("valid svg data uri");
+        assert_eq!(pasted.format, ImageFormat::Svg);
+        assert_eq!(pasted.mime(), "image/svg+xml");
+        assert_eq!(pasted.extension(), "svg");
+        assert!(PastedImage::from_svg_data_uri("data:text/plain;base64,SGk=").is_none());
+        let bad = format!(
+            "data:image/svg+xml;base64,{}",
+            encode_base64(b"<svg><broken")
+        );
+        assert!(PastedImage::from_svg_data_uri(&bad).is_none());
     }
 }

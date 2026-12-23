@@ -1155,11 +1155,11 @@ fn formula_band_px(reading_mode: bool, font_scale: f32) -> f32 {
         inkvault_core::display_map::TextStyleId::Body,
         reading_mode,
     ) * font_scale;
-    if reading_mode {
-        line * FORMULA_READING_HEIGHT_LINES
-    } else {
-        line
-    }
+    // Both modes give a display formula up to the same bounded height (iteration 125, item 9).
+    // The old non-reading one-line band shrank fractions and matrices to a single text line even
+    // though the row is the formula's own block; the row now grows to the picture's height, capped
+    // at [`FORMULA_READING_HEIGHT_LINES`] so a pathological raster cannot take the viewport.
+    line * FORMULA_READING_HEIGHT_LINES
 }
 
 /// The colour an inline formula's source is covered with: the editor's own ground.
@@ -1215,6 +1215,126 @@ fn image_display_size(
         (natural_width * image_scale).max(1.0),
         (natural_height * image_scale).max(1.0),
     ))
+}
+
+/// Everything one projected row needs to be prepared, including the formula-width lookup that
+/// collapses inline math into a rendered-width placeholder (iteration 126).
+pub(super) struct PreparedRowInputs<'a> {
+    pub block: &'a VisualBlock,
+    pub decorations: &'a editor_block::BlockDecorations,
+    pub document_syntax_language: Option<&'a str>,
+    pub document_code_like: bool,
+    pub source: &'a str,
+    pub document_id: DocumentId,
+    pub revision: Revision,
+    pub line_index: usize,
+    pub reading_mode: bool,
+    pub editor_font_family: &'a str,
+    pub editor_font_size: f32,
+    pub ui_zoom: f32,
+    pub readable_width: f32,
+    pub inline_image_requests: &'a Sender<InlineImageRequest>,
+    pub inline_image_cache: &'a Rc<RefCell<InlineImageCache>>,
+}
+
+/// Prepare one row, asking the inline-image cache for each formula's rendered size so a collapsed
+/// formula's placeholder reserves exactly the picture's width instead of its LaTeX source width.
+///
+/// The placeholder's glyph advances are measured at the row's own font size (and measured per
+/// frame only for rows that actually carry a formula). While a formula is pending or failed the
+/// row keeps its LaTeX source text — the same fallback the renderer already uses when there is no
+/// picture to draw.
+#[must_use]
+pub(super) fn prepare_editor_row(
+    inputs: PreparedRowInputs<'_>,
+    window: &mut Window,
+) -> editor_block::PreparedBlock {
+    let block = inputs.block;
+    let has_inline_math = editor_block::block_has_inline_math(block);
+    let font_scale = (inputs.editor_font_size.max(6.0) / 16.0).clamp(0.4, 3.0) * inputs.ui_zoom;
+    let row_font_px =
+        editor_block::font_px_for_mode(block.block_style, inputs.reading_mode) * font_scale;
+    let formula_px = formula_raster_px(
+        editor_block::font_px_for_mode(
+            inkvault_core::display_map::TextStyleId::Body,
+            inputs.reading_mode,
+        ) * font_scale,
+    );
+    let line_height =
+        editor_block::line_height_px_for_mode(block.block_style, inputs.reading_mode) * font_scale;
+    let max_width = inline_formula_max_width(inputs.readable_width);
+    let widths = if has_inline_math {
+        let font_id = window
+            .text_system()
+            .resolve_font(&font(inputs.editor_font_family.to_owned()));
+        let advance = |ch: char| {
+            window
+                .text_system()
+                .advance(font_id, px(row_font_px), ch)
+                .map(|advance| f32::from(advance.width))
+                .unwrap_or(row_font_px * 0.3)
+        };
+        editor_block::InlineMathPlaceholderWidths {
+            nbsp: advance('\u{00A0}'),
+            narrow_nbsp: advance('\u{202F}'),
+            ascii: std::array::from_fn(|index| {
+                advance(editor_block::INLINE_MATH_PLACEHOLDER_ASCII[index])
+            }),
+        }
+    } else {
+        editor_block::InlineMathPlaceholderWidths {
+            nbsp: 0.0,
+            narrow_nbsp: 0.0,
+            ascii: [0.0; editor_block::INLINE_MATH_PLACEHOLDER_ASCII.len()],
+        }
+    };
+    let owner = InlineImageOwner {
+        document_id: inputs.document_id,
+        revision: inputs.revision,
+        line_index: inputs.line_index,
+    };
+    let rendered_width = |latex: &str| -> Option<f32> {
+        let state = formula_preview(
+            latex,
+            false,
+            formula_px,
+            inputs.inline_image_cache,
+            inputs.inline_image_requests,
+            owner,
+        );
+        match state {
+            InlineImageState::Ready { width, height, .. } => {
+                inline_formula_fit(width as f32, height as f32, max_width, line_height)
+                    .map(|(width, _)| width)
+            }
+            InlineImageState::Pending | InlineImageState::Failed => None,
+        }
+    };
+    let caret = inputs.decorations.caret;
+    let collapse = |span: &Range<SourceOffset>| -> bool {
+        let delimiter_len = inline_math_delimiter_len(inputs.source, span);
+        !inline_math_revealed(caret, span, delimiter_len)
+    };
+    let inline_math_layout = has_inline_math.then_some(editor_block::InlineMathPrepare {
+        collapse: &collapse,
+        rendered_width: &rendered_width,
+        widths,
+    });
+    match inline_math_layout.as_ref() {
+        Some(layout) => editor_block::prepare_with_document_language_and_inline_math(
+            block,
+            inputs.decorations,
+            inputs.document_syntax_language,
+            inputs.document_code_like,
+            Some(layout),
+        ),
+        None => editor_block::prepare_with_document_language(
+            block,
+            inputs.decorations,
+            inputs.document_syntax_language,
+            inputs.document_code_like,
+        ),
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1279,6 +1399,7 @@ pub(super) fn render_editor_block(
     // workspace during prepaint.
     table_scroll_x: &HashMap<(DocumentId, usize), f32>,
     typography_generation: u64,
+    inline_math_generation: u64,
     inline_title: Option<gpui::Stateful<gpui::Div>>,
     document_id: DocumentId,
     revision: Revision,
@@ -1821,11 +1942,14 @@ pub(super) fn render_editor_block(
                     .clamp(0.01, 1.0);
                 let display_width = (natural_width * scale).max(1.0);
                 let display_height = (natural_height * scale).max(1.0);
-                // Outside reading mode the row is one text line whatever the raster is: the picture
-                // is centred inside that band, so the document keeps its vertical rhythm while the
-                // formula is being written. In reading mode the row takes the picture's own height,
-                // already capped at [`FORMULA_READING_HEIGHT_LINES`].
-                let row_height = if reading_mode { display_height } else { band };
+                // The row takes the picture's own height in both modes (already capped at
+                // [`FORMULA_READING_HEIGHT_LINES`]), and never falls below one text line so a small
+                // formula keeps the document rhythm (iteration 125, item 9).
+                let single_line = editor_block::line_height_px_for_mode(
+                    inkvault_core::display_map::TextStyleId::Body,
+                    reading_mode,
+                ) * font_scale;
+                let row_height = display_height.max(single_line);
                 let render_image = image.clone();
                 let group =
                     SharedString::from(format!("formula-controls-{}-{index}", document_id.0));
@@ -1991,15 +2115,28 @@ pub(super) fn render_editor_block(
             // widest cell and the longest unbreakable word of every column, and every row of a table
             // carries the same shared metrics, so a table scrolled to its body still lines up with
             // the same table rendered with its header on screen.
+            let table_body_px = editor_block::font_px_for_mode(
+                inkvault_core::display_map::TextStyleId::Body,
+                reading_mode,
+            ) * font_scale;
             let metrics = table_column_metrics_px(
                 &table.columns,
                 table_metrics,
                 typography_generation,
+                inline_math_generation,
+                readable_width.round().max(0.0) as u32,
                 text_font_family,
-                editor_block::font_px_for_mode(
-                    inkvault_core::display_map::TextStyleId::Body,
-                    reading_mode,
-                ) * font_scale,
+                table_body_px,
+                formula_raster_px(table_body_px),
+                table_line_height,
+                inline_formula_max_width(readable_width),
+                inline_image_cache,
+                inline_image_requests,
+                InlineImageOwner {
+                    document_id,
+                    revision,
+                    line_index: block.line_index,
+                },
                 window,
             );
             let cell_padding = TABLE_CELL_PADDING_X * ui_zoom;

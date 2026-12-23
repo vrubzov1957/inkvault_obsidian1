@@ -82,6 +82,149 @@ pub struct PreparedInlineMath {
     /// The same span in the **source**, markers excluded. The reveal rule is a source-byte rule:
     /// it has to agree with the projection about which caret reveals the markers.
     pub source: Range<SourceOffset>,
+    /// Whether [`Self::visible`] holds a width placeholder instead of the LaTeX source
+    /// (iteration 126). The placeholder keeps the source's **UTF-8 byte length**, so every
+    /// existing source/visible mapping (caret, selection, find, pointer, table cells,
+    /// accessibility) stays exact; only the shaped advance changes.
+    pub collapsed: bool,
+}
+
+/// ASCII word characters used as the visible-width fillers of an inline formula placeholder.
+///
+/// Every character must be a word character in GPUI's line wrapper, so a formula is never a
+/// wrap opportunity inside itself. GPUI's `is_word_char` covers ASCII alphanumerics and the
+/// punctuation listed there; these are all safe.
+pub const INLINE_MATH_PLACEHOLDER_ASCII: [char; 8] = ['.', 'i', 't', 'x', 'o', 'n', 'm', 'W'];
+
+/// Pixel advances of the glyphs an inline formula placeholder is built from, at the row's font.
+#[derive(Clone, Copy, Debug)]
+pub struct InlineMathPlaceholderWidths {
+    /// U+00A0 NO-BREAK SPACE (2 UTF-8 bytes, unbreakable word character in GPUI).
+    pub nbsp: f32,
+    /// U+202F NARROW NO-BREAK SPACE (3 UTF-8 bytes, unbreakable word character in GPUI).
+    pub narrow_nbsp: f32,
+    /// Advances for [`INLINE_MATH_PLACEHOLDER_ASCII`].
+    pub ascii: [f32; INLINE_MATH_PLACEHOLDER_ASCII.len()],
+}
+
+/// The presentation facts [`prepare_with_document_language_and_inline_math`] needs for inline math.
+pub struct InlineMathPrepare<'a> {
+    /// Whether a formula span should collapse into its rendered width. The caller owns the reveal
+    /// rule, so the projection and the placeholder cannot disagree about an edited formula.
+    pub collapse: &'a dyn Fn(&Range<SourceOffset>) -> bool,
+    /// The drawn width of a formula's picture in pixels, or `None` while it is pending/failed.
+    pub rendered_width: &'a dyn Fn(&str) -> Option<f32>,
+    /// Placeholder glyph advances for the row font.
+    pub widths: InlineMathPlaceholderWidths,
+}
+
+/// Whether a projected row carries a collapsed inline formula the renderer may reflow.
+///
+/// A row that is one block formula is excluded: its whole-row picture is a separate path. Table
+/// rows are included since iteration 126; their column metrics measure the same placeholder
+/// (see `table_metric_cell_text`).
+#[must_use]
+pub fn block_has_inline_math(block: &VisualBlock) -> bool {
+    block.formula.is_none()
+        && block.runs.iter().any(|run| {
+            matches!(
+                run,
+                VisualRun::Text {
+                    style: TextStyleId::Math,
+                    text,
+                    ..
+                } if !text.is_empty()
+            )
+        })
+}
+
+/// The zero-width combining grapheme joiner (2 UTF-8 bytes).
+const INLINE_MATH_PLACEHOLDER_ZERO: char = '\u{034F}';
+const INLINE_MATH_PLACEHOLDER_NBSP: char = '\u{00A0}';
+const INLINE_MATH_PLACEHOLDER_NARROW_NBSP: char = '\u{202F}';
+
+/// Build an unbreakable placeholder of exactly `bytes` UTF-8 bytes whose shaped width is close to
+/// `target_width`.
+///
+/// The placeholder stands in for collapsed `$…$` LaTeX in the shaped row, so the paragraph wraps
+/// around the **rendered** formula width instead of the much wider source text (iteration 126).
+/// Byte length is preserved deliberately: every byte-based mapping in the editor keeps pointing
+/// at the same source byte, and the renderer paints the mask and the picture over the span.
+///
+/// The alphabet is restricted to characters GPUI's line wrapper treats as word characters, so the
+/// whole placeholder is one unbreakable word: NBSP and narrow NBSP carry width, the combining
+/// grapheme joiner pads bytes at zero width, and ASCII word characters fill coarse widths that
+/// ordinary spaces cannot reach without becoming break opportunities.
+#[must_use]
+pub fn inline_math_placeholder(
+    bytes: usize,
+    target_width: f32,
+    widths: &InlineMathPlaceholderWidths,
+) -> Option<String> {
+    if bytes == 0 || !target_width.is_finite() || target_width <= 0.0 {
+        return None;
+    }
+    let mut tokens: Vec<(char, usize, f32)> =
+        Vec::with_capacity(INLINE_MATH_PLACEHOLDER_ASCII.len() + 3);
+    for (index, ch) in INLINE_MATH_PLACEHOLDER_ASCII.into_iter().enumerate() {
+        let width = widths.ascii.get(index).copied().unwrap_or(0.0);
+        if width.is_finite() && width > 0.0 {
+            tokens.push((ch, 1, width));
+        }
+    }
+    if widths.nbsp.is_finite() && widths.nbsp > 0.0 {
+        tokens.push((INLINE_MATH_PLACEHOLDER_NBSP, 2, widths.nbsp));
+    }
+    if widths.narrow_nbsp.is_finite() && widths.narrow_nbsp > 0.0 {
+        tokens.push((INLINE_MATH_PLACEHOLDER_NARROW_NBSP, 3, widths.narrow_nbsp));
+    }
+    // The zero-width joiner is always available as byte padding; its width is zero regardless of
+    // the font advance table.
+    tokens.push((INLINE_MATH_PLACEHOLDER_ZERO, 2, 0.0));
+    if tokens.len() == 1 {
+        return None;
+    }
+    let mut out = String::with_capacity(bytes);
+    let mut remaining_bytes = bytes;
+    let mut remaining_width = target_width;
+    while remaining_bytes > 0 {
+        let ideal_density = remaining_width / remaining_bytes as f32;
+        let mut best: Option<(char, usize, f32)> = None;
+        let mut best_score = f32::INFINITY;
+        for &(ch, token_bytes, token_width) in &tokens {
+            if token_bytes > remaining_bytes {
+                continue;
+            }
+            if out.is_empty() && ch == INLINE_MATH_PLACEHOLDER_ZERO {
+                continue;
+            }
+            let density = token_width / token_bytes as f32;
+            let score = (density - ideal_density).abs();
+            if score < best_score {
+                best_score = score;
+                best = Some((ch, token_bytes, token_width));
+            }
+        }
+        let (ch, used_bytes, token_width) = best?;
+        out.push(ch);
+        remaining_bytes -= used_bytes;
+        remaining_width -= token_width;
+    }
+    (out.len() == bytes).then_some(out)
+}
+
+fn push_math_placeholder(text: &mut String, value: &str, widths: &InlineMathPrepare<'_>) -> bool {
+    let Some(width) = (widths.rendered_width)(value) else {
+        return false;
+    };
+    let Some(placeholder) = inline_math_placeholder(value.len(), width, &widths.widths) else {
+        return false;
+    };
+    if placeholder.len() != value.len() {
+        return false;
+    }
+    text.push_str(&placeholder);
+    true
 }
 
 #[derive(Clone, Debug)]
@@ -395,6 +538,29 @@ pub fn prepare_with_document_language(
     document_syntax_language: Option<&str>,
     document_code_like: bool,
 ) -> PreparedBlock {
+    prepare_with_document_language_and_inline_math(
+        block,
+        decorations,
+        document_syntax_language,
+        document_code_like,
+        None,
+    )
+}
+
+/// Prepare one projected row, optionally collapsing inline formulas into rendered-width
+/// placeholders (iteration 126).
+///
+/// Without `inline_math`, the row keeps the LaTeX source text exactly as before; the renderer
+/// passes the context whenever a formula picture is ready, so the paragraph reflows around the
+/// rendered width and the overlay covers the placeholder rather than source glyphs.
+#[must_use]
+pub fn prepare_with_document_language_and_inline_math(
+    block: &VisualBlock,
+    decorations: &BlockDecorations,
+    document_syntax_language: Option<&str>,
+    document_code_like: bool,
+    inline_math_layout: Option<&InlineMathPrepare<'_>>,
+) -> PreparedBlock {
     let mut visible_text_runs = block.runs.iter().filter_map(|run| match run {
         VisualRun::Text { text, style, .. } if !text.is_empty() => Some(*style),
         _ => None,
@@ -454,7 +620,19 @@ pub fn prepare_with_document_language(
             }
         };
         let start = text.len();
-        text.push_str(value);
+        let mut collapsed_math = false;
+        if style == TextStyleId::Math
+            && !replacement
+            && block.formula.is_none()
+            && let Some(source_range) = source_range.as_ref()
+            && let Some(layout) = inline_math_layout
+            && (layout.collapse)(source_range)
+        {
+            collapsed_math = push_math_placeholder(&mut text, value, layout);
+        }
+        if !collapsed_math {
+            text.push_str(value);
+        }
         let end = text.len();
         if start == end {
             continue;
@@ -661,6 +839,7 @@ pub fn prepare_with_document_language(
                 latex: value.to_owned(),
                 visible: start..end,
                 source: source_range.clone(),
+                collapsed: collapsed_math,
             });
         }
 
@@ -2320,5 +2499,200 @@ mod tests {
         assert!(!prepared.selection_covers_row);
         // The caret on the rule is still painted: a selection is not what puts the cursor there.
         assert!(prepared.is_rule);
+    }
+
+    fn placeholder_widths() -> InlineMathPlaceholderWidths {
+        InlineMathPlaceholderWidths {
+            nbsp: 4.4,
+            narrow_nbsp: 1.8,
+            ascii: [4.2, 4.6, 5.6, 8.7, 9.6, 9.8, 14.2, 15.6],
+        }
+    }
+
+    fn placeholder_visible_width(placeholder: &str, widths: &InlineMathPlaceholderWidths) -> f32 {
+        placeholder
+            .chars()
+            .map(|ch| {
+                if ch == '\u{00A0}' {
+                    widths.nbsp
+                } else if ch == '\u{202F}' {
+                    widths.narrow_nbsp
+                } else if ch == '\u{034F}' {
+                    0.0
+                } else {
+                    INLINE_MATH_PLACEHOLDER_ASCII
+                        .iter()
+                        .position(|&candidate| candidate == ch)
+                        .map_or(0.0, |index| widths.ascii[index])
+                }
+            })
+            .sum()
+    }
+
+    /// The placeholder that fixes the reader's gap reports: it keeps the source's byte length
+    /// (so mapping stays exact), uses no breakable space, and lands near the rendered width.
+    #[test]
+    fn inline_formula_placeholder_keeps_bytes_and_approaches_the_rendered_width() {
+        let widths = placeholder_widths();
+        for (latex, target) in [
+            ("\\rightarrow", 17.0_f32),
+            ("\\pi", 8.5),
+            ("\\dot{m}_{fuel} \\ll \\dot{m}_{air}", 110.0),
+            ("V_0 = 0", 50.0),
+            ("\\sum", 18.0),
+            ("\\frac{1}{2}\\rho C_d A v^2", 95.0),
+            ("x", 8.5),
+        ] {
+            let placeholder = inline_math_placeholder(latex.len(), target, &widths)
+                .expect("a placeholder is built");
+            assert_eq!(placeholder.len(), latex.len(), "{latex}: {placeholder:?}");
+            assert!(!placeholder.contains(' '), "{placeholder:?}");
+            assert_ne!(placeholder.chars().next(), Some('\u{034F}'));
+            let width = placeholder_visible_width(&placeholder, &widths);
+            assert!(
+                (width - target).abs() <= 3.0,
+                "{latex}: placeholder {placeholder:?} is {width} px, target {target}"
+            );
+        }
+    }
+
+    fn inline_math_block(source: &str) -> (inkvault_core::display_map::DisplayMap, usize) {
+        let map = inkvault_core::display_map::build_display_map(
+            source,
+            inkvault_core::Revision(1),
+            usize::MAX,
+        );
+        let index = map
+            .blocks
+            .iter()
+            .position(|block| !block.runs.is_empty())
+            .expect("a projected row");
+        (map, index)
+    }
+
+    #[test]
+    fn a_collapsed_formula_keeps_its_byte_span_and_is_marked() {
+        let source = "a $\\rightarrow$ b\n";
+        let (map, index) = inline_math_block(source);
+        let block = &map.blocks[index];
+        let collapse = |_: &Range<SourceOffset>| true;
+        let rendered_width = |_: &str| Some(11.4_f32);
+        let layout = InlineMathPrepare {
+            collapse: &collapse,
+            rendered_width: &rendered_width,
+            widths: placeholder_widths(),
+        };
+        let prepared = prepare_with_document_language_and_inline_math(
+            block,
+            &BlockDecorations::default(),
+            None,
+            false,
+            Some(&layout),
+        );
+        let span = &prepared.inline_math[0];
+        assert!(span.collapsed);
+        assert_eq!(span.visible.len(), span.latex.len());
+        assert_ne!(&prepared.text[span.visible.clone()], span.latex);
+        assert_eq!(prepared.text[span.visible.clone()].len(), 11);
+        assert_eq!(
+            prepared.text.len(),
+            block.visible_text().len(),
+            "the row keeps the source's byte offsets"
+        );
+        assert_eq!(
+            source_to_visible_byte(block, span.source.start),
+            Some(span.visible.start),
+            "the caret mapping still points at the formula's first visible byte"
+        );
+    }
+
+    #[test]
+    fn a_revealed_or_pending_formula_keeps_its_latex_source() {
+        let source = "a $\\pi$ b\n";
+        let (map, index) = inline_math_block(source);
+        let block = &map.blocks[index];
+        let collapse = |_: &Range<SourceOffset>| false;
+        let collapse_true = |_: &Range<SourceOffset>| true;
+        let pending = |_: &str| None::<f32>;
+        let ready = |_: &str| Some(8.5_f32);
+        let revealed = InlineMathPrepare {
+            collapse: &collapse,
+            rendered_width: &ready,
+            widths: placeholder_widths(),
+        };
+        let pending_layout = InlineMathPrepare {
+            collapse: &collapse_true,
+            rendered_width: &pending,
+            widths: placeholder_widths(),
+        };
+        for layout in [&revealed, &pending_layout] {
+            let prepared = prepare_with_document_language_and_inline_math(
+                block,
+                &BlockDecorations::default(),
+                None,
+                false,
+                Some(layout),
+            );
+            let span = &prepared.inline_math[0];
+            assert!(!span.collapsed);
+            assert_eq!(&prepared.text[span.visible.clone()], span.latex);
+        }
+    }
+
+    /// Display formulas keep their existing whole-row presentation, while a table-cell formula
+    /// now collapses to a rendered-width placeholder like prose (iteration 126).
+    #[test]
+    fn a_display_formula_is_unchanged_and_a_table_formula_collapses() {
+        let collapse = |_: &Range<SourceOffset>| true;
+        let rendered = |_: &str| Some(30.0_f32);
+        let layout = InlineMathPrepare {
+            collapse: &collapse,
+            rendered_width: &rendered,
+            widths: placeholder_widths(),
+        };
+        let display_source = "$$x^2$$\n";
+        let display_map = inkvault_core::display_map::build_display_map(
+            display_source,
+            inkvault_core::Revision(1),
+            usize::MAX,
+        );
+        let display = &display_map.blocks[0];
+        assert!(display.formula.is_some());
+        assert!(!block_has_inline_math(display));
+        let baseline = prepare(display, &BlockDecorations::default());
+        let prepared = prepare_with_document_language_and_inline_math(
+            display,
+            &BlockDecorations::default(),
+            None,
+            false,
+            Some(&layout),
+        );
+        assert_eq!(prepared.text, baseline.text);
+        assert!(prepared.inline_math.is_empty());
+
+        let table_source = "| a | $F = \\frac{1}{2}\\rho C_d A v^2$ |\n| --- | --- |\n";
+        let table_map = inkvault_core::display_map::build_display_map(
+            table_source,
+            inkvault_core::Revision(1),
+            usize::MAX,
+        );
+        let table = &table_map.blocks[0];
+        assert!(table.table_row.is_some());
+        assert!(block_has_inline_math(table));
+        let baseline = prepare(table, &BlockDecorations::default());
+        let prepared = prepare_with_document_language_and_inline_math(
+            table,
+            &BlockDecorations::default(),
+            None,
+            false,
+            Some(&layout),
+        );
+        assert!(prepared.text != baseline.text);
+        assert_eq!(prepared.text.len(), baseline.text.len());
+        assert_eq!(prepared.inline_math.len(), 1);
+        let span = &prepared.inline_math[0];
+        assert!(span.collapsed);
+        assert_eq!(prepared.text[span.visible.clone()].len(), span.latex.len());
+        assert_ne!(&prepared.text[span.visible.clone()], span.latex);
     }
 }

@@ -65,6 +65,10 @@ pub(super) struct InlineMathPicture {
     /// "the brackets are cut" report (iteration 119, item 5).
     pub bleed_left: bool,
     pub bleed_right: bool,
+    /// Whether the span holds a rendered-width placeholder (iteration 126). A collapsed picture is
+    /// left-aligned in its span because the span already has the picture's width; a legacy
+    /// (table/revealed fallback) picture stays centred in its wider LaTeX span.
+    pub collapsed: bool,
 }
 
 /// How large to draw a formula inside a span of `span_width` × `line_height`.
@@ -107,6 +111,19 @@ pub(super) fn inline_formula_fit(
     Some(((width * scale).max(1.0), (height * scale).max(1.0)))
 }
 
+/// The largest width a collapsed inline formula may occupy on one row (iteration 126).
+///
+/// The placeholder must fit the column with room for a hanging list indent and for the formula
+/// not to become a word wider than its own line; a very wide formula is scaled down like a tall
+/// one instead of wrapping inside itself.
+#[must_use]
+pub(super) fn inline_formula_max_width(readable_width: f32) -> f32 {
+    if !readable_width.is_finite() || readable_width <= 0.0 {
+        return 24.0;
+    }
+    (readable_width * 0.85).max(24.0)
+}
+
 /// How far the source-cover quad reaches past the measured run on each side.
 ///
 /// A text run's rectangle comes from glyph **advances**, while the ink of the first and last glyph
@@ -146,16 +163,24 @@ pub(super) fn inline_formula_mask_bounds(
 /// side; a formula surrounded by spaces (or at a line edge) keeps it. The span is the whole `$…$`,
 /// so the character inspected is the one the reader sees next to the formula, not the marker.
 #[must_use]
-pub(super) fn inline_formula_bleed_sides(source: &str, span: &Range<SourceOffset>) -> (bool, bool) {
-    let whitespace_before = source
-        .get(..span.start.0)
+pub(super) fn inline_formula_bleed_sides(
+    source: &str,
+    span: &Range<SourceOffset>,
+    delimiter_len: usize,
+) -> (bool, bool) {
+    // `span` is the Math run's content and excludes the `$`/`$$` markers (iteration 125, item 9).
+    // Inspecting the byte next to the content previously found the hidden `$` marker and refused
+    // every bleed, which let the source glyph's ink stick out a couple of pixels beside the SVG.
+    // The character that matters is the one beyond the closing/opening marker.
+    let before = source
+        .get(..span.start.0.saturating_sub(delimiter_len))
         .and_then(|text| text.chars().next_back())
         .is_none_or(char::is_whitespace);
-    let whitespace_after = source
-        .get(span.end.0..)
+    let after = source
+        .get(span.end.0.saturating_add(delimiter_len)..)
         .and_then(|text| text.chars().next())
         .is_none_or(char::is_whitespace);
-    (whitespace_before, whitespace_after)
+    (before, after)
 }
 
 /// Where a `width`-wide picture starts inside a span of `rect_width` at `rect_left`.
@@ -175,6 +200,22 @@ pub(super) fn inline_formula_left(rect_left: f32, rect_width: f32, width: f32) -
         rect_left
     } else {
         rect_left + slack / 2.0
+    }
+}
+
+/// Where a picture starts in its span: flush left for a rendered-width placeholder, centred for a
+/// span that still carries LaTeX source width (iteration 126).
+#[must_use]
+pub(super) fn inline_formula_picture_left(
+    rect_left: f32,
+    rect_width: f32,
+    width: f32,
+    collapsed: bool,
+) -> f32 {
+    if collapsed {
+        rect_left
+    } else {
+        inline_formula_left(rect_left, rect_width, width)
     }
 }
 
@@ -314,10 +355,11 @@ pub(super) fn inline_math_overlay(
                     // own padding, so its baseline is not the text's, and centring is the only
                     // alignment that keeps a tall formula and a short one on the same optical line.
                     let top = target.top() + (band - px(height)) / 2.0;
-                    let left = px(inline_formula_left(
+                    let left = px(inline_formula_picture_left(
                         f32::from(target.left()),
                         f32::from(target.size.width),
                         width,
+                        picture.collapsed,
                     ));
                     // `paint_image` answers whether the image could be uploaded this frame; a
                     // picture that is not ready yet simply does not appear, and the next frame tries
@@ -361,11 +403,8 @@ pub(super) fn inline_math_pictures(
 ) -> Vec<InlineMathPicture> {
     let mut pictures = Vec::new();
     for span in spans {
-        if inline_math_revealed(
-            caret,
-            &span.source,
-            inline_math_delimiter_len(source, &span.source),
-        ) {
+        let delimiter_len = inline_math_delimiter_len(source, &span.source);
+        if inline_math_revealed(caret, &span.source, delimiter_len) {
             continue;
         }
         let state = formula_preview(&span.latex, false, font_px, cache, requests, owner);
@@ -375,7 +414,8 @@ pub(super) fn inline_math_pictures(
             height,
         } = state
         {
-            let (bleed_left, bleed_right) = inline_formula_bleed_sides(source, &span.source);
+            let (bleed_left, bleed_right) =
+                inline_formula_bleed_sides(source, &span.source, delimiter_len);
             pictures.push(InlineMathPicture {
                 visible: span.visible.clone(),
                 image,
@@ -383,6 +423,7 @@ pub(super) fn inline_math_pictures(
                 height,
                 bleed_left,
                 bleed_right,
+                collapsed: span.collapsed,
             });
         }
     }
@@ -428,22 +469,31 @@ mod tests {
     #[test]
     fn the_cover_bleeds_only_into_whitespace() {
         let source = "ей ($\\sum |I + iQ|^2$), увидим";
-        let start = source.find('$').expect("opening marker");
-        let end = source.rfind('$').expect("closing marker") + 1;
+        let open = source.find('$').expect("opening marker");
+        let close = source.rfind('$').expect("closing marker");
         assert_eq!(
-            inline_formula_bleed_sides(source, &span(start..end)),
+            inline_formula_bleed_sides(source, &span(open + 1..close), 1),
             (false, false)
         );
         let spaced = "ей $\\sum$ видим";
-        let start = spaced.find('$').expect("opening marker");
-        let end = spaced.rfind('$').expect("closing marker") + 1;
+        let open = spaced.find('$').expect("opening marker");
+        let close = spaced.rfind('$').expect("closing marker");
         assert_eq!(
-            inline_formula_bleed_sides(spaced, &span(start..end)),
+            inline_formula_bleed_sides(spaced, &span(open + 1..close), 1),
             (true, true)
         );
-        // A line edge is not a glyph: both sides may bleed there.
+        // The marker itself is hidden and is not the neighbour: a formula against a word still
+        // refuses bleed on that side, and a line edge allows it on both sides.
+        let glued = "x$y$z";
+        assert_eq!(
+            inline_formula_bleed_sides(glued, &span(2..3), 1),
+            (false, false)
+        );
         let alone = "$x$";
-        assert_eq!(inline_formula_bleed_sides(alone, &span(0..3)), (true, true));
+        assert_eq!(
+            inline_formula_bleed_sides(alone, &span(1..2), 1),
+            (true, true)
+        );
     }
 
     #[test]
@@ -491,6 +541,16 @@ mod tests {
         // picture must never start left of the box it replaces.
         assert_eq!(inline_formula_left(100.0, 40.0, 40.0), 100.0);
         assert_eq!(inline_formula_left(100.0, 40.0, 60.0), 100.0);
+    }
+
+    /// A collapsed formula's span is already the rendered width, so the picture starts at the
+    /// span's left edge; the legacy fallback keeps the centred placement.
+    #[test]
+    fn a_collapsed_picture_is_left_aligned_in_its_placeholder_span() {
+        assert_eq!(inline_formula_picture_left(100.0, 80.0, 40.0, true), 100.0);
+        assert_eq!(inline_formula_picture_left(100.0, 80.0, 40.0, false), 120.0);
+        assert_eq!(inline_formula_max_width(700.0), 595.0);
+        assert_eq!(inline_formula_max_width(0.0), 24.0);
     }
 
     #[test]

@@ -61,18 +61,33 @@ pub(super) fn measure_table_text(
 
 /// Measure — or reuse — the min-content and max-content pixel width of every column of one table.
 ///
-/// The result is cached on the table's shared `Arc<MarkdownTableColumns>` plus the typography
-/// generation, so every row of the table resolves the same widths and only the first row of the
-/// first frame pays for shaping.
+/// The result is cached on the table's shared `Arc<MarkdownTableColumns>` plus the typography,
+/// inline-math and column width inputs, so every row of the table resolves the same widths and
+/// only the first row of the first frame pays for shaping. Inline formula cells are measured from
+/// their rendered-width placeholder instead of their LaTeX source (iteration 126).
+#[allow(clippy::too_many_arguments)]
 pub(super) fn table_column_metrics_px(
     columns: &Arc<MarkdownTableColumns>,
     cache: &Rc<RefCell<EditorTableMetricsCache>>,
     typography_generation: u64,
+    inline_math_generation: u64,
+    editor_width_px: u32,
     font_family: &str,
     font_size: f32,
+    formula_px: u32,
+    line_height: f32,
+    max_formula_width: f32,
+    inline_image_cache: &Rc<RefCell<InlineImageCache>>,
+    inline_image_requests: &Sender<InlineImageRequest>,
+    owner: InlineImageOwner,
     window: &mut Window,
 ) -> Arc<EditorTableMetrics> {
-    if let Some(metrics) = cache.borrow().get(columns, typography_generation) {
+    if let Some(metrics) = cache.borrow().get(
+        columns,
+        typography_generation,
+        inline_math_generation,
+        editor_width_px,
+    ) {
         return metrics;
     }
     // The character ceiling for this typography, resolved once per table: the font's `ch` advance
@@ -90,47 +105,160 @@ pub(super) fn table_column_metrics_px(
         .map(|advance| f32::from(advance) * TABLE_COLUMN_MAX_CHARS as f32);
     let mut min = Vec::with_capacity(columns.columns.len());
     let mut max = Vec::with_capacity(columns.columns.len());
+    let placeholder_widths = table_placeholder_widths(font_family, font_size, window);
+    let mut formula_width = |latex: &str| -> Option<f32> {
+        let state = formula_preview(
+            latex,
+            false,
+            formula_px,
+            inline_image_cache,
+            inline_image_requests,
+            owner,
+        );
+        match state {
+            InlineImageState::Ready { width, height, .. } => {
+                inline_formula_fit(width as f32, height as f32, max_formula_width, line_height)
+                    .map(|(width, _)| width)
+            }
+            InlineImageState::Pending | InlineImageState::Failed => None,
+        }
+    };
     for column in &columns.columns {
-        // The header row renders bold and body rows render regular, and a representative string does
-        // not record which row it came from, so measure both weights and keep the wider. A column
-        // then never clips whichever of its rows happens to be the widest.
-        let min_width = measure_table_text(
-            &column.longest_token,
-            font_family,
-            font_size,
-            FontWeight::NORMAL,
-            window,
-        )
-        .max(measure_table_text(
-            &column.longest_token,
-            font_family,
-            font_size,
-            FontWeight::BOLD,
-            window,
-        ));
-        let max_width = measure_table_text(
-            &column.longest_cell,
-            font_family,
-            font_size,
-            FontWeight::NORMAL,
-            window,
-        )
-        .max(measure_table_text(
-            &column.longest_cell,
-            font_family,
-            font_size,
-            FontWeight::BOLD,
-            window,
-        ));
+        let (min_width, max_width) = if column.metric_cells.is_empty() {
+            // Legacy fixtures carry only the two representative strings.
+            let min_width = measure_table_text(
+                &column.longest_token,
+                font_family,
+                font_size,
+                FontWeight::NORMAL,
+                window,
+            )
+            .max(measure_table_text(
+                &column.longest_token,
+                font_family,
+                font_size,
+                FontWeight::BOLD,
+                window,
+            ));
+            let max_width = measure_table_text(
+                &column.longest_cell,
+                font_family,
+                font_size,
+                FontWeight::NORMAL,
+                window,
+            )
+            .max(measure_table_text(
+                &column.longest_cell,
+                font_family,
+                font_size,
+                FontWeight::BOLD,
+                window,
+            ));
+            (min_width, max_width)
+        } else {
+            let mut min_content = 0.0f32;
+            let mut max_content = 0.0f32;
+            for parts in &column.metric_cells {
+                let rendered =
+                    table_metric_cell_text(parts, &placeholder_widths, &mut formula_width);
+                // The header row renders bold and body rows render regular, so measure both
+                // weights and keep the wider.
+                let cell_width = measure_table_text(
+                    &rendered,
+                    font_family,
+                    font_size,
+                    FontWeight::NORMAL,
+                    window,
+                )
+                .max(measure_table_text(
+                    &rendered,
+                    font_family,
+                    font_size,
+                    FontWeight::BOLD,
+                    window,
+                ));
+                max_content = max_content.max(cell_width);
+                let token = inkvault_core::display_map::longest_unbreakable_token(&rendered);
+                let token_width =
+                    measure_table_text(token, font_family, font_size, FontWeight::NORMAL, window)
+                        .max(measure_table_text(
+                            token,
+                            font_family,
+                            font_size,
+                            FontWeight::BOLD,
+                            window,
+                        ));
+                min_content = min_content.max(token_width);
+            }
+            (min_content, max_content)
+        };
         let (min_width, max_width) = clamp_table_widths(min_width, max_width, character_cap);
         min.push(min_width);
         max.push(max_width.max(min_width));
     }
     let metrics = Arc::new(EditorTableMetrics { min, max });
-    cache
-        .borrow_mut()
-        .insert(columns.clone(), typography_generation, metrics.clone());
+    cache.borrow_mut().insert(
+        columns.clone(),
+        typography_generation,
+        inline_math_generation,
+        editor_width_px,
+        metrics.clone(),
+    );
     metrics
+}
+
+/// Pixel advances for the placeholder alphabet at the table font.
+fn table_placeholder_widths(
+    font_family: &str,
+    font_size: f32,
+    window: &mut Window,
+) -> editor_block::InlineMathPlaceholderWidths {
+    let font_id = window
+        .text_system()
+        .resolve_font(&font(font_family.to_owned()));
+    let advance = |ch: char| {
+        window
+            .text_system()
+            .advance(font_id, px(font_size), ch)
+            .map(|advance| f32::from(advance.width))
+            .unwrap_or(font_size * 0.3)
+    };
+    editor_block::InlineMathPlaceholderWidths {
+        nbsp: advance('\u{00A0}'),
+        narrow_nbsp: advance('\u{202F}'),
+        ascii: std::array::from_fn(|index| {
+            advance(editor_block::INLINE_MATH_PLACEHOLDER_ASCII[index])
+        }),
+    }
+}
+
+/// Build one table cell's measurement text, replacing each inline formula's LaTeX with a
+/// byte-preserving placeholder sized to its rendered width when the picture is ready.
+fn table_metric_cell_text(
+    parts: &[inkvault_core::display_map::MarkdownTableMetricPart],
+    widths: &editor_block::InlineMathPlaceholderWidths,
+    formula_width: &mut dyn FnMut(&str) -> Option<f32>,
+) -> String {
+    let mut out = String::new();
+    for part in parts {
+        match part {
+            inkvault_core::display_map::MarkdownTableMetricPart::Text(text) => {
+                out.push_str(text);
+            }
+            inkvault_core::display_map::MarkdownTableMetricPart::Math(latex) => {
+                let placeholder = formula_width(latex).and_then(|target| {
+                    editor_block::inline_math_placeholder(latex.len(), target, widths)
+                });
+                match placeholder {
+                    Some(placeholder) => out.push_str(&placeholder),
+                    // Pending/failed pictures keep the LaTeX width, the same fallback the cell
+                    // itself shows while the formula raster is not ready.
+                    None => out.push_str(latex),
+                }
+            }
+        }
+    }
+    out
 }
 
 /// The longest a representative string is shaped for a column measurement, in characters.
@@ -232,6 +360,32 @@ mod tests {
     /// Iteration 104, item 1b: a column stops at the character ceiling. A long, unbroken token is
     /// measured, then clamped, so the text wraps at the limit instead of widening the cell — and a
     /// column that already fits is left exactly as measured.
+    #[test]
+    fn a_formula_metric_cell_uses_a_rendered_width_placeholder() {
+        let widths = editor_block::InlineMathPlaceholderWidths {
+            nbsp: 4.4,
+            narrow_nbsp: 1.8,
+            ascii: [4.2, 4.6, 5.6, 8.7, 9.6, 9.8, 14.2, 15.6],
+        };
+        let parts = [
+            inkvault_core::display_map::MarkdownTableMetricPart::Text("a ".into()),
+            inkvault_core::display_map::MarkdownTableMetricPart::Math("\\rightarrow".into()),
+            inkvault_core::display_map::MarkdownTableMetricPart::Text(" b".into()),
+        ];
+        let mut width = |_: &str| Some(17.0_f32);
+        let text = table_metric_cell_text(&parts, &widths, &mut width);
+        assert!(text.starts_with("a "));
+        assert!(text.ends_with(" b"));
+        assert_eq!(text.len(), "a \\rightarrow b".len());
+        assert!(!text.contains('\\'));
+        // Pending pictures keep the source text as the fallback.
+        let mut missing = |_: &str| None::<f32>;
+        assert_eq!(
+            table_metric_cell_text(&parts, &widths, &mut missing),
+            "a \\rightarrow b"
+        );
+    }
+
     #[test]
     fn a_column_stops_at_the_character_ceiling() {
         assert_eq!(

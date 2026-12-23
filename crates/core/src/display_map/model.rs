@@ -181,6 +181,16 @@ pub struct MarkdownTableCell {
     pub alignment: MarkdownTableAlignment,
 }
 
+/// One piece of a table cell for column measurement (iteration 126).
+///
+/// Plain text is measured as shaped; an inline formula is kept separately so the renderer can
+/// substitute the rendered-width placeholder instead of reserving the LaTeX source width.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum MarkdownTableMetricPart {
+    Text(String),
+    Math(String),
+}
+
 /// The two content widths one column contributes to the automatic table layout, expressed as the
 /// strings that represent them.
 ///
@@ -194,6 +204,9 @@ pub struct MarkdownTableColumn {
     pub longest_token: String,
     /// Widest cell in the column — the CSS *max-content* proxy.
     pub longest_cell: String,
+    /// Every cell's metric parts in row order, so the renderer can measure formula cells with
+    /// rendered widths instead of source text (iteration 126). Empty for legacy fixtures.
+    pub metric_cells: Vec<Vec<MarkdownTableMetricPart>>,
 }
 
 /// Table-level column metrics shared by every row of one rendered Markdown table.

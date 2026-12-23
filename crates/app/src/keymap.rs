@@ -107,6 +107,13 @@ pub fn bind(cx: &mut App) {
         // family as the heading shortcuts and collides with none of them.
         KeyBinding::new("cmd-alt-h", InsertSeparator, None),
         KeyBinding::new("ctrl-alt-h", InsertSeparator, None),
+        // Markdown-link insertion uses `Cmd/Ctrl+Shift+K`, not `Cmd/Ctrl+K`: plain `Cmd+K` is
+        // already the armed case-transform chord prefix (`Cmd+K` then `Cmd+L`/`Cmd+U`; iteration
+        // 109, item 6), and a keymap binding on `cmd-k` would take it away from the chord. Shift
+        // makes the chord continuation reject it, so both features stay reachable (iteration 125,
+        // item 4; conflict corrected during review).
+        KeyBinding::new("cmd-shift-k", InsertMarkdownLink, None),
+        KeyBinding::new("ctrl-shift-k", InsertMarkdownLink, None),
         KeyBinding::new("cmd-alt-space", ToggleReadAloud, None),
         KeyBinding::new("ctrl-alt-space", ToggleReadAloud, None),
         // Show or hide the Read Aloud player itself, without starting or stopping speech. The
@@ -171,6 +178,30 @@ mod tests {
     /// fails if the context is dropped, if it is renamed, or if a `None`-context binding is ever
     /// added for either chord (a context-free binding matches at the deepest depth and would shadow
     /// everything, which is exactly the mistake this pins shut).
+    /// Plain `Cmd/Ctrl+K` belongs to the armed case-transform chord prefix, so the link command
+    /// must not bind it; `Cmd/Ctrl+Shift+K` is the free chord (iteration 125, item 4).
+    #[test]
+    fn insert_link_does_not_take_the_case_transform_chord_prefix() {
+        let keymap = Keymap::new(vec![
+            KeyBinding::new("cmd-shift-k", InsertMarkdownLink, None),
+            KeyBinding::new("ctrl-shift-k", InsertMarkdownLink, None),
+        ]);
+        let context = [KeyContext::default()];
+        for chord in ["cmd-k", "ctrl-k"] {
+            let stroke = [Keystroke::parse(chord).expect("parses")];
+            assert!(
+                keymap.bindings_for_input(&stroke, &context).0.is_empty(),
+                "{chord} must stay unbound so the case-transform chord can arm"
+            );
+        }
+        for chord in ["cmd-shift-k", "ctrl-shift-k"] {
+            let stroke = [Keystroke::parse(chord).expect("parses")];
+            let bindings = keymap.bindings_for_input(&stroke, &context).0;
+            assert_eq!(bindings.len(), 1, "{chord} inserts a Markdown link");
+            assert_eq!(bindings[0].action().name(), InsertMarkdownLink.name());
+        }
+    }
+
     #[test]
     fn the_spelling_chords_are_scoped_to_the_popup_context() {
         let keymap = Keymap::new(vec![

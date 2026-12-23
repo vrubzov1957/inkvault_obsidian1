@@ -576,6 +576,11 @@ fn render_formula_png(
     latex_to_png(latex, font, &options).map_err(|error| error.to_string())
 }
 
+/// Decode a supported `data:` image URI (raster or SVG) for the paste path (iteration 125).
+pub fn decode_data_uri_image(target: &str) -> Result<Vec<u8>, String> {
+    decode_data_uri_bytes(target)
+}
+
 fn decode_data_uri_bytes(target: &str) -> Result<Vec<u8>, String> {
     if target.len() > MAX_ENCODED_DATA_URI_BYTES {
         return Err("encoded image payload exceeds the preview limit".into());
@@ -942,6 +947,79 @@ fn decode_svg_bytes(bytes: &[u8]) -> Result<DecodedInlineImage, String> {
     })
 }
 
+/// Validate an SVG document and return its natural size (iteration 125, item 10).
+///
+/// The quick opening sniff is not enough: a pasted file named `.svg` must parse as an actual SVG
+/// document before it is offered in the paste prompt. `usvg` also rejects an empty or malformed
+/// root, so this is the single verification authority used by file, clipboard and base64 pastes.
+pub fn svg_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
+    if !looks_like_svg(bytes) {
+        return None;
+    }
+    let tree = resvg::usvg::Tree::from_data(bytes, &svg_options()).ok()?;
+    let size = tree.size();
+    let width = size.width();
+    let height = size.height();
+    if !width.is_finite() || !height.is_finite() || width <= 0.0 || height <= 0.0 {
+        return None;
+    }
+    Some((
+        width.round().clamp(1.0, u32::MAX as f32) as u32,
+        height.round().clamp(1.0, u32::MAX as f32) as u32,
+    ))
+}
+
+/// Rasterise an SVG into straight-alpha RGBA, capped to `max_edge` on its long side.
+///
+/// Used by the paste path when the reader chooses a raster media/base64 format for an SVG
+/// (iteration 125, item 10). Never enlarged, matching the raster media rules.
+pub fn rasterize_svg_rgba(bytes: &[u8], max_edge: u32) -> Option<(Vec<u8>, u32, u32)> {
+    if !looks_like_svg(bytes) {
+        return None;
+    }
+    let tree = resvg::usvg::Tree::from_data(bytes, &svg_options()).ok()?;
+    let size = tree.size();
+    let natural_width = size.width();
+    let natural_height = size.height();
+    if !natural_width.is_finite()
+        || !natural_height.is_finite()
+        || natural_width <= 0.0
+        || natural_height <= 0.0
+    {
+        return None;
+    }
+    let max_edge = max_edge.max(1) as f32;
+    let scale = (max_edge / natural_width)
+        .min(max_edge / natural_height)
+        .min(1.0);
+    let width = (natural_width * scale).round().max(1.0) as u32;
+    let height = (natural_height * scale).round().max(1.0) as u32;
+    validate_dimensions(width, height).ok()?;
+    let mut pixmap = resvg::tiny_skia::Pixmap::new(width, height)?;
+    resvg::render(
+        &tree,
+        resvg::tiny_skia::Transform::from_scale(scale, scale),
+        &mut pixmap.as_mut(),
+    );
+    let mut pixels = pixmap.take();
+    // tiny-skia is premultiplied RGBA; the `image` encoder path wants straight RGBA.
+    for pixel in pixels.as_chunks_mut::<4>().0 {
+        let alpha = pixel[3];
+        if alpha > 0 && alpha < 255 {
+            let channel = |value: u8| {
+                ((u16::from(value) * 255 + u16::from(alpha) / 2) / u16::from(alpha)).min(255) as u8
+            };
+            pixel[0] = channel(pixel[0]);
+            pixel[1] = channel(pixel[1]);
+            pixel[2] = channel(pixel[2]);
+        }
+    }
+    if pixels.len() > MAX_DECODED_IMAGE_BYTES {
+        return None;
+    }
+    Some((pixels, width, height))
+}
+
 fn decode_image_bytes(bytes: &[u8]) -> Result<DecodedInlineImage, String> {
     if bytes.is_empty() {
         return Err("empty image payload".into());
@@ -1028,6 +1106,7 @@ fn data_uri_parts(target: &str) -> Option<(&str, &str)> {
             | "data:image/jpg"
             | "data:image/webp"
             | "data:image/gif"
+            | "data:image/svg+xml"
     ) {
         return None;
     }
@@ -1228,6 +1307,7 @@ mod tests {
     fn only_supported_base64_image_data_uris_are_accepted() {
         assert!(data_uri_parts("data:image/png;base64,AAAA").is_some());
         assert!(data_uri_parts("data:image/jpeg;base64,AAAA").is_some());
+        assert!(data_uri_parts("data:image/svg+xml;base64,AAAA").is_some());
         assert!(data_uri_parts("data:text/plain;base64,AAAA").is_none());
         assert!(data_uri_parts("https://example.com/image.png").is_none());
     }

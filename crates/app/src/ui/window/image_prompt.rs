@@ -359,12 +359,16 @@ impl WorkspaceWindow {
                 cx.listener(|this, _, _, cx| {
                     this.image_ingest_format = match this.image_ingest_format {
                         crate::image_preview::ImageIngestFormat::Auto => {
+                            crate::image_preview::ImageIngestFormat::Png
+                        }
+                        crate::image_preview::ImageIngestFormat::Png => {
                             crate::image_preview::ImageIngestFormat::Webp
                         }
                         crate::image_preview::ImageIngestFormat::Webp => {
                             crate::image_preview::ImageIngestFormat::Jpeg
                         }
-                        crate::image_preview::ImageIngestFormat::Jpeg => {
+                        crate::image_preview::ImageIngestFormat::Jpeg
+                        | crate::image_preview::ImageIngestFormat::Svg => {
                             crate::image_preview::ImageIngestFormat::Auto
                         }
                     };

@@ -49,6 +49,7 @@ actions!(
         ToggleHeading2,
         ToggleHeading3,
         InsertSeparator,
+        InsertMarkdownLink,
         ToggleReadAloud,
         ToggleReadAloudPanel,
         ReadAloudPrevious,

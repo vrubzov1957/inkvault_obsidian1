@@ -1,6 +1,6 @@
 use crate::commands::{
-    AboutInkVault, FindInFile, InsertSeparator, LockVault, OpenLink, OpenSettings,
-    OpenVaultManager, ToggleEditorFocus, ZoomIn, ZoomOut, ZoomReset,
+    AboutInkVault, FindInFile, InsertMarkdownLink, InsertSeparator, LockVault, OpenLink,
+    OpenSettings, OpenVaultManager, ToggleEditorFocus, ZoomIn, ZoomOut, ZoomReset,
 };
 use crate::i18n::tr;
 use gpui::{App, Menu, MenuItem, SystemMenuType};
@@ -38,6 +38,7 @@ pub fn install(cx: &mut App) {
                 // The chord alone would be undiscoverable: `Cmd+Alt+H` is not guessable and the
                 // command has no toolbar button, so the menu is where a writer finds it.
                 MenuItem::action(tr("Insert Separator"), InsertSeparator),
+                MenuItem::action(tr("Insert Markdown Link"), InsertMarkdownLink),
             ],
         },
         Menu {

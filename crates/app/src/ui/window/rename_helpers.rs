@@ -60,6 +60,16 @@ pub(super) fn apply_rename_pointer_selection(
     }
 }
 
+/// Extend the rename selection to `cursor` from the fixed `anchor` while the pointer is held
+/// (iteration 125, item 2). Both ends snap to char boundaries; returning to the anchor clears the
+/// selection instead of leaving an empty anchor behind.
+pub(super) fn apply_rename_pointer_drag(edit: &mut RenameEdit, cursor: usize, anchor: usize) {
+    let cursor = clamp_char_boundary(&edit.value, cursor);
+    let anchor = clamp_char_boundary(&edit.value, anchor);
+    edit.cursor = cursor;
+    edit.selection_anchor = (anchor != cursor).then_some(anchor);
+}
+
 pub(super) fn rename_selection_range(edit: &RenameEdit) -> Option<Range<usize>> {
     let anchor = clamp_char_boundary(&edit.value, edit.selection_anchor?);
     let cursor = clamp_char_boundary(&edit.value, edit.cursor);

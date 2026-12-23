@@ -99,6 +99,7 @@ struct ActiveUndoGroup {
     kind: UndoGroupKind,
     start: usize,
     end: usize,
+    started: Instant,
     at: Instant,
 }
 
@@ -108,6 +109,13 @@ struct ActiveUndoGroup {
 /// cursor/selection movement closes the group so the next edit gets a snapshot of its own. The
 /// history still holds 256 snapshots, so grouped typing keeps hundreds of undo steps.
 const UNDO_COALESCE_WINDOW: Duration = Duration::from_millis(1_200);
+
+/// The longest one undo group may absorb continuous typing (iteration 125, item 3).
+///
+/// A pause of 1.2 s already closes a burst; this ceiling closes it even when the writer keeps
+/// typing without a pause, so continuous input produces a snapshot roughly every two seconds
+/// instead of one unbounded step for the whole paragraph.
+const UNDO_GROUP_MAX_AGE: Duration = Duration::from_secs(2);
 
 /// How many undo snapshots the history keeps.
 const UNDO_HISTORY_LIMIT: usize = 256;
@@ -398,6 +406,30 @@ impl EditorAdapter {
         let typed_char = start == end && text.chars().count() == 1 && !text.contains(['\n', '\r']);
         self.replace_impl_with_group(
             start..end,
+            text,
+            true,
+            typed_char.then_some(UndoGroupKind::Insert),
+        )
+    }
+
+    /// Apply a platform text-input replacement using the same undo grouping as [`Self::insert`].
+    ///
+    /// GPUI delivers normal typing through `InputHandler::replace_text_in_range`, which used to call
+    /// [`Self::replace`] and therefore closed the typing group on every keystroke (iteration 125,
+    /// item 3). A single character inserted at a caret continues the live burst; a paste, a selection
+    /// replacement, a newline or a composition keeps its own snapshot.
+    pub fn replace_platform_input(
+        &mut self,
+        range: Range<usize>,
+        text: &str,
+    ) -> CoreResult<EditOutcome> {
+        self.finish_composition();
+        let typed_char = range.start == range.end
+            && self.cursor_offset().0 == range.start
+            && text.chars().count() == 1
+            && !text.contains(['\n', '\r']);
+        self.replace_impl_with_group(
+            range,
             text,
             true,
             typed_char.then_some(UndoGroupKind::Insert),
@@ -798,6 +830,63 @@ impl EditorAdapter {
             SourceOffset(start + open.len() + selected_len),
         )?;
         Ok(Some(outcome))
+    }
+
+    /// Insert a Markdown link `[label](url)` around the selection (iteration 125, item 4).
+    ///
+    /// `Cmd/Ctrl+K` follows the convention shared by Obsidian, Typora, Google Docs and VS Code:
+    ///
+    /// * a text selection becomes the label; a URL on the clipboard becomes the destination and
+    ///   the caret lands after `)`, otherwise the destination is empty and the caret lands inside
+    ///   `()` so the URL can be typed;
+    /// * a selection that is itself a URL becomes the destination with an empty label and the caret
+    ///   inside `[]`;
+    /// * no selection inserts `[]()` (or `[](url)` when the clipboard holds a URL) with the caret
+    ///   inside `[]`.
+    ///
+    /// One `replace` call, so the whole insertion is one undo step.
+    pub fn insert_markdown_link(
+        &mut self,
+        clipboard_text: Option<&str>,
+    ) -> CoreResult<EditOutcome> {
+        let clipboard_url = clipboard_text
+            .and_then(markdown_link_url)
+            .map(str::to_owned);
+        let selection = self.selection().filter(|(a, b)| a != b);
+        let cursor = self.cursor_offset().0;
+        let (start, end, selected) = if let Some((a, b)) = selection {
+            let start = a.0.min(b.0);
+            let end = a.0.max(b.0);
+            let selected = self.slice(start..end).unwrap_or_default();
+            (start, end, Some(selected))
+        } else {
+            (cursor, cursor, None)
+        };
+        let (replacement, caret_offset) = if let Some(selected) = selected.as_deref() {
+            let trimmed = selected.trim();
+            if !trimmed.is_empty() && markdown_link_url(trimmed).is_some() {
+                let replacement = format!("[]({trimmed})");
+                let caret = start + 1;
+                (replacement, caret)
+            } else if let Some(url) = clipboard_url.as_deref() {
+                let replacement = format!("[{selected}]({url})");
+                let caret = start + replacement.len();
+                (replacement, caret)
+            } else {
+                let replacement = format!("[{selected}]()");
+                let caret = start + selected.len() + 3;
+                (replacement, caret)
+            }
+        } else if let Some(url) = clipboard_url.as_deref() {
+            let replacement = format!("[]({url})");
+            let caret = start + 1;
+            (replacement, caret)
+        } else {
+            ("[]()".to_owned(), start + 1)
+        };
+        let outcome = self.replace(start..end, &replacement)?;
+        self.set_cursor(SourceOffset(caret_offset.min(self.rope.len())), false)?;
+        Ok(outcome)
     }
 
     /// Toggle an inline Markdown wrapper around the selection, or insert a paired wrapper at the
@@ -1335,6 +1424,7 @@ impl EditorAdapter {
             self.undo_group.is_some_and(|active| {
                 active.kind == kind
                     && now.saturating_duration_since(active.at) <= UNDO_COALESCE_WINDOW
+                    && now.saturating_duration_since(active.started) < UNDO_GROUP_MAX_AGE
                     && match kind {
                         UndoGroupKind::Insert => {
                             range.start == active.end && range.start == self.cursor.offset()
@@ -1366,6 +1456,7 @@ impl EditorAdapter {
                 kind,
                 start: range.start,
                 end: new_cursor,
+                started: now,
                 at: now,
             });
         }
@@ -1519,6 +1610,35 @@ fn markdown_fence_is_closing(line: &str, marker: u8, width: usize) -> bool {
         .count()
         == width
         && trimmed.get(width..).unwrap_or_default().trim().is_empty()
+}
+
+/// A single-line link destination taken from the clipboard or from a selected URL.
+///
+/// Conservative on purpose: ordinary prose on the clipboard must not become the destination of
+/// `Cmd+K` when the writer only means to turn the selected text into an empty `[]()`. Explicit
+/// schemes are accepted, and a `www.` host is accepted because browsers copy it that way.
+fn markdown_link_url(text: &str) -> Option<&str> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() || trimmed.len() > 2048 {
+        return None;
+    }
+    if trimmed.chars().any(char::is_whitespace) {
+        return None;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    let has_scheme = [
+        "http://",
+        "https://",
+        "mailto:",
+        "tel:",
+        "ftp://",
+        "obsidian://",
+        "file://",
+        "zotero://",
+    ]
+    .iter()
+    .any(|prefix| lower.starts_with(prefix));
+    (has_scheme || lower.starts_with("www.")).then_some(trimmed)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1948,6 +2068,83 @@ mod cursor_history_tests {
         assert_eq!(editor.source(), "paste");
         assert!(editor.undo());
         assert_eq!(editor.source(), "");
+    }
+
+    #[test]
+    fn platform_typing_uses_the_grouped_insert_path() {
+        let mut editor = EditorAdapter::new("");
+        for ch in ["a", "b", "c"] {
+            let caret = editor.cursor_offset().0;
+            editor.replace_platform_input(caret..caret, ch).unwrap();
+        }
+        assert_eq!(editor.source(), "abc");
+        assert!(editor.undo());
+        assert_eq!(editor.source(), "");
+    }
+
+    #[test]
+    fn a_continuous_burst_splits_after_the_maximum_group_age() {
+        let mut editor = EditorAdapter::new("");
+        editor.insert("a").unwrap();
+        editor.insert("b").unwrap();
+        // Pretend the burst started three seconds ago while the last edit was a moment ago.
+        if let Some(group) = editor.undo_group.as_mut() {
+            group.started = Instant::now() - UNDO_GROUP_MAX_AGE - Duration::from_millis(1);
+        }
+        editor.insert("c").unwrap();
+        assert_eq!(editor.source(), "abc");
+        assert!(editor.undo());
+        assert_eq!(editor.source(), "ab");
+        assert!(editor.undo());
+        assert_eq!(editor.source(), "");
+    }
+
+    #[test]
+    fn markdown_link_uses_selection_and_clipboard_url() {
+        let mut editor = EditorAdapter::new("see docs here");
+        editor.select(SourceOffset(4), SourceOffset(8)).unwrap();
+        editor
+            .insert_markdown_link(Some("https://example.com"))
+            .unwrap();
+        assert_eq!(editor.source(), "see [docs](https://example.com) here");
+        assert_eq!(
+            editor.cursor_offset(),
+            SourceOffset("see [docs](https://example.com)".len())
+        );
+        assert!(editor.undo());
+        assert_eq!(editor.source(), "see docs here");
+    }
+
+    #[test]
+    fn markdown_link_leaves_caret_inside_empty_destination_without_url() {
+        let mut editor = EditorAdapter::new("docs");
+        editor.select(SourceOffset(0), SourceOffset(4)).unwrap();
+        editor.insert_markdown_link(None).unwrap();
+        assert_eq!(editor.source(), "[docs]()");
+        assert_eq!(editor.cursor_offset(), SourceOffset(7));
+    }
+
+    #[test]
+    fn markdown_link_moves_a_selected_url_into_the_destination() {
+        let mut editor = EditorAdapter::new("https://example.com");
+        editor.select(SourceOffset(0), SourceOffset(19)).unwrap();
+        editor.insert_markdown_link(None).unwrap();
+        assert_eq!(editor.source(), "[](https://example.com)");
+        assert_eq!(editor.cursor_offset(), SourceOffset(1));
+    }
+
+    #[test]
+    fn markdown_link_at_an_empty_caret_uses_a_clipboard_url() {
+        let mut editor = EditorAdapter::new("");
+        editor
+            .insert_markdown_link(Some("  https://example.com  "))
+            .unwrap();
+        assert_eq!(editor.source(), "[](https://example.com)");
+        assert_eq!(editor.cursor_offset(), SourceOffset(1));
+        let mut editor = EditorAdapter::new("");
+        editor.insert_markdown_link(Some("plain words")).unwrap();
+        assert_eq!(editor.source(), "[]()");
+        assert_eq!(editor.cursor_offset(), SourceOffset(1));
     }
 
     #[test]
