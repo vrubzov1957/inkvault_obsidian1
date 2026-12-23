@@ -854,13 +854,20 @@ impl InlineImageCache {
 /// check tolerates a BOM, leading whitespace and an XML declaration, which every editor and vector
 /// tool emits in some order. Only the first four KiB are inspected; a comment longer than that before
 /// the root element is pathological, and refusing it costs nothing a reader would notice.
+///
+/// Work on raw bytes, never `std::str::from_utf8(head)`: slicing an arbitrary 4 KiB prefix can cut a
+/// multibyte UTF-8 character in half (Cyrillic labels in a diagram land there routinely), and a
+/// failed UTF-8 check used to misroute a valid SVG to the raster decoder as "preview unavailable".
+/// Byte-level sniffing is also strictly cheaper than validating 4 KiB of UTF-8.
 fn looks_like_svg(bytes: &[u8]) -> bool {
     let head = &bytes[..bytes.len().min(4096)];
-    let Ok(text) = std::str::from_utf8(head) else {
-        return false;
-    };
-    let text = text.trim_start_matches('\u{feff}').trim_start();
-    text.starts_with("<svg") || (text.starts_with("<?xml") && text.contains("<svg"))
+    let head = head.strip_prefix(b"\xef\xbb\xbf").unwrap_or(head);
+    let head = &head[head
+        .iter()
+        .take_while(|byte| byte.is_ascii_whitespace())
+        .count()..];
+    head.starts_with(b"<svg")
+        || (head.starts_with(b"<?xml") && head.windows(4).any(|window| window == b"<svg"))
 }
 
 /// Turn a four-byte-per-pixel frame into the straight-alpha **BGRA** buffer gpui samples.
@@ -1584,6 +1591,22 @@ mod tests {
         ));
         assert!(!looks_like_svg(ONE_PIXEL_PNG));
         assert!(!looks_like_svg(b"# not a picture"));
+    }
+
+    /// A valid SVG whose first 4096 bytes end in the middle of a multibyte UTF-8 character must
+    /// still be recognised. Truncating the sniff window at an arbitrary byte offset split a Cyrillic
+    /// label in real diagrams and made them show "preview unavailable".
+    #[test]
+    fn svg_is_recognised_when_sniff_window_splits_utf8() {
+        let mut svg = b"<svg xmlns=\"http://www.w3.org/2000/svg\">".to_vec();
+        svg.extend(std::iter::repeat_n(b' ', 4091 - svg.len()));
+        svg.extend_from_slice("ПРИВЕТ".as_bytes());
+        svg.extend_from_slice(b"</svg>");
+        // Byte 4096 now falls inside a two-byte Cyrillic character.
+        assert_ne!(svg[4095] & 0xc0, 0x80);
+        assert_eq!(svg[4096] & 0xc0, 0x80);
+        assert!(std::str::from_utf8(&svg[..4096]).is_err());
+        assert!(looks_like_svg(&svg));
     }
 
     /// An SVG renders through the same decoder as a raster and arrives as BGRA.

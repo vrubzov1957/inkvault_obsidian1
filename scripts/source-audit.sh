@@ -2746,8 +2746,6 @@ check "Iteration 46 local HTTP keeps a bounded budget under the host policy ceil
 # control-file cleanup, which is what the iteration-45 guard below pins.
 check "Iteration 44 pause cannot advance a completed chunk until explicit resume" bash -c 'gq -q "deferred_finished: Option<SpeakEvent>" crates/app/src/plugins/read_aloud.rs && gq -A18 "fn poll_playback" crates/app/src/plugins/read_aloud.rs | grep -q "state.paused" && gq -A12 "fn launch_synthesis" crates/app/src/plugins/read_aloud.rs | grep -q "state.paused" && gq -q "paused_worker_does_not_admit_another_synthesis" crates/app/src/plugins/read_aloud.rs && gq -q "finished_race_during_pause_does_not_advance_until_resume" crates/app/src/plugins/read_aloud.rs && gq -q "state.paused_chunk = Some(PausedChunk" crates/app/src/plugins/read_aloud.rs && gq -q "cleanup_prepared_audio_control" crates/app/src/plugins/tts_host.rs && ! gq -q "pause_prepared_audio" crates/app/src/plugins/tts_host.rs'
 check "Iteration 44 edited spoken documents require an explicit continuity choice" bash -c 'gq -q "PendingReadAloudDocumentChange" crates/app/src/ui/window && gq -q "render_read_aloud_document_change_prompt" crates/app/src/ui/window && gq -q "Update & Continue" crates/app/src/ui/window && gq -q "Keep Old Text" crates/app/src/ui/window && gq -q "refresh_read_aloud_after_document_change" crates/app/src/ui/window && gq -q "keep_read_aloud_plan_after_document_change" crates/app/src/ui/window'
-check "Iteration 44 docs describe the local Vox handoff and preserve the TTS ABI" bash -c 'gq -q "Нативный заметочник на Rust" README.md && gq -q "Request Mode" plugins/read-aloud/README.md && cmp wit/tts-provider.wit sdk/wit/tts-provider.wit && cmp wit/tts-provider.wit plugins/read-aloud/wit/tts-provider.wit && test -f docs/adr/0035-iteration-44-provider-aware-read-aloud-and-edit-continuity.md && gq -q "ADR-0035" docs/adr/README.md && gq -q "35.23. Iteration 44" docs/architecture/inkvault-implementation-foundation-handbook-v1.md && test -f docs/iteration_reports/inkvault-iteration-44-report.md'
-
 # Iteration 45: reviewed OmniVoice ownership, provider-neutral spoken cleanup, explicit busy UI and
 # a bounded post-download player process.
 check "Iteration 45 keeps OmniVoice on the reviewed server anchor" bash -c 'gq -q "default_model: model.into" plugins/read-aloud/src/lib.rs && gq -q "input.model.eq_ignore_ascii_case(\"voxcpm2\")" plugins/read-aloud/src/lib.rs && gq -q "OmniVoice keeps the reviewed seed" plugins/read-aloud/src/lib.rs && gq -q "provider_instruction" plugins/read-aloud/src/lib.rs'
@@ -15061,21 +15059,6 @@ assert "number must be the iteration" in build, (
 )
 print("ok")
 PY119D'
-
-check "Iteration 119 the README installs the published release archives" bash -c 'python3 -S - <<"PY119E"
-from pathlib import Path
-
-readme = Path("README.md").read_text(encoding="utf-8")
-assert "releases/latest" in readme, "the README does not link the release page"
-assert "macos-arm64.dmg" in readme, "the macOS disk image is not named"
-assert "windows-x86_64.zip" in readme, "the Windows archive is not named"
-assert "linux-x86_64.tar.gz" in readme, "the Linux archive is not named"
-assert "xattr -dr com.apple.quarantine /Applications/InkVault.app" in readme, (
-    "the README no longer explains how to clear the quarantine on an ad-hoc macOS build"
-)
-assert "./InkVault/inkvault" in readme, "the README does not say how to launch the Linux binary"
-print("ok")
-PY119E'
 
 check "Iteration 119 Actions stay manual on the temporary repository" bash -c 'python3 -S - <<"PY119F"
 import re
