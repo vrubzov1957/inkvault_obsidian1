@@ -1,6 +1,6 @@
 use crate::ui::shell::{
-    ACCENT, CODE, MARKDOWN_BLOCKQUOTE, MARKDOWN_EMPHASIS, MARKDOWN_HEADING, MARKDOWN_LINK,
-    MARKDOWN_STRONG, SYNTAX_COMMENT, SYNTAX_KEYWORD, SYNTAX_NUMBER, SYNTAX_STRING,
+    ACCENT, CODE, MARKDOWN_BLOCKQUOTE, MARKDOWN_HEADING, MARKDOWN_LINK, SYNTAX_COMMENT,
+    SYNTAX_KEYWORD, SYNTAX_NUMBER, SYNTAX_STRING,
 };
 use gpui::Rgba;
 use regex::Regex;
@@ -201,14 +201,10 @@ fn markdown_highlights(text: &str) -> Vec<SyntaxHighlight> {
             push(&destination, 3, SYNTAX_COMMENT.into());
         }
     }
-    // Strong before emphasis: `**bold**` is also matched by the emphasis pattern one byte in, and
-    // the lower priority number is what keeps the strong span.
-    for found in md_strong_re().find_iter(text) {
-        push(&found, 3, MARKDOWN_STRONG.into());
-    }
-    for found in md_emphasis_re().find_iter(text) {
-        push(&found, 4, MARKDOWN_EMPHASIS.into());
-    }
+    // No emphasis/strong scans here: this highlighter only runs on fenced code-block bodies
+    // (including ```markdown samples), where `_` and `*` are literal bytes — a filename such as
+    // `comms_stage16_mesh_crypto.svg` must stay one unbroken code token. Prose emphasis is parsed
+    // by the display-map projection, which also enforces CommonMark's intraword underscore rule.
     for found in md_strike_re().find_iter(text) {
         push(&found, 3, SYNTAX_COMMENT.into());
     }
@@ -262,20 +258,6 @@ fn md_link_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
         Regex::new(r"\[([^\]\n]*)\]\(([^)\n]*)\)").expect("valid Markdown link regex")
-    })
-}
-
-fn md_strong_re() -> &'static Regex {
-    static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| {
-        Regex::new(r"\*\*([^*\n]+)\*\*|__([^_\n]+)__").expect("valid Markdown strong regex")
-    })
-}
-
-fn md_emphasis_re() -> &'static Regex {
-    static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| {
-        Regex::new(r"\*([^*\n]+)\*|_([^_\n]+)_").expect("valid Markdown emphasis regex")
     })
 }
 
@@ -422,6 +404,7 @@ mod tests {
 #[cfg(test)]
 mod markdown_tests {
     use super::*;
+    use crate::ui::shell::{MARKDOWN_EMPHASIS, MARKDOWN_STRONG};
 
     fn coloured(text: &str, needle: &str) -> Option<Rgba> {
         let start = text.find(needle)?;
@@ -441,15 +424,7 @@ mod markdown_tests {
     }
 
     #[test]
-    fn markdown_emphasis_code_links_and_markers_get_their_own_colours() {
-        assert_eq!(
-            coloured("plain **bold** plain", "**bold**"),
-            Some(MARKDOWN_STRONG.into())
-        );
-        assert_eq!(
-            coloured("plain *italic* plain", "*italic*"),
-            Some(MARKDOWN_EMPHASIS.into())
-        );
+    fn markdown_code_block_samples_colour_code_links_and_markers_without_emphasis() {
         assert_eq!(
             coloured("run `cargo test` now", "`cargo test`"),
             Some(CODE.into())
@@ -462,15 +437,33 @@ mod markdown_tests {
         assert_eq!(coloured("> quoted", "> "), Some(MARKDOWN_BLOCKQUOTE.into()));
     }
 
-    /// The strong span must win over the emphasis span that the same bytes also spell, or `**bold**`
-    /// is drawn in the emphasis colour one byte inside the delimiter.
+    /// A fenced Markdown sample is still code, so `_` and `*` inside it are literal. In particular
+    /// `[[media/comms_stage16_mesh_crypto.svg]]` must not colour `_stage16_` as emphasis between
+    /// the underscores of one continuous filename.
     #[test]
-    fn a_strong_span_is_not_re_read_as_emphasis() {
-        let text = "**bold**";
+    fn markdown_code_blocks_never_treat_underscores_or_asterisks_as_emphasis() {
+        let text = "- Этап 16 -> ![[media/comms_stage16_mesh_crypto.svg]] **bold** *italic*";
         let spans = highlights(Some("markdown"), text);
-        assert_eq!(spans.len(), 1, "{spans:?}");
-        assert_eq!(spans[0].color, MARKDOWN_STRONG.into());
-        assert_eq!(spans[0].range, 0..8);
+        for needle in ["_stage16_", "**bold**", "*italic*"] {
+            let start = text.find(needle).expect("fixture contains the needle");
+            let range = start..start + needle.len();
+            assert!(
+                spans
+                    .iter()
+                    .all(|span| span.range.end <= range.start || span.range.start >= range.end),
+                "{needle} gained a highlight inside the code sample: {spans:?}"
+            );
+        }
+        let teal: Rgba = MARKDOWN_EMPHASIS.into();
+        let strong: Rgba = MARKDOWN_STRONG.into();
+        assert!(
+            !spans
+                .iter()
+                .any(|span| (span.color == teal || span.color == strong) && span.range.start >= 2),
+            "code sample gained emphasis spans: {spans:?}"
+        );
+        assert_eq!(coloured(text, "_stage16_"), None);
+        assert_eq!(coloured("filename n_name_m", "n_name_m"), None);
     }
 
     /// Prose quotes are not string literals, and a number in a sentence is not code.

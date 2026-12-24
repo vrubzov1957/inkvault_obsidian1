@@ -1277,6 +1277,7 @@ pub(super) fn prepare_editor_row(
         editor_block::InlineMathPlaceholderWidths {
             nbsp: advance('\u{00A0}'),
             narrow_nbsp: advance('\u{202F}'),
+            combining: advance('\u{034F}'),
             ascii: std::array::from_fn(|index| {
                 advance(editor_block::INLINE_MATH_PLACEHOLDER_ASCII[index])
             }),
@@ -1285,6 +1286,7 @@ pub(super) fn prepare_editor_row(
         editor_block::InlineMathPlaceholderWidths {
             nbsp: 0.0,
             narrow_nbsp: 0.0,
+            combining: 0.0,
             ascii: [0.0; editor_block::INLINE_MATH_PLACEHOLDER_ASCII.len()],
         }
     };
@@ -1611,6 +1613,7 @@ pub(super) fn render_editor_block(
                 image,
                 width,
                 height,
+                ..
             } => {
                 // The height ceiling is a number of **text lines**, not a pixel constant
                 // (iteration 97, item 3b). It was `420.0 * ui_zoom`, which is 14 lines: a portrait
@@ -1932,6 +1935,7 @@ pub(super) fn render_editor_block(
                 image,
                 width,
                 height,
+                ..
             } => {
                 let natural_width = width.max(1) as f32;
                 let natural_height = height.max(1) as f32;

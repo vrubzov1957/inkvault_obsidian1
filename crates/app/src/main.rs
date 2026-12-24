@@ -117,7 +117,6 @@ fn main() {
     application.run(move |cx: &mut App| {
         assets::register_bundled_fonts(cx);
         keymap::bind(cx);
-        platform::app_menu::install(cx);
         cx.activate(true);
         bootstrap::launch(
             cx,

@@ -103,6 +103,8 @@ pub struct InlineMathPlaceholderWidths {
     pub nbsp: f32,
     /// U+202F NARROW NO-BREAK SPACE (3 UTF-8 bytes, unbreakable word character in GPUI).
     pub narrow_nbsp: f32,
+    /// U+034F COMBINING GRAPHEME JOINER (2 UTF-8 bytes); measured rather than assumed zero.
+    pub combining: f32,
     /// Advances for [`INLINE_MATH_PLACEHOLDER_ASCII`].
     pub ascii: [f32; INLINE_MATH_PLACEHOLDER_ASCII.len()],
 }
@@ -178,12 +180,103 @@ pub fn inline_math_placeholder(
     if widths.narrow_nbsp.is_finite() && widths.narrow_nbsp > 0.0 {
         tokens.push((INLINE_MATH_PLACEHOLDER_NARROW_NBSP, 3, widths.narrow_nbsp));
     }
-    // The zero-width joiner is always available as byte padding; its width is zero regardless of
-    // the font advance table.
-    tokens.push((INLINE_MATH_PLACEHOLDER_ZERO, 2, 0.0));
+    let combining = if widths.combining.is_finite() && widths.combining > 0.0 {
+        widths.combining
+    } else {
+        0.0
+    };
+    tokens.push((INLINE_MATH_PLACEHOLDER_ZERO, 2, combining));
     if tokens.len() == 1 {
         return None;
     }
+    if bytes > 400 {
+        return inline_math_placeholder_greedy(bytes, target_width, &tokens);
+    }
+
+    // Bounded beam search over exact byte lengths. The old greedy pass chose one density at a
+    // time and could miss the target by several pixels; that error either shrank the picture in
+    // `inline_formula_fit` (`\rightarrow`) or left a gap on the right (`170\text{ мН}`). Each
+    // byte position keeps the few widths closest to the proportional target, and the final state
+    // picks the width closest to the requested one.
+    const BEAM: usize = 16;
+    let mut states: Vec<Vec<(f32, usize)>> = vec![Vec::new(); bytes + 1];
+    // Node 0 is the empty prefix; every other node stores (char, previous node).
+    let mut nodes: Vec<(char, usize)> = vec![('\0', 0)];
+    states[0].push((0.0, 0));
+    for used in 0..=bytes {
+        if states[used].is_empty() {
+            continue;
+        }
+        let ideal = target_width * used as f32 / bytes as f32;
+        let mut candidates = std::mem::take(&mut states[used]);
+        candidates.sort_by(|left, right| {
+            let left_error = (left.0 - ideal).abs();
+            let right_error = (right.0 - ideal).abs();
+            left_error
+                .total_cmp(&right_error)
+                .then_with(|| left.0.total_cmp(&right.0))
+        });
+        let mut kept: Vec<(f32, usize)> = Vec::with_capacity(BEAM);
+        let mut last_key = i32::MIN;
+        for (width, node) in candidates {
+            let key = (width * 100.0).round() as i32;
+            if key == last_key {
+                continue;
+            }
+            last_key = key;
+            kept.push((width, node));
+            if kept.len() >= BEAM {
+                break;
+            }
+        }
+        if used == bytes {
+            // Final widths: choose the closest to the requested target, preferring a width that
+            // does not overshoot on ties so a collapsed picture never gets a needless right gap.
+            let best = kept.into_iter().min_by(|left, right| {
+                let left_error = (left.0 - target_width).abs();
+                let right_error = (right.0 - target_width).abs();
+                left_error
+                    .total_cmp(&right_error)
+                    .then_with(|| left.0.total_cmp(&right.0))
+            });
+            let (_, best_node) = best?;
+            let mut chars = Vec::with_capacity(bytes);
+            let mut node = best_node;
+            while node != 0 {
+                let (ch, previous) = *nodes.get(node)?;
+                chars.push(ch);
+                node = previous;
+            }
+            chars.reverse();
+            let placeholder: String = chars.into_iter().collect();
+            return (placeholder.len() == bytes).then_some(placeholder);
+        }
+        for &(width, node) in &kept {
+            for &(ch, token_bytes, token_width) in &tokens {
+                let next = used + token_bytes;
+                if next > bytes {
+                    continue;
+                }
+                if node == 0 && ch == INLINE_MATH_PLACEHOLDER_ZERO {
+                    continue;
+                }
+                let node_index = nodes.len();
+                nodes.push((ch, node));
+                states[next].push((width + token_width, node_index));
+            }
+        }
+    }
+    None
+}
+
+/// Fallback for very long formulas: the historical density greedy pass, kept so a pathological
+/// source cannot allocate a large search table on the prepaint path. The beam search above owns
+/// every normal inline formula, where width accuracy is visible.
+fn inline_math_placeholder_greedy(
+    bytes: usize,
+    target_width: f32,
+    tokens: &[(char, usize, f32)],
+) -> Option<String> {
     let mut out = String::with_capacity(bytes);
     let mut remaining_bytes = bytes;
     let mut remaining_width = target_width;
@@ -191,15 +284,14 @@ pub fn inline_math_placeholder(
         let ideal_density = remaining_width / remaining_bytes as f32;
         let mut best: Option<(char, usize, f32)> = None;
         let mut best_score = f32::INFINITY;
-        for &(ch, token_bytes, token_width) in &tokens {
+        for &(ch, token_bytes, token_width) in tokens {
             if token_bytes > remaining_bytes {
                 continue;
             }
             if out.is_empty() && ch == INLINE_MATH_PLACEHOLDER_ZERO {
                 continue;
             }
-            let density = token_width / token_bytes as f32;
-            let score = (density - ideal_density).abs();
+            let score = (token_width / token_bytes as f32 - ideal_density).abs();
             if score < best_score {
                 best_score = score;
                 best = Some((ch, token_bytes, token_width));
@@ -2505,6 +2597,7 @@ mod tests {
         InlineMathPlaceholderWidths {
             nbsp: 4.4,
             narrow_nbsp: 1.8,
+            combining: 0.0,
             ascii: [4.2, 4.6, 5.6, 8.7, 9.6, 9.8, 14.2, 15.6],
         }
     }
@@ -2518,7 +2611,7 @@ mod tests {
                 } else if ch == '\u{202F}' {
                     widths.narrow_nbsp
                 } else if ch == '\u{034F}' {
-                    0.0
+                    widths.combining
                 } else {
                     INLINE_MATH_PLACEHOLDER_ASCII
                         .iter()

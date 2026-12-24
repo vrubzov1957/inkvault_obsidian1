@@ -1,5 +1,35 @@
 # Changelog
 
+## Iteration 128 — formula scripts, reveal, i18n, Nexus/Rex themes, image zoom, Git copy menus — 2026-12-24
+
+- **Formula scripts and baseline alignment.** LaTeX is normalised before parsing (`{}` before a
+  leading `^`, `_` or `'` outside `\text{…}`), so `$^\circ\text{C}$` and `$^\circ$` render in
+  rows and tables. Formula rasters carry a baseline fraction from the TeX box; the overlay aligns
+  them to the surrounding text baseline inside a clamp. ADR-0296.
+- **Formula width fitting.** Inline placeholders now use a byte-exact bounded beam search, and a
+  collapsed picture keeps its natural width when the placeholder undershoots by ≤3 px, fixing tiny
+  `\rightarrow` and right-hand gaps after `170 мН` / `I_{sp} = 2500 с`. U+034F is measured.
+- **Caret reveal.** A painted row is recognised as wrapped from its own line height even when the
+  shaped pass is stale, so a visible continuation row no longer scrolls to the block top; cut and
+  Markdown formatting commands route through `platform_edit_applied` and reveal the caret.
+- **Localisation.** Empty tab title uses `tr("New tab")`; the macOS app menu and Dock menu are
+  installed after `set_language` and rebuilt when Settings changes language.
+- **Markdown code blocks.** Strong/emphasis scans are removed from `markdown_highlights`, so
+  `_stage16_` inside filenames and `n_name_m` stay literal in fenced code while prose emphasis is
+  unchanged.
+- **Nexus/Rex themes and Settings.** Imported 41 Rex and 3 legacy Nexus themes with tab/contrast
+  invariants adapted and registered; Appearance uses horizontal preview rails (live `Aa`, terminal
+  and colour dots); Settings navigation rows get coloured gradient SVG icon tiles from Nexus.
+  Horizon is the first card in both rails, and a rail consumes its wheel gesture so reading it
+  does not scroll the Settings page vertically.
+- **Image viewer zoom and pan.** Wheel zoom (up enlarges, down shrinks), `−` / percentage / `+`
+  corner controls, reset-on-percentage and localized tooltips; bounds 0.1–8.0 relative to fit.
+  When the picture overflows the viewport, left-drag pans it within the margin: an open hand
+  cursor shows it can pan and a closed hand appears while dragging; dragging out to the backdrop
+  does not close the viewer.
+- **Git preview copy menus.** Right-clicking a Git changes row or Git history row opens the copy
+  menu at the pointer with "Copy relative path" / "Copy commit hash".
+
 ## Iteration 127 — HiDPI SVG and formula rasters, logical image size — 2026-12-24
 
 - **Logical image size, HiDPI samples on the decode worker.** `InlineImageState::Ready` now stores

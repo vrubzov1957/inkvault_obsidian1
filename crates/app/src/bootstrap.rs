@@ -356,6 +356,7 @@ pub fn launch(cx: &mut App, options: LaunchOptions) {
     // registry beside it: it is installed before the first frame, and the language it is given is the
     // *persisted request*, which the layer resolves to a language this build can actually draw.
     crate::i18n::set_language(settings.language);
+    crate::platform::app_menu::install(cx);
     install_dock_menu(&settings, cx);
     // Before any window: a vault lock publishes the port this endpoint listens on, and a record that
     // named a port nobody bound would offer the reader a switch that cannot work (iteration 95).
@@ -444,6 +445,7 @@ pub fn reopen_main_window(cx: &mut App) {
     // The language travels with the settings for the same reason the vault does: a window that
     // outlived a settings edit must come back in the language the file now asks for.
     crate::i18n::set_language(settings.language);
+    crate::platform::app_menu::install(cx);
     install_dock_menu(&settings, cx);
     open_main_window_with(settings, diagnostics_enabled(), false, cx);
 }

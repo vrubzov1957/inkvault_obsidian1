@@ -66,10 +66,15 @@ impl ThemeRegistry {
             .values()
             .map(|theme| ThemeMeta::from(theme.as_ref()))
             .collect::<Vec<_>>();
+        // Iteration 128 follow-up: Horizon is the default family, so its variants lead both the
+        // light and the dark rail; the rest of each appearance follows by name.
         themes.sort_by(|left, right| {
             left.appearance
                 .sort_key()
                 .cmp(&right.appearance.sort_key())
+                .then_with(|| {
+                    u8::from(left.family != "Horizon").cmp(&u8::from(right.family != "Horizon"))
+                })
                 .then_with(|| left.name.to_lowercase().cmp(&right.name.to_lowercase()))
         });
         themes

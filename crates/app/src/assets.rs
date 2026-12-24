@@ -169,6 +169,40 @@ impl AssetSource for Assets {
                 Some(include_bytes!("../assets/icons/find-replace-down.svg"))
             }
             "icons/code.svg" => Some(include_bytes!("../assets/icons/code.svg")),
+            "icons/settings-general.svg" => {
+                Some(include_bytes!("../assets/icons/settings-general.svg"))
+            }
+            "icons/settings-appearance.svg" => {
+                Some(include_bytes!("../assets/icons/settings-appearance.svg"))
+            }
+            "icons/settings-themes.svg" => {
+                Some(include_bytes!("../assets/icons/settings-themes.svg"))
+            }
+            "icons/settings-terminal.svg" => {
+                Some(include_bytes!("../assets/icons/settings-terminal.svg"))
+            }
+            "icons/settings-shell.svg" => {
+                Some(include_bytes!("../assets/icons/settings-shell.svg"))
+            }
+            "icons/settings-search.svg" => {
+                Some(include_bytes!("../assets/icons/settings-search.svg"))
+            }
+            "icons/settings-shortcuts.svg" => {
+                Some(include_bytes!("../assets/icons/settings-shortcuts.svg"))
+            }
+            "icons/settings-ergonomics.svg" => {
+                Some(include_bytes!("../assets/icons/settings-ergonomics.svg"))
+            }
+            "icons/settings-ai.svg" => Some(include_bytes!("../assets/icons/settings-ai.svg")),
+            "icons/settings-about.svg" => {
+                Some(include_bytes!("../assets/icons/settings-about.svg"))
+            }
+            "icons/settings-debug.svg" => {
+                Some(include_bytes!("../assets/icons/settings-debug.svg"))
+            }
+            "icons/settings-history.svg" => {
+                Some(include_bytes!("../assets/icons/settings-history.svg"))
+            }
             "icons/InkVault.png" => Some(include_bytes!("../assets/icons/InkVault.png")),
             "themes/inkvault-classic.json" => {
                 Some(include_bytes!("../assets/themes/inkvault-classic.json"))

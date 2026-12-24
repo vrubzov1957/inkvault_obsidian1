@@ -226,6 +226,7 @@ fn table_placeholder_widths(
     editor_block::InlineMathPlaceholderWidths {
         nbsp: advance('\u{00A0}'),
         narrow_nbsp: advance('\u{202F}'),
+        combining: advance('\u{034F}'),
         ascii: std::array::from_fn(|index| {
             advance(editor_block::INLINE_MATH_PLACEHOLDER_ASCII[index])
         }),
@@ -365,6 +366,7 @@ mod tests {
         let widths = editor_block::InlineMathPlaceholderWidths {
             nbsp: 4.4,
             narrow_nbsp: 1.8,
+            combining: 0.0,
             ascii: [4.2, 4.6, 5.6, 8.7, 9.6, 9.8, 14.2, 15.6],
         };
         let parts = [

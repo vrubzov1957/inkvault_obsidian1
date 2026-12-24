@@ -1021,5 +1021,11 @@
   "PNG": "PNG",
   "SVG": "SVG",
   "↑/↓ previews revisions · ▶ restores locally": "↑/↓ — просмотр ревизий · ▶ — восстановить локально",
-  "↑↓ select   Enter open   Tab narrow": "↑↓ выбор   Enter открыть   Tab сузить"
+  "↑↓ select   Enter open   Tab narrow": "↑↓ выбор   Enter открыть   Tab сузить",
+  "New tab": "Новая вкладка",
+  "Zoom in": "Увеличить",
+  "Zoom out": "Уменьшить",
+  "Reset zoom": "Сбросить масштаб",
+  "Copy commit hash": "Копировать хеш коммита",
+  "Copied commit hash": "Хеш коммита скопирован"
 }

@@ -7,6 +7,7 @@
 
 use super::*;
 use crate::i18n::{tr, tr_args};
+use gpui::ScrollHandle;
 use inkvault_core::session::Language;
 
 /// Standalone settings root. Settings keep their own presentation state, while every mutation is
@@ -89,6 +90,11 @@ pub struct SettingsWindow {
     /// "Initializing…" while that is true and re-read the answer a moment later, instead of showing
     /// the pre-init state until the reader happens to move the pointer.
     git_init_pending: bool,
+    /// Horizontal scroll positions of the two theme rails (iteration 128, item 8). The theme
+    /// cards used to be two vertical lists; with 50 built-in variants that pushed every other
+    /// Appearance control far below the fold, so each appearance is a single horizontal rail.
+    theme_light_scroll: ScrollHandle,
+    theme_dark_scroll: ScrollHandle,
     _theme_appearance_subscription: gpui::Subscription,
 }
 
@@ -412,6 +418,25 @@ impl SettingsWindow {
     }
 }
 
+/// The gradient tile and glyph for one Settings navigation row (iteration 128, item 8).
+///
+/// The colours are the saturated identity pairs of the Nexus/Rex settings sidebar rather than
+/// theme tokens, so the tiles stay vivid in every palette and light/dark mode.
+fn settings_section_icon(section: SettingsSection) -> (u32, u32, &'static str) {
+    match section {
+        SettingsSection::General => (0x6d5ef8ff, 0x22d3eeff, icons::SETTINGS_GENERAL),
+        SettingsSection::Appearance => (0xf59e0bff, 0xec4899ff, icons::SETTINGS_APPEARANCE),
+        SettingsSection::Interface => (0x06b6d4ff, 0xa855f7ff, icons::SETTINGS_THEMES),
+        SettingsSection::Editor => (0x10b981ff, 0x3b82f6ff, icons::SETTINGS_TERMINAL),
+        SettingsSection::FilesAndLinks => (0xf472b6ff, 0x8b5cf6ff, icons::SETTINGS_SHELL),
+        SettingsSection::UserDictionary => (0x14b8a6ff, 0x6366f1ff, icons::SETTINGS_SEARCH),
+        SettingsSection::Hotkeys => (0x64748bff, 0x94a3b8ff, icons::SETTINGS_SHORTCUTS),
+        SettingsSection::CorePlugins => (0x6366f1ff, 0x06b6d4ff, icons::SETTINGS_ERGONOMICS),
+        SettingsSection::CommunityPlugins => (0xfb7185ff, 0xf59e0bff, icons::SETTINGS_AI),
+        SettingsSection::About => (0x0ea5e9ff, 0x6366f1ff, icons::SETTINGS_ABOUT),
+    }
+}
+
 fn validate_tts_manifest_exports(
     manifest: &crate::plugins::manifest::PluginManifest,
     exports: &[inkvault_plugin_runtime::TtsProviderInfo],
@@ -571,6 +596,8 @@ impl SettingsWindow {
             last_commit: None,
             last_commit_in_flight: false,
             git_init_pending: false,
+            theme_light_scroll: ScrollHandle::new(),
+            theme_dark_scroll: ScrollHandle::new(),
             _theme_appearance_subscription: theme_appearance_subscription,
         }
     }
@@ -2391,17 +2418,19 @@ impl SettingsWindow {
         cx: &mut Context<Self>,
     ) -> gpui::Stateful<gpui::Div> {
         let active = self.section == section;
+        let (from, to, icon_path) = settings_section_icon(section);
         let mut row = div()
             .id(SharedString::from(format!(
                 "standalone-settings-nav-{section:?}"
             )))
             .h(rems(34.0 / 16.0))
-            .px_3()
+            .px_2()
             .rounded_md()
             .cursor_pointer()
             .hover(|style| style.bg(BG_HOVER))
             .flex()
             .items_center()
+            .gap_2()
             .text_size(ui_text_px(&self.settings, 12.0))
             .text_color(if active { TEXT } else { TEXT_CHROME })
             .on_click(cx.listener(move |this, _, _, cx| {
@@ -2410,7 +2439,23 @@ impl SettingsWindow {
         if active {
             row = row.bg(BG_SELECTED);
         }
-        row.child(section.title())
+        row.child(
+            div()
+                .size(rems(24.0 / 16.0))
+                .flex_none()
+                .rounded(rems(6.5 / 16.0))
+                .flex()
+                .items_center()
+                .justify_center()
+                .bg(gpui::linear_gradient(
+                    135.0,
+                    gpui::linear_color_stop(gpui::rgba(from), 0.0),
+                    gpui::linear_color_stop(gpui::rgba(to), 1.0),
+                )
+                .color_space(gpui::ColorSpace::Oklab))
+                .child(icons::icon(icon_path, 12.5, gpui::rgba(0xffff_ffff))),
+        )
+        .child(section.title())
     }
 
     fn font_control(&self, target: FontSettingTarget, cx: &mut Context<Self>) -> gpui::Div {
@@ -2620,6 +2665,10 @@ impl SettingsWindow {
     fn choose_language(&mut self, language: Language, cx: &mut Context<Self>) {
         crate::i18n::set_language(language);
         self.settings.language = crate::i18n::language();
+        // The native menu and Dock menu are built once from translated labels, so the language
+        // switch has to rebuild them or macOS keeps showing the previous language until restart.
+        crate::platform::app_menu::install(cx);
+        crate::bootstrap::install_dock_menu(&self.settings, cx);
         self.apply_to_workspace(cx);
         cx.notify();
     }
@@ -2662,6 +2711,9 @@ impl SettingsWindow {
             theme::ThemeAppearance::Dark => self.settings.theme.dark == meta.name,
         };
         let active = active_name == meta.name;
+        let name = meta.name.clone();
+        let appearance = meta.appearance;
+        let colors = meta.colors;
         let source_label = match &meta.source {
             theme::ThemeSource::User(path) => {
                 path.file_name().and_then(|name| name.to_str()).map_or_else(
@@ -2675,73 +2727,104 @@ impl SettingsWindow {
             Some(author) => format!("{} · {author} · {source_label}", meta.family),
             None => format!("{} · {source_label}", meta.family),
         };
-        let name = meta.name.clone();
-        let appearance = meta.appearance;
-        let background = meta.background;
-        let accent = meta.accent;
-        let foreground = meta.foreground;
-        let mut card = div()
+        let dots = [
+            colors.accent,
+            colors.success,
+            colors.warning,
+            colors.error,
+            colors.info,
+            colors.link,
+            colors.markdown_heading,
+            colors.markdown_strong,
+            colors.markdown_emphasis,
+            colors.markdown_code,
+            colors.syntax_keyword,
+            colors.syntax_number,
+        ];
+        div()
             .id(SharedString::from(format!("settings-theme-{}", meta.name)))
-            .w_full()
-            .min_h(rems(54.0 / 16.0))
-            .px_3()
-            .py_2()
-            .rounded_md()
-            .border_1()
-            .border_color(if selected { ACCENT } else { BORDER })
+            .w(rems(148.0 / 16.0))
+            .flex_none()
+            .p_1()
+            .rounded_lg()
             .cursor_pointer()
             .hover(|style| style.bg(BG_HOVER))
             .flex()
-            .items_center()
-            .gap_3()
+            .flex_col()
+            .gap_1()
+            .tooltip(move |_, app| {
+                app.new(|_| ControlTooltip {
+                    text: SharedString::from(detail.clone()),
+                })
+                .into()
+            })
             .on_click(cx.listener(move |this, _, _, cx| {
                 this.preview_theme_variant(appearance, name.clone(), cx)
-            }));
-        if selected {
-            card = card.bg(BG_SELECTED);
-        }
-        card.child(
-            div()
-                .w(rems(50.0 / 16.0))
-                .h(rems(30.0 / 16.0))
-                .flex_none()
-                .rounded_sm()
-                .border_1()
-                .border_color(BORDER)
-                .overflow_hidden()
-                .flex()
-                .child(div().flex_1().h_full().bg(background))
-                .child(div().w(rems(10.0 / 16.0)).h_full().bg(accent))
-                .child(div().w(rems(10.0 / 16.0)).h_full().bg(foreground)),
-        )
-        .child(
-            div()
-                .flex_1()
-                .min_w(rems(0.0 / 16.0))
-                .flex()
-                .flex_col()
-                .gap_1()
-                .child(
-                    div()
-                        .overflow_hidden()
-                        .whitespace_nowrap()
-                        .text_size(ui_text_px(&self.settings, 11.5))
-                        .text_color(if active { ACCENT } else { TEXT })
-                        .child(if active {
-                            format!("{} · active", meta.name)
-                        } else {
-                            meta.name
-                        }),
-                )
-                .child(
-                    div()
-                        .overflow_hidden()
-                        .whitespace_nowrap()
-                        .text_size(ui_text_px(&self.settings, 9.5))
-                        .text_color(TEXT_MUTED)
-                        .child(detail),
-                ),
-        )
+            }))
+            .child(
+                div()
+                    .w_full()
+                    .h(rems(82.0 / 16.0))
+                    .rounded_md()
+                    .border_1()
+                    // The selected variant wears the accent ring, like the reference theme rail;
+                    // the applied one is named in the accent colour underneath.
+                    .border_color(if selected { ACCENT } else { BORDER })
+                    .bg(colors.background)
+                    .px_2()
+                    .py_2()
+                    .flex()
+                    .flex_col()
+                    .justify_between()
+                    .child(
+                        div()
+                            .flex()
+                            .items_start()
+                            .justify_between()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .text_size(ui_text_px(&self.settings, 21.0))
+                                    .text_color(colors.text)
+                                    .child("Aa"),
+                            )
+                            .child(
+                                div()
+                                    .mt_1()
+                                    .px_2()
+                                    .py_1()
+                                    .rounded(rems(5.0 / 16.0))
+                                    .border_1()
+                                    .border_color(colors.border)
+                                    .bg(colors.tab_inactive_background)
+                                    .flex()
+                                    .items_center()
+                                    .gap_1()
+                                    .child(
+                                        div()
+                                            .text_size(px(8.5))
+                                            .text_color(colors.text_muted)
+                                            .child("› —"),
+                                    )
+                                    .child(div().w(px(1.5)).h(px(10.0)).bg(colors.accent)),
+                            ),
+                    )
+                    .child(
+                        div().flex().items_center().gap(px(4.0)).children(
+                            dots.into_iter()
+                                .map(|color| div().size(px(5.0)).rounded_full().bg(color)),
+                        ),
+                    ),
+            )
+            .child(
+                div()
+                    .px_1()
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .text_size(ui_text_px(&self.settings, 10.0))
+                    .text_color(if active { ACCENT } else { TEXT_CHROME })
+                    .child(meta.name),
+            )
     }
 
     fn theme_controls(&self, cx: &mut Context<Self>) -> gpui::Div {
@@ -2752,8 +2835,34 @@ impl SettingsWindow {
             .map(|path| path.display().to_string())
             .unwrap_or_else(|| "application config directory unavailable".into());
 
-        let mut light_list = div().w_full().flex().flex_col().gap_2();
-        let mut dark_list = div().w_full().flex().flex_col().gap_2();
+        // Iteration 128, item 8: one horizontal rail per appearance, like the Nexus/Rex theme
+        // pickers. `overflow_x_scroll` lets GPUI turn the vertical wheel delta into horizontal
+        // travel, so a plain mouse wheel scrolls the rail without a horizontal gesture. The
+        // rail's own wheel handler stops propagation after its scroll listener runs, otherwise
+        // the outer `settings-window-content-scroll` also consumes the same wheel event and
+        // scrolls the whole settings page vertically while the reader is browsing themes.
+        let mut light_list = div()
+            .id("settings-theme-light-rail")
+            .w_full()
+            .overflow_x_scroll()
+            .track_scroll(&self.theme_light_scroll)
+            .on_scroll_wheel(|_: &gpui::ScrollWheelEvent, _, cx| cx.stop_propagation())
+            .flex()
+            .flex_row()
+            .items_start()
+            .gap_3()
+            .pb_2();
+        let mut dark_list = div()
+            .id("settings-theme-dark-rail")
+            .w_full()
+            .overflow_x_scroll()
+            .track_scroll(&self.theme_dark_scroll)
+            .on_scroll_wheel(|_: &gpui::ScrollWheelEvent, _, cx| cx.stop_propagation())
+            .flex()
+            .flex_row()
+            .items_start()
+            .gap_3()
+            .pb_2();
         for meta in themes {
             let appearance = meta.appearance;
             let card = self.theme_variant_card(meta, &active_name, cx);

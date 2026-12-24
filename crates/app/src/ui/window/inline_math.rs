@@ -69,6 +69,66 @@ pub(super) struct InlineMathPicture {
     /// left-aligned in its span because the span already has the picture's width; a legacy
     /// (table/revealed fallback) picture stays centred in its wider LaTeX span.
     pub collapsed: bool,
+    /// Fraction of the raster height above the TeX baseline, when the raster is a formula.
+    pub baseline_fraction: Option<f32>,
+}
+
+/// How large to draw a formula inside its span, keeping a collapsed picture at its natural width
+/// when the placeholder undershot by at most the tolerance (otherwise a 1–2 px rounding error in
+/// the placeholder would shrink the whole formula, which is how `\rightarrow` became tiny).
+#[must_use]
+pub(super) fn inline_formula_draw_size(
+    natural_width: f32,
+    natural_height: f32,
+    span_width: f32,
+    line_height: f32,
+    collapsed: bool,
+) -> Option<(f32, f32)> {
+    if !natural_width.is_finite()
+        || !natural_height.is_finite()
+        || !span_width.is_finite()
+        || !line_height.is_finite()
+        || natural_width <= 0.0
+        || natural_height <= 0.0
+        || span_width <= 0.0
+        || line_height <= 0.0
+    {
+        return None;
+    }
+    if collapsed && natural_width <= span_width + 3.0 {
+        let scale = (line_height / natural_height).min(1.0);
+        if scale <= 0.0 {
+            return None;
+        }
+        return Some((
+            (natural_width * scale).max(1.0),
+            (natural_height * scale).max(1.0),
+        ));
+    }
+    inline_formula_fit(natural_width, natural_height, span_width, line_height)
+}
+
+/// Top edge for an inline picture inside a line band of `band` pixels starting at `rect_top`.
+///
+/// A formula with a known baseline fraction sits on the text baseline (`baseline_offset` from the
+/// band top), clamped to the band so no glyph is clipped. A non-formula picture, or a malformed
+/// fraction, keeps the previous vertical centring.
+#[must_use]
+pub(super) fn inline_formula_top(
+    rect_top: f32,
+    band: f32,
+    baseline_offset: f32,
+    picture_height: f32,
+    baseline_fraction: Option<f32>,
+) -> f32 {
+    let max_top = rect_top + (band - picture_height).max(0.0);
+    match baseline_fraction {
+        Some(fraction) if fraction.is_finite() => {
+            let fraction = fraction.clamp(0.0, 1.0);
+            (rect_top + baseline_offset - picture_height * fraction).clamp(rect_top, max_top)
+        }
+        _ => rect_top + (band - picture_height) / 2.0,
+    }
 }
 
 /// How large to draw a formula inside a span of `span_width` × `line_height`.
@@ -328,11 +388,12 @@ pub(super) fn inline_math_overlay(
                     else {
                         continue;
                     };
-                    let Some((width, height)) = inline_formula_fit(
+                    let Some((width, height)) = inline_formula_draw_size(
                         picture.width as f32,
                         picture.height as f32,
                         f32::from(target.size.width),
                         line_height,
+                        picture.collapsed,
                     ) else {
                         continue;
                     };
@@ -351,10 +412,16 @@ pub(super) fn inline_math_overlay(
                             mask,
                         ));
                     }
-                    // Centred in the line box rather than baseline-aligned: the raster carries its
-                    // own padding, so its baseline is not the text's, and centring is the only
-                    // alignment that keeps a tall formula and a short one on the same optical line.
-                    let top = target.top() + (band - px(height)) / 2.0;
+                    // Align a formula raster to the surrounding text baseline when the worker
+                    // supplied the baseline fraction; clamp to the line band so tall or short
+                    // formulas never paint outside their row. Non-formula pictures stay centred.
+                    let top = px(inline_formula_top(
+                        f32::from(target.top()),
+                        line_height,
+                        f32::from(layout.baseline_offset()),
+                        height,
+                        picture.baseline_fraction,
+                    ));
                     let left = px(inline_formula_picture_left(
                         f32::from(target.left()),
                         f32::from(target.size.width),
@@ -412,6 +479,7 @@ pub(super) fn inline_math_pictures(
             image,
             width,
             height,
+            baseline_fraction,
         } = state
         {
             let (bleed_left, bleed_right) =
@@ -424,6 +492,7 @@ pub(super) fn inline_math_pictures(
                 bleed_left,
                 bleed_right,
                 collapsed: span.collapsed,
+                baseline_fraction,
             });
         }
     }
@@ -462,6 +531,42 @@ mod tests {
         // The bleed follows the line rather than a fixed device-pixel fringe.
         assert!(inline_formula_mask_bleed(34.0) > inline_formula_mask_bleed(17.0));
         assert_eq!(inline_formula_mask_bleed(0.0), 1.0);
+    }
+
+    /// A collapsed formula whose placeholder undershot by at most 3 px keeps its natural width
+    /// instead of shrinking the whole raster (the `\rightarrow` report), while a genuine overflow
+    /// still fits the span.
+    #[test]
+    fn a_collapsed_formula_keeps_natural_width_within_the_placeholder_tolerance() {
+        let (width, height) = inline_formula_draw_size(17.0, 14.0, 18.5, 24.0, true).expect("fits");
+        assert_eq!((width, height), (17.0, 14.0));
+        let (shrunk_width, _) =
+            inline_formula_draw_size(80.0, 20.0, 40.0, 24.0, true).expect("fits");
+        assert!(shrunk_width <= 40.001, "{shrunk_width}");
+        // Non-collapsed pictures keep the historical centred fit.
+        let (legacy_width, _) =
+            inline_formula_draw_size(80.0, 20.0, 40.0, 24.0, false).expect("fits");
+        assert!(legacy_width <= 40.001, "{legacy_width}");
+        assert!(inline_formula_draw_size(0.0, 20.0, 40.0, 24.0, true).is_none());
+    }
+
+    /// A formula raster is placed on the surrounding text baseline (using its TeX baseline
+    /// fraction) and clamped inside the line band so tall pictures are never clipped.
+    #[test]
+    fn a_formula_raster_sits_on_the_text_baseline_and_stays_inside_the_band() {
+        // top 10, band 24, baseline offset 18, height 16, fraction 0.75:
+        // top = 10 + 18 - 16 * 0.75 = 16, which lies between rect_top (10) and max_top (18).
+        assert_eq!(inline_formula_top(10.0, 24.0, 18.0, 16.0, Some(0.75)), 16.0);
+        // Near the top the formula clamps to the band top rather than painting above the row.
+        assert_eq!(inline_formula_top(10.0, 24.0, 2.0, 16.0, Some(0.9)), 10.0);
+        // Near the bottom it clamps to the band bottom.
+        assert_eq!(inline_formula_top(10.0, 24.0, 30.0, 16.0, Some(0.2)), 18.0);
+        // A non-formula or malformed fraction keeps the previous vertical centring.
+        assert_eq!(inline_formula_top(10.0, 24.0, 18.0, 16.0, None), 14.0);
+        assert_eq!(
+            inline_formula_top(10.0, 24.0, 18.0, 16.0, Some(f32::NAN)),
+            14.0
+        );
     }
 
     /// The reader's second report: `($\sum |I + iQ|^2$)` lost the brackets because the cover's

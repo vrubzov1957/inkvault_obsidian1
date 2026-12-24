@@ -1914,6 +1914,8 @@ impl WorkspaceWindow {
                     let open_path = path.clone();
                     let open_weak = weak.clone();
                     let tooltip_weak = weak.clone();
+                    let context_weak = weak.clone();
+                    let context_path = path.clone();
                     let row_target = hover_target.clone();
                     let tooltip_key_hover = format!("git-change-tooltip:{path}");
                     let tooltip_path = path.clone();
@@ -1928,6 +1930,15 @@ impl WorkspaceWindow {
                         .text_size(row_text_size)
                         .when(is_active, |row| row.bg(BG_SELECTED))
                         .hover(|style| style.bg(BG_HOVER))
+                        .on_mouse_down(MouseButton::Right, move |event, _, app| {
+                            let _ = context_weak.update(app, |this, cx| {
+                                this.open_context_menu(
+                                    ContextMenuTarget::GitChange(context_path.clone()),
+                                    event.position,
+                                );
+                                cx.notify();
+                            });
+                        })
                         .on_hover(move |hovered, window, app| {
                             let _ = tooltip_weak.update(app, |this, cx| {
                                 if *hovered {
@@ -2634,6 +2645,8 @@ impl WorkspaceWindow {
                     };
                     let preview_weak = weak.clone();
                     let restore_weak = weak.clone();
+                    let context_weak = weak.clone();
+                    let context_oid = entry.oid.clone();
                     div()
                         .id(SharedString::from(format!("git-history-row-{index}")))
                         .w_full()
@@ -2649,6 +2662,16 @@ impl WorkspaceWindow {
                         .on_click(move |_, _, app| {
                             let _ = preview_weak.update(app, |this, cx| {
                                 this.request_git_preview(oid_for_preview.clone(), false, cx);
+                            });
+                        })
+                        .on_mouse_down(MouseButton::Right, move |event, _, app| {
+                            app.stop_propagation();
+                            let _ = context_weak.update(app, |this, cx| {
+                                this.open_context_menu(
+                                    ContextMenuTarget::GitHistory(context_oid.clone()),
+                                    event.position,
+                                );
+                                cx.notify();
                             });
                         })
                         .child(

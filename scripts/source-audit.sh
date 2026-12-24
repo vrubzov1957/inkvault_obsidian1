@@ -1285,7 +1285,7 @@ check "Tab and Shift-Tab stay in EditorAdapter with regression coverage" bash -c
 # minimap fidelity correction, reading-position stability, and the next handbook editor slice.
 check "native app identity and title are explicit" bash -c 'gq -q "app_id: Some(\"io.inkvault.app\".into())" crates/app/src/bootstrap.rs && gq -q "title: Some(\"InkVault\".into())" crates/app/src/bootstrap.rs && gq -q "set_window_title(\"InkVault\")" crates/app/src/ui/window'
 check "native menu exposes settings vault manager find link and zoom" bash -c 'gq -q "Settings…" crates/app/src/platform/app_menu.rs && gq -q "Vault Manager…" crates/app/src/platform/app_menu.rs && gq -q "Find in Note" crates/app/src/platform/app_menu.rs && gq -q "Open Link" crates/app/src/platform/app_menu.rs && gq -q "Zoom In" crates/app/src/platform/app_menu.rs'
-check "native application menu is installed before launch" bash -c 'gq -q "platform::app_menu::install(cx)" crates/app/src/main.rs && gq -q "cx.activate(true)" crates/app/src/main.rs'
+check "native application menu is installed before launch" bash -c 'gq -q "platform::app_menu::install(cx)" crates/app/src/bootstrap.rs && gq -q "cx.activate(true)" crates/app/src/main.rs'
 check "application zoom is persisted bounded and uses GPUI rem scaling" bash -c 'gq -q "pub ui_zoom: f32" crates/core/src/session.rs && gq -q "UI_ZOOM_MIN" crates/core/src/session.rs && gq -q "window.set_rem_size" crates/app/src/ui/window && grep -q -e "Cmd/Ctrl+=" -e "cmd-=" crates/app/src/keymap.rs'
 check "SVG icon sizing participates in rem zoom" grep_q 'rems\(size / 16\.0\)' crates/app/src/ui/icons.rs
 check "reading mode preserves physical source-line anchor" bash -c 'gq -A24 "fn toggle_reading_mode" crates/app/src/ui/window | grep -q "source_line_for_block_index" && gq -A24 "fn toggle_reading_mode" crates/app/src/ui/window | grep -q "pending_scroll_source_line = Some(top_source_line)"'
@@ -9934,7 +9934,7 @@ PY86A'
 
 check "Iteration 86 a fenced Markdown block is highlighted as Markdown" bash -c '
   gq -q "a_markdown_fence_is_highlighted_as_markdown" crates/app/src/ui/syntax.rs &&
-  gq -q "markdown_emphasis_code_links_and_markers_get_their_own_colours" crates/app/src/ui/syntax.rs &&
+  gq -q "markdown_code_block_samples_colour_code_links_and_markers_without_emphasis" crates/app/src/ui/syntax.rs &&
   python3 -S - <<"PY86B"
 from pathlib import Path
 source = Path("crates/app/src/ui/syntax.rs").read_text(encoding="utf-8")
@@ -9944,9 +9944,11 @@ assert "\"md\" | \"markdown\" => Some(\"markdown\")" in source, "the aliases a f
 assert "Some(\"markdown\") => Family::Markdown" in source, "the alias resolves to the family"
 # Every construct the family claims has its own scanner, and the plain-prose test keeps the set from
 # swallowing text that is not syntax.
+# Iteration 128 removed the strong/emphasis scans from `markdown_highlights`: fenced code
+# keeps `_` and `*` literal, while prose emphasis stays in the display map.
 for scanner in (
     "md_comment_re", "md_inline_code_re", "md_heading_re", "md_quote_marker_re",
-    "md_list_marker_re", "md_link_re", "md_strong_re", "md_emphasis_re", "md_strike_re",
+    "md_list_marker_re", "md_link_re", "md_strike_re",
 ):
     assert scanner + "()" in source, scanner + " is not wired into the family"
 assert "fn markdown_prose_keeps_its_quotes_and_numbers_plain" in source
@@ -13004,7 +13006,7 @@ from pathlib import Path
 import re
 
 # Two literals stay literals on purpose: a product name and a protocol acronym are not translated.
-ALLOWED = {"InkVault", "PROXY"}
+ALLOWED = {"InkVault", "PROXY", "Aa"}  # "Aa" is the theme preview glyph, not a label
 bad = []
 for path in sorted(Path("crates/app/src").rglob("*.rs")):
     text = path.read_text()
@@ -15611,7 +15613,7 @@ assert "## Iteration 126 " in Path("CHANGELOG.md").read_text(encoding="utf-8")
 assert Path("docs/working/inkvault-iteration-126-worklog.md").is_file()
 report = Path("docs/iteration_reports/inkvault-iteration-126-report.md").read_text(encoding="utf-8")
 assert "## Status" in report and re.search(r"\*\*(SUCCESS|PARTIAL|BLOCKED)\*\*", report)
-assert "0.1.127" in Path("Cargo.toml").read_text(encoding="utf-8")
+assert "0.1.128" in Path("Cargo.toml").read_text(encoding="utf-8")
 print("ok")
 PY126A'
 
@@ -15663,10 +15665,90 @@ assert "## Iteration 127 " in Path("CHANGELOG.md").read_text(encoding="utf-8")
 assert Path("docs/working/inkvault-iteration-127-worklog.md").is_file()
 report = Path("docs/iteration_reports/inkvault-iteration-127-report.md").read_text(encoding="utf-8")
 assert "## Status" in report and re.search(r"\*\*(SUCCESS|PARTIAL|BLOCKED)\*\*", report)
-assert "0.1.127" in Path("Cargo.toml").read_text(encoding="utf-8")
-assert re.search(r"\"version\": \"0\.1\.127\"", Path("packager.json").read_text(encoding="utf-8"))
+assert "0.1.128" in Path("Cargo.toml").read_text(encoding="utf-8")
+assert re.search(r"\"version\": \"0\.1\.128\"", Path("packager.json").read_text(encoding="utf-8"))
 print("ok")
 PY127A'
+
+check "Iteration 128 formulas, caret reveal, localisation, themes and image zoom" bash -c 'python3 -S - <<"PY128A"
+from pathlib import Path
+import re
+
+inline_image = Path("crates/app/src/inline_image.rs").read_text(encoding="utf-8")
+assert "fn normalize_latex_scripts(latex: &str) -> String" in inline_image
+assert "fn formula_baseline_fraction(tree: &MathBox) -> f32" in inline_image
+assert "fn leading_scripts_get_an_empty_base_and_literal_text_is_untouched" in inline_image
+assert "fn formula_baseline_fraction_reflects_height_and_depth" in inline_image
+
+inline = Path("crates/app/src/ui/window/inline_math.rs").read_text(encoding="utf-8")
+assert "pub(super) fn inline_formula_top(" in inline
+assert "pub(super) fn inline_formula_draw_size(" in inline
+assert "fn a_collapsed_formula_keeps_natural_width_within_the_placeholder_tolerance" in inline
+assert "fn a_formula_raster_sits_on_the_text_baseline_and_stays_inside_the_band" in inline
+
+block = Path("crates/app/src/ui/editor_block.rs").read_text(encoding="utf-8")
+assert "const BEAM: usize = 16" in block
+assert "pub combining: f32" in block
+
+window = Path("crates/app/src/ui/window/mod.rs").read_text(encoding="utf-8")
+assert "fn target_row_item_line_height(" in window
+assert "fn baseline_offset(&self) -> Pixels" in window
+assert "cut_editor_selection" in window and "platform_edit_applied(id, &outcome, cx);" in window
+assert "tr(\"New tab\")" in window
+assert ".unwrap_or_else(|| \"New tab\".into())" not in window
+
+bootstrap = Path("crates/app/src/bootstrap.rs").read_text(encoding="utf-8")
+assert bootstrap.count("crate::platform::app_menu::install(cx);") >= 2
+main = Path("crates/app/src/main.rs").read_text(encoding="utf-8")
+assert "platform::app_menu::install(cx);" not in main
+
+syntax = Path("crates/app/src/ui/syntax.rs").read_text(encoding="utf-8")
+assert "md_strong_re" not in syntax and "md_emphasis_re" not in syntax
+assert "fn markdown_code_blocks_never_treat_underscores_or_asterisks_as_emphasis" in syntax
+
+loader = Path("crates/app/src/theme/loader.rs").read_text(encoding="utf-8")
+assert "inkvault-rex.json" in loader and "inkvault-nexus.json" in loader
+assert "fn imported_rex_and_legacy_nexus_themes_are_all_available" in loader
+assert "fn horizon_themes_are_first_in_both_appearance_rails" in loader
+registry = Path("crates/app/src/theme/registry.rs").read_text(encoding="utf-8")
+assert "u8::from(left.family != \"Horizon\")" in registry
+for name in ["inkvault-rex.json", "inkvault-nexus.json"]:
+    assert Path("crates/app/assets/themes/" + name).is_file()
+
+settings = Path("crates/app/src/ui/window/settings.rs").read_text(encoding="utf-8")
+assert "overflow_x_scroll()" in settings
+assert "on_scroll_wheel(|_: &gpui::ScrollWheelEvent, _, cx| cx.stop_propagation())" in settings
+assert settings.count("on_scroll_wheel(|_: &gpui::ScrollWheelEvent, _, cx| cx.stop_propagation())") >= 2
+assert "fn settings_section_icon(" in settings
+for icon in ["general", "appearance", "themes", "terminal", "shell", "search", "shortcuts", "ergonomics", "ai", "about", "debug", "history"]:
+    assert Path("crates/app/assets/icons/settings-" + icon + ".svg").is_file()
+
+overlays = Path("crates/app/src/ui/window/overlays.rs").read_text(encoding="utf-8")
+assert "on_scroll_wheel(cx.listener" in overlays
+assert "fn next_image_viewer_zoom(" in overlays
+assert "fn image_viewer_zoom_clamps_and_follows_the_wheel_sign" in overlays
+assert "fn clamp_image_viewer_pan(" in overlays
+assert "fn image_viewer_pan_clamps_to_the_overflow_bar_margin" in overlays
+assert "fn begin_image_viewer_pan(" in overlays
+assert "fn update_image_viewer_pan(" in overlays
+assert "CursorStyle::OpenHand" in overlays and "CursorStyle::ClosedHand" in overlays
+assert "ContextMenuTarget::GitChange" in overlays and "ContextMenuTarget::GitHistory" in overlays
+
+git = Path("crates/app/src/ui/window/git.rs").read_text(encoding="utf-8")
+assert "ContextMenuTarget::GitChange(" in git
+assert "ContextMenuTarget::GitHistory(" in git
+
+adr = "0296-iteration-128-formulas-reveal-i18n-themes-and-image-zoom.md"
+assert Path("docs/adr/" + adr).is_file()
+assert adr in Path("docs/adr/README.md").read_text(encoding="utf-8")
+assert "## Iteration 128 " in Path("CHANGELOG.md").read_text(encoding="utf-8")
+assert Path("docs/working/inkvault-iteration-128-worklog.md").is_file()
+report = Path("docs/iteration_reports/inkvault-iteration-128-report.md").read_text(encoding="utf-8")
+assert "## Status" in report and re.search(r"\*\*(SUCCESS|PARTIAL|BLOCKED)\*\*", report)
+assert "0.1.128" in Path("Cargo.toml").read_text(encoding="utf-8")
+assert re.search(r"\"version\": \"0\.1\.128\"", Path("packager.json").read_text(encoding="utf-8"))
+print("ok")
+PY128A'
 
 # --- Worker: report and stop -------------------------------------------------
 #

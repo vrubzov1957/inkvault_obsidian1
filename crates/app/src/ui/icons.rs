@@ -93,6 +93,19 @@ pub const LOCK: &str = "icons/lock.svg";
 /// editor uses for "revert to the last saved state" (iteration 73, item 9).
 pub const REVERT: &str = "icons/revert.svg";
 
+/// Iteration 128, item 8: coloured settings-navigation icons imported from the Nexus/Rex icon set.
+/// The SVG paths are white strokes; the navigation row paints them on its own gradient tile.
+pub const SETTINGS_GENERAL: &str = "icons/settings-general.svg";
+pub const SETTINGS_APPEARANCE: &str = "icons/settings-appearance.svg";
+pub const SETTINGS_THEMES: &str = "icons/settings-themes.svg";
+pub const SETTINGS_TERMINAL: &str = "icons/settings-terminal.svg";
+pub const SETTINGS_SHELL: &str = "icons/settings-shell.svg";
+pub const SETTINGS_SEARCH: &str = "icons/settings-search.svg";
+pub const SETTINGS_SHORTCUTS: &str = "icons/settings-shortcuts.svg";
+pub const SETTINGS_ERGONOMICS: &str = "icons/settings-ergonomics.svg";
+pub const SETTINGS_AI: &str = "icons/settings-ai.svg";
+pub const SETTINGS_ABOUT: &str = "icons/settings-about.svg";
+
 // The find bar's own glyphs. A chevron is the wrong shape for the replace-mode toggle -- a bare
 // downward chevron reads as "expand this row", which is what it does, but it is also the shape the
 // match steppers use, and the two controls do unrelated things. These three are the bar's controls
@@ -168,6 +181,16 @@ pub const ALL: &[&str] = &[
     CHECK,
     LOCK,
     REVERT,
+    SETTINGS_GENERAL,
+    SETTINGS_APPEARANCE,
+    SETTINGS_THEMES,
+    SETTINGS_TERMINAL,
+    SETTINGS_SHELL,
+    SETTINGS_SEARCH,
+    SETTINGS_SHORTCUTS,
+    SETTINGS_ERGONOMICS,
+    SETTINGS_AI,
+    SETTINGS_ABOUT,
     FIND_REPLACE_TOGGLE,
     FIND_REPLACE_UP,
     FIND_REPLACE_DOWN,

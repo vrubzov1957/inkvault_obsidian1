@@ -1542,17 +1542,32 @@ impl EditorTextLayout {
     /// Only valid after prepaint, like every other geometry method here: `line_layout_for_index`
     /// unwraps the shaped inner.
     fn underline_offset(&self) -> Pixels {
-        let (ascent, descent) = match self {
-            Self::Rich(layout) => match layout.line_layout_for_index(0) {
-                Some(wrapped) => (
-                    wrapped.unwrapped_layout.ascent,
-                    wrapped.unwrapped_layout.descent,
-                ),
-                None => return px(0.0),
-            },
-            Self::Shaped(shaped) => (shaped.line.ascent, shaped.line.descent),
+        let Some((ascent, descent)) = self.text_ascent_descent() else {
+            return self.line_height() * 0.8;
         };
         (self.line_height() - ascent - descent) / 2.0 + ascent + descent * 0.618
+    }
+
+    /// Distance from the top of the line box to the text baseline, using the same ascent,
+    /// descent and half-leading placement as [`Self::underline_offset`] without the underline's
+    /// descender bias. Used to align inline formula rasters to the surrounding text.
+    fn baseline_offset(&self) -> Pixels {
+        let Some((ascent, descent)) = self.text_ascent_descent() else {
+            return self.line_height() * 0.8;
+        };
+        (self.line_height() - ascent - descent) / 2.0 + ascent
+    }
+
+    fn text_ascent_descent(&self) -> Option<(Pixels, Pixels)> {
+        match self {
+            Self::Rich(layout) => layout.line_layout_for_index(0).map(|wrapped| {
+                (
+                    wrapped.unwrapped_layout.ascent,
+                    wrapped.unwrapped_layout.descent,
+                )
+            }),
+            Self::Shaped(shaped) => Some((shaped.line.ascent, shaped.line.descent)),
+        }
     }
 
     fn index_for_position(&self, position: Point<Pixels>) -> Result<usize, usize> {
@@ -3649,6 +3664,24 @@ use encrypted_ui::{MovePickerState, WorkspaceUnlockPrompt};
 // imported; only the notice types are named outside it.
 mod shell_policy;
 use shell_policy::ShellNoticeDeduper;
+
+fn target_row_item_line_height(
+    rows: &std::cell::RefCell<Vec<EditorPointerRowLayout>>,
+    item_ix: Option<usize>,
+) -> Option<f32> {
+    let item_ix = item_ix?;
+    let rows = rows.borrow();
+    let row = rows.iter().find(|row| row.block_index == item_ix)?;
+    row.layout
+        .as_ref()
+        .map(|layout| f32::from(layout.line_height()))
+        .or_else(|| {
+            row.cells
+                .borrow()
+                .first()
+                .map(|cell| f32::from(cell.layout.line_height()))
+        })
+}
 
 impl WorkspaceWindow {
     /// The canonical root of the vault this window shows.
@@ -8806,6 +8839,12 @@ impl WorkspaceWindow {
                 .find(|row| row.block_index == item_ix)
                 .map(|row| (f32::from(row.bounds.top()), f32::from(row.bounds.bottom())))
         });
+        // A wrapped painted row can be recognised from its own captured layout even when the
+        // shaped pass is stale (the frame after an edit). Without this fallback the coarse reveal
+        // mistook the whole wrapped block for a single row and pulled its top into view while the
+        // caret was already visible in a continuation row.
+        let target_row_line_height =
+            target_row_item_line_height(&self.editor_pointer_rows, target_item);
         let viewport_height = (viewport_bottom - viewport_top).max(0.0);
         // A block taller than the viewport cannot be revealed by a landing: the landing names its
         // top edge, and the caret may sit several rows inside it. The shaped pass owns that case.
@@ -8854,9 +8893,11 @@ impl WorkspaceWindow {
         // the whole block bounds there scrolled to the top of the paragraph and exposed rows the
         // reader did not need. The shaped caret geometry already answers with exactly the travel
         // the caret's row needs.
-        let target_row_is_wrapped = target_row.zip(shaped_line_height).is_some_and(
-            |((row_top, row_bottom), line_height)| row_bottom - row_top > line_height * 1.5,
-        );
+        let target_row_is_wrapped = target_row
+            .zip(shaped_line_height.or(target_row_line_height))
+            .is_some_and(|((row_top, row_bottom), line_height)| {
+                row_bottom - row_top > line_height * 1.5
+            });
         if viewport_ready && !target_row_is_tall && !target_row_is_wrapped {
             scroll_delta = None;
         }
@@ -8931,7 +8972,9 @@ impl WorkspaceWindow {
                     // re-measuring them would cancel or retarget the move every frame.
                     if self.editor_reveal_landing_in_flight() {
                         answer = CaretReveal::Moved;
-                    } else if !target_row_is_tall {
+                    } else if !target_row_is_tall
+                        && !(target_row_is_wrapped && !caret_row_is_offscreen)
+                    {
                         // Caret reveal travels the **exact** minimum that brings the row
                         // wholly inside, and it travels it as a retargetable pixel animation
                         // (iteration 116, correction 3). The states below are one rule seen at
@@ -17669,22 +17712,17 @@ impl WorkspaceWindow {
         let Some(document_id) = self.markdown_formatting_document() else {
             return;
         };
-        let edited = self
+        let outcome = self
             .vault
             .documents
             .get_mut(&document_id)
-            .is_some_and(|document| {
-                let edited = document.editor.toggle_markdown_wrap(marker).is_ok();
-                if edited {
-                    document.mark_edited();
-                }
-                edited
+            .and_then(|document| {
+                let outcome = document.editor.toggle_markdown_wrap(marker).ok()?;
+                document.mark_edited();
+                Some(outcome)
             });
-        if edited {
-            self.editor.dirty_since.insert(document_id, Instant::now());
-            self.editor.invalidate_projection();
-            self.sync_reveal_to_active_cursor();
-            cx.notify();
+        if let Some(outcome) = outcome {
+            self.platform_edit_applied(document_id, &outcome, cx);
         }
     }
 
@@ -17698,25 +17736,20 @@ impl WorkspaceWindow {
             return;
         };
         let clipboard = cx.read_from_clipboard().and_then(|item| item.text());
-        let edited = self
+        let outcome = self
             .vault
             .documents
             .get_mut(&document_id)
-            .is_some_and(|document| {
-                let edited = document
+            .and_then(|document| {
+                let outcome = document
                     .editor
                     .insert_markdown_link(clipboard.as_deref())
-                    .is_ok();
-                if edited {
-                    document.mark_edited();
-                }
-                edited
+                    .ok()?;
+                document.mark_edited();
+                Some(outcome)
             });
-        if edited {
-            self.editor.dirty_since.insert(document_id, Instant::now());
-            self.editor.invalidate_projection();
-            self.sync_reveal_to_active_cursor();
-            cx.notify();
+        if let Some(outcome) = outcome {
+            self.platform_edit_applied(document_id, &outcome, cx);
         }
     }
 
@@ -17727,22 +17760,17 @@ impl WorkspaceWindow {
         let Some(document_id) = self.markdown_formatting_document() else {
             return;
         };
-        let edited = self
+        let outcome = self
             .vault
             .documents
             .get_mut(&document_id)
-            .is_some_and(|document| {
-                let edited = matches!(document.editor.insert_markdown_separator(), Ok(Some(_)));
-                if edited {
-                    document.mark_edited();
-                }
-                edited
+            .and_then(|document| {
+                let outcome = document.editor.insert_markdown_separator().ok().flatten()?;
+                document.mark_edited();
+                Some(outcome)
             });
-        if edited {
-            self.editor.dirty_since.insert(document_id, Instant::now());
-            self.editor.invalidate_projection();
-            self.sync_reveal_to_active_cursor();
-            cx.notify();
+        if let Some(outcome) = outcome {
+            self.platform_edit_applied(document_id, &outcome, cx);
         }
     }
 
@@ -17844,22 +17872,17 @@ impl WorkspaceWindow {
         let Some(document_id) = self.markdown_formatting_document() else {
             return;
         };
-        let edited = self
+        let outcome = self
             .vault
             .documents
             .get_mut(&document_id)
-            .is_some_and(|document| {
-                let edited = document.editor.toggle_markdown_heading(level).is_ok();
-                if edited {
-                    document.mark_edited();
-                }
-                edited
+            .and_then(|document| {
+                let outcome = document.editor.toggle_markdown_heading(level).ok()?;
+                document.mark_edited();
+                Some(outcome)
             });
-        if edited {
-            self.editor.dirty_since.insert(document_id, Instant::now());
-            self.editor.invalidate_projection();
-            self.sync_reveal_to_active_cursor();
-            cx.notify();
+        if let Some(outcome) = outcome {
+            self.platform_edit_applied(document_id, &outcome, cx);
         }
     }
 
@@ -17872,22 +17895,17 @@ impl WorkspaceWindow {
         let Some(document_id) = self.markdown_formatting_document() else {
             return;
         };
-        let edited = self
+        let outcome = self
             .vault
             .documents
             .get_mut(&document_id)
-            .is_some_and(|document| {
-                let edited = document.editor.toggle_markdown_code_block().is_ok();
-                if edited {
-                    document.mark_edited();
-                }
-                edited
+            .and_then(|document| {
+                let outcome = document.editor.toggle_markdown_code_block().ok()?;
+                document.mark_edited();
+                Some(outcome)
             });
-        if edited {
-            self.editor.dirty_since.insert(document_id, Instant::now());
-            self.editor.invalidate_projection();
-            self.sync_reveal_to_active_cursor();
-            cx.notify();
+        if let Some(outcome) = outcome {
+            self.platform_edit_applied(document_id, &outcome, cx);
         }
     }
 
@@ -17980,26 +17998,27 @@ impl WorkspaceWindow {
         let Some(id) = self.vault.active_document else {
             return false;
         };
-        let Some(document) = self.vault.documents.get_mut(&id) else {
-            return false;
+        let outcome = {
+            let Some(document) = self.vault.documents.get_mut(&id) else {
+                return false;
+            };
+            let Some(range) = editor_selection_source_range(document.editor.selection()) else {
+                return false;
+            };
+            let source = document.editor.source();
+            let Some(text) = source.get(range.clone()) else {
+                return false;
+            };
+            let Ok(outcome) = document.editor.replace(range, "") else {
+                return false;
+            };
+            cx.write_to_clipboard(ClipboardItem::new_string(text.to_owned()));
+            document.mark_edited();
+            outcome
         };
-        let Some(range) = editor_selection_source_range(document.editor.selection()) else {
-            return false;
-        };
-        let source = document.editor.source();
-        let Some(text) = source.get(range.clone()) else {
-            return false;
-        };
-        cx.write_to_clipboard(ClipboardItem::new_string(text.to_owned()));
-        if document.editor.replace(range, "").is_err() {
-            return false;
-        }
-        document.mark_edited();
-        self.vertical_caret_column = None;
-        self.vertical_caret_x = None;
-        self.editor.dirty_since.insert(id, Instant::now());
-        self.editor.invalidate_projection();
-        self.sync_reveal_to_active_cursor();
+        // Cut is a platform-level edit like paste: the caret can move into a different visual row
+        // or block, so route it through the same invalidation and post-layout reveal queue.
+        self.platform_edit_applied(id, &outcome, cx);
         true
     }
 
@@ -24632,7 +24651,7 @@ impl WorkspaceWindow {
                         })
                     })
             })
-            .unwrap_or_else(|| "New tab".into())
+            .unwrap_or_else(|| tr("New tab").to_owned())
             .into()
     }
 
@@ -26031,6 +26050,7 @@ impl WorkspaceWindow {
                 image,
                 width,
                 height,
+                ..
             } => {
                 let painted = image.clone();
                 div()

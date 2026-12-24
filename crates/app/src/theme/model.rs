@@ -534,9 +534,9 @@ pub struct ThemeMeta {
     pub author: Option<String>,
     pub appearance: ThemeAppearance,
     pub source: ThemeSource,
-    pub background: Rgba,
-    pub accent: Rgba,
-    pub foreground: Rgba,
+    /// The resolved palette, kept with the metadata so Settings can draw a live preview card
+    /// without resolving the theme a second time (iteration 128, item 8).
+    pub colors: ThemeColors,
 }
 
 impl From<&ResolvedTheme> for ThemeMeta {
@@ -547,9 +547,7 @@ impl From<&ResolvedTheme> for ThemeMeta {
             author: theme.author.clone(),
             appearance: theme.appearance,
             source: theme.source.clone(),
-            background: theme.colors.background,
-            accent: theme.colors.accent,
-            foreground: theme.colors.text,
+            colors: theme.colors,
         }
     }
 }

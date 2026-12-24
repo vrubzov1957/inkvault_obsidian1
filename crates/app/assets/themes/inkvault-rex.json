@@ -1,0 +1,2878 @@
+{
+  "$schema": "inkvault://schemas/themes/v1",
+  "schema_version": 1,
+  "name": "Rex",
+  "author": "Rex / Nexus theme collection",
+  "themes": [
+    {
+      "name": "Abyssal Trench",
+      "appearance": "dark",
+      "style": {
+        "background": "#0B151EFF",
+        "surface.background": "#16202AFF",
+        "sidebar.background": "#0D1720FF",
+        "tab_bar.background": "#0B151EFF",
+        "tab.active_background": "#0B151EFF",
+        "tab.inactive_background": "#000000FF",
+        "element.hover": "#212C36FF",
+        "element.selected": "#212C36FF",
+        "border": "#25323DFF",
+        "text": "#B8CDD9FF",
+        "text.chrome": "#B8CDD9FF",
+        "text.muted": "#768894FF",
+        "icon": "#B8CDD9FF",
+        "icon.muted": "#768894FF",
+        "accent": "#4FE3C1FF",
+        "link": "#6DABDDFF",
+        "editor.background": "#0B151EFF",
+        "editor.foreground": "#B8CDD9FF",
+        "editor.selection.background": "#143349FF",
+        "editor.code_block.background": "#16202AFF",
+        "minimap.code_block.background": "#212C36FF",
+        "scrollbar.thumb": "#495864AA",
+        "search.match_background": "#D4B25E66",
+        "search.active_match_background": "#D4B25EFF",
+        "markdown.highlight_background": "#4FE3C130",
+        "read_aloud.line_background": "#4FE3C13D",
+        "spelling.correction_underline": "#768894FF",
+        "read_only.topbar_tint": "#4FE3C122",
+        "warning": "#D4B25EFF",
+        "error": "#E26A6AFF",
+        "success": "#52C79AFF",
+        "info": "#6DABDDFF",
+        "syntax": {
+          "markdown.heading": {
+            "color": "#6DABDDFF"
+          },
+          "markdown.strong": {
+            "color": "#4FE3C1FF"
+          },
+          "markdown.emphasis": {
+            "color": "#AB95DCFF"
+          },
+          "markdown.link": {
+            "color": "#6DABDDFF"
+          },
+          "markdown.code": {
+            "color": "#52C79AFF"
+          },
+          "markdown.blockquote": {
+            "color": "#768894FF"
+          },
+          "code.comment": {
+            "color": "#47606FFF"
+          },
+          "code.keyword": {
+            "color": "#9179C9FF"
+          },
+          "code.string": {
+            "color": "#52C79AFF"
+          },
+          "code.number": {
+            "color": "#D4B25EFF"
+          }
+        }
+      }
+    },
+    {
+      "name": "Alpine Milk",
+      "appearance": "light",
+      "style": {
+        "background": "#FAFAFAFF",
+        "surface.background": "#FBFCFEFF",
+        "sidebar.background": "#F0F0F0FF",
+        "tab_bar.background": "#FAFAFAFF",
+        "tab.active_background": "#FAFAFAFF",
+        "tab.inactive_background": "#E7E7E7FF",
+        "element.hover": "#EDEEF0FF",
+        "element.selected": "#EDEEF0FF",
+        "border": "#EAEBEBFF",
+        "text": "#333940FF",
+        "text.chrome": "#333940FF",
+        "text.muted": "#696E74FF",
+        "icon": "#333940FF",
+        "icon.muted": "#696E74FF",
+        "accent": "#2D6FB1FF",
+        "link": "#5292DDFF",
+        "editor.background": "#FAFAFAFF",
+        "editor.foreground": "#333940FF",
+        "editor.selection.background": "#D6E6F7FF",
+        "editor.code_block.background": "#FBFCFEFF",
+        "minimap.code_block.background": "#EDEEF0FF",
+        "scrollbar.thumb": "#AFB2B5AA",
+        "search.match_background": "#8F660066",
+        "search.active_match_background": "#8F6600FF",
+        "markdown.highlight_background": "#2D6FB130",
+        "read_aloud.line_background": "#2D6FB13D",
+        "spelling.correction_underline": "#696E74FF",
+        "read_only.topbar_tint": "#2D6FB122",
+        "warning": "#8F6600FF",
+        "error": "#BB453DFF",
+        "success": "#367A42FF",
+        "info": "#5292DDFF",
+        "syntax": {
+          "markdown.heading": {
+            "color": "#5292DDFF"
+          },
+          "markdown.strong": {
+            "color": "#2D6FB1FF"
+          },
+          "markdown.emphasis": {
+            "color": "#A075C6FF"
+          },
+          "markdown.link": {
+            "color": "#5292DDFF"
+          },
+          "markdown.code": {
+            "color": "#4A9256FF"
+          },
+          "markdown.blockquote": {
+            "color": "#696E74FF"
+          },
+          "code.comment": {
+            "color": "#757D86FF"
+          },
+          "code.keyword": {
+            "color": "#8A5FB0FF"
+          },
+          "code.string": {
+            "color": "#4A9256FF"
+          },
+          "code.number": {
+            "color": "#B28422FF"
+          }
+        }
+      }
+    },
+    {
+      "name": "Basalt Shore",
+      "appearance": "dark",
+      "style": {
+        "background": "#14181AFF",
+        "surface.background": "#25282AFF",
+        "sidebar.background": "#1B1F21FF",
+        "tab_bar.background": "#14181AFF",
+        "tab.active_background": "#14181AFF",
+        "tab.inactive_background": "#040405FF",
+        "element.hover": "#303335FF",
+        "element.selected": "#303335FF",
+        "border": "#33383AFF",
+        "text": "#C8D3D3FF",
+        "text.chrome": "#C8D3D3FF",
+        "text.muted": "#879090FF",
+        "icon": "#C8D3D3FF",
+        "icon.muted": "#879090FF",
+        "accent": "#7FD8C4FF",
+        "link": "#8FB8D4FF",
+        "editor.background": "#14181AFF",
+        "editor.foreground": "#C8D3D3FF",
+        "editor.selection.background": "#23393CFF",
+        "editor.code_block.background": "#25282AFF",
+        "minimap.code_block.background": "#303335FF",
+        "scrollbar.thumb": "#585F60AA",
+        "search.match_background": "#D2B07166",
+        "search.active_match_background": "#D2B071FF",
+        "markdown.highlight_background": "#7FD8C430",
+        "read_aloud.line_background": "#7FD8C43D",
+        "spelling.correction_underline": "#879090FF",
+        "read_only.topbar_tint": "#7FD8C422",
+        "warning": "#D2B071FF",
+        "error": "#DD7A72FF",
+        "success": "#7CBFA0FF",
+        "info": "#8FB8D4FF",
+        "syntax": {
+          "markdown.heading": {
+            "color": "#8FB8D4FF"
+          },
+          "markdown.strong": {
+            "color": "#7FD8C4FF"
+          },
+          "markdown.emphasis": {
+            "color": "#BCAAD4FF"
+          },
+          "markdown.link": {
+            "color": "#8FB8D4FF"
+          },
+          "markdown.code": {
+            "color": "#7CBFA0FF"
+          },
+          "markdown.blockquote": {
+            "color": "#879090FF"
+          },
+          "code.comment": {
+            "color": "#576466FF"
+          },
+          "code.keyword": {
+            "color": "#A68FC0FF"
+          },
+          "code.string": {
+            "color": "#7CBFA0FF"
+          },
+          "code.number": {
+            "color": "#D2B071FF"
+          }
+        }
+      }
+    },
+    {
+      "name": "Buttercream Diner",
+      "appearance": "light",
+      "style": {
+        "background": "#FBF3DDFF",
+        "surface.background": "#FDF8EBFF",
+        "sidebar.background": "#F0E9D6FF",
+        "tab_bar.background": "#FBF3DDFF",
+        "tab.active_background": "#FBF3DDFF",
+        "tab.inactive_background": "#E7E0CBFF",
+        "element.hover": "#F0EBDEFF",
+        "element.selected": "#F0EBDEFF",
+        "border": "#ECE4CEFF",
+        "text": "#4D3F33FF",
+        "text.chrome": "#4D3F33FF",
+        "text.muted": "#756759FF",
+        "icon": "#4D3F33FF",
+        "icon.muted": "#756759FF",
+        "accent": "#B04827FF",
+        "link": "#5089BFFF",
+        "editor.background": "#FBF3DDFF",
+        "editor.foreground": "#4D3F33FF",
+        "editor.selection.background": "#F2DFAEFF",
+        "editor.code_block.background": "#FDF8EBFF",
+        "minimap.code_block.background": "#F0EBDEFF",
+        "scrollbar.thumb": "#B6AB99AA",
+        "search.match_background": "#8B620066",
+        "search.active_match_background": "#8B6200FF",
+        "markdown.highlight_background": "#B0482730",
+        "read_aloud.line_background": "#B048273D",
+        "spelling.correction_underline": "#756759FF",
+        "read_only.topbar_tint": "#B0482722",
+        "warning": "#8B6200FF",
+        "error": "#BD3B28FF",
+        "success": "#4A742AFF",
+        "info": "#5089BFFF",
+        "syntax": {
+          "markdown.heading": {
+            "color": "#5089BFFF"
+          },
+          "markdown.strong": {
+            "color": "#B04827FF"
+          },
+          "markdown.emphasis": {
+            "color": "#B968A2FF"
+          },
+          "markdown.link": {
+            "color": "#5089BFFF"
+          },
+          "markdown.code": {
+            "color": "#5C8A3CFF"
+          },
+          "markdown.blockquote": {
+            "color": "#756759FF"
+          },
+          "code.comment": {
+            "color": "#8A7A68FF"
+          },
+          "code.keyword": {
+            "color": "#A2538CFF"
+          },
+          "code.string": {
+            "color": "#5C8A3CFF"
+          },
+          "code.number": {
+            "color": "#AC7C14FF"
+          }
+        }
+      }
+    },
+    {
+      "name": "Cathode Amber",
+      "appearance": "dark",
+      "style": {
+        "background": "#18130CFF",
+        "surface.background": "#241F18FF",
+        "sidebar.background": "#1A160FFF",
+        "tab_bar.background": "#18130CFF",
+        "tab.active_background": "#18130CFF",
+        "tab.inactive_background": "#000000FF",
+        "element.hover": "#322A1FFF",
+        "element.selected": "#322A1FFF",
+        "border": "#3A2F1EFF",
+        "text": "#F0C88AFF",
+        "text.chrome": "#F0C88AFF",
+        "text.muted": "#9D8259FF",
+        "icon": "#F0C88AFF",
+        "icon.muted": "#9D8259FF",
+        "accent": "#FFB642FF",
+        "link": "#DCA86EFF",
+        "editor.background": "#18130CFF",
+        "editor.foreground": "#F0C88AFF",
+        "editor.selection.background": "#4A3212FF",
+        "editor.code_block.background": "#241F18FF",
+        "minimap.code_block.background": "#322A1FFF",
+        "scrollbar.thumb": "#665438AA",
+        "search.match_background": "#FFB64266",
+        "search.active_match_background": "#FFB642FF",
+        "markdown.highlight_background": "#FFB64230",
+        "read_aloud.line_background": "#FFB6423D",
+        "spelling.correction_underline": "#9D8259FF",
+        "read_only.topbar_tint": "#FFB64222",
+        "warning": "#FFB642FF",
+        "error": "#E8763FFF",
+        "success": "#B8A83FFF",
+        "info": "#3B82F6FF",
+        "syntax": {
+          "markdown.heading": {
+            "color": "#DCA86EFF"
+          },
+          "markdown.strong": {
+            "color": "#FFB642FF"
+          },
+          "markdown.emphasis": {
+            "color": "#E2A67FFF"
+          },
+          "markdown.link": {
+            "color": "#DCA86EFF"
+          },
+          "markdown.code": {
+            "color": "#B8A83FFF"
+          },
+          "markdown.blockquote": {
+            "color": "#9D8259FF"
+          },
+          "code.comment": {
+            "color": "#7A6238FF"
+          },
+          "code.keyword": {
+            "color": "#CF8A62FF"
+          },
+          "code.string": {
+            "color": "#B8A83FFF"
+          },
+          "code.number": {
+            "color": "#FFB642FF"
+          }
+        }
+      }
+    },
+    {
+      "name": "Charcoal Atelier",
+      "appearance": "dark",
+      "style": {
+        "background": "#161616FF",
+        "surface.background": "#262626FF",
+        "sidebar.background": "#1D1D1DFF",
+        "tab_bar.background": "#161616FF",
+        "tab.active_background": "#161616FF",
+        "tab.inactive_background": "#020202FF",
+        "element.hover": "#323231FF",
+        "element.selected": "#323231FF",
+        "border": "#373635FF",
+        "text": "#D6D2CCFF",
+        "text.chrome": "#D6D2CCFF",
+        "text.muted": "#8F8C88FF",
+        "icon": "#D6D2CCFF",
+        "icon.muted": "#8F8C88FF",
+        "accent": "#E66543FF",
+        "link": "#A4B9CCFF",
+        "editor.background": "#161616FF",
+        "editor.foreground": "#D6D2CCFF",
+        "editor.selection.background": "#3A3835FF",
+        "editor.code_block.background": "#262626FF",
+        "minimap.code_block.background": "#323231FF",
+        "scrollbar.thumb": "#5E5C5AAA",
+        "search.match_background": "#CFAE7A66",
+        "search.active_match_background": "#CFAE7AFF",
+        "markdown.highlight_background": "#E6654330",
+        "read_aloud.line_background": "#E665433D",
+        "spelling.correction_underline": "#8F8C88FF",
+        "read_only.topbar_tint": "#E6654322",
+        "warning": "#CFAE7AFF",
+        "error": "#DB6D50FF",
+        "success": "#9AAB84FF",
+        "info": "#A4B9CCFF",
+        "syntax": {
+          "markdown.heading": {
+            "color": "#A4B9CCFF"
+          },
+          "markdown.strong": {
+            "color": "#E66543FF"
+          },
+          "markdown.emphasis": {
+            "color": "#C8ADC0FF"
+          },
+          "markdown.link": {
+            "color": "#A4B9CCFF"
+          },
+          "markdown.code": {
+            "color": "#9AAB84FF"
+          },
+          "markdown.blockquote": {
+            "color": "#8F8C88FF"
+          },
+          "code.comment": {
+            "color": "#5F5C58FF"
+          },
+          "code.keyword": {
+            "color": "#B193A8FF"
+          },
+          "code.string": {
+            "color": "#9AAB84FF"
+          },
+          "code.number": {
+            "color": "#CFAE7AFF"
+          }
+        }
+      }
+    },
+    {
+      "name": "Cinder Peak",
+      "appearance": "dark",
+      "style": {
+        "background": "#181314FF",
+        "surface.background": "#252021FF",
+        "sidebar.background": "#1C1718FF",
+        "tab_bar.background": "#181314FF",
+        "tab.active_background": "#181314FF",
+        "tab.inactive_background": "#000000FF",
+        "element.hover": "#312C2CFF",
+        "element.selected": "#312C2CFF",
+        "border": "#383030FF",
+        "text": "#DDCCC6FF",
+        "text.chrome": "#DDCCC6FF",
+        "text.muted": "#928582FF",
+        "icon": "#DDCCC6FF",
+        "icon.muted": "#928582FF",
+        "accent": "#FF6B4AFF",
+        "link": "#ABA3D6FF",
+        "editor.background": "#181314FF",
+        "editor.foreground": "#DDCCC6FF",
+        "editor.selection.background": "#45262AFF",
+        "editor.code_block.background": "#252021FF",
+        "minimap.code_block.background": "#312C2CFF",
+        "scrollbar.thumb": "#605654AA",
+        "search.match_background": "#F0A04F66",
+        "search.active_match_background": "#F0A04FFF",
+        "markdown.highlight_background": "#FF6B4A30",
+        "read_aloud.line_background": "#FF6B4A3D",
+        "spelling.correction_underline": "#928582FF",
+        "read_only.topbar_tint": "#FF6B4A22",
+        "warning": "#F0A04FFF",
+        "error": "#F25C4AFF",
+        "success": "#97AD72FF",
+        "info": "#ABA3D6FF",
+        "syntax": {
+          "markdown.heading": {
+            "color": "#ABA3D6FF"
+          },
+          "markdown.strong": {
+            "color": "#FF6B4AFF"
+          },
+          "markdown.emphasis": {
+            "color": "#E596ACFF"
+          },
+          "markdown.link": {
+            "color": "#ABA3D6FF"
+          },
+          "markdown.code": {
+            "color": "#97AD72FF"
+          },
+          "markdown.blockquote": {
+            "color": "#928582FF"
+          },
+          "code.comment": {
+            "color": "#6D5A58FF"
+          },
+          "code.keyword": {
+            "color": "#D47A94FF"
+          },
+          "code.string": {
+            "color": "#97AD72FF"
+          },
+          "code.number": {
+            "color": "#F0A04FFF"
+          }
+        }
+      }
+    },
+    {
+      "name": "Coastal Linen",
+      "appearance": "light",
+      "style": {
+        "background": "#FAF6EEFF",
+        "surface.background": "#FCFAF5FF",
+        "sidebar.background": "#EFECE5FF",
+        "tab_bar.background": "#FAF6EEFF",
+        "tab.active_background": "#FAF6EEFF",
+        "tab.inactive_background": "#E6E3DBFF",
+        "element.hover": "#EEEDE9FF",
+        "element.selected": "#EEEDE9FF",
+        "border": "#EAE7E1FF",
+        "text": "#3D4652FF",
+        "text.chrome": "#3D4652FF",
+        "text.muted": "#656C74FF",
+        "icon": "#3D4652FF",
+        "icon.muted": "#656C74FF",
+        "accent": "#12758AFF",
+        "link": "#4C89C4FF",
+        "editor.background": "#FAF6EEFF",
+        "editor.foreground": "#3D4652FF",
+        "editor.selection.background": "#CBE5E8FF",
+        "editor.code_block.background": "#FCFAF5FF",
+        "minimap.code_block.background": "#EEEDE9FF",
+        "scrollbar.thumb": "#AEAFAFAA",
+        "search.match_background": "#8B640066",
+        "search.active_match_background": "#8B6400FF",
+        "markdown.highlight_background": "#12758A30",
+        "read_aloud.line_background": "#12758A3D",
+        "spelling.correction_underline": "#656C74FF",
+        "read_only.topbar_tint": "#12758A22",
+        "warning": "#8B6400FF",
+        "error": "#B34A3DFF",
+        "success": "#417638FF",
+        "info": "#4C89C4FF",
+        "syntax": {
+          "markdown.heading": {
+            "color": "#4C89C4FF"
+          },
+          "markdown.strong": {
+            "color": "#12758AFF"
+          },
+          "markdown.emphasis": {
+            "color": "#A86DB1FF"
+          },
+          "markdown.link": {
+            "color": "#4C89C4FF"
+          },
+          "markdown.code": {
+            "color": "#57904DFF"
+          },
+          "markdown.blockquote": {
+            "color": "#656C74FF"
+          },
+          "code.comment": {
+            "color": "#7A828CFF"
+          },
+          "code.keyword": {
+            "color": "#91589AFF"
+          },
+          "code.string": {
+            "color": "#57904DFF"
+          },
+          "code.number": {
+            "color": "#AC8125FF"
+          }
+        }
+      }
+    },
+    {
+      "name": "Cobalt Foundry",
+      "appearance": "dark",
+      "style": {
+        "background": "#10151CFF",
+        "surface.background": "#20252CFF",
+        "sidebar.background": "#171C22FF",
+        "tab_bar.background": "#10151CFF",
+        "tab.active_background": "#10151CFF",
+        "tab.inactive_background": "#000000FF",
+        "element.hover": "#2B3038FF",
+        "element.selected": "#2B3038FF",
+        "border": "#2F363EFF",
+        "text": "#C2CEDBFF",
+        "text.chrome": "#C2CEDBFF",
+        "text.muted": "#828C97FF",
+        "icon": "#C2CEDBFF",
+        "icon.muted": "#828C97FF",
+        "accent": "#4FA8FFFF",
+        "link": "#74AEECFF",
+        "editor.background": "#10151CFF",
+        "editor.foreground": "#C2CEDBFF",
+        "editor.selection.background": "#1F3A5CFF",
+        "editor.code_block.background": "#20252CFF",
+        "minimap.code_block.background": "#2B3038FF",
+        "scrollbar.thumb": "#545C66AA",
+        "search.match_background": "#D4A95F66",
+        "search.active_match_background": "#D4A95FFF",
+        "markdown.highlight_background": "#4FA8FF30",
+        "read_aloud.line_background": "#4FA8FF3D",
+        "spelling.correction_underline": "#828C97FF",
+        "read_only.topbar_tint": "#4FA8FF22",
+        "warning": "#D4A95FFF",
+        "error": "#E57373FF",
+        "success": "#81B366FF",
+        "info": "#74AEECFF",
+        "syntax": {
+          "markdown.heading": {
+            "color": "#74AEECFF"
+          },
+          "markdown.strong": {
+            "color": "#4FA8FFFF"
+          },
+          "markdown.emphasis": {
+            "color": "#B5A0E0FF"
+          },
+          "markdown.link": {
+            "color": "#74AEECFF"
+          },
+          "markdown.code": {
+            "color": "#81B366FF"
+          },
+          "markdown.blockquote": {
+            "color": "#828C97FF"
+          },
+          "code.comment": {
+            "color": "#56626FFF"
+          },
+          "code.keyword": {
+            "color": "#9D85CFFF"
+          },
+          "code.string": {
+            "color": "#81B366FF"
+          },
+          "code.number": {
+            "color": "#D4A95FFF"
+          }
+        }
+      }
+    },
+    {
+      "name": "Ember Hollow",
+      "appearance": "dark",
+      "style": {
+        "background": "#181311FF",
+        "surface.background": "#272220FF",
+        "sidebar.background": "#1E1917FF",
+        "tab_bar.background": "#181311FF",
+        "tab.active_background": "#181311FF",
+        "tab.inactive_background": "#000000FF",
+        "element.hover": "#332E2BFF",
+        "element.selected": "#332E2BFF",
+        "border": "#39322FFF",
+        "text": "#E0CFC4FF",
+        "text.chrome": "#E0CFC4FF",
+        "text.muted": "#94877FFF",
+        "icon": "#E0CFC4FF",
+        "icon.muted": "#94877FFF",
+        "accent": "#F0955CFF",
+        "link": "#A8B9CCFF",
+        "editor.background": "#181311FF",
+        "editor.foreground": "#E0CFC4FF",
+        "editor.selection.background": "#47302AFF",
+        "editor.code_block.background": "#272220FF",
+        "minimap.code_block.background": "#332E2BFF",
+        "scrollbar.thumb": "#615853AA",
+        "search.match_background": "#E8A75A66",
+        "search.active_match_background": "#E8A75AFF",
+        "markdown.highlight_background": "#F0955C30",
+        "read_aloud.line_background": "#F0955C3D",
+        "spelling.correction_underline": "#94877FFF",
+        "read_only.topbar_tint": "#F0955C22",
+        "warning": "#E8A75AFF",
+        "error": "#E06C4FFF",
+        "success": "#A3B06AFF",
+        "info": "#A8B9CCFF",
+        "syntax": {
+          "markdown.heading": {
+            "color": "#A8B9CCFF"
+          },
+          "markdown.strong": {
+            "color": "#F0955CFF"
+          },
+          "markdown.emphasis": {
+            "color": "#DDA4A7FF"
+          },
+          "markdown.link": {
+            "color": "#A8B9CCFF"
+          },
+          "markdown.code": {
+            "color": "#A3B06AFF"
+          },
+          "markdown.blockquote": {
+            "color": "#94877FFF"
+          },
+          "code.comment": {
+            "color": "#6B5A50FF"
+          },
+          "code.keyword": {
+            "color": "#C98A8EFF"
+          },
+          "code.string": {
+            "color": "#A3B06AFF"
+          },
+          "code.number": {
+            "color": "#E8A75AFF"
+          }
+        }
+      }
+    },
+    {
+      "name": "Glacier Mint",
+      "appearance": "light",
+      "style": {
+        "background": "#F0F9F6FF",
+        "surface.background": "#F6FBFAFF",
+        "sidebar.background": "#E7EFECFF",
+        "tab_bar.background": "#F0F9F6FF",
+        "tab.active_background": "#F0F9F6FF",
+        "tab.inactive_background": "#DDE5E3FF",
+        "element.hover": "#E8EEECFF",
+        "element.selected": "#E8EEECFF",
+        "border": "#E0EAE7FF",
+        "text": "#2F4640FF",
+        "text.chrome": "#2F4640FF",
+        "text.muted": "#5C706AFF",
+        "icon": "#2F4640FF",
+        "icon.muted": "#5C706AFF",
+        "accent": "#007961FF",
+        "link": "#5190CCFF",
+        "editor.background": "#F0F9F6FF",
+        "editor.foreground": "#2F4640FF",
+        "editor.selection.background": "#C6EBDDFF",
+        "editor.code_block.background": "#F6FBFAFF",
+        "minimap.code_block.background": "#E8EEECFF",
+        "scrollbar.thumb": "#A4B3AEAA",
+        "search.match_background": "#86670066",
+        "search.active_match_background": "#866700FF",
+        "markdown.highlight_background": "#00796130",
+        "read_aloud.line_background": "#0079613D",
+        "spelling.correction_underline": "#5C706AFF",
+        "read_only.topbar_tint": "#00796122",
+        "warning": "#866700FF",
+        "error": "#B5483EFF",
+        "success": "#28784CFF",
+        "info": "#5190CCFF",
+        "syntax": {
+          "markdown.heading": {
+            "color": "#5190CCFF"
+          },
+          "markdown.strong": {
+            "color": "#007961FF"
+          },
+          "markdown.emphasis": {
+            "color": "#9E6EC1FF"
+          },
+          "markdown.link": {
+            "color": "#5190CCFF"
+          },
+          "markdown.code": {
+            "color": "#3D9060FF"
+          },
+          "markdown.blockquote": {
+            "color": "#5C706AFF"
+          },
+          "code.comment": {
+            "color": "#6C837CFF"
+          },
+          "code.keyword": {
+            "color": "#8858ABFF"
+          },
+          "code.string": {
+            "color": "#3D9060FF"
+          },
+          "code.number": {
+            "color": "#A48224FF"
+          }
+        }
+      }
+    },
+    {
+      "name": "Heliotrope Haze",
+      "appearance": "dark",
+      "style": {
+        "background": "#161220FF",
+        "surface.background": "#24202FFF",
+        "sidebar.background": "#1B1725FF",
+        "tab_bar.background": "#161220FF",
+        "tab.active_background": "#161220FF",
+        "tab.inactive_background": "#000000FF",
+        "element.hover": "#302C3CFF",
+        "element.selected": "#302C3CFF",
+        "border": "#353042FF",
+        "text": "#DCD2EEFF",
+        "text.chrome": "#DCD2EEFF",
+        "text.muted": "#8D859DFF",
+        "icon": "#DCD2EEFF",
+        "icon.muted": "#8D859DFF",
+        "accent": "#FF7EDBFF",
+        "link": "#97B2F8FF",
+        "editor.background": "#161220FF",
+        "editor.foreground": "#DCD2EEFF",
+        "editor.selection.background": "#3A2B5CFF",
+        "editor.code_block.background": "#24202FFF",
+        "minimap.code_block.background": "#302C3CFF",
+        "scrollbar.thumb": "#5C566AAA",
+        "search.match_background": "#FDCA6A66",
+        "search.active_match_background": "#FDCA6AFF",
+        "markdown.highlight_background": "#FF7EDB30",
+        "read_aloud.line_background": "#FF7EDB3D",
+        "spelling.correction_underline": "#8D859DFF",
+        "read_only.topbar_tint": "#FF7EDB22",
+        "warning": "#FDCA6AFF",
+        "error": "#F66E93FF",
+        "success": "#72E0AAFF",
+        "info": "#97B2F8FF",
+        "syntax": {
+          "markdown.heading": {
+            "color": "#97B2F8FF"
+          },
+          "markdown.strong": {
+            "color": "#FF7EDBFF"
+          },
+          "markdown.emphasis": {
+            "color": "#DA9FF6FF"
+          },
+          "markdown.link": {
+            "color": "#97B2F8FF"
+          },
+          "markdown.code": {
+            "color": "#72E0AAFF"
+          },
+          "markdown.blockquote": {
+            "color": "#8D859DFF"
+          },
+          "code.comment": {
+            "color": "#6A5F85FF"
+          },
+          "code.keyword": {
+            "color": "#C980F2FF"
+          },
+          "code.string": {
+            "color": "#72E0AAFF"
+          },
+          "code.number": {
+            "color": "#FDCA6AFF"
+          }
+        }
+      }
+    },
+    {
+      "name": "Ink Meridian",
+      "appearance": "dark",
+      "style": {
+        "background": "#101623FF",
+        "surface.background": "#202734FF",
+        "sidebar.background": "#171D29FF",
+        "tab_bar.background": "#101623FF",
+        "tab.active_background": "#101623FF",
+        "tab.inactive_background": "#010203FF",
+        "element.hover": "#2C3340FF",
+        "element.selected": "#2C3340FF",
+        "border": "#2F3645FF",
+        "text": "#CCD6EAFF",
+        "text.chrome": "#CCD6EAFF",
+        "text.muted": "#848D9FFF",
+        "icon": "#CCD6EAFF",
+        "icon.muted": "#848D9FFF",
+        "accent": "#83A8F2FF",
+        "link": "#8DB0F2FF",
+        "editor.background": "#101623FF",
+        "editor.foreground": "#CCD6EAFF",
+        "editor.selection.background": "#26365AFF",
+        "editor.code_block.background": "#202734FF",
+        "minimap.code_block.background": "#2C3340FF",
+        "scrollbar.thumb": "#555D6DAA",
+        "search.match_background": "#D9B06E66",
+        "search.active_match_background": "#D9B06EFF",
+        "markdown.highlight_background": "#83A8F230",
+        "read_aloud.line_background": "#83A8F23D",
+        "spelling.correction_underline": "#848D9FFF",
+        "read_only.topbar_tint": "#83A8F222",
+        "warning": "#D9B06EFF",
+        "error": "#DE6E7CFF",
+        "success": "#7CBF8EFF",
+        "info": "#8DB0F2FF",
+        "syntax": {
+          "markdown.heading": {
+            "color": "#8DB0F2FF"
+          },
+          "markdown.strong": {
+            "color": "#83A8F2FF"
+          },
+          "markdown.emphasis": {
+            "color": "#BDA3ECFF"
+          },
+          "markdown.link": {
+            "color": "#8DB0F2FF"
+          },
+          "markdown.code": {
+            "color": "#7CBF8EFF"
+          },
+          "markdown.blockquote": {
+            "color": "#848D9FFF"
+          },
+          "code.comment": {
+            "color": "#58657FFF"
+          },
+          "code.keyword": {
+            "color": "#A687E0FF"
+          },
+          "code.string": {
+            "color": "#7CBF8EFF"
+          },
+          "code.number": {
+            "color": "#D9B06EFF"
+          }
+        }
+      }
+    },
+    {
+      "name": "Ivory Gallery",
+      "appearance": "light",
+      "style": {
+        "background": "#FFFFFFFF",
+        "surface.background": "#FBFCFEFF",
+        "sidebar.background": "#F5F5F5FF",
+        "tab_bar.background": "#FFFFFFFF",
+        "tab.active_background": "#FFFFFFFF",
+        "tab.inactive_background": "#EBEBEBFF",
+        "element.hover": "#EBECEFFF",
+        "element.selected": "#EBECEFFF",
+        "border": "#EFEFF0FF",
+        "text": "#1F2328FF",
+        "text.chrome": "#1F2328FF",
+        "text.muted": "#6E7175FF",
+        "icon": "#1F2328FF",
+        "icon.muted": "#6E7175FF",
+        "accent": "#1A6FD4FF",
+        "link": "#388AE8FF",
+        "editor.background": "#FFFFFFFF",
+        "editor.foreground": "#1F2328FF",
+        "editor.selection.background": "#B6D5F5FF",
+        "editor.code_block.background": "#FBFCFEFF",
+        "minimap.code_block.background": "#EBECEFFF",
+        "scrollbar.thumb": "#B4B6B8AA",
+        "search.match_background": "#96670066",
+        "search.active_match_background": "#966700FF",
+        "markdown.highlight_background": "#1A6FD430",
+        "read_aloud.line_background": "#1A6FD43D",
+        "spelling.correction_underline": "#6E7175FF",
+        "read_only.topbar_tint": "#1A6FD422",
+        "warning": "#966700FF",
+        "error": "#C13A24FF",
+        "success": "#2F7D3CFF",
+        "info": "#388AE8FF",
+        "syntax": {
+          "markdown.heading": {
+            "color": "#388AE8FF"
+          },
+          "markdown.strong": {
+            "color": "#1A6FD4FF"
+          },
+          "markdown.emphasis": {
+            "color": "#9560CCFF"
+          },
+          "markdown.link": {
+            "color": "#388AE8FF"
+          },
+          "markdown.code": {
+            "color": "#2F7D3CFF"
+          },
+          "markdown.blockquote": {
+            "color": "#6E7175FF"
+          },
+          "code.comment": {
+            "color": "#656D76FF"
+          },
+          "code.keyword": {
+            "color": "#7D4BB5FF"
+          },
+          "code.string": {
+            "color": "#2F7D3CFF"
+          },
+          "code.number": {
+            "color": "#9A6A00FF"
+          }
+        }
+      }
+    },
+    {
+      "name": "Juniper Smoke",
+      "appearance": "dark",
+      "style": {
+        "background": "#171B18FF",
+        "surface.background": "#282C29FF",
+        "sidebar.background": "#1E221FFF",
+        "tab_bar.background": "#171B18FF",
+        "tab.active_background": "#171B18FF",
+        "tab.inactive_background": "#080908FF",
+        "element.hover": "#333734FF",
+        "element.selected": "#333734FF",
+        "border": "#363B37FF",
+        "text": "#CCD5CDFF",
+        "text.chrome": "#CCD5CDFF",
+        "text.muted": "#8B938CFF",
+        "icon": "#CCD5CDFF",
+        "icon.muted": "#8B938CFF",
+        "accent": "#A9C7ADFF",
+        "link": "#A7BED3FF",
+        "editor.background": "#171B18FF",
+        "editor.foreground": "#CCD5CDFF",
+        "editor.selection.background": "#303A32FF",
+        "editor.code_block.background": "#282C29FF",
+        "minimap.code_block.background": "#333734FF",
+        "scrollbar.thumb": "#5C625DAA",
+        "search.match_background": "#D3BB8B66",
+        "search.active_match_background": "#D3BB8BFF",
+        "markdown.highlight_background": "#A9C7AD30",
+        "read_aloud.line_background": "#A9C7AD3D",
+        "spelling.correction_underline": "#8B938CFF",
+        "read_only.topbar_tint": "#A9C7AD22",
+        "warning": "#D3BB8BFF",
+        "error": "#D59090FF",
+        "success": "#99BD9BFF",
+        "info": "#A7BED3FF",
+        "syntax": {
+          "markdown.heading": {
+            "color": "#A7BED3FF"
+          },
+          "markdown.strong": {
+            "color": "#A9C7ADFF"
+          },
+          "markdown.emphasis": {
+            "color": "#C8B3CFFF"
+          },
+          "markdown.link": {
+            "color": "#A7BED3FF"
+          },
+          "markdown.code": {
+            "color": "#99BD9BFF"
+          },
+          "markdown.blockquote": {
+            "color": "#8B938CFF"
+          },
+          "code.comment": {
+            "color": "#5D6A5FFF"
+          },
+          "code.keyword": {
+            "color": "#B39CBBFF"
+          },
+          "code.string": {
+            "color": "#99BD9BFF"
+          },
+          "code.number": {
+            "color": "#D3BB8BFF"
+          }
+        }
+      }
+    },
+    {
+      "name": "Lavender Postcard",
+      "appearance": "light",
+      "style": {
+        "background": "#F7F4FBFF",
+        "surface.background": "#FAF8FDFF",
+        "sidebar.background": "#EDEAF0FF",
+        "tab_bar.background": "#F7F4FBFF",
+        "tab.active_background": "#F7F4FBFF",
+        "tab.inactive_background": "#E3E1E7FF",
+        "element.hover": "#ECEAF0FF",
+        "element.selected": "#ECEAF0FF",
+        "border": "#E8E5EDFF",
+        "text": "#40374FFF",
+        "text.chrome": "#40374FFF",
+        "text.muted": "#6F677CFF",
+        "icon": "#40374FFF",
+        "icon.muted": "#6F677CFF",
+        "accent": "#7758BBFF",
+        "link": "#5D84D6FF",
+        "editor.background": "#F7F4FBFF",
+        "editor.foreground": "#40374FFF",
+        "editor.selection.background": "#E2D6F5FF",
+        "editor.code_block.background": "#FAF8FDFF",
+        "minimap.code_block.background": "#ECEAF0FF",
+        "scrollbar.thumb": "#B1ACBAAA",
+        "search.match_background": "#88630766",
+        "search.active_match_background": "#886307FF",
+        "markdown.highlight_background": "#7758BB30",
+        "read_aloud.line_background": "#7758BB3D",
+        "spelling.correction_underline": "#6F677CFF",
+        "read_only.topbar_tint": "#7758BB22",
+        "warning": "#886307FF",
+        "error": "#B3454DFF",
+        "success": "#367742FF",
+        "info": "#5D84D6FF",
+        "syntax": {
+          "markdown.heading": {
+            "color": "#5D84D6FF"
+          },
+          "markdown.strong": {
+            "color": "#7758BBFF"
+          },
+          "markdown.emphasis": {
+            "color": "#9B6ECDFF"
+          },
+          "markdown.link": {
+            "color": "#5D84D6FF"
+          },
+          "markdown.code": {
+            "color": "#4A8F56FF"
+          },
+          "markdown.blockquote": {
+            "color": "#6F677CFF"
+          },
+          "code.comment": {
+            "color": "#7D7590FF"
+          },
+          "code.keyword": {
+            "color": "#8557B8FF"
+          },
+          "code.string": {
+            "color": "#4A8F56FF"
+          },
+          "code.number": {
+            "color": "#A67E28FF"
+          }
+        }
+      }
+    },
+    {
+      "name": "Merino Dark",
+      "appearance": "dark",
+      "style": {
+        "background": "#121417FF",
+        "surface.background": "#1E2023FF",
+        "sidebar.background": "#131519FF",
+        "tab_bar.background": "#121417FF",
+        "tab.active_background": "#121417FF",
+        "tab.inactive_background": "#000000FF",
+        "element.hover": "#2C2E31FF",
+        "element.selected": "#2C2E31FF",
+        "border": "#2E3135FF",
+        "text": "#E6EDF3FF",
+        "text.chrome": "#E6EDF3FF",
+        "text.muted": "#82878CFF",
+        "icon": "#E6EDF3FF",
+        "icon.muted": "#82878CFF",
+        "accent": "#3485FAFF",
+        "link": "#79C0FFFF",
+        "editor.background": "#121417FF",
+        "editor.foreground": "#E6EDF3FF",
+        "editor.selection.background": "#E6EDF3FF",
+        "editor.code_block.background": "#1E2023FF",
+        "minimap.code_block.background": "#2C2E31FF",
+        "scrollbar.thumb": "#53575CAA",
+        "search.match_background": "#D2992266",
+        "search.active_match_background": "#D29922FF",
+        "markdown.highlight_background": "#3485FA30",
+        "read_aloud.line_background": "#3485FA3D",
+        "spelling.correction_underline": "#82878CFF",
+        "read_only.topbar_tint": "#3485FA22",
+        "warning": "#D29922FF",
+        "error": "#FF7B72FF",
+        "success": "#3FB950FF",
+        "info": "#79C0FFFF",
+        "syntax": {
+          "markdown.heading": {
+            "color": "#79C0FFFF"
+          },
+          "markdown.strong": {
+            "color": "#3485FAFF"
+          },
+          "markdown.emphasis": {
+            "color": "#D2A8FFFF"
+          },
+          "markdown.link": {
+            "color": "#79C0FFFF"
+          },
+          "markdown.code": {
+            "color": "#3FB950FF"
+          },
+          "markdown.blockquote": {
+            "color": "#82878CFF"
+          },
+          "code.comment": {
+            "color": "#6E7681FF"
+          },
+          "code.keyword": {
+            "color": "#BC8CFFFF"
+          },
+          "code.string": {
+            "color": "#3FB950FF"
+          },
+          "code.number": {
+            "color": "#D29922FF"
+          }
+        }
+      }
+    },
+    {
+      "name": "Merino Light",
+      "appearance": "light",
+      "style": {
+        "background": "#F6F7F9FF",
+        "surface.background": "#FAFBFCFF",
+        "sidebar.background": "#ECEEF2FF",
+        "tab_bar.background": "#F6F7F9FF",
+        "tab.active_background": "#F6F7F9FF",
+        "tab.inactive_background": "#E3E4E5FF",
+        "element.hover": "#EAEBEDFF",
+        "element.selected": "#EAEBEDFF",
+        "border": "#E7E9EBFF",
+        "text": "#1F2328FF",
+        "text.chrome": "#1F2328FF",
+        "text.muted": "#696D71FF",
+        "icon": "#1F2328FF",
+        "icon.muted": "#696D71FF",
+        "accent": "#0667D8FF",
+        "link": "#218BFFFF",
+        "editor.background": "#F6F7F9FF",
+        "editor.foreground": "#1F2328FF",
+        "editor.selection.background": "#1F2328FF",
+        "editor.code_block.background": "#FAFBFCFF",
+        "minimap.code_block.background": "#EAEBEDFF",
+        "scrollbar.thumb": "#AEB1B4AA",
+        "search.match_background": "#9D5C0066",
+        "search.active_match_background": "#9D5C00FF",
+        "markdown.highlight_background": "#0667D830",
+        "read_aloud.line_background": "#0667D83D",
+        "spelling.correction_underline": "#696D71FF",
+        "read_only.topbar_tint": "#0667D822",
+        "warning": "#9D5C00FF",
+        "error": "#CF222EFF",
+        "success": "#116329FF",
+        "info": "#218BFFFF",
+        "syntax": {
+          "markdown.heading": {
+            "color": "#218BFFFF"
+          },
+          "markdown.strong": {
+            "color": "#0667D8FF"
+          },
+          "markdown.emphasis": {
+            "color": "#A475F9FF"
+          },
+          "markdown.link": {
+            "color": "#218BFFFF"
+          },
+          "markdown.code": {
+            "color": "#116329FF"
+          },
+          "markdown.blockquote": {
+            "color": "#696D71FF"
+          },
+          "code.comment": {
+            "color": "#57606AFF"
+          },
+          "code.keyword": {
+            "color": "#8250DFFF"
+          },
+          "code.string": {
+            "color": "#116329FF"
+          },
+          "code.number": {
+            "color": "#9D5C00FF"
+          }
+        }
+      }
+    },
+    {
+      "name": "Midnight Tundra",
+      "appearance": "dark",
+      "style": {
+        "background": "#0E141BFF",
+        "surface.background": "#1E242BFF",
+        "sidebar.background": "#151B21FF",
+        "tab_bar.background": "#0E141BFF",
+        "tab.active_background": "#0E141BFF",
+        "tab.inactive_background": "#000000FF",
+        "element.hover": "#293037FF",
+        "element.selected": "#293037FF",
+        "border": "#2D353DFF",
+        "text": "#C9D4DEFF",
+        "text.chrome": "#C9D4DEFF",
+        "text.muted": "#818B94FF",
+        "icon": "#C9D4DEFF",
+        "icon.muted": "#818B94FF",
+        "accent": "#8FB8D8FF",
+        "link": "#8ABDE4FF",
+        "editor.background": "#0E141BFF",
+        "editor.foreground": "#C9D4DEFF",
+        "editor.selection.background": "#24384AFF",
+        "editor.code_block.background": "#1E242BFF",
+        "minimap.code_block.background": "#293037FF",
+        "scrollbar.thumb": "#525B64AA",
+        "search.match_background": "#D8B17466",
+        "search.active_match_background": "#D8B174FF",
+        "markdown.highlight_background": "#8FB8D830",
+        "read_aloud.line_background": "#8FB8D83D",
+        "spelling.correction_underline": "#818B94FF",
+        "read_only.topbar_tint": "#8FB8D822",
+        "warning": "#D8B174FF",
+        "error": "#D9707CFF",
+        "success": "#7FB88AFF",
+        "info": "#8ABDE4FF",
+        "syntax": {
+          "markdown.heading": {
+            "color": "#8ABDE4FF"
+          },
+          "markdown.strong": {
+            "color": "#8FB8D8FF"
+          },
+          "markdown.emphasis": {
+            "color": "#BDA6DDFF"
+          },
+          "markdown.link": {
+            "color": "#8ABDE4FF"
+          },
+          "markdown.code": {
+            "color": "#7FB88AFF"
+          },
+          "markdown.blockquote": {
+            "color": "#818B94FF"
+          },
+          "code.comment": {
+            "color": "#4F6272FF"
+          },
+          "code.keyword": {
+            "color": "#A58CC7FF"
+          },
+          "code.string": {
+            "color": "#7FB88AFF"
+          },
+          "code.number": {
+            "color": "#D8B174FF"
+          }
+        }
+      }
+    },
+    {
+      "name": "Misty Forest",
+      "appearance": "dark",
+      "style": {
+        "background": "#131A16FF",
+        "surface.background": "#242B27FF",
+        "sidebar.background": "#1A211DFF",
+        "tab_bar.background": "#131A16FF",
+        "tab.active_background": "#131A16FF",
+        "tab.inactive_background": "#050605FF",
+        "element.hover": "#2F3632FF",
+        "element.selected": "#2F3632FF",
+        "border": "#323B35FF",
+        "text": "#C4D2C5FF",
+        "text.chrome": "#C4D2C5FF",
+        "text.muted": "#869288FF",
+        "icon": "#C4D2C5FF",
+        "icon.muted": "#869288FF",
+        "accent": "#9DC2A0FF",
+        "link": "#93BCCBFF",
+        "editor.background": "#131A16FF",
+        "editor.foreground": "#C4D2C5FF",
+        "editor.selection.background": "#2C3F33FF",
+        "editor.code_block.background": "#242B27FF",
+        "minimap.code_block.background": "#2F3632FF",
+        "scrollbar.thumb": "#57625AAA",
+        "search.match_background": "#C9AD7266",
+        "search.active_match_background": "#C9AD72FF",
+        "markdown.highlight_background": "#9DC2A030",
+        "read_aloud.line_background": "#9DC2A03D",
+        "spelling.correction_underline": "#869288FF",
+        "read_only.topbar_tint": "#9DC2A022",
+        "warning": "#C9AD72FF",
+        "error": "#CF7A70FF",
+        "success": "#8FBF8FFF",
+        "info": "#93BCCBFF",
+        "syntax": {
+          "markdown.heading": {
+            "color": "#93BCCBFF"
+          },
+          "markdown.strong": {
+            "color": "#9DC2A0FF"
+          },
+          "markdown.emphasis": {
+            "color": "#BFADD1FF"
+          },
+          "markdown.link": {
+            "color": "#93BCCBFF"
+          },
+          "markdown.code": {
+            "color": "#8FBF8FFF"
+          },
+          "markdown.blockquote": {
+            "color": "#869288FF"
+          },
+          "code.comment": {
+            "color": "#55665AFF"
+          },
+          "code.keyword": {
+            "color": "#A793BBFF"
+          },
+          "code.string": {
+            "color": "#8FBF8FFF"
+          },
+          "code.number": {
+            "color": "#C9AD72FF"
+          }
+        }
+      }
+    },
+    {
+      "name": "Moss Cathedral",
+      "appearance": "dark",
+      "style": {
+        "background": "#0F1710FF",
+        "surface.background": "#1F2720FF",
+        "sidebar.background": "#161E17FF",
+        "tab_bar.background": "#0F1710FF",
+        "tab.active_background": "#0F1710FF",
+        "tab.inactive_background": "#000000FF",
+        "element.hover": "#2A332BFF",
+        "element.selected": "#2A332BFF",
+        "border": "#2E382EFF",
+        "text": "#C6D5C2FF",
+        "text.chrome": "#C6D5C2FF",
+        "text.muted": "#828F80FF",
+        "icon": "#C6D5C2FF",
+        "icon.muted": "#828F80FF",
+        "accent": "#8FD48FFF",
+        "link": "#8AB6D1FF",
+        "editor.background": "#0F1710FF",
+        "editor.foreground": "#C6D5C2FF",
+        "editor.selection.background": "#27402AFF",
+        "editor.code_block.background": "#1F2720FF",
+        "minimap.code_block.background": "#2A332BFF",
+        "scrollbar.thumb": "#535F52AA",
+        "search.match_background": "#CDB35E66",
+        "search.active_match_background": "#CDB35EFF",
+        "markdown.highlight_background": "#8FD48F30",
+        "read_aloud.line_background": "#8FD48F3D",
+        "spelling.correction_underline": "#828F80FF",
+        "read_only.topbar_tint": "#8FD48F22",
+        "warning": "#CDB35EFF",
+        "error": "#D4756BFF",
+        "success": "#74BD74FF",
+        "info": "#8AB6D1FF",
+        "syntax": {
+          "markdown.heading": {
+            "color": "#8AB6D1FF"
+          },
+          "markdown.strong": {
+            "color": "#8FD48FFF"
+          },
+          "markdown.emphasis": {
+            "color": "#BBA4D2FF"
+          },
+          "markdown.link": {
+            "color": "#8AB6D1FF"
+          },
+          "markdown.code": {
+            "color": "#74BD74FF"
+          },
+          "markdown.blockquote": {
+            "color": "#828F80FF"
+          },
+          "code.comment": {
+            "color": "#52654FFF"
+          },
+          "code.keyword": {
+            "color": "#A488BDFF"
+          },
+          "code.string": {
+            "color": "#74BD74FF"
+          },
+          "code.number": {
+            "color": "#CDB35EFF"
+          }
+        }
+      }
+    },
+    {
+      "name": "Neon Arcade",
+      "appearance": "dark",
+      "style": {
+        "background": "#13131BFF",
+        "surface.background": "#1D1D25FF",
+        "sidebar.background": "#14141BFF",
+        "tab_bar.background": "#13131BFF",
+        "tab.active_background": "#13131BFF",
+        "tab.inactive_background": "#000000FF",
+        "element.hover": "#2A2A33FF",
+        "element.selected": "#2A2A33FF",
+        "border": "#2D2E39FF",
+        "text": "#D8DCF0FF",
+        "text.chrome": "#D8DCF0FF",
+        "text.muted": "#818393FF",
+        "icon": "#D8DCF0FF",
+        "icon.muted": "#818393FF",
+        "accent": "#FF4FD8FF",
+        "link": "#7CB6FFFF",
+        "editor.background": "#13131BFF",
+        "editor.foreground": "#D8DCF0FF",
+        "editor.selection.background": "#2C2C4AFF",
+        "editor.code_block.background": "#1D1D25FF",
+        "minimap.code_block.background": "#2A2A33FF",
+        "scrollbar.thumb": "#525461AA",
+        "search.match_background": "#FFD16666",
+        "search.active_match_background": "#FFD166FF",
+        "markdown.highlight_background": "#FF4FD830",
+        "read_aloud.line_background": "#FF4FD83D",
+        "spelling.correction_underline": "#818393FF",
+        "read_only.topbar_tint": "#FF4FD822",
+        "warning": "#FFD166FF",
+        "error": "#FF5370FF",
+        "success": "#3DDC97FF",
+        "info": "#7CB6FFFF",
+        "syntax": {
+          "markdown.heading": {
+            "color": "#7CB6FFFF"
+          },
+          "markdown.strong": {
+            "color": "#FF4FD8FF"
+          },
+          "markdown.emphasis": {
+            "color": "#DA9BFFFF"
+          },
+          "markdown.link": {
+            "color": "#7CB6FFFF"
+          },
+          "markdown.code": {
+            "color": "#3DDC97FF"
+          },
+          "markdown.blockquote": {
+            "color": "#818393FF"
+          },
+          "code.comment": {
+            "color": "#5C5E78FF"
+          },
+          "code.keyword": {
+            "color": "#C774FFFF"
+          },
+          "code.string": {
+            "color": "#3DDC97FF"
+          },
+          "code.number": {
+            "color": "#FFD166FF"
+          }
+        }
+      }
+    },
+    {
+      "name": "Newsprint Fog",
+      "appearance": "light",
+      "style": {
+        "background": "#F2F2F0FF",
+        "surface.background": "#F7F7F5FF",
+        "sidebar.background": "#E8E8E6FF",
+        "tab_bar.background": "#F2F2F0FF",
+        "tab.active_background": "#F2F2F0FF",
+        "tab.inactive_background": "#DFDFDDFF",
+        "element.hover": "#E9E9E7FF",
+        "element.selected": "#E9E9E7FF",
+        "border": "#E3E3E1FF",
+        "text": "#333331FF",
+        "text.chrome": "#333331FF",
+        "text.muted": "#696967FF",
+        "icon": "#333331FF",
+        "icon.muted": "#696967FF",
+        "accent": "#B3402EFF",
+        "link": "#6182ABFF",
+        "editor.background": "#F2F2F0FF",
+        "editor.foreground": "#333331FF",
+        "editor.selection.background": "#DDDDD6FF",
+        "editor.code_block.background": "#F7F7F5FF",
+        "minimap.code_block.background": "#E9E9E7FF",
+        "scrollbar.thumb": "#ACACAAAA",
+        "search.match_background": "#81640766",
+        "search.active_match_background": "#816407FF",
+        "markdown.highlight_background": "#B3402E30",
+        "read_aloud.line_background": "#B3402E3D",
+        "spelling.correction_underline": "#696967FF",
+        "read_only.topbar_tint": "#B3402E22",
+        "warning": "#816407FF",
+        "error": "#B3402EFF",
+        "success": "#507045FF",
+        "info": "#6182ABFF",
+        "syntax": {
+          "markdown.heading": {
+            "color": "#6182ABFF"
+          },
+          "markdown.strong": {
+            "color": "#B3402EFF"
+          },
+          "markdown.emphasis": {
+            "color": "#9B7494FF"
+          },
+          "markdown.link": {
+            "color": "#6182ABFF"
+          },
+          "markdown.code": {
+            "color": "#5D7F52FF"
+          },
+          "markdown.blockquote": {
+            "color": "#696967FF"
+          },
+          "code.comment": {
+            "color": "#78786FFF"
+          },
+          "code.keyword": {
+            "color": "#85607FFF"
+          },
+          "code.string": {
+            "color": "#5D7F52FF"
+          },
+          "code.number": {
+            "color": "#987921FF"
+          }
+        }
+      }
+    },
+    {
+      "name": "Nocturne Rose",
+      "appearance": "dark",
+      "style": {
+        "background": "#191216FF",
+        "surface.background": "#292226FF",
+        "sidebar.background": "#20191DFF",
+        "tab_bar.background": "#191216FF",
+        "tab.active_background": "#191216FF",
+        "tab.inactive_background": "#000000FF",
+        "element.hover": "#352D32FF",
+        "element.selected": "#352D32FF",
+        "border": "#3B3237FF",
+        "text": "#E2CDD6FF",
+        "text.chrome": "#E2CDD6FF",
+        "text.muted": "#96868DFF",
+        "icon": "#E2CDD6FF",
+        "icon.muted": "#96868DFF",
+        "accent": "#F27FA5FF",
+        "link": "#AAB0E5FF",
+        "editor.background": "#191216FF",
+        "editor.foreground": "#E2CDD6FF",
+        "editor.selection.background": "#442C38FF",
+        "editor.code_block.background": "#292226FF",
+        "minimap.code_block.background": "#352D32FF",
+        "scrollbar.thumb": "#63575DAA",
+        "search.match_background": "#DFAE7966",
+        "search.active_match_background": "#DFAE79FF",
+        "markdown.highlight_background": "#F27FA530",
+        "read_aloud.line_background": "#F27FA53D",
+        "spelling.correction_underline": "#96868DFF",
+        "read_only.topbar_tint": "#F27FA522",
+        "warning": "#DFAE79FF",
+        "error": "#EC6D8BFF",
+        "success": "#8CBA92FF",
+        "info": "#AAB0E5FF",
+        "syntax": {
+          "markdown.heading": {
+            "color": "#AAB0E5FF"
+          },
+          "markdown.strong": {
+            "color": "#F27FA5FF"
+          },
+          "markdown.emphasis": {
+            "color": "#DFA2D4FF"
+          },
+          "markdown.link": {
+            "color": "#AAB0E5FF"
+          },
+          "markdown.code": {
+            "color": "#8CBA92FF"
+          },
+          "markdown.blockquote": {
+            "color": "#96868DFF"
+          },
+          "code.comment": {
+            "color": "#6E5A63FF"
+          },
+          "code.keyword": {
+            "color": "#CD85C0FF"
+          },
+          "code.string": {
+            "color": "#8CBA92FF"
+          },
+          "code.number": {
+            "color": "#DFAE79FF"
+          }
+        }
+      }
+    },
+    {
+      "name": "Orchard Breeze",
+      "appearance": "light",
+      "style": {
+        "background": "#F4F9EFFF",
+        "surface.background": "#F8FBF5FF",
+        "sidebar.background": "#EAEFE6FF",
+        "tab_bar.background": "#F4F9EFFF",
+        "tab.active_background": "#F4F9EFFF",
+        "tab.inactive_background": "#E1E5DCFF",
+        "element.hover": "#EAEEE7FF",
+        "element.selected": "#EAEEE7FF",
+        "border": "#E4EADFFF",
+        "text": "#3A4A35FF",
+        "text.chrome": "#3A4A35FF",
+        "text.muted": "#62705DFF",
+        "icon": "#3A4A35FF",
+        "icon.muted": "#62705DFF",
+        "accent": "#3B792EFF",
+        "link": "#558DC6FF",
+        "editor.background": "#F4F9EFFF",
+        "editor.foreground": "#3A4A35FF",
+        "editor.selection.background": "#D4ECC4FF",
+        "editor.code_block.background": "#F8FBF5FF",
+        "minimap.code_block.background": "#EAEEE7FF",
+        "scrollbar.thumb": "#A9B3A4AA",
+        "search.match_background": "#86660066",
+        "search.active_match_background": "#866600FF",
+        "markdown.highlight_background": "#3B792E30",
+        "read_aloud.line_background": "#3B792E3D",
+        "spelling.correction_underline": "#62705DFF",
+        "read_only.topbar_tint": "#3B792E22",
+        "warning": "#866600FF",
+        "error": "#B64539FF",
+        "success": "#397A2AFF",
+        "info": "#558DC6FF",
+        "syntax": {
+          "markdown.heading": {
+            "color": "#558DC6FF"
+          },
+          "markdown.strong": {
+            "color": "#3B792EFF"
+          },
+          "markdown.emphasis": {
+            "color": "#A76BB3FF"
+          },
+          "markdown.link": {
+            "color": "#558DC6FF"
+          },
+          "markdown.code": {
+            "color": "#4F9440FF"
+          },
+          "markdown.blockquote": {
+            "color": "#62705DFF"
+          },
+          "code.comment": {
+            "color": "#75856BFF"
+          },
+          "code.keyword": {
+            "color": "#90569CFF"
+          },
+          "code.string": {
+            "color": "#4F9440FF"
+          },
+          "code.number": {
+            "color": "#A8831FFF"
+          }
+        }
+      }
+    },
+    {
+      "name": "Oxblood Library",
+      "appearance": "dark",
+      "style": {
+        "background": "#1A1214FF",
+        "surface.background": "#292022FF",
+        "sidebar.background": "#201719FF",
+        "tab_bar.background": "#1A1214FF",
+        "tab.active_background": "#1A1214FF",
+        "tab.inactive_background": "#000000FF",
+        "element.hover": "#352B2DFF",
+        "element.selected": "#352B2DFF",
+        "border": "#3C3031FF",
+        "text": "#DFCBC2FF",
+        "text.chrome": "#DFCBC2FF",
+        "text.muted": "#968581FF",
+        "icon": "#DFCBC2FF",
+        "icon.muted": "#968581FF",
+        "accent": "#DA655AFF",
+        "link": "#A9B1CCFF",
+        "editor.background": "#1A1214FF",
+        "editor.foreground": "#DFCBC2FF",
+        "editor.selection.background": "#45272CFF",
+        "editor.code_block.background": "#292022FF",
+        "minimap.code_block.background": "#352B2DFF",
+        "scrollbar.thumb": "#645655AA",
+        "search.match_background": "#D8A55C66",
+        "search.active_match_background": "#D8A55CFF",
+        "markdown.highlight_background": "#DA655A30",
+        "read_aloud.line_background": "#DA655A3D",
+        "spelling.correction_underline": "#968581FF",
+        "read_only.topbar_tint": "#DA655A22",
+        "warning": "#D8A55CFF",
+        "error": "#D9675EFF",
+        "success": "#94AD72FF",
+        "info": "#A9B1CCFF",
+        "syntax": {
+          "markdown.heading": {
+            "color": "#A9B1CCFF"
+          },
+          "markdown.strong": {
+            "color": "#DA655AFF"
+          },
+          "markdown.emphasis": {
+            "color": "#D49AABFF"
+          },
+          "markdown.link": {
+            "color": "#A9B1CCFF"
+          },
+          "markdown.code": {
+            "color": "#94AD72FF"
+          },
+          "markdown.blockquote": {
+            "color": "#968581FF"
+          },
+          "code.comment": {
+            "color": "#705A58FF"
+          },
+          "code.keyword": {
+            "color": "#C07E93FF"
+          },
+          "code.string": {
+            "color": "#94AD72FF"
+          },
+          "code.number": {
+            "color": "#D8A55CFF"
+          }
+        }
+      }
+    },
+    {
+      "name": "Peach Veranda",
+      "appearance": "light",
+      "style": {
+        "background": "#FDF3ECFF",
+        "surface.background": "#FEF8F4FF",
+        "sidebar.background": "#F2E9E3FF",
+        "tab_bar.background": "#FDF3ECFF",
+        "tab.active_background": "#FDF3ECFF",
+        "tab.inactive_background": "#E9E0D9FF",
+        "element.hover": "#F1EAE6FF",
+        "element.selected": "#F1EAE6FF",
+        "border": "#EFE4DCFF",
+        "text": "#4D3A33FF",
+        "text.chrome": "#4D3A33FF",
+        "text.muted": "#796760FF",
+        "icon": "#4D3A33FF",
+        "icon.muted": "#796760FF",
+        "accent": "#A95028FF",
+        "link": "#5687C2FF",
+        "editor.background": "#FDF3ECFF",
+        "editor.foreground": "#4D3A33FF",
+        "editor.selection.background": "#F7D7C2FF",
+        "editor.code_block.background": "#FEF8F4FF",
+        "minimap.code_block.background": "#F1EAE6FF",
+        "scrollbar.thumb": "#B9ABA4AA",
+        "search.match_background": "#8B620066",
+        "search.active_match_background": "#8B6200FF",
+        "markdown.highlight_background": "#A9502830",
+        "read_aloud.line_background": "#A950283D",
+        "spelling.correction_underline": "#796760FF",
+        "read_only.topbar_tint": "#A9502822",
+        "warning": "#8B6200FF",
+        "error": "#B5442CFF",
+        "success": "#457630FF",
+        "info": "#5687C2FF",
+        "syntax": {
+          "markdown.heading": {
+            "color": "#5687C2FF"
+          },
+          "markdown.strong": {
+            "color": "#A95028FF"
+          },
+          "markdown.emphasis": {
+            "color": "#B26A9FFF"
+          },
+          "markdown.link": {
+            "color": "#5687C2FF"
+          },
+          "markdown.code": {
+            "color": "#578C42FF"
+          },
+          "markdown.blockquote": {
+            "color": "#796760FF"
+          },
+          "code.comment": {
+            "color": "#8A746AFF"
+          },
+          "code.keyword": {
+            "color": "#9C5589FF"
+          },
+          "code.string": {
+            "color": "#578C42FF"
+          },
+          "code.number": {
+            "color": "#AB7C1CFF"
+          }
+        }
+      }
+    },
+    {
+      "name": "Petrol Lagoon",
+      "appearance": "dark",
+      "style": {
+        "background": "#0C1618FF",
+        "surface.background": "#1D2628FF",
+        "sidebar.background": "#141D1FFF",
+        "tab_bar.background": "#0C1618FF",
+        "tab.active_background": "#0C1618FF",
+        "tab.inactive_background": "#000000FF",
+        "element.hover": "#283234FF",
+        "element.selected": "#283234FF",
+        "border": "#2B3739FF",
+        "text": "#C2D8D8FF",
+        "text.chrome": "#C2D8D8FF",
+        "text.muted": "#7C8E8FFF",
+        "icon": "#C2D8D8FF",
+        "icon.muted": "#7C8E8FFF",
+        "accent": "#35D0C0FF",
+        "link": "#7DB8D8FF",
+        "editor.background": "#0C1618FF",
+        "editor.foreground": "#C2D8D8FF",
+        "editor.selection.background": "#17393DFF",
+        "editor.code_block.background": "#1D2628FF",
+        "minimap.code_block.background": "#283234FF",
+        "scrollbar.thumb": "#4F5E5FAA",
+        "search.match_background": "#D1B36666",
+        "search.active_match_background": "#D1B366FF",
+        "markdown.highlight_background": "#35D0C030",
+        "read_aloud.line_background": "#35D0C03D",
+        "spelling.correction_underline": "#7C8E8FFF",
+        "read_only.topbar_tint": "#35D0C022",
+        "warning": "#D1B366FF",
+        "error": "#E0736EFF",
+        "success": "#6CC48EFF",
+        "info": "#7DB8D8FF",
+        "syntax": {
+          "markdown.heading": {
+            "color": "#7DB8D8FF"
+          },
+          "markdown.strong": {
+            "color": "#35D0C0FF"
+          },
+          "markdown.emphasis": {
+            "color": "#B5A7DDFF"
+          },
+          "markdown.link": {
+            "color": "#7DB8D8FF"
+          },
+          "markdown.code": {
+            "color": "#6CC48EFF"
+          },
+          "markdown.blockquote": {
+            "color": "#7C8E8FFF"
+          },
+          "code.comment": {
+            "color": "#4D6467FF"
+          },
+          "code.keyword": {
+            "color": "#9D8CCCFF"
+          },
+          "code.string": {
+            "color": "#6CC48EFF"
+          },
+          "code.number": {
+            "color": "#D1B366FF"
+          }
+        }
+      }
+    },
+    {
+      "name": "Phosphor Archive",
+      "appearance": "dark",
+      "style": {
+        "background": "#0E1610FF",
+        "surface.background": "#1A221CFF",
+        "sidebar.background": "#111913FF",
+        "tab_bar.background": "#0E1610FF",
+        "tab.active_background": "#0E1610FF",
+        "tab.inactive_background": "#000000FF",
+        "element.hover": "#232F25FF",
+        "element.selected": "#232F25FF",
+        "border": "#243526FF",
+        "text": "#A8E5A8FF",
+        "text.chrome": "#A8E5A8FF",
+        "text.muted": "#689069FF",
+        "icon": "#A8E5A8FF",
+        "icon.muted": "#689069FF",
+        "accent": "#58F158FF",
+        "link": "#77D1A2FF",
+        "editor.background": "#0E1610FF",
+        "editor.foreground": "#A8E5A8FF",
+        "editor.selection.background": "#1E4020FF",
+        "editor.code_block.background": "#1A221CFF",
+        "minimap.code_block.background": "#232F25FF",
+        "scrollbar.thumb": "#425D44AA",
+        "search.match_background": "#A5DC5F66",
+        "search.active_match_background": "#A5DC5FFF",
+        "markdown.highlight_background": "#58F15830",
+        "read_aloud.line_background": "#58F1583D",
+        "spelling.correction_underline": "#689069FF",
+        "read_only.topbar_tint": "#58F15822",
+        "warning": "#A5DC5FFF",
+        "error": "#CF9A5FFF",
+        "success": "#4FD24FFF",
+        "info": "#77D1A2FF",
+        "syntax": {
+          "markdown.heading": {
+            "color": "#77D1A2FF"
+          },
+          "markdown.strong": {
+            "color": "#58F158FF"
+          },
+          "markdown.emphasis": {
+            "color": "#AADE92FF"
+          },
+          "markdown.link": {
+            "color": "#77D1A2FF"
+          },
+          "markdown.code": {
+            "color": "#4FD24FFF"
+          },
+          "markdown.blockquote": {
+            "color": "#689069FF"
+          },
+          "code.comment": {
+            "color": "#3F6B3FFF"
+          },
+          "code.keyword": {
+            "color": "#8FCE74FF"
+          },
+          "code.string": {
+            "color": "#4FD24FFF"
+          },
+          "code.number": {
+            "color": "#A5DC5FFF"
+          }
+        }
+      }
+    },
+    {
+      "name": "Polar Aurora",
+      "appearance": "dark",
+      "style": {
+        "background": "#0F141AFF",
+        "surface.background": "#1B2026FF",
+        "sidebar.background": "#12171CFF",
+        "tab_bar.background": "#0F141AFF",
+        "tab.active_background": "#0F141AFF",
+        "tab.inactive_background": "#000000FF",
+        "element.hover": "#272D33FF",
+        "element.selected": "#272D33FF",
+        "border": "#2B3138FF",
+        "text": "#CFDAE2FF",
+        "text.chrome": "#CFDAE2FF",
+        "text.muted": "#7E878FFF",
+        "icon": "#CFDAE2FF",
+        "icon.muted": "#7E878FFF",
+        "accent": "#6EF2B8FF",
+        "link": "#82BCF2FF",
+        "editor.background": "#0F141AFF",
+        "editor.foreground": "#CFDAE2FF",
+        "editor.selection.background": "#1D3547FF",
+        "editor.code_block.background": "#1B2026FF",
+        "minimap.code_block.background": "#272D33FF",
+        "scrollbar.thumb": "#50575FAA",
+        "search.match_background": "#E5C56866",
+        "search.active_match_background": "#E5C568FF",
+        "markdown.highlight_background": "#6EF2B830",
+        "read_aloud.line_background": "#6EF2B83D",
+        "spelling.correction_underline": "#7E878FFF",
+        "read_only.topbar_tint": "#6EF2B822",
+        "warning": "#E5C568FF",
+        "error": "#EE7189FF",
+        "success": "#55DFA2FF",
+        "info": "#82BCF2FF",
+        "syntax": {
+          "markdown.heading": {
+            "color": "#82BCF2FF"
+          },
+          "markdown.strong": {
+            "color": "#6EF2B8FF"
+          },
+          "markdown.emphasis": {
+            "color": "#BFA3F6FF"
+          },
+          "markdown.link": {
+            "color": "#82BCF2FF"
+          },
+          "markdown.code": {
+            "color": "#55DFA2FF"
+          },
+          "markdown.blockquote": {
+            "color": "#7E878FFF"
+          },
+          "code.comment": {
+            "color": "#526270FF"
+          },
+          "code.keyword": {
+            "color": "#A888EFFF"
+          },
+          "code.string": {
+            "color": "#55DFA2FF"
+          },
+          "code.number": {
+            "color": "#E5C568FF"
+          }
+        }
+      }
+    },
+    {
+      "name": "Porcelain Morning",
+      "appearance": "light",
+      "style": {
+        "background": "#F7F9FAFF",
+        "surface.background": "#FAFCFCFF",
+        "sidebar.background": "#EDEFF0FF",
+        "tab_bar.background": "#F7F9FAFF",
+        "tab.active_background": "#F7F9FAFF",
+        "tab.inactive_background": "#E4E6E6FF",
+        "element.hover": "#EBEEEEFF",
+        "element.selected": "#EBEEEEFF",
+        "border": "#E7EAEBFF",
+        "text": "#2E3A42FF",
+        "text.chrome": "#2E3A42FF",
+        "text.muted": "#656E75FF",
+        "icon": "#2E3A42FF",
+        "icon.muted": "#656E75FF",
+        "accent": "#176DBFFF",
+        "link": "#3D85D8FF",
+        "editor.background": "#F7F9FAFF",
+        "editor.foreground": "#2E3A42FF",
+        "editor.selection.background": "#CDE3F5FF",
+        "editor.code_block.background": "#FAFCFCFF",
+        "minimap.code_block.background": "#EBEEEEFF",
+        "scrollbar.thumb": "#ACB2B5AA",
+        "search.match_background": "#92630066",
+        "search.active_match_background": "#926300FF",
+        "markdown.highlight_background": "#176DBF30",
+        "read_aloud.line_background": "#176DBF3D",
+        "spelling.correction_underline": "#656E75FF",
+        "read_only.topbar_tint": "#176DBF22",
+        "warning": "#926300FF",
+        "error": "#BA4439FF",
+        "success": "#2F7A41FF",
+        "info": "#3D85D8FF",
+        "syntax": {
+          "markdown.heading": {
+            "color": "#3D85D8FF"
+          },
+          "markdown.strong": {
+            "color": "#176DBFFF"
+          },
+          "markdown.emphasis": {
+            "color": "#9C6AC2FF"
+          },
+          "markdown.link": {
+            "color": "#3D85D8FF"
+          },
+          "markdown.code": {
+            "color": "#3D8A4EFF"
+          },
+          "markdown.blockquote": {
+            "color": "#656E75FF"
+          },
+          "code.comment": {
+            "color": "#6D7D88FF"
+          },
+          "code.keyword": {
+            "color": "#8455A8FF"
+          },
+          "code.string": {
+            "color": "#3D8A4EFF"
+          },
+          "code.number": {
+            "color": "#B07C22FF"
+          }
+        }
+      }
+    },
+    {
+      "name": "Roasted Umber",
+      "appearance": "dark",
+      "style": {
+        "background": "#18130FFF",
+        "surface.background": "#26211DFF",
+        "sidebar.background": "#1D1814FF",
+        "tab_bar.background": "#18130FFF",
+        "tab.active_background": "#18130FFF",
+        "tab.inactive_background": "#000000FF",
+        "element.hover": "#322C27FF",
+        "element.selected": "#322C27FF",
+        "border": "#39312BFF",
+        "text": "#D9C8B8FF",
+        "text.chrome": "#D9C8B8FF",
+        "text.muted": "#93867AFF",
+        "icon": "#D9C8B8FF",
+        "icon.muted": "#93867AFF",
+        "accent": "#C98A4BFF",
+        "link": "#A6AFC0FF",
+        "editor.background": "#18130FFF",
+        "editor.foreground": "#D9C8B8FF",
+        "editor.selection.background": "#3E3225FF",
+        "editor.code_block.background": "#26211DFF",
+        "minimap.code_block.background": "#322C27FF",
+        "scrollbar.thumb": "#61574EAA",
+        "search.match_background": "#D3A35F66",
+        "search.active_match_background": "#D3A35FFF",
+        "markdown.highlight_background": "#C98A4B30",
+        "read_aloud.line_background": "#C98A4B3D",
+        "spelling.correction_underline": "#93867AFF",
+        "read_only.topbar_tint": "#C98A4B22",
+        "warning": "#D3A35FFF",
+        "error": "#CF6F52FF",
+        "success": "#96A86AFF",
+        "info": "#A6AFC0FF",
+        "syntax": {
+          "markdown.heading": {
+            "color": "#A6AFC0FF"
+          },
+          "markdown.strong": {
+            "color": "#C98A4BFF"
+          },
+          "markdown.emphasis": {
+            "color": "#C9A4ABFF"
+          },
+          "markdown.link": {
+            "color": "#A6AFC0FF"
+          },
+          "markdown.code": {
+            "color": "#96A86AFF"
+          },
+          "markdown.blockquote": {
+            "color": "#93867AFF"
+          },
+          "code.comment": {
+            "color": "#6D5E50FF"
+          },
+          "code.keyword": {
+            "color": "#B58A92FF"
+          },
+          "code.string": {
+            "color": "#96A86AFF"
+          },
+          "code.number": {
+            "color": "#D3A35FFF"
+          }
+        }
+      }
+    },
+    {
+      "name": "Saffron Nightfall",
+      "appearance": "dark",
+      "style": {
+        "background": "#131320FF",
+        "surface.background": "#232330FF",
+        "sidebar.background": "#1A1A26FF",
+        "tab_bar.background": "#131320FF",
+        "tab.active_background": "#131320FF",
+        "tab.inactive_background": "#000000FF",
+        "element.hover": "#2F2F3AFF",
+        "element.selected": "#2F2F3AFF",
+        "border": "#34343EFF",
+        "text": "#D9D4C8FF",
+        "text.chrome": "#D9D4C8FF",
+        "text.muted": "#8D8A89FF",
+        "icon": "#D9D4C8FF",
+        "icon.muted": "#8D8A89FF",
+        "accent": "#FFC247FF",
+        "link": "#98A9E0FF",
+        "editor.background": "#131320FF",
+        "editor.foreground": "#D9D4C8FF",
+        "editor.selection.background": "#33324EFF",
+        "editor.code_block.background": "#232330FF",
+        "minimap.code_block.background": "#2F2F3AFF",
+        "scrollbar.thumb": "#5C5A5FAA",
+        "search.match_background": "#FFC24766",
+        "search.active_match_background": "#FFC247FF",
+        "markdown.highlight_background": "#FFC24730",
+        "read_aloud.line_background": "#FFC2473D",
+        "spelling.correction_underline": "#8D8A89FF",
+        "read_only.topbar_tint": "#FFC24722",
+        "warning": "#FFC247FF",
+        "error": "#E0705FFF",
+        "success": "#9CB56BFF",
+        "info": "#98A9E0FF",
+        "syntax": {
+          "markdown.heading": {
+            "color": "#98A9E0FF"
+          },
+          "markdown.strong": {
+            "color": "#FFC247FF"
+          },
+          "markdown.emphasis": {
+            "color": "#D0A3D3FF"
+          },
+          "markdown.link": {
+            "color": "#98A9E0FF"
+          },
+          "markdown.code": {
+            "color": "#9CB56BFF"
+          },
+          "markdown.blockquote": {
+            "color": "#8D8A89FF"
+          },
+          "code.comment": {
+            "color": "#625F72FF"
+          },
+          "code.keyword": {
+            "color": "#BB87C0FF"
+          },
+          "code.string": {
+            "color": "#9CB56BFF"
+          },
+          "code.number": {
+            "color": "#FFC247FF"
+          }
+        }
+      }
+    },
+    {
+      "name": "Silver Point Dark",
+      "appearance": "dark",
+      "style": {
+        "background": "#141414FF",
+        "surface.background": "#232323FF",
+        "sidebar.background": "#1A1A1AFF",
+        "tab_bar.background": "#141414FF",
+        "tab.active_background": "#141414FF",
+        "tab.inactive_background": "#000000FF",
+        "element.hover": "#2D2D2DFF",
+        "element.selected": "#2D2D2DFF",
+        "border": "#333333FF",
+        "text": "#B4B4B4FF",
+        "text.chrome": "#B4B4B4FF",
+        "text.muted": "#898989FF",
+        "icon": "#B4B4B4FF",
+        "icon.muted": "#898989FF",
+        "accent": "#898989FF",
+        "link": "#B4B4B4FF",
+        "editor.background": "#141414FF",
+        "editor.foreground": "#B4B4B4FF",
+        "editor.selection.background": "#B4B4B4FF",
+        "editor.code_block.background": "#232323FF",
+        "minimap.code_block.background": "#2D2D2DFF",
+        "scrollbar.thumb": "#595959AA",
+        "search.match_background": "#B4B4B466",
+        "search.active_match_background": "#B4B4B4E6",
+        "markdown.highlight_background": "#89898930",
+        "read_aloud.line_background": "#8989893D",
+        "spelling.correction_underline": "#898989FF",
+        "read_only.topbar_tint": "#89898922",
+        "warning": "#B4B4B4FF",
+        "error": "#E05561FF",
+        "success": "#898989FF",
+        "info": "#3B82F6FF",
+        "syntax": {
+          "markdown.heading": {
+            "color": "#B4B4B4FF"
+          },
+          "markdown.strong": {
+            "color": "#898989FF"
+          },
+          "markdown.emphasis": {
+            "color": "#F4F4F4FF"
+          },
+          "markdown.link": {
+            "color": "#B4B4B4FF"
+          },
+          "markdown.code": {
+            "color": "#707070FF"
+          },
+          "markdown.blockquote": {
+            "color": "#898989FF"
+          },
+          "code.comment": {
+            "color": "#707070FF"
+          },
+          "code.keyword": {
+            "color": "#B4B4B4FF"
+          },
+          "code.string": {
+            "color": "#707070FF"
+          },
+          "code.number": {
+            "color": "#B4B4B4FF"
+          }
+        }
+      }
+    },
+    {
+      "name": "Silver Point Light",
+      "appearance": "light",
+      "style": {
+        "background": "#F4F4F4FF",
+        "surface.background": "#F7F9FAFF",
+        "sidebar.background": "#EAEAEAFF",
+        "tab_bar.background": "#F4F4F4FF",
+        "tab.active_background": "#F4F4F4FF",
+        "tab.inactive_background": "#E1E1E1FF",
+        "element.hover": "#E7E9EAFF",
+        "element.selected": "#E7E9EAFF",
+        "border": "#E5E5E5FF",
+        "text": "#1A1A1AFF",
+        "text.chrome": "#1A1A1AFF",
+        "text.muted": "#6A6A6AFF",
+        "icon": "#1A1A1AFF",
+        "icon.muted": "#6A6A6AFF",
+        "accent": "#696969FF",
+        "link": "#5C5C5CFF",
+        "editor.background": "#F4F4F4FF",
+        "editor.foreground": "#1A1A1AFF",
+        "editor.selection.background": "#1A1A1AFF",
+        "editor.code_block.background": "#F7F9FAFF",
+        "minimap.code_block.background": "#E7E9EAFF",
+        "scrollbar.thumb": "#ADADADAA",
+        "search.match_background": "#5C5C5C66",
+        "search.active_match_background": "#5C5C5CFF",
+        "markdown.highlight_background": "#69696930",
+        "read_aloud.line_background": "#6969693D",
+        "spelling.correction_underline": "#6A6A6AFF",
+        "read_only.topbar_tint": "#69696922",
+        "warning": "#5C5C5CFF",
+        "error": "#E05561FF",
+        "success": "#6A6A6AFF",
+        "info": "#3B82F6FF",
+        "syntax": {
+          "markdown.heading": {
+            "color": "#5C5C5CFF"
+          },
+          "markdown.strong": {
+            "color": "#696969FF"
+          },
+          "markdown.emphasis": {
+            "color": "#1A1A1AFF"
+          },
+          "markdown.link": {
+            "color": "#5C5C5CFF"
+          },
+          "markdown.code": {
+            "color": "#8E8E8EFF"
+          },
+          "markdown.blockquote": {
+            "color": "#6A6A6AFF"
+          },
+          "code.comment": {
+            "color": "#5C5C5CFF"
+          },
+          "code.keyword": {
+            "color": "#5C5C5CFF"
+          },
+          "code.string": {
+            "color": "#8E8E8EFF"
+          },
+          "code.number": {
+            "color": "#5C5C5CFF"
+          }
+        }
+      }
+    },
+    {
+      "name": "Sonoran Dusk",
+      "appearance": "dark",
+      "style": {
+        "background": "#171412FF",
+        "surface.background": "#272422FF",
+        "sidebar.background": "#1E1B19FF",
+        "tab_bar.background": "#171412FF",
+        "tab.active_background": "#171412FF",
+        "tab.inactive_background": "#000000FF",
+        "element.hover": "#33302CFF",
+        "element.selected": "#33302CFF",
+        "border": "#393430FF",
+        "text": "#DDD0BFFF",
+        "text.chrome": "#DDD0BFFF",
+        "text.muted": "#938A7EFF",
+        "icon": "#DDD0BFFF",
+        "icon.muted": "#938A7EFF",
+        "accent": "#E8A860FF",
+        "link": "#A0B2C8FF",
+        "editor.background": "#171412FF",
+        "editor.foreground": "#DDD0BFFF",
+        "editor.selection.background": "#423528FF",
+        "editor.code_block.background": "#272422FF",
+        "minimap.code_block.background": "#33302CFF",
+        "scrollbar.thumb": "#615A53AA",
+        "search.match_background": "#E0A45C66",
+        "search.active_match_background": "#E0A45CFF",
+        "markdown.highlight_background": "#E8A86030",
+        "read_aloud.line_background": "#E8A8603D",
+        "spelling.correction_underline": "#938A7EFF",
+        "read_only.topbar_tint": "#E8A86022",
+        "warning": "#E0A45CFF",
+        "error": "#D96E56FF",
+        "success": "#A0B06AFF",
+        "info": "#A0B2C8FF",
+        "syntax": {
+          "markdown.heading": {
+            "color": "#A0B2C8FF"
+          },
+          "markdown.strong": {
+            "color": "#E8A860FF"
+          },
+          "markdown.emphasis": {
+            "color": "#D1A5B8FF"
+          },
+          "markdown.link": {
+            "color": "#A0B2C8FF"
+          },
+          "markdown.code": {
+            "color": "#A0B06AFF"
+          },
+          "markdown.blockquote": {
+            "color": "#938A7EFF"
+          },
+          "code.comment": {
+            "color": "#6E6355FF"
+          },
+          "code.keyword": {
+            "color": "#BD8AA2FF"
+          },
+          "code.string": {
+            "color": "#A0B06AFF"
+          },
+          "code.number": {
+            "color": "#E0A45CFF"
+          }
+        }
+      }
+    },
+    {
+      "name": "Static Noir",
+      "appearance": "dark",
+      "style": {
+        "background": "#141414FF",
+        "surface.background": "#191919FF",
+        "sidebar.background": "#101010FF",
+        "tab_bar.background": "#141414FF",
+        "tab.active_background": "#141414FF",
+        "tab.inactive_background": "#000000FF",
+        "element.hover": "#272727FF",
+        "element.selected": "#272727FF",
+        "border": "#2C2C2CFF",
+        "text": "#EDEDEDFF",
+        "text.chrome": "#EDEDEDFF",
+        "text.muted": "#818181FF",
+        "icon": "#EDEDEDFF",
+        "icon.muted": "#818181FF",
+        "accent": "#FF3B30FF",
+        "link": "#9DC7F2FF",
+        "editor.background": "#141414FF",
+        "editor.foreground": "#EDEDEDFF",
+        "editor.selection.background": "#333333FF",
+        "editor.code_block.background": "#191919FF",
+        "minimap.code_block.background": "#272727FF",
+        "scrollbar.thumb": "#525252AA",
+        "search.match_background": "#E6C15C66",
+        "search.active_match_background": "#E6C15CFF",
+        "markdown.highlight_background": "#FF3B3030",
+        "read_aloud.line_background": "#FF3B303D",
+        "spelling.correction_underline": "#818181FF",
+        "read_only.topbar_tint": "#FF3B3022",
+        "warning": "#E6C15CFF",
+        "error": "#FF4D42FF",
+        "success": "#9FD08AFF",
+        "info": "#9DC7F2FF",
+        "syntax": {
+          "markdown.heading": {
+            "color": "#9DC7F2FF"
+          },
+          "markdown.strong": {
+            "color": "#FF3B30FF"
+          },
+          "markdown.emphasis": {
+            "color": "#E0AEDEFF"
+          },
+          "markdown.link": {
+            "color": "#9DC7F2FF"
+          },
+          "markdown.code": {
+            "color": "#9FD08AFF"
+          },
+          "markdown.blockquote": {
+            "color": "#818181FF"
+          },
+          "code.comment": {
+            "color": "#666666FF"
+          },
+          "code.keyword": {
+            "color": "#D093D0FF"
+          },
+          "code.string": {
+            "color": "#9FD08AFF"
+          },
+          "code.number": {
+            "color": "#E6C15CFF"
+          }
+        }
+      }
+    },
+    {
+      "name": "Sunlit Parchment",
+      "appearance": "light",
+      "style": {
+        "background": "#F8F2E3FF",
+        "surface.background": "#FBF7EEFF",
+        "sidebar.background": "#EDE8DBFF",
+        "tab_bar.background": "#F8F2E3FF",
+        "tab.active_background": "#F8F2E3FF",
+        "tab.inactive_background": "#E4DFD1FF",
+        "element.hover": "#EEEAE0FF",
+        "element.selected": "#EEEAE0FF",
+        "border": "#E9E3D3FF",
+        "text": "#4A3F2EFF",
+        "text.chrome": "#4A3F2EFF",
+        "text.muted": "#726857FF",
+        "icon": "#4A3F2EFF",
+        "icon.muted": "#726857FF",
+        "accent": "#975A0FFF",
+        "link": "#4A82BDFF",
+        "editor.background": "#F8F2E3FF",
+        "editor.foreground": "#4A3F2EFF",
+        "editor.selection.background": "#ECD9A8FF",
+        "editor.code_block.background": "#FBF7EEFF",
+        "minimap.code_block.background": "#EEEAE0FF",
+        "scrollbar.thumb": "#B3AB9BAA",
+        "search.match_background": "#84620066",
+        "search.active_match_background": "#846200FF",
+        "markdown.highlight_background": "#975A0F30",
+        "read_aloud.line_background": "#975A0F3D",
+        "spelling.correction_underline": "#726857FF",
+        "read_only.topbar_tint": "#975A0F22",
+        "warning": "#846200FF",
+        "error": "#B6432EFF",
+        "success": "#4C722AFF",
+        "info": "#4A82BDFF",
+        "syntax": {
+          "markdown.heading": {
+            "color": "#4A82BDFF"
+          },
+          "markdown.strong": {
+            "color": "#975A0FFF"
+          },
+          "markdown.emphasis": {
+            "color": "#AD6BA4FF"
+          },
+          "markdown.link": {
+            "color": "#4A82BDFF"
+          },
+          "markdown.code": {
+            "color": "#587F35FF"
+          },
+          "markdown.blockquote": {
+            "color": "#726857FF"
+          },
+          "code.comment": {
+            "color": "#85765EFF"
+          },
+          "code.keyword": {
+            "color": "#96568EFF"
+          },
+          "code.string": {
+            "color": "#587F35FF"
+          },
+          "code.number": {
+            "color": "#9A7410FF"
+          }
+        }
+      }
+    },
+    {
+      "name": "Terracotta Noon",
+      "appearance": "light",
+      "style": {
+        "background": "#F9EFE6FF",
+        "surface.background": "#FBF5F0FF",
+        "sidebar.background": "#EEE5DEFF",
+        "tab_bar.background": "#F9EFE6FF",
+        "tab.active_background": "#F9EFE6FF",
+        "tab.inactive_background": "#E5DCD4FF",
+        "element.hover": "#EEE7E2FF",
+        "element.selected": "#EEE7E2FF",
+        "border": "#EBE0D6FF",
+        "text": "#4A382CFF",
+        "text.chrome": "#4A382CFF",
+        "text.muted": "#766559FF",
+        "icon": "#4A382CFF",
+        "icon.muted": "#766559FF",
+        "accent": "#AA4A26FF",
+        "link": "#5985B5FF",
+        "editor.background": "#F9EFE6FF",
+        "editor.foreground": "#4A382CFF",
+        "editor.selection.background": "#F0D4B8FF",
+        "editor.code_block.background": "#FBF5F0FF",
+        "minimap.code_block.background": "#EEE7E2FF",
+        "scrollbar.thumb": "#B6A89DAA",
+        "search.match_background": "#89600066",
+        "search.active_match_background": "#896000FF",
+        "markdown.highlight_background": "#AA4A2630",
+        "read_aloud.line_background": "#AA4A263D",
+        "spelling.correction_underline": "#766559FF",
+        "read_only.topbar_tint": "#AA4A2622",
+        "warning": "#896000FF",
+        "error": "#B24226FF",
+        "success": "#497125FF",
+        "info": "#5985B5FF",
+        "syntax": {
+          "markdown.heading": {
+            "color": "#5985B5FF"
+          },
+          "markdown.strong": {
+            "color": "#AA4A26FF"
+          },
+          "markdown.emphasis": {
+            "color": "#B36B95FF"
+          },
+          "markdown.link": {
+            "color": "#5985B5FF"
+          },
+          "markdown.code": {
+            "color": "#5F8A3AFF"
+          },
+          "markdown.blockquote": {
+            "color": "#766559FF"
+          },
+          "code.comment": {
+            "color": "#857262FF"
+          },
+          "code.keyword": {
+            "color": "#9D5680FF"
+          },
+          "code.string": {
+            "color": "#5F8A3AFF"
+          },
+          "code.number": {
+            "color": "#A97A16FF"
+          }
+        }
+      }
+    },
+    {
+      "name": "Velvet Dusk",
+      "appearance": "dark",
+      "style": {
+        "background": "#171122FF",
+        "surface.background": "#272232FF",
+        "sidebar.background": "#1E1828FF",
+        "tab_bar.background": "#171122FF",
+        "tab.active_background": "#171122FF",
+        "tab.inactive_background": "#000000FF",
+        "element.hover": "#332D3EFF",
+        "element.selected": "#332D3EFF",
+        "border": "#383145FF",
+        "text": "#D6CBE6FF",
+        "text.chrome": "#D6CBE6FF",
+        "text.muted": "#90869FFF",
+        "icon": "#D6CBE6FF",
+        "icon.muted": "#90869FFF",
+        "accent": "#C9A1F0FF",
+        "link": "#9CAFE9FF",
+        "editor.background": "#171122FF",
+        "editor.foreground": "#D6CBE6FF",
+        "editor.selection.background": "#372A52FF",
+        "editor.code_block.background": "#272232FF",
+        "minimap.code_block.background": "#332D3EFF",
+        "scrollbar.thumb": "#5F576DAA",
+        "search.match_background": "#DCAE7666",
+        "search.active_match_background": "#DCAE76FF",
+        "markdown.highlight_background": "#C9A1F030",
+        "read_aloud.line_background": "#C9A1F03D",
+        "spelling.correction_underline": "#90869FFF",
+        "read_only.topbar_tint": "#C9A1F022",
+        "warning": "#DCAE76FF",
+        "error": "#E07396FF",
+        "success": "#83BB8DFF",
+        "info": "#9CAFE9FF",
+        "syntax": {
+          "markdown.heading": {
+            "color": "#9CAFE9FF"
+          },
+          "markdown.strong": {
+            "color": "#C9A1F0FF"
+          },
+          "markdown.emphasis": {
+            "color": "#CFA8F0FF"
+          },
+          "markdown.link": {
+            "color": "#9CAFE9FF"
+          },
+          "markdown.code": {
+            "color": "#83BB8DFF"
+          },
+          "markdown.blockquote": {
+            "color": "#90869FFF"
+          },
+          "code.comment": {
+            "color": "#635677FF"
+          },
+          "code.keyword": {
+            "color": "#B98AE0FF"
+          },
+          "code.string": {
+            "color": "#83BB8DFF"
+          },
+          "code.number": {
+            "color": "#DCAE76FF"
+          }
+        }
+      }
+    },
+    {
+      "name": "Whitby Bay",
+      "appearance": "dark",
+      "style": {
+        "background": "#272A38FF",
+        "surface.background": "#393C4AFF",
+        "sidebar.background": "#2F323FFF",
+        "tab_bar.background": "#272A38FF",
+        "tab.active_background": "#272A38FF",
+        "tab.inactive_background": "#1A1C26FF",
+        "element.hover": "#464955FF",
+        "element.selected": "#464955FF",
+        "border": "#474A56FF",
+        "text": "#F7F7EEFF",
+        "text.chrome": "#F7F7EEFF",
+        "text.muted": "#A4A6A7FF",
+        "icon": "#F7F7EEFF",
+        "icon.muted": "#A4A6A7FF",
+        "accent": "#B696F7FF",
+        "link": "#D0B0FBFF",
+        "editor.background": "#272A38FF",
+        "editor.foreground": "#F7F7EEFF",
+        "editor.selection.background": "#434861FF",
+        "editor.code_block.background": "#393C4AFF",
+        "minimap.code_block.background": "#464955FF",
+        "scrollbar.thumb": "#70737AAA",
+        "search.match_background": "#F5F28A66",
+        "search.active_match_background": "#F5F28AFF",
+        "markdown.highlight_background": "#B696F730",
+        "read_aloud.line_background": "#B696F73D",
+        "spelling.correction_underline": "#A4A6A7FF",
+        "read_only.topbar_tint": "#B696F722",
+        "warning": "#F5F28AFF",
+        "error": "#FF8177FF",
+        "success": "#4DF08AFF",
+        "info": "#D0B0FBFF",
+        "syntax": {
+          "markdown.heading": {
+            "color": "#D0B0FBFF"
+          },
+          "markdown.strong": {
+            "color": "#B696F7FF"
+          },
+          "markdown.emphasis": {
+            "color": "#FC97D8FF"
+          },
+          "markdown.link": {
+            "color": "#D0B0FBFF"
+          },
+          "markdown.code": {
+            "color": "#4DF08AFF"
+          },
+          "markdown.blockquote": {
+            "color": "#A4A6A7FF"
+          },
+          "code.comment": {
+            "color": "#66759FFF"
+          },
+          "code.keyword": {
+            "color": "#FF7ED1FF"
+          },
+          "code.string": {
+            "color": "#4DF08AFF"
+          },
+          "code.number": {
+            "color": "#F5F28AFF"
+          }
+        }
+      }
+    }
+  ]
+}

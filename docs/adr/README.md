@@ -617,3 +617,12 @@ Changes to the architectural rules in the implementation handbook require an ADR
   (144 DPI at 1×, 192 DPI at 2×) at the window's device scale published through one atomic, with
   cache invalidation and stale-result rejection on a scale change; the paint hot path adds only one
   float compare per frame.
+- [ADR-0296](0296-iteration-128-formulas-reveal-i18n-themes-and-image-zoom.md)
+  — leading LaTeX scripts are normalised with `{}`; formula rasters carry a baseline fraction and
+  align to the text baseline; inline placeholders use byte-exact beam search; wrapped caret reveal
+  uses painted line height and edit outcomes route through `platform_edit_applied`; empty tab and
+  native menus are localised; code blocks stop applying emphasis; 44 Nexus/Rex themes are imported
+  and adapted, Settings uses horizontal theme rails (Horizon first, rail wheel consumed without
+  scrolling the page) and coloured icon tiles; the fullscreen image viewer zooms with wheel and
+  corner controls and pans by left-drag with an open/closed hand cursor; Git changes/history rows
+  open copy menus at the pointer.

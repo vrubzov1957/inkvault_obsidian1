@@ -114,6 +114,23 @@ fn load_builtin_registry() -> ThemeLoadBundle {
         &mut registry,
         &mut diagnostics,
     );
+    // Iteration 128, item 8: the 41 Rex themes plus the 3 legacy Nexus themes imported from the
+    // terminal theme collection. The Horizon pair is prefixed `Nexus` so it does not collide with
+    // the InkVault Horizon family above.
+    load_family_bytes(
+        include_bytes!("../../assets/themes/inkvault-rex.json"),
+        ThemeSource::BuiltIn,
+        "built-in:inkvault-rex.json",
+        &mut registry,
+        &mut diagnostics,
+    );
+    load_family_bytes(
+        include_bytes!("../../assets/themes/inkvault-nexus.json"),
+        ThemeSource::BuiltIn,
+        "built-in:inkvault-nexus.json",
+        &mut registry,
+        &mut diagnostics,
+    );
     ThemeLoadBundle {
         registry,
         diagnostics,
@@ -300,6 +317,14 @@ mod tests {
             "Catppuccin Latte",
             "Rosé Pine Moon",
             "Rosé Pine Dawn",
+            // Iteration 128, item 8: the imported Rex family and the legacy Nexus variants.
+            "Merino Dark",
+            "Merino Light",
+            "Alpine Milk",
+            "Abyssal Trench",
+            "Nexus Eva Dim (Legacy)",
+            "Nexus Horizon",
+            "Nexus Horizon Bright",
         ] {
             assert!(bundle.registry.get(name).is_some(), "missing {name}");
         }
@@ -308,6 +333,41 @@ mod tests {
             "built-in theme diagnostics: {:?}",
             bundle.diagnostics
         );
+    }
+
+    /// Iteration 128, item 8: all 44 imported Nexus/Rex variants are registered (41 Rex plus the
+    /// 3 legacy Nexus themes) and load without diagnostics.
+    #[test]
+    fn imported_rex_and_legacy_nexus_themes_are_all_available() {
+        let bundle = load_builtin_registry();
+        let list = bundle.registry.list();
+        let rex = list.iter().filter(|meta| meta.family == "Rex").count();
+        let nexus = list.iter().filter(|meta| meta.family == "Nexus").count();
+        assert_eq!(rex, 41, "Rex variants");
+        assert_eq!(nexus, 3, "legacy Nexus variants");
+        assert!(
+            bundle.diagnostics.is_empty(),
+            "built-in theme diagnostics: {:?}",
+            bundle.diagnostics
+        );
+    }
+
+    /// Iteration 128 follow-up: Horizon is the default family, so it is the first card in both
+    /// appearance rails and every other theme follows.
+    #[test]
+    fn horizon_themes_are_first_in_both_appearance_rails() {
+        let bundle = load_builtin_registry();
+        let list = bundle.registry.list();
+        let first_light = list
+            .iter()
+            .find(|meta| meta.appearance == ThemeAppearance::Light)
+            .expect("a light theme");
+        let first_dark = list
+            .iter()
+            .find(|meta| meta.appearance == ThemeAppearance::Dark)
+            .expect("a dark theme");
+        assert_eq!(first_light.name, "Horizon Bright");
+        assert_eq!(first_dark.name, "Horizon Dark");
     }
 
     /// Every built-in variant has to be *usable*, not merely present: the three pairs

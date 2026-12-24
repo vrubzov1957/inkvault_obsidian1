@@ -62,6 +62,11 @@ pub(super) enum ContextMenuTarget {
     /// The tab strip. The id is the tab the gesture started on, which is *not* necessarily the
     /// active tab: "Close to the Right" and "Lock" are about the tab under the pointer.
     Tab(TabId),
+    /// A row of the sidebar's Git changes list. The string is the vault-relative path the row
+    /// names, kept at open time so the menu still copies the right path if the list refreshes.
+    GitChange(String),
+    /// A row of the Git history popup; the string is the full commit object id.
+    GitHistory(String),
 }
 
 impl ContextMenuTarget {
@@ -254,6 +259,23 @@ impl WorkspaceWindow {
         }
         self.vault.selected_node = Some(file_id);
         self.open_context_menu(ContextMenuTarget::Tree(file_id, view), position);
+        cx.notify();
+    }
+
+    /// Copy the vault-relative path of a Git-changes row. The menu is anchored at the right-click
+    /// position, so it appears under the pointer rather than at a stale or default location.
+    fn copy_git_change_relative_path(&mut self, path: String, cx: &mut Context<Self>) {
+        cx.write_to_clipboard(ClipboardItem::new_string(path));
+        self.context_menu = None;
+        self.show_notice(tr("Copied relative path"));
+        cx.notify();
+    }
+
+    /// Copy the full object id of a commit from the Git history popup's context menu.
+    fn copy_git_commit_hash(&mut self, oid: String, cx: &mut Context<Self>) {
+        cx.write_to_clipboard(ClipboardItem::new_string(oid));
+        self.context_menu = None;
+        self.show_notice(tr("Copied commit hash"));
         cx.notify();
     }
 
@@ -1197,6 +1219,28 @@ impl WorkspaceWindow {
                             })),
                     );
             }
+            ContextMenuTarget::GitChange(path) => {
+                let path = path.clone();
+                panel = panel.child(
+                    item_base("context-git-change-copy-path")
+                        .child(tr("Copy relative path"))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.copy_git_change_relative_path(path.clone(), cx);
+                            cx.notify();
+                        })),
+                );
+            }
+            ContextMenuTarget::GitHistory(oid) => {
+                let oid = oid.clone();
+                panel = panel.child(
+                    item_base("context-git-history-copy-hash")
+                        .child(tr("Copy commit hash"))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.copy_git_commit_hash(oid.clone(), cx);
+                            cx.notify();
+                        })),
+                );
+            }
             ContextMenuTarget::SidebarSort(view) => {
                 let current = match view {
                     SidebarFileView::Tree => self.vault.tree_sort,
@@ -1745,12 +1789,112 @@ impl WorkspaceWindow {
             width,
             height,
             label,
+            zoom: 1.0,
+            pan_x: 0.0,
+            pan_y: 0.0,
+            drag: None,
+            backdrop_pressed: false,
         });
         cx.notify();
     }
 
     pub(super) fn close_image_viewer(&mut self, cx: &mut Context<Self>) {
         if self.image_viewer.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    /// Multiply the lightbox zoom, clamped to a range that stays legible and useful.
+    ///
+    /// The zoom is relative to the fit-to-window scale: 1.0 is the whole picture fitted inside
+    /// the frame, wheel-up enlarges it, wheel-down shrinks it, and the buttons in the corner
+    /// repeat the same step for a reader without a wheel (iteration 128, item 9).
+    pub(super) fn zoom_image_viewer(&mut self, factor: f32, cx: &mut Context<Self>) {
+        let Some(viewer) = self.image_viewer.as_mut() else {
+            return;
+        };
+        if !factor.is_finite() || factor <= 0.0 {
+            return;
+        }
+        viewer.zoom = next_image_viewer_zoom(viewer.zoom, factor);
+        if viewer.zoom <= 1.0 {
+            viewer.pan_x = 0.0;
+            viewer.pan_y = 0.0;
+        }
+        cx.notify();
+    }
+
+    pub(super) fn reset_image_viewer_zoom(&mut self, cx: &mut Context<Self>) {
+        let Some(viewer) = self.image_viewer.as_mut() else {
+            return;
+        };
+        let changed = (viewer.zoom - 1.0).abs() > f32::EPSILON
+            || viewer.pan_x != 0.0
+            || viewer.pan_y != 0.0
+            || viewer.drag.is_some();
+        if changed {
+            viewer.zoom = 1.0;
+            viewer.pan_x = 0.0;
+            viewer.pan_y = 0.0;
+            viewer.drag = None;
+            cx.notify();
+        }
+    }
+
+    /// Start a pan gesture on the picture. `can_pan` is false while the whole picture fits in
+    /// the viewport, so a press then stays a plain click instead of showing a closed hand.
+    pub(super) fn begin_image_viewer_pan(
+        &mut self,
+        x: f32,
+        y: f32,
+        can_pan: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(viewer) = self.image_viewer.as_mut() else {
+            return;
+        };
+        viewer.backdrop_pressed = false;
+        if !can_pan || !x.is_finite() || !y.is_finite() {
+            return;
+        }
+        viewer.drag = Some((x, y));
+        cx.notify();
+    }
+
+    /// Move the zoomed picture with the pointer, keeping its edges inside the viewport margin.
+    pub(super) fn update_image_viewer_pan(
+        &mut self,
+        x: f32,
+        y: f32,
+        max_pan_x: f32,
+        max_pan_y: f32,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(viewer) = self.image_viewer.as_mut() else {
+            return;
+        };
+        let Some((last_x, last_y)) = viewer.drag else {
+            return;
+        };
+        if !x.is_finite() || !y.is_finite() {
+            return;
+        }
+        viewer.drag = Some((x, y));
+        let dx = x - last_x;
+        let dy = y - last_y;
+        if dx == 0.0 && dy == 0.0 {
+            return;
+        }
+        viewer.pan_x = clamp_image_viewer_pan(viewer.pan_x + dx, max_pan_x);
+        viewer.pan_y = clamp_image_viewer_pan(viewer.pan_y + dy, max_pan_y);
+        cx.notify();
+    }
+
+    pub(super) fn end_image_viewer_pan(&mut self, cx: &mut Context<Self>) {
+        let Some(viewer) = self.image_viewer.as_mut() else {
+            return;
+        };
+        if viewer.drag.take().is_some() {
             cx.notify();
         }
     }
@@ -1797,15 +1941,38 @@ impl WorkspaceWindow {
         let natural_height = viewer.height.max(1) as f32;
         // Fit, never enlarge. A 32 px icon blown up to fill a 4K window is a blur with a caption;
         // the reason to open the viewer is a picture the column's ceiling made too small, and that
-        // picture is larger than the ceiling, not smaller than the window.
-        let scale = (available_width / natural_width)
+        // picture is larger than the ceiling, not smaller than the window. The reader's own zoom
+        // multiplies this fit scale, so wheel-up can enlarge past 1:1 and wheel-down can shrink
+        // below the fit (iteration 128, item 9).
+        let fit_scale = (available_width / natural_width)
             .min(available_height / natural_height)
             .min(1.0)
             .clamp(0.01, 1.0);
+        let scale = (fit_scale * viewer.zoom).clamp(0.001, 64.0);
         let display_width = (natural_width * scale).max(1.0);
         let display_height = (natural_height * scale).max(1.0);
         let image = viewer.image.clone();
         let label = viewer.label.clone();
+        let zoom_percent = viewer.zoom * 100.0;
+        // The picture may pan only along axes that overflow the fitted viewport; the offset is the
+        // distance from centre, bounded by half the overflow so an edge stops at the frame margin.
+        let max_pan_x = ((display_width - available_width) * 0.5).max(0.0);
+        let max_pan_y = ((display_height - available_height) * 0.5).max(0.0);
+        let can_pan = max_pan_x > 0.0 || max_pan_y > 0.0;
+        let pan_x = clamp_image_viewer_pan(viewer.pan_x, max_pan_x);
+        let pan_y = clamp_image_viewer_pan(viewer.pan_y, max_pan_y);
+        let dragging = viewer.drag.is_some();
+        let picture_cursor = if dragging {
+            CursorStyle::ClosedHand
+        } else if can_pan {
+            CursorStyle::OpenHand
+        } else {
+            CursorStyle::Arrow
+        };
+        if let Some(viewer) = self.image_viewer.as_mut() {
+            viewer.pan_x = pan_x;
+            viewer.pan_y = pan_y;
+        }
         div()
             .id("image-viewer")
             .absolute()
@@ -1813,6 +1980,11 @@ impl WorkspaceWindow {
             .right(rems(0.0 / 16.0))
             .bottom(rems(0.0 / 16.0))
             .left(rems(0.0 / 16.0))
+            .cursor(if dragging {
+                CursorStyle::ClosedHand
+            } else {
+                CursorStyle::Arrow
+            })
             .flex()
             .flex_col()
             .items_center()
@@ -1825,15 +1997,85 @@ impl WorkspaceWindow {
                 a: 0.86,
             })
             .occlude()
-            .on_click(cx.listener(|this, _: &gpui::ClickEvent, _, cx| this.close_image_viewer(cx)))
+            .on_click(cx.listener(|this, _: &gpui::ClickEvent, _, cx| {
+                if this
+                    .image_viewer
+                    .as_ref()
+                    .is_some_and(|viewer| viewer.backdrop_pressed)
+                {
+                    this.close_image_viewer(cx);
+                }
+            }))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    if let Some(viewer) = this.image_viewer.as_mut() {
+                        viewer.backdrop_pressed = true;
+                    }
+                    cx.stop_propagation();
+                }),
+            )
+            .on_mouse_move(cx.listener(move |this, event: &MouseMoveEvent, _, cx| {
+                if this
+                    .image_viewer
+                    .as_ref()
+                    .is_some_and(|viewer| viewer.drag.is_some())
+                {
+                    if event.pressed_button == Some(MouseButton::Left) {
+                        this.update_image_viewer_pan(
+                            f32::from(event.position.x),
+                            f32::from(event.position.y),
+                            max_pan_x,
+                            max_pan_y,
+                            cx,
+                        );
+                        cx.stop_propagation();
+                    } else {
+                        this.end_image_viewer_pan(cx);
+                    }
+                }
+            }))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| this.end_image_viewer_pan(cx)),
+            )
+            .on_mouse_up_out(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| this.end_image_viewer_pan(cx)),
+            )
+            .on_scroll_wheel(cx.listener(|this, event: &ScrollWheelEvent, _, cx| {
+                let delta = event.delta.pixel_delta(px(IMAGE_VIEWER_WHEEL_LINE_PX));
+                let y = f32::from(delta.y);
+                if y.abs() > 0.0 {
+                    this.zoom_image_viewer((y * IMAGE_VIEWER_WHEEL_SENSITIVITY).exp(), cx);
+                }
+                // The editor below must not scroll while the reader is zooming the lightbox.
+                cx.stop_propagation();
+            }))
             .child(
                 div()
                     .id("image-viewer-picture")
+                    .relative()
+                    .left(px(pan_x))
+                    .top(px(pan_y))
+                    .cursor(picture_cursor)
                     .rounded_md()
                     .overflow_hidden()
                     .shadow_lg()
                     // A press on the picture is not a press outside it. Without this the viewer
                     // would close on the one surface the reader opened it to look at.
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, event: &MouseDownEvent, _, cx| {
+                            this.begin_image_viewer_pan(
+                                f32::from(event.position.x),
+                                f32::from(event.position.y),
+                                can_pan,
+                                cx,
+                            );
+                            cx.stop_propagation();
+                        }),
+                    )
                     .on_click(|_, _, app| app.stop_propagation())
                     .child(
                         canvas(
@@ -1862,6 +2104,111 @@ impl WorkspaceWindow {
                         .child(label),
                 )
             })
+            .child(
+                div()
+                    .id("image-viewer-zoom-controls")
+                    .absolute()
+                    .top(px(margin / 2.0))
+                    .left(px(margin / 2.0))
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .px_1()
+                    .py_1()
+                    .rounded_md()
+                    .bg(Rgba {
+                        r: 0.05,
+                        g: 0.05,
+                        b: 0.06,
+                        a: 0.72,
+                    })
+                    .border_1()
+                    .border_color(BORDER)
+                    .occlude()
+                    .on_click(|_, _, app| app.stop_propagation())
+                    .child(
+                        div()
+                            .id("image-viewer-zoom-out")
+                            .size(rems(24.0 / 16.0))
+                            .rounded_sm()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .cursor_pointer()
+                            .hover(|style| style.bg(BG_HOVER))
+                            .tooltip(|_, app| {
+                                app.new(|_| ControlTooltip {
+                                    text: SharedString::from(tr("Zoom out")),
+                                })
+                                .into()
+                            })
+                            .on_click(cx.listener(|this, _: &gpui::ClickEvent, _, cx| {
+                                this.zoom_image_viewer(IMAGE_VIEWER_BUTTON_STEP, cx);
+                                cx.stop_propagation();
+                            }))
+                            .child(
+                                div()
+                                    .text_size(ui_text_px(&self.app.settings, 14.0))
+                                    .text_color(TEXT)
+                                    .child("−"),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id("image-viewer-zoom-reset")
+                            .px_2()
+                            .h(rems(24.0 / 16.0))
+                            .rounded_sm()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .cursor_pointer()
+                            .hover(|style| style.bg(BG_HOVER))
+                            .tooltip(|_, app| {
+                                app.new(|_| ControlTooltip {
+                                    text: SharedString::from(tr("Reset zoom")),
+                                })
+                                .into()
+                            })
+                            .on_click(cx.listener(|this, _: &gpui::ClickEvent, _, cx| {
+                                this.reset_image_viewer_zoom(cx);
+                                cx.stop_propagation();
+                            }))
+                            .child(
+                                div()
+                                    .text_size(ui_text_px(&self.app.settings, 10.5))
+                                    .text_color(TEXT_CHROME)
+                                    .child(format!("{zoom_percent:.0}%")),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id("image-viewer-zoom-in")
+                            .size(rems(24.0 / 16.0))
+                            .rounded_sm()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .cursor_pointer()
+                            .hover(|style| style.bg(BG_HOVER))
+                            .tooltip(|_, app| {
+                                app.new(|_| ControlTooltip {
+                                    text: SharedString::from(tr("Zoom in")),
+                                })
+                                .into()
+                            })
+                            .on_click(cx.listener(|this, _: &gpui::ClickEvent, _, cx| {
+                                this.zoom_image_viewer(1.0 / IMAGE_VIEWER_BUTTON_STEP, cx);
+                                cx.stop_propagation();
+                            }))
+                            .child(
+                                div()
+                                    .text_size(ui_text_px(&self.app.settings, 14.0))
+                                    .text_color(TEXT)
+                                    .child("+"),
+                            ),
+                    ),
+            )
             .child(
                 div()
                     .id("image-viewer-close")
@@ -1902,4 +2249,72 @@ pub(super) struct ImageViewer {
     pub(super) height: u32,
     /// The alt text, or the target when the note gave no alt text. The viewer's one line of type.
     pub(super) label: String,
+    /// User zoom relative to the fit-to-window scale (iteration 128, item 9).
+    pub(super) zoom: f32,
+    /// Offset from centred position in CSS pixels while the zoomed picture is panned. Positive x
+    /// moves the picture right, positive y moves it down; clamped to half the viewport overflow.
+    pub(super) pan_x: f32,
+    pub(super) pan_y: f32,
+    /// Last pointer position while the left button drags the picture; `None` between pan gestures.
+    pub(super) drag: Option<(f32, f32)>,
+    /// Whether the current press started on the dark backdrop. A press on the picture clears it,
+    /// so dragging out of the picture and releasing on the backdrop does not close the viewer.
+    pub(super) backdrop_pressed: bool,
+}
+
+/// Lightbox zoom bounds and input steps. 1.0 is fit-to-window; 0.1 lets a large diagram shrink
+/// to a thumbnail, 8.0 lets a small detail fill a 4K screen.
+const IMAGE_VIEWER_MIN_ZOOM: f32 = 0.1;
+const IMAGE_VIEWER_MAX_ZOOM: f32 = 8.0;
+/// Wheel zoom uses `exp(delta * 0.003)`, so one 20 px line step is about ±6%.
+const IMAGE_VIEWER_WHEEL_LINE_PX: f32 = 20.0;
+const IMAGE_VIEWER_WHEEL_SENSITIVITY: f32 = 0.003;
+/// Each `+`/`−` button click changes the zoom by 20%.
+const IMAGE_VIEWER_BUTTON_STEP: f32 = 1.2;
+
+fn next_image_viewer_zoom(current: f32, factor: f32) -> f32 {
+    if !current.is_finite() || !factor.is_finite() || factor <= 0.0 {
+        return current.clamp(IMAGE_VIEWER_MIN_ZOOM, IMAGE_VIEWER_MAX_ZOOM);
+    }
+    (current * factor).clamp(IMAGE_VIEWER_MIN_ZOOM, IMAGE_VIEWER_MAX_ZOOM)
+}
+
+/// Bound one pan axis to `[-limit, +limit]` pixels. A non-positive limit means the picture fits
+/// that axis and must stay centred; a non-finite offset is discarded rather than carried.
+fn clamp_image_viewer_pan(pan: f32, limit: f32) -> f32 {
+    if !pan.is_finite() || !limit.is_finite() || limit <= 0.0 {
+        return 0.0;
+    }
+    pan.clamp(-limit, limit)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn image_viewer_zoom_clamps_and_follows_the_wheel_sign() {
+        assert_eq!(next_image_viewer_zoom(1.0, 1.2), 1.2);
+        assert_eq!(next_image_viewer_zoom(1.0, 0.5), 0.5);
+        assert_eq!(next_image_viewer_zoom(1.0, 100.0), IMAGE_VIEWER_MAX_ZOOM);
+        assert_eq!(next_image_viewer_zoom(1.0, 0.001), IMAGE_VIEWER_MIN_ZOOM);
+        // Positive pixel delta is a wheel-up event, and the handler uses exp(positive) > 1.
+        let up = (20.0_f32 * IMAGE_VIEWER_WHEEL_SENSITIVITY).exp();
+        let down = (-20.0_f32 * IMAGE_VIEWER_WHEEL_SENSITIVITY).exp();
+        assert!(up > 1.0 && down < 1.0);
+        assert_eq!(next_image_viewer_zoom(1.0, f32::NAN), 1.0);
+    }
+
+    #[test]
+    fn image_viewer_pan_clamps_to_the_overflow_bar_margin() {
+        // A picture that fits stays centred, even if an old pan value survives a zoom-out.
+        assert_eq!(clamp_image_viewer_pan(25.0, 0.0), 0.0);
+        assert_eq!(clamp_image_viewer_pan(-25.0, -10.0), 0.0);
+        // Overflowing axes move freely inside the margin and stop at both edges.
+        assert_eq!(clamp_image_viewer_pan(40.0, 100.0), 40.0);
+        assert_eq!(clamp_image_viewer_pan(500.0, 100.0), 100.0);
+        assert_eq!(clamp_image_viewer_pan(-500.0, 100.0), -100.0);
+        assert_eq!(clamp_image_viewer_pan(f32::NAN, 100.0), 0.0);
+        assert_eq!(clamp_image_viewer_pan(10.0, f32::INFINITY), 0.0);
+    }
 }

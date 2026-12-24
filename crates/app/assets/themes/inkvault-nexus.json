@@ -1,0 +1,218 @@
+{
+  "$schema": "inkvault://schemas/themes/v1",
+  "schema_version": 1,
+  "name": "Nexus",
+  "author": "Nexus theme collection",
+  "themes": [
+    {
+      "name": "Nexus Eva Dim (Legacy)",
+      "appearance": "dark",
+      "style": {
+        "background": "#2A3B4DFF",
+        "surface.background": "#30465AFF",
+        "sidebar.background": "#273B4EFF",
+        "tab_bar.background": "#2A3B4DFF",
+        "tab.active_background": "#2A3B4DFF",
+        "tab.inactive_background": "#1F2C39FF",
+        "element.hover": "#384D60FF",
+        "element.selected": "#384D60FF",
+        "border": "#42586BFF",
+        "text": "#D7DDE4FF",
+        "text.chrome": "#D7DDE4FF",
+        "text.muted": "#9AA9B6FF",
+        "icon": "#D7DDE4FF",
+        "icon.muted": "#9AA9B6FF",
+        "accent": "#1DD6D3FF",
+        "link": "#8FB8C9FF",
+        "editor.background": "#2A3B4DFF",
+        "editor.foreground": "#D7DDE4FF",
+        "editor.selection.background": "#327A83FF",
+        "editor.code_block.background": "#30465AFF",
+        "minimap.code_block.background": "#384D60FF",
+        "scrollbar.thumb": "#5C7A91AA",
+        "search.match_background": "#F0C46C66",
+        "search.active_match_background": "#F0C46CFF",
+        "markdown.highlight_background": "#1DD6D330",
+        "read_aloud.line_background": "#1DD6D33D",
+        "spelling.correction_underline": "#9AA9B6FF",
+        "read_only.topbar_tint": "#1DD6D322",
+        "warning": "#F0C46CFF",
+        "error": "#FF6D7AFF",
+        "success": "#83E178FF",
+        "info": "#8FB8C9FF",
+        "syntax": {
+          "markdown.heading": {
+            "color": "#8FB8C9FF"
+          },
+          "markdown.strong": {
+            "color": "#1DD6D3FF"
+          },
+          "markdown.emphasis": {
+            "color": "#CBA6F7FF"
+          },
+          "markdown.link": {
+            "color": "#8FB8C9FF"
+          },
+          "markdown.code": {
+            "color": "#5EE561FF"
+          },
+          "markdown.blockquote": {
+            "color": "#9AA9B6FF"
+          },
+          "code.comment": {
+            "color": "#708393FF"
+          },
+          "code.keyword": {
+            "color": "#B69AD8FF"
+          },
+          "code.string": {
+            "color": "#5EE561FF"
+          },
+          "code.number": {
+            "color": "#C8C858FF"
+          }
+        }
+      }
+    },
+    {
+      "name": "Nexus Horizon",
+      "appearance": "dark",
+      "style": {
+        "background": "#1C1E26FF",
+        "surface.background": "#232530FF",
+        "sidebar.background": "#16161CFF",
+        "tab_bar.background": "#1C1E26FF",
+        "tab.active_background": "#1C1E26FF",
+        "tab.inactive_background": "#0F1014FF",
+        "element.hover": "#2E303EFF",
+        "element.selected": "#2E303EFF",
+        "border": "#2E303EFF",
+        "text": "#D5D8DAFF",
+        "text.chrome": "#D5D8DAFF",
+        "text.muted": "#A6A9B8FF",
+        "icon": "#D5D8DAFF",
+        "icon.muted": "#A6A9B8FF",
+        "accent": "#EC697AFF",
+        "link": "#3FC4DEFF",
+        "editor.background": "#1C1E26FF",
+        "editor.foreground": "#D5D8DAFF",
+        "editor.selection.background": "#5A2A33FF",
+        "editor.code_block.background": "#232530FF",
+        "minimap.code_block.background": "#2E303EFF",
+        "scrollbar.thumb": "#6C6F93AA",
+        "search.match_background": "#FAB79566",
+        "search.active_match_background": "#FAB795FF",
+        "markdown.highlight_background": "#EC697A30",
+        "read_aloud.line_background": "#EC697A3D",
+        "spelling.correction_underline": "#A6A9B8FF",
+        "read_only.topbar_tint": "#EC697A22",
+        "warning": "#FAB795FF",
+        "error": "#F43E5CFF",
+        "success": "#27D797FF",
+        "info": "#3FC4DEFF",
+        "syntax": {
+          "markdown.heading": {
+            "color": "#3FC4DEFF"
+          },
+          "markdown.strong": {
+            "color": "#EC697AFF"
+          },
+          "markdown.emphasis": {
+            "color": "#F075B5FF"
+          },
+          "markdown.link": {
+            "color": "#3FC4DEFF"
+          },
+          "markdown.code": {
+            "color": "#29D398FF"
+          },
+          "markdown.blockquote": {
+            "color": "#A6A9B8FF"
+          },
+          "code.comment": {
+            "color": "#6C6F93FF"
+          },
+          "code.keyword": {
+            "color": "#EE64ACFF"
+          },
+          "code.string": {
+            "color": "#29D398FF"
+          },
+          "code.number": {
+            "color": "#FAB795FF"
+          }
+        }
+      }
+    },
+    {
+      "name": "Nexus Horizon Bright",
+      "appearance": "light",
+      "style": {
+        "background": "#FFFFFFFF",
+        "surface.background": "#FAFAFBFF",
+        "sidebar.background": "#EDEDEFFF",
+        "tab_bar.background": "#FFFFFFFF",
+        "tab.active_background": "#FFFFFFFF",
+        "tab.inactive_background": "#EBEBEBFF",
+        "element.hover": "#ECECEFFF",
+        "element.selected": "#ECECEFFF",
+        "border": "#E3E3E7FF",
+        "text": "#14141AFF",
+        "text.chrome": "#14141AFF",
+        "text.muted": "#6B6B75FF",
+        "icon": "#14141AFF",
+        "icon.muted": "#6B6B75FF",
+        "accent": "#EC697AFF",
+        "link": "#26BBD9FF",
+        "editor.background": "#FFFFFFFF",
+        "editor.foreground": "#14141AFF",
+        "editor.selection.background": "#FBE0E4FF",
+        "editor.code_block.background": "#FAFAFBFF",
+        "minimap.code_block.background": "#ECECEFFF",
+        "scrollbar.thumb": "#B7BAC7AA",
+        "search.match_background": "#B4530966",
+        "search.active_match_background": "#B45309FF",
+        "markdown.highlight_background": "#EC697A30",
+        "read_aloud.line_background": "#EC697A3D",
+        "spelling.correction_underline": "#6B6B75FF",
+        "read_only.topbar_tint": "#EC697A22",
+        "warning": "#B45309FF",
+        "error": "#F43E5CFF",
+        "success": "#1EB980FF",
+        "info": "#26BBD9FF",
+        "syntax": {
+          "markdown.heading": {
+            "color": "#26BBD9FF"
+          },
+          "markdown.strong": {
+            "color": "#EC697AFF"
+          },
+          "markdown.emphasis": {
+            "color": "#B877DBFF"
+          },
+          "markdown.link": {
+            "color": "#26BBD9FF"
+          },
+          "markdown.code": {
+            "color": "#1EB980FF"
+          },
+          "markdown.blockquote": {
+            "color": "#6B6B75FF"
+          },
+          "code.comment": {
+            "color": "#8A8D97FF"
+          },
+          "code.keyword": {
+            "color": "#8A31B9FF"
+          },
+          "code.string": {
+            "color": "#1EB980FF"
+          },
+          "code.number": {
+            "color": "#B45309FF"
+          }
+        }
+      }
+    }
+  ]
+}

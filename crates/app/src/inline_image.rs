@@ -5,7 +5,9 @@ use inkvault_core::{
     display_map::{EmbeddedImageContentKey, image_content_key},
     vault::storage::{StorageEntryKind, VaultStorage},
 };
-use latex_rust::{Color, Dim, MathFont, PngOptions, latex_to_png};
+use latex_rust::{
+    Color, Dim, MathBox, MathFont, MathStyle, PngOptions, layout_with_em_size_pt, parse, render_png,
+};
 use std::{
     collections::{HashMap, HashSet},
     fmt,
@@ -496,6 +498,9 @@ pub struct DecodedInlineImage {
     pub logical_width: u32,
     /// Logical CSS height the row lays the picture out at.
     pub logical_height: u32,
+    /// For a formula raster, the fraction of its total height that lies above the TeX baseline.
+    /// `None` for SVG and raster images; the inline overlay then keeps its centred placement.
+    pub baseline_fraction: Option<f32>,
     /// **BGRA**, four bytes per pixel — see [`decode_image_bytes`]. The buffer is carried in an
     /// `image::RgbaImage` when it becomes a texture because that is the frame type gpui accepts; the
     /// channel order inside it is the one the renderer samples.
@@ -535,6 +540,7 @@ fn worker_loop(rx: Receiver<InlineImageRequest>, tx: Sender<InlineImageResult>) 
 }
 
 fn load_and_decode(source: &InlineImageSource, dpr: f32) -> Result<DecodedInlineImage, String> {
+    let mut formula_baseline = None;
     let (bytes, formula_dpi) = match source {
         InlineImageSource::DataUri(target) => (decode_data_uri_bytes(target)?, None),
         InlineImageSource::File(path) => (read_local_image(path)?, None),
@@ -558,10 +564,9 @@ fn load_and_decode(source: &InlineImageSource, dpr: f32) -> Result<DecodedInline
             color,
         } => {
             let dpi = formula_dpi(dpr);
-            (
-                render_formula_png(latex, *font_px, *display, *color, dpi)?,
-                Some(dpi),
-            )
+            let (png, baseline) = render_formula_png(latex, *font_px, *display, *color, dpi)?;
+            formula_baseline = Some(baseline);
+            (png, Some(dpi))
         }
     };
     let mut decoded = decode_image_bytes(&bytes, dpr)?;
@@ -571,6 +576,7 @@ fn load_and_decode(source: &InlineImageSource, dpr: f32) -> Result<DecodedInline
         let display_scale = 96.0 / dpi as f32;
         decoded.logical_width = (decoded.width as f32 * display_scale).round().max(1.0) as u32;
         decoded.logical_height = (decoded.height as f32 * display_scale).round().max(1.0) as u32;
+        decoded.baseline_fraction = formula_baseline;
     }
     // A formula that typeset to **nothing** is a failure, not a picture. `latex-rust` answers `Ok`
     // for a construct it parsed but could not set — a `\text{…}` whose characters the embedded face
@@ -626,7 +632,7 @@ fn render_formula_png(
     display: bool,
     color: (u8, u8, u8),
     dpi: i64,
-) -> Result<Vec<u8>, String> {
+) -> Result<(Vec<u8>, f32), String> {
     let font = FORMULA_FONT
         .get_or_init(|| MathFont::stix_two_math().map_err(|error| error.to_string()))
         .as_ref()
@@ -637,7 +643,110 @@ fn render_formula_png(
     options.dpi = Dim::from_i64(dpi);
     options.color = Color::rgb(color.0, color.1, color.2);
     options.display = display;
-    latex_to_png(latex, font, &options).map_err(|error| error.to_string())
+    let normalized = normalize_latex_scripts(latex);
+    let ast = parse(&normalized).map_err(|error| error.to_string())?;
+    let style = if display {
+        MathStyle::Display
+    } else {
+        MathStyle::Text
+    };
+    let tree = layout_with_em_size_pt(&ast, font, style, &options.font_size_pt)
+        .map_err(|error| error.to_string())?;
+    let baseline_fraction = formula_baseline_fraction(&tree);
+    let png = render_png(&tree, font, &options).map_err(|error| error.to_string())?;
+    Ok((png, baseline_fraction))
+}
+
+/// Give a leading script an empty base so `latex-rust` can parse `^\circ`, `_i` or `'` at the
+/// start of a formula (and after `{`, `&`, or a `\\` row break). Inside a literal `\text{…}`
+/// group braces are not inserted, because those bytes are text, not math.
+#[must_use]
+fn normalize_latex_scripts(latex: &str) -> String {
+    let bytes = latex.as_bytes();
+    let mut out = String::with_capacity(latex.len() + 8);
+    let mut index = 0usize;
+    let mut base_missing = true;
+    let mut scopes = vec![false];
+    let mut pending_literal_scope = false;
+    while index < bytes.len() {
+        let Some(ch) = latex[index..].chars().next() else {
+            break;
+        };
+        let next = index + ch.len_utf8();
+        if ch == '\\' {
+            if bytes.get(index + 1) == Some(&b'\\') {
+                out.push_str("\\\\");
+                index += 2;
+                base_missing = true;
+                pending_literal_scope = false;
+                continue;
+            }
+            let mut end = index + 1;
+            while end < bytes.len() && (bytes[end].is_ascii_alphabetic() || bytes[end] == b'*') {
+                end += 1;
+            }
+            let name = &latex[index + 1..end];
+            pending_literal_scope = matches!(
+                name,
+                "text" | "textrm" | "textbf" | "textit" | "textsf" | "texttt" | "mbox"
+            );
+            out.push_str(&latex[index..end]);
+            index = end;
+            base_missing = false;
+            continue;
+        }
+        match ch {
+            '{' => {
+                let literal = scopes.last().copied().unwrap_or(false) || pending_literal_scope;
+                scopes.push(literal);
+                out.push(ch);
+                index = next;
+                base_missing = true;
+                pending_literal_scope = false;
+            }
+            '}' => {
+                if scopes.len() > 1 {
+                    scopes.pop();
+                }
+                out.push(ch);
+                index = next;
+                base_missing = false;
+                pending_literal_scope = false;
+            }
+            '&' => {
+                out.push(ch);
+                index = next;
+                base_missing = true;
+                pending_literal_scope = false;
+            }
+            c if c.is_whitespace() => {
+                out.push(c);
+                index = next;
+            }
+            c => {
+                let literal = scopes.last().copied().unwrap_or(false);
+                if !literal && base_missing && matches!(c, '^' | '_' | '\'') {
+                    out.push_str("{}");
+                }
+                out.push(c);
+                index = next;
+                base_missing = false;
+                pending_literal_scope = false;
+            }
+        }
+    }
+    out
+}
+
+fn formula_baseline_fraction(tree: &MathBox) -> f32 {
+    let height = f32::from_bits(tree.height.to_ieee32_bits());
+    let depth = f32::from_bits(tree.depth.to_ieee32_bits());
+    let total = height + depth;
+    if height.is_finite() && depth.is_finite() && total.is_finite() && total > 0.0 {
+        (height / total).clamp(0.0, 1.0)
+    } else {
+        0.8
+    }
 }
 
 /// Decode a supported `data:` image URI (raster or SVG) for the paste path (iteration 125).
@@ -760,6 +869,8 @@ pub enum InlineImageState {
         image: Arc<RenderImage>,
         width: u32,
         height: u32,
+        /// Fraction of the logical height above the TeX baseline (`None` for non-formula images).
+        baseline_fraction: Option<f32>,
     },
     Failed,
 }
@@ -866,6 +977,7 @@ impl InlineImageCache {
                                 image,
                                 width: decoded.logical_width,
                                 height: decoded.logical_height,
+                                baseline_fraction: decoded.baseline_fraction,
                             },
                             bytes,
                         )
@@ -1044,6 +1156,7 @@ fn decode_svg_bytes(bytes: &[u8], dpr: f32) -> Result<DecodedInlineImage, String
         height,
         logical_width: natural_width.round().max(1.0) as u32,
         logical_height: natural_height.round().max(1.0) as u32,
+        baseline_fraction: None,
         pixels,
     })
 }
@@ -1173,6 +1286,7 @@ fn decode_image_bytes(bytes: &[u8], dpr: f32) -> Result<DecodedInlineImage, Stri
         height,
         logical_width: width,
         logical_height: height,
+        baseline_fraction: None,
         pixels,
     })
 }
@@ -1304,12 +1418,68 @@ mod tests {
     /// still compile, so the contract is pinned by the function that must keep working.
     #[test]
     fn a_formula_is_typeset_to_png_bytes_on_the_worker_path() {
-        let png = render_formula_png("x^2 + y^2", 16, true, (255, 255, 255), FORMULA_DPI)
-            .expect("a supported formula must render");
+        let (png, baseline) =
+            render_formula_png("x^2 + y^2", 16, true, (255, 255, 255), FORMULA_DPI)
+                .expect("a supported formula must render");
         assert!(png.starts_with(b"\x89PNG"), "not a PNG: {png:?}");
+        assert!(
+            (0.4..=1.0).contains(&baseline),
+            "a formula baseline must fall inside the raster, got {baseline}"
+        );
         assert!(
             render_formula_png("\\notacommand{x}", 16, true, (255, 255, 255), FORMULA_DPI).is_err(),
             "an unsupported construct must be an error, never a fake render"
+        );
+    }
+
+    /// A leading script is a valid formula in TeX (`$^\circ\text{C}$`, `$^\circ$`) but
+    /// `latex-rust` requires an explicit base, so normalisation inserts `{}` before it. Literal
+    /// `\text{…}` groups are untouched because their bytes are text, not math.
+    #[test]
+    fn leading_scripts_get_an_empty_base_and_literal_text_is_untouched() {
+        assert_eq!(
+            normalize_latex_scripts(r"^\circ\text{C}"),
+            r"{}^\circ\text{C}"
+        );
+        assert_eq!(normalize_latex_scripts(r"^\circ"), r"{}^\circ");
+        assert_eq!(normalize_latex_scripts("_i"), "{}_i");
+        assert_eq!(normalize_latex_scripts("'x"), "{}'x");
+        assert_eq!(normalize_latex_scripts("a & ^2"), "a & {}^2");
+        assert_eq!(normalize_latex_scripts(r"a \\ ^3"), r"a \\ {}^3");
+        assert_eq!(normalize_latex_scripts(r"\text{^}"), r"\text{^}");
+        assert_eq!(normalize_latex_scripts("x^2 + y_1"), "x^2 + y_1");
+        for latex in [r"^\circ\text{C}", r"^\circ"] {
+            let (png, baseline) =
+                render_formula_png(latex, 16, false, (255, 255, 255), FORMULA_DPI)
+                    .unwrap_or_else(|error| panic!("{latex}: {error}"));
+            assert!(png.starts_with(b"\x89PNG"), "{latex}: not a PNG");
+            assert!(
+                (0.0..=1.0).contains(&baseline),
+                "{latex}: baseline {baseline}"
+            );
+        }
+    }
+
+    /// The baseline fraction follows the TeX box: a subscript adds depth and moves the baseline
+    /// closer to the top, while a superscript-only formula sits lower in its raster.
+    #[test]
+    fn formula_baseline_fraction_reflects_height_and_depth() {
+        let (_, superscript) =
+            render_formula_png("x^2", 16, false, (255, 255, 255), FORMULA_DPI).expect("x^2");
+        let (_, subscript) =
+            render_formula_png("x_2", 16, false, (255, 255, 255), FORMULA_DPI).expect("x_2");
+        assert!((0.0..=1.0).contains(&superscript));
+        assert!((0.0..=1.0).contains(&subscript));
+        assert!(
+            subscript < superscript,
+            "subscript baseline {subscript} should be higher than superscript {superscript}"
+        );
+        let source = InlineImageSource::formula("x_2", 16, false, (255, 255, 255)).0;
+        let decoded = load_and_decode(&source, 1.0).expect("decodes");
+        let fraction = decoded.baseline_fraction.expect("formula carries baseline");
+        assert!(
+            (fraction - subscript).abs() < 0.01,
+            "{fraction} vs {subscript}"
         );
     }
 
@@ -1325,13 +1495,15 @@ mod tests {
             height: 8,
             logical_width: 8,
             logical_height: 8,
+            baseline_fraction: None,
             pixels: vec![0; 8 * 8 * 4],
         };
         assert!(
             !formula_raster_has_ink(&blank),
             "an all-zero buffer has no ink"
         );
-        let png = render_formula_png("x^2", 16, false, (0, 0, 0), FORMULA_DPI).expect("renders");
+        let (png, _) =
+            render_formula_png("x^2", 16, false, (0, 0, 0), FORMULA_DPI).expect("renders");
         let inked = decode_image_bytes(&png, 1.0).expect("decodes");
         assert!(
             formula_raster_has_ink(&inked),
