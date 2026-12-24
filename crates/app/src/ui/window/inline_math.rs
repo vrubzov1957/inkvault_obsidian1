@@ -76,10 +76,10 @@ pub(super) struct InlineMathPicture {
 /// Answers `None` for a span with no width (an empty formula, or a byte range that resolved to
 /// nothing) and for any non-finite input, so the caller paints nothing rather than a NaN rectangle.
 ///
-/// The natural size is the **raster** size. The worker rasterizes at
-/// [`crate::inline_image::FORMULA_DPI`], so the picture is drawn at [`FORMULA_DISPLAY_SCALE`] of it
-/// before the fit is applied — the same two-thirds the block-formula row uses, which is what makes
-/// an inline formula and a display formula read at the same size.
+/// The natural size is the **logical CSS** size: the worker rasterizes at `96 * dpr` (at least
+/// [`crate::inline_image::FORMULA_DPI`]) and divides by that effective scale before caching, so the
+/// picture is laid out at its CSS size on both 1× and Retina displays and only the physical samples
+/// change.
 #[must_use]
 pub(super) fn inline_formula_fit(
     natural_width: f32,
@@ -97,8 +97,8 @@ pub(super) fn inline_formula_fit(
     if natural_width <= 0.0 || natural_height <= 0.0 || span_width <= 0.0 || line_height <= 0.0 {
         return None;
     }
-    let width = natural_width * FORMULA_DISPLAY_SCALE;
-    let height = natural_height * FORMULA_DISPLAY_SCALE;
+    let width = natural_width;
+    let height = natural_height;
     // Never enlarged: `1.0` is the ceiling, and the two ratios below are the fit. `min` rather than
     // two branches because a formula that is both too tall and too wide must be shrunk by whichever
     // bound bites harder, not by one of them and then the other.
@@ -498,9 +498,10 @@ mod tests {
 
     #[test]
     fn a_formula_is_never_drawn_larger_than_its_line() {
-        // A single-line formula at the body raster size is shorter than a 24 px line, so it is drawn
-        // at the display scale and nothing else.
-        let (width, height) = inline_formula_fit(120.0, 30.0, 400.0, 24.0).expect("fits");
+        // The worker divides the HiDPI raster back to logical CSS size before caching, so the fit
+        // receives CSS pixels (80×20 here) and draws a single-line formula at 1:1 inside a 24 px
+        // line. The physical samples are 120×30 at 144 DPI or 160×40 on Retina, not the layout size.
+        let (width, height) = inline_formula_fit(80.0, 20.0, 400.0, 24.0).expect("fits");
         assert_eq!(height, 20.0);
         assert_eq!(width, 80.0);
     }

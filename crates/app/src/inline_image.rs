@@ -12,7 +12,10 @@ use std::{
     io::{Cursor, Read},
     path::{Path, PathBuf},
     process::{Command, Stdio},
-    sync::{Arc, OnceLock},
+    sync::{
+        Arc, OnceLock,
+        atomic::{AtomicU32, Ordering},
+    },
     thread,
 };
 
@@ -25,6 +28,28 @@ const MAX_ENCODED_DATA_URI_BYTES: usize = 32 * 1024 * 1024;
 pub(crate) const MAX_IMAGE_DIMENSION: u32 = 8192;
 pub(crate) const MAX_DECODED_IMAGE_BYTES: usize = 64 * 1024 * 1024;
 pub const INLINE_IMAGE_CACHE_MAX_BYTES: usize = 128 * 1024 * 1024;
+/// The window's HiDPI scale, as f32 bits, read by the decode worker on every request. One relaxed
+/// atomic load per decode and one float compare per shell frame: nothing on the paint hot path
+/// parses, allocates or waits on the worker.
+static ACTIVE_DPR_BITS: AtomicU32 = AtomicU32::new(1.0_f32.to_bits());
+/// Cap the HiDPI multiplier at Retina 2×: 3× phone-style densities buy no legibility on a dense
+/// 960-unit diagram but quadruple the raster against the 128 MiB preview cache.
+const DPR_MAX: f32 = 2.0;
+/// Per-SVG raster budget for the DPR boost (4 MiB = ~1 Mpx of BGRA). A 25-diagram note at 2×
+/// would otherwise evict its own cache as the reader scrolled and re-decode on every pass.
+const SVG_DPR_MAX_RASTER_BYTES: usize = 4 * 1024 * 1024;
+
+/// Publish the active window's HiDPI scale to the decode worker. Called only when the scale
+/// actually changes (monitor move / display settings), never per frame.
+pub fn set_active_dpr(scale: f32) {
+    ACTIVE_DPR_BITS.store(scale.clamp(1.0, DPR_MAX).to_bits(), Ordering::Relaxed);
+}
+
+/// The HiDPI scale the worker is rasterising new SVGs and formulas at.
+#[must_use]
+pub fn active_dpr() -> f32 {
+    f32::from_bits(ACTIVE_DPR_BITS.load(Ordering::Relaxed))
+}
 /// A local file is read whole, so its size is checked before the read rather than after.
 const MAX_LOCAL_IMAGE_BYTES: u64 = MAX_ENCODED_DATA_URI_BYTES as u64;
 const REMOTE_FETCH_TIMEOUT_SECS: &str = "20";
@@ -381,6 +406,8 @@ pub struct InlineImageOwner {
 pub struct InlineImageRequest {
     pub key: InlineImageKey,
     pub source: InlineImageSource,
+    /// HiDPI scale sampled on the paint thread when the request was dispatched.
+    pub dpr: f32,
 }
 
 /// The synthetic owner an image *tab* preview decodes under (iteration 82, correction §11).
@@ -435,7 +462,11 @@ pub fn image_state_for_owner(
         Some(state) => state,
         None => {
             if requests
-                .try_send(InlineImageRequest { key, source })
+                .try_send(InlineImageRequest {
+                    key,
+                    source,
+                    dpr: active_dpr(),
+                })
                 .is_ok()
             {
                 cache.mark_pending(key, owner);
@@ -449,12 +480,22 @@ pub fn image_state_for_owner(
 pub struct InlineImageResult {
     pub key: InlineImageKey,
     pub decoded: Result<DecodedInlineImage, String>,
+    /// The scale the worker decoded at, so a result that landed after a DPR change is discarded
+    /// instead of poisoning the cache with a stale-density raster.
+    pub dpr: f32,
 }
 
 #[derive(Debug)]
 pub struct DecodedInlineImage {
+    /// Physical pixel width of [`Self::pixels`] (HiDPI samples included for SVG and formulas).
     pub width: u32,
+    /// Physical pixel height of [`Self::pixels`].
     pub height: u32,
+    /// Logical CSS width the row lays the picture out at: physical width divided by the effective
+    /// device scale (`1.0` for rasters, `dpr` for SVG, `dpi / 96` for formulas).
+    pub logical_width: u32,
+    /// Logical CSS height the row lays the picture out at.
+    pub logical_height: u32,
     /// **BGRA**, four bytes per pixel — see [`decode_image_bytes`]. The buffer is carried in an
     /// `image::RgbaImage` when it becomes a texture because that is the frame type gpui accepts; the
     /// channel order inside it is the one the renderer samples.
@@ -486,17 +527,18 @@ fn worker_loop(rx: Receiver<InlineImageRequest>, tx: Sender<InlineImageResult>) 
     while let Ok(request) = rx.recv_blocking() {
         let result = InlineImageResult {
             key: request.key,
-            decoded: load_and_decode(&request.source),
+            decoded: load_and_decode(&request.source, request.dpr),
+            dpr: request.dpr,
         };
         let _ = tx.send_blocking(result);
     }
 }
 
-fn load_and_decode(source: &InlineImageSource) -> Result<DecodedInlineImage, String> {
-    let bytes = match source {
-        InlineImageSource::DataUri(target) => decode_data_uri_bytes(target)?,
-        InlineImageSource::File(path) => read_local_image(path)?,
-        InlineImageSource::Remote(url) => fetch_remote_image(url)?,
+fn load_and_decode(source: &InlineImageSource, dpr: f32) -> Result<DecodedInlineImage, String> {
+    let (bytes, formula_dpi) = match source {
+        InlineImageSource::DataUri(target) => (decode_data_uri_bytes(target)?, None),
+        InlineImageSource::File(path) => (read_local_image(path)?, None),
+        InlineImageSource::Remote(url) => (fetch_remote_image(url)?, None),
         InlineImageSource::Vault { storage, path, .. } => {
             let object = storage
                 .read(path)
@@ -507,16 +549,29 @@ fn load_and_decode(source: &InlineImageSource) -> Result<DecodedInlineImage, Str
             if object.bytes.len() as u64 > MAX_LOCAL_IMAGE_BYTES {
                 return Err("image file exceeds the preview limit".into());
             }
-            object.bytes.to_vec()
+            (object.bytes.to_vec(), None)
         }
         InlineImageSource::Formula {
             latex,
             font_px,
             display,
             color,
-        } => render_formula_png(latex, *font_px, *display, *color)?,
+        } => {
+            let dpi = formula_dpi(dpr);
+            (
+                render_formula_png(latex, *font_px, *display, *color, dpi)?,
+                Some(dpi),
+            )
+        }
     };
-    let decoded = decode_image_bytes(&bytes)?;
+    let mut decoded = decode_image_bytes(&bytes, dpr)?;
+    if let Some(dpi) = formula_dpi {
+        // The formula is drawn at `96 / dpi` of its raster size, so `logical_*` is the CSS size
+        // regardless of whether the worker used 144 DPI (1× display) or 192 DPI (Retina).
+        let display_scale = 96.0 / dpi as f32;
+        decoded.logical_width = (decoded.width as f32 * display_scale).round().max(1.0) as u32;
+        decoded.logical_height = (decoded.height as f32 * display_scale).round().max(1.0) as u32;
+    }
     // A formula that typeset to **nothing** is a failure, not a picture. `latex-rust` answers `Ok`
     // for a construct it parsed but could not set — a `\text{…}` whose characters the embedded face
     // has no glyph for is the case that produced this check — and the reader then saw an empty field
@@ -543,10 +598,18 @@ fn formula_raster_has_ink(decoded: &DecodedInlineImage) -> bool {
         .any(|pixel| pixel[3] != 0)
 }
 
-/// The resolution a formula is rasterized at. The row draws it at `96 / 144` of its pixel size,
-/// which makes an editor set at 16 px produce a 16 px formula and still gives the raster 1.5×
-/// device pixels to sample.
+/// The baseline resolution a formula is rasterized at (1.5× a 96-dpi CSS pixel). On a HiDPI
+/// display `formula_dpi` raises it to `96 * dpr` so the raster covers every device pixel; the row
+/// draws it at `96 / dpi` of its pixel size, so its CSS size never changes.
 pub const FORMULA_DPI: i64 = 144;
+
+/// The DPI to typeset a formula at for the active HiDPI scale: 144 on a 1× display (the historic
+/// value), 192 on Retina 2×. Never drops below 144, so a 1× display is unchanged.
+fn formula_dpi(dpr: f32) -> i64 {
+    (FORMULA_DPI as f32)
+        .max(96.0 * dpr.clamp(1.0, DPR_MAX))
+        .round() as i64
+}
 
 /// The embedded STIX face is parsed once per process, not once per formula: loading the font is a
 /// face parse, and a document with twenty formulas would pay for twenty if this lived in the
@@ -562,6 +625,7 @@ fn render_formula_png(
     font_px: u32,
     display: bool,
     color: (u8, u8, u8),
+    dpi: i64,
 ) -> Result<Vec<u8>, String> {
     let font = FORMULA_FONT
         .get_or_init(|| MathFont::stix_two_math().map_err(|error| error.to_string()))
@@ -570,7 +634,7 @@ fn render_formula_png(
     let mut options = PngOptions::new();
     // CSS pixels are the app's unit; `font_size_pt` is points, and 96 px = 72 pt.
     options.font_size_pt = Dim::from_i64(i64::from(font_px.max(1)) * 3 / 4);
-    options.dpi = Dim::from_i64(FORMULA_DPI);
+    options.dpi = Dim::from_i64(dpi);
     options.color = Color::rgb(color.0, color.1, color.2);
     options.display = display;
     latex_to_png(latex, font, &options).map_err(|error| error.to_string())
@@ -776,6 +840,11 @@ impl InlineImageCache {
                 entry.waiters
             })
             .unwrap_or_default();
+        // A decode that started before a DPR change must not be cached at the old density; its
+        // waiters are still released so they can dispatch a fresh request at the new scale.
+        if result.dpr != active_dpr() {
+            return waiters.into_iter().collect();
+        }
         let tick = self.bump_access_tick();
 
         let (state, decoded_bytes) = match result.decoded {
@@ -795,8 +864,8 @@ impl InlineImageCache {
                         (
                             InlineImageState::Ready {
                                 image,
-                                width: decoded.width,
-                                height: decoded.height,
+                                width: decoded.logical_width,
+                                height: decoded.logical_height,
                             },
                             bytes,
                         )
@@ -818,6 +887,20 @@ impl InlineImageCache {
             },
         );
         waiters.into_iter().collect()
+    }
+
+    /// Drop every cached raster when the window's HiDPI scale changes (monitor move, display
+    /// settings). Ready textures are handed to `take_evicted_images()` on the next frame so gpui
+    /// releases them; pending entries are dropped too, and their in-flight results are rejected
+    /// by the `dpr` check in `apply_result`.
+    pub fn invalidate_for_dpr_change(&mut self) {
+        for (_, entry) in self.entries.drain() {
+            if let InlineImageState::Ready { image, .. } = entry.state {
+                self.decoded_bytes = self.decoded_bytes.saturating_sub(entry.decoded_bytes);
+                self.evicted_images.push(image);
+            }
+        }
+        self.bump_access_tick();
     }
 
     fn evict_ready_to_fit(&mut self, incoming_bytes: usize) {
@@ -916,19 +999,28 @@ fn svg_options() -> resvg::usvg::Options<'static> {
 
 /// Rasterise one SVG document into the BGRA frame the rest of the image path speaks.
 ///
-/// The natural size is the document's own width/height — never upscaled, exactly like a raster — and
-/// a document larger than [`MAX_IMAGE_DIMENSION`] is scaled down before its pixmap is allocated, so a
+/// The document's own width/height is its **logical** CSS size, never upscaled by layout; the
+/// physical pixmap gets `dpr` times as many samples (capped at [`DPR_MAX`] and by
+/// [`SVG_DPR_MAX_RASTER_BYTES`]) so a Retina display draws crisp vector text instead of stretching a
+/// 1× bitmap. A document larger than [`MAX_IMAGE_DIMENSION`] is scaled down before allocation, so a
 /// hostile `<svg width="100000">` cannot ask for an unbounded buffer. Type inside the picture uses
 /// the system font stack resvg was built with (the same build gpui uses for its icons).
-fn decode_svg_bytes(bytes: &[u8]) -> Result<DecodedInlineImage, String> {
+fn decode_svg_bytes(bytes: &[u8], dpr: f32) -> Result<DecodedInlineImage, String> {
     let tree = resvg::usvg::Tree::from_data(bytes, &svg_options())
         .map_err(|error| format!("could not parse SVG: {error}"))?;
     let size = tree.size();
     let natural_width = size.width().max(1.0);
     let natural_height = size.height().max(1.0);
-    let scale = (MAX_IMAGE_DIMENSION as f32 / natural_width)
+    // The HiDPI boost is bounded by a per-image pixel budget so a dense 25-diagram note cannot
+    // evict its own cache on Retina. `budget_scale.max(1.0)` guarantees we never shrink below the
+    // SVG's declared logical size.
+    let budget_scale =
+        ((SVG_DPR_MAX_RASTER_BYTES / 4) as f32 / (natural_width * natural_height).max(1.0)).sqrt();
+    let dpr = dpr.clamp(1.0, DPR_MAX).min(budget_scale.max(1.0));
+    let base_scale = (MAX_IMAGE_DIMENSION as f32 / natural_width)
         .min(MAX_IMAGE_DIMENSION as f32 / natural_height)
         .min(1.0);
+    let scale = base_scale * dpr;
     let width = (natural_width * scale).round().max(1.0) as u32;
     let height = (natural_height * scale).round().max(1.0) as u32;
     validate_dimensions(width, height)?;
@@ -950,6 +1042,8 @@ fn decode_svg_bytes(bytes: &[u8]) -> Result<DecodedInlineImage, String> {
     Ok(DecodedInlineImage {
         width,
         height,
+        logical_width: natural_width.round().max(1.0) as u32,
+        logical_height: natural_height.round().max(1.0) as u32,
         pixels,
     })
 }
@@ -1027,12 +1121,12 @@ pub fn rasterize_svg_rgba(bytes: &[u8], max_edge: u32) -> Option<(Vec<u8>, u32, 
     Some((pixels, width, height))
 }
 
-fn decode_image_bytes(bytes: &[u8]) -> Result<DecodedInlineImage, String> {
+fn decode_image_bytes(bytes: &[u8], dpr: f32) -> Result<DecodedInlineImage, String> {
     if bytes.is_empty() {
         return Err("empty image payload".into());
     }
     if looks_like_svg(bytes) {
-        return decode_svg_bytes(bytes);
+        return decode_svg_bytes(bytes, dpr);
     }
 
     // Probe dimensions before a full decode so a small compressed image cannot expand to an
@@ -1077,6 +1171,8 @@ fn decode_image_bytes(bytes: &[u8]) -> Result<DecodedInlineImage, String> {
     Ok(DecodedInlineImage {
         width,
         height,
+        logical_width: width,
+        logical_height: height,
         pixels,
     })
 }
@@ -1193,7 +1289,7 @@ mod tests {
         image::codecs::png::PngEncoder::new(&mut encoded)
             .write_image(&[255, 0, 0, 255], 1, 1, ExtendedColorType::Rgba8)
             .expect("encode a 1x1 red png");
-        let decoded = decode_image_bytes(&encoded).expect("decode");
+        let decoded = decode_image_bytes(&encoded, 1.0).expect("decode");
         assert_eq!((decoded.width, decoded.height), (1, 1));
         assert_eq!(
             decoded.pixels,
@@ -1208,11 +1304,11 @@ mod tests {
     /// still compile, so the contract is pinned by the function that must keep working.
     #[test]
     fn a_formula_is_typeset_to_png_bytes_on_the_worker_path() {
-        let png = render_formula_png("x^2 + y^2", 16, true, (255, 255, 255))
+        let png = render_formula_png("x^2 + y^2", 16, true, (255, 255, 255), FORMULA_DPI)
             .expect("a supported formula must render");
         assert!(png.starts_with(b"\x89PNG"), "not a PNG: {png:?}");
         assert!(
-            render_formula_png("\\notacommand{x}", 16, true, (255, 255, 255)).is_err(),
+            render_formula_png("\\notacommand{x}", 16, true, (255, 255, 255), FORMULA_DPI).is_err(),
             "an unsupported construct must be an error, never a fake render"
         );
     }
@@ -1227,14 +1323,16 @@ mod tests {
         let blank = DecodedInlineImage {
             width: 8,
             height: 8,
+            logical_width: 8,
+            logical_height: 8,
             pixels: vec![0; 8 * 8 * 4],
         };
         assert!(
             !formula_raster_has_ink(&blank),
             "an all-zero buffer has no ink"
         );
-        let png = render_formula_png("x^2", 16, false, (0, 0, 0)).expect("renders");
-        let inked = decode_image_bytes(&png).expect("decodes");
+        let png = render_formula_png("x^2", 16, false, (0, 0, 0), FORMULA_DPI).expect("renders");
+        let inked = decode_image_bytes(&png, 1.0).expect("decodes");
         assert!(
             formula_raster_has_ink(&inked),
             "a real formula must carry ink, or the blank check would reject every formula"
@@ -1441,6 +1539,7 @@ mod tests {
         let waiters = cache.apply_result(InlineImageResult {
             key,
             decoded: Err("fixture failure".into()),
+            dpr: 1.0,
         });
         assert_eq!(waiters.len(), 2);
         assert!(waiters.contains(&first));
@@ -1454,7 +1553,7 @@ mod tests {
             "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
         );
         let decoded =
-            decode_image_bytes(&decode_data_uri_bytes(uri).expect("bytes")).expect("decode");
+            decode_image_bytes(&decode_data_uri_bytes(uri).expect("bytes"), 1.0).expect("decode");
         assert_eq!((decoded.width, decoded.height), (1, 1));
         assert_eq!(decoded.pixels.len(), 4);
     }
@@ -1480,14 +1579,14 @@ mod tests {
         std::fs::create_dir_all(&dir).expect("temp dir");
         let path = dir.join("one.png");
         std::fs::write(&path, ONE_PIXEL_PNG).expect("write");
-        let decoded = load_and_decode(&InlineImageSource::File(path.clone())).expect("decode");
+        let decoded = load_and_decode(&InlineImageSource::File(path.clone()), 1.0).expect("decode");
         assert_eq!((decoded.width, decoded.height), (1, 1));
         // A directory is not an image, and must be refused before a read is attempted.
-        assert!(load_and_decode(&InlineImageSource::File(dir.clone())).is_err());
+        assert!(load_and_decode(&InlineImageSource::File(dir.clone()), 1.0).is_err());
         // A file that is not an image at all is a failure, not a panic.
         let text = dir.join("note.png");
         std::fs::write(&text, b"not an image").expect("write");
-        assert!(load_and_decode(&InlineImageSource::File(text)).is_err());
+        assert!(load_and_decode(&InlineImageSource::File(text), 1.0).is_err());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1568,7 +1667,7 @@ mod tests {
             path: VaultRelativePath("one.png".into()),
             namespace: "test-vault".into(),
         };
-        let decoded = load_and_decode(&source).expect("read via storage and decode");
+        let decoded = load_and_decode(&source, 1.0).expect("read via storage and decode");
         assert_eq!((decoded.width, decoded.height), (1, 1));
         let _ = std::fs::remove_dir_all(&temp);
     }
@@ -1617,7 +1716,7 @@ mod tests {
     #[test]
     fn an_svg_is_rasterised_to_a_bgra_frame() {
         let svg = br##"<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"><rect width="10" height="10" fill="#ff0000"/></svg>"##;
-        let decoded = decode_image_bytes(svg).expect("rasterise svg");
+        let decoded = decode_image_bytes(svg, 1.0).expect("rasterise svg");
         assert_eq!((decoded.width, decoded.height), (10, 10));
         let centre = (5 * 10 + 5) * 4;
         assert_eq!(
@@ -1625,5 +1724,76 @@ mod tests {
             &[0, 0, 255, 255],
             "red in BGRA"
         );
+    }
+
+    /// HiDPI multiplies the SVG's *physical* samples while its logical CSS size stays fixed, so
+    /// every layout site draws the same rectangle on 1× and Retina displays and only the raster
+    /// density changes.
+    #[test]
+    fn hidpi_rasterises_svg_at_device_pixels_with_stable_logical_size() {
+        let svg = br##"<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"><rect width="10" height="10" fill="#ff0000"/></svg>"##;
+        let one = decode_image_bytes(svg, 1.0).expect("1x");
+        let two = decode_image_bytes(svg, 2.0).expect("2x");
+        assert_eq!((one.width, one.height), (10, 10));
+        assert_eq!((two.width, two.height), (20, 20));
+        assert_eq!((one.logical_width, one.logical_height), (10, 10));
+        assert_eq!((two.logical_width, two.logical_height), (10, 10));
+        assert_eq!(two.pixels.len(), 20 * 20 * 4);
+    }
+
+    /// The per-SVG raster budget prevents a dense 2×-declared diagram from being boosted a second
+    /// time on Retina (which would quadruple its cache footprint and evict a whole note's diagrams).
+    #[test]
+    fn hidpi_svg_boost_is_bounded_by_the_raster_budget() {
+        let svg = br##"<svg xmlns="http://www.w3.org/2000/svg" width="1920" height="800" viewBox="0 0 1920 800"><rect width="1920" height="800" fill="#F8FAFC"/></svg>"##;
+        let decoded = decode_image_bytes(svg, 2.0).expect("decode");
+        assert_eq!((decoded.width, decoded.height), (1920, 800));
+        assert_eq!((decoded.logical_width, decoded.logical_height), (1920, 800));
+    }
+
+    /// Formulas take the same HiDPI treatment: 192 DPI on Retina instead of 144 DPI, divided back
+    /// to the same logical CSS size so `T_{max}` does not move or grow when the display changes.
+    #[test]
+    fn hidpi_formula_gains_samples_without_changing_logical_size() {
+        let source = InlineImageSource::formula("T_{max}", 16, false, (0, 0, 0)).0;
+        let one = load_and_decode(&source, 1.0).expect("1x formula");
+        let two = load_and_decode(&source, 2.0).expect("2x formula");
+        assert!(two.width > one.width && two.height > one.height);
+        assert!(
+            (two.logical_width as i32 - one.logical_width as i32).abs() <= 1
+                && (two.logical_height as i32 - one.logical_height as i32).abs() <= 1,
+            "logical CSS size drifted: {:?} vs {:?}",
+            (one.logical_width, one.logical_height),
+            (two.logical_width, two.logical_height)
+        );
+        assert!(formula_raster_has_ink(&two));
+    }
+
+    /// A decode that was dispatched before a DPR change must not be cached at the stale density.
+    #[test]
+    fn a_result_from_a_superseded_dpr_is_not_cached() {
+        let mut cache = InlineImageCache::default();
+        let key = EmbeddedImageContentKey {
+            hash_a: 7,
+            hash_b: 8,
+            len: 9,
+        };
+        let owner = InlineImageOwner {
+            document_id: DocumentId(1),
+            revision: Revision(1),
+            line_index: 0,
+        };
+        cache.mark_pending(key, owner);
+        let waiters = cache.apply_result(InlineImageResult {
+            key,
+            decoded: Err("stale".into()),
+            dpr: active_dpr() + 1.0,
+        });
+        assert_eq!(waiters, vec![owner]);
+        // The stale entry is removed (not cached at the wrong density); the next paint dispatches
+        // a fresh request at the active DPR.
+        assert!(cache.get(key, owner).is_none());
+        cache.invalidate_for_dpr_change();
+        assert!(cache.get(key, owner).is_none());
     }
 }

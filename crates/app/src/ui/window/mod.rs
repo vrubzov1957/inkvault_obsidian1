@@ -2954,6 +2954,9 @@ pub struct WorkspaceWindow {
     minimap_worker: MinimapWorker,
     inline_image_worker: InlineImageWorker,
     inline_image_cache: Rc<RefCell<InlineImageCache>>,
+    /// Last HiDPI scale published to the inline-image worker. Only a change (monitor move, display
+    /// settings) clears the cache and republishes the scale — never a per-frame cost.
+    inline_image_dpr: std::cell::Cell<f32>,
     /// Incremented whenever an inline-image result is applied; row preparation keys include it so a
     /// formula that was pending at prepare time is rebuilt with its measured width.
     inline_image_generation: u64,
@@ -4147,6 +4150,7 @@ impl WorkspaceWindow {
             minimap_worker,
             inline_image_worker,
             inline_image_cache: Rc::new(RefCell::new(InlineImageCache::default())),
+            inline_image_dpr: std::cell::Cell::new(1.0),
             inline_image_generation: 0,
             image_localise_worker,
             image_network_policy: RefCell::new(HashMap::new()),
@@ -31096,6 +31100,19 @@ impl Render for WorkspaceWindow {
         debug_frame.window_scale = window.scale_factor();
         debug_frame.window_active = window.is_window_active();
         self.debug_frame.set(debug_frame);
+        // HiDPI rasters for SVG diagrams and LaTeX formulas: one float compare per shell frame.
+        // On a real change, publish the new scale to the worker and drop cached rasters so they
+        // are re-decoded at the new density; in-flight results carry their own dpr and are rejected.
+        let dpr = window.scale_factor().clamp(1.0, 2.0);
+        if dpr != self.inline_image_dpr.get() {
+            self.inline_image_dpr.set(dpr);
+            crate::inline_image::set_active_dpr(dpr);
+            self.inline_image_cache
+                .borrow_mut()
+                .invalidate_for_dpr_change();
+            self.inline_image_generation = self.inline_image_generation.wrapping_add(1).max(1);
+            cx.notify();
+        }
         // The shell composition is resolved once per frame, before anything reads it. Every input it
         // depends on — the profile id, the ordinary preferences, the soft overrides, the session's
         // follow flag, the runtime panel, the focus layer — can change from a path that has no idea a

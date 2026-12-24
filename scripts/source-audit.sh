@@ -15611,9 +15611,62 @@ assert "## Iteration 126 " in Path("CHANGELOG.md").read_text(encoding="utf-8")
 assert Path("docs/working/inkvault-iteration-126-worklog.md").is_file()
 report = Path("docs/iteration_reports/inkvault-iteration-126-report.md").read_text(encoding="utf-8")
 assert "## Status" in report and re.search(r"\*\*(SUCCESS|PARTIAL|BLOCKED)\*\*", report)
-assert "0.1.126" in Path("Cargo.toml").read_text(encoding="utf-8")
+assert "0.1.127" in Path("Cargo.toml").read_text(encoding="utf-8")
 print("ok")
 PY126A'
+
+check "Iteration 127 logical image size and HiDPI SVG and formula rasters" bash -c 'python3 -S - <<"PY127A"
+from pathlib import Path
+import re
+
+src = Path("crates/app/src/inline_image.rs").read_text(encoding="utf-8")
+assert "ACTIVE_DPR_BITS: AtomicU32" in src
+assert "DPR_MAX: f32 = 2.0" in src
+assert "SVG_DPR_MAX_RASTER_BYTES: usize = 4 * 1024 * 1024" in src
+assert "pub fn set_active_dpr(" in src
+assert "pub fn active_dpr() -> f32" in src
+assert "fn formula_dpi(dpr: f32) -> i64" in src
+assert "pub dpr: f32," in src
+assert "logical_width: u32," in src and "logical_height: u32," in src
+assert "fn decode_svg_bytes(bytes: &[u8], dpr: f32)" in src
+assert "fn render_formula_png(" in src and "    dpi: i64," in src
+assert "fn load_and_decode(source: &InlineImageSource, dpr: f32)" in src
+assert "pub fn invalidate_for_dpr_change(" in src
+assert "if result.dpr != active_dpr()" in src
+assert "width: decoded.logical_width," in src
+assert "fn svg_is_recognised_when_sniff_window_splits_utf8" in src
+assert "fn hidpi_rasterises_svg_at_device_pixels_with_stable_logical_size" in src
+assert "fn hidpi_svg_boost_is_bounded_by_the_raster_budget" in src
+assert "fn hidpi_formula_gains_samples_without_changing_logical_size" in src
+assert "fn a_result_from_a_superseded_dpr_is_not_cached" in src
+assert "let Ok(text) = std::str::from_utf8(head)" not in src
+
+window = Path("crates/app/src/ui/window/mod.rs").read_text(encoding="utf-8")
+assert "inline_image_dpr: std::cell::Cell<f32>" in window
+assert "crate::inline_image::set_active_dpr(dpr)" in window
+assert "invalidate_for_dpr_change()" in window
+
+render = Path("crates/app/src/ui/window/editor_render.rs").read_text(encoding="utf-8")
+assert "dpr: crate::inline_image::active_dpr()" in render
+assert "FORMULA_DISPLAY_SCALE" not in render
+
+inline = Path("crates/app/src/ui/window/inline_math.rs").read_text(encoding="utf-8")
+assert "FORMULA_DISPLAY_SCALE" not in inline
+
+formula = Path("crates/app/src/ui/window/formula.rs").read_text(encoding="utf-8")
+assert "pub(super) const FORMULA_DISPLAY_SCALE" not in formula
+
+adr = "0295-iteration-127-hidpi-rasterisation-logical-image-size.md"
+assert Path("docs/adr/" + adr).is_file()
+assert adr in Path("docs/adr/README.md").read_text(encoding="utf-8")
+assert "## Iteration 127 " in Path("CHANGELOG.md").read_text(encoding="utf-8")
+assert Path("docs/working/inkvault-iteration-127-worklog.md").is_file()
+report = Path("docs/iteration_reports/inkvault-iteration-127-report.md").read_text(encoding="utf-8")
+assert "## Status" in report and re.search(r"\*\*(SUCCESS|PARTIAL|BLOCKED)\*\*", report)
+assert "0.1.127" in Path("Cargo.toml").read_text(encoding="utf-8")
+assert re.search(r"\"version\": \"0\.1\.127\"", Path("packager.json").read_text(encoding="utf-8"))
+print("ok")
+PY127A'
 
 # --- Worker: report and stop -------------------------------------------------
 #

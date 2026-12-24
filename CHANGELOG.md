@@ -1,5 +1,28 @@
 # Changelog
 
+## Iteration 127 — HiDPI SVG and formula rasters, logical image size — 2026-12-24
+
+- **Logical image size, HiDPI samples on the decode worker.** `InlineImageState::Ready` now stores
+  the logical CSS size while the BGRA buffer carries `96 * dpr` samples per CSS pixel. `decode_svg_bytes`
+  rasterises SVG at up to 2× device scale with a 4 MiB per-image raster budget, and `render_formula_png`
+  uses 144 DPI on 1× displays and 192 DPI on Retina; the worker divides back to CSS size so no layout
+  site changes on a display change. `FORMULA_DISPLAY_SCALE` is removed from the layout rules and
+  `T_{max}`-style formulas stay sharp as well as SVG diagrams. The window's scale is published to
+  the worker through one atomic only when it changes (monitor move, display settings); the cache is
+  cleared and stale in-flight results are rejected on that event. The paint hot path adds one float
+  compare per shell frame, and raster photos are untouched. ADR-0295.
+- **SVG header sniffing on raw bytes.** `looks_like_svg` checks the 4 KiB prefix as bytes instead of
+  `std::str::from_utf8`, so a Cyrillic label split across the 4096-byte window no longer misroutes a
+  valid SVG to the raster decoder as "preview unavailable"; regression test
+  `svg_is_recognised_when_sniff_window_splits_utf8`. Two outdated README doc guards were removed
+  from `scripts/source-audit.sh` (committed separately as `c1df0ea`).
+- **Reader's project diagrams.** Unified the schoolboy Starlink note to stages 11–24 with a single
+  `media/project_schoolboy_starlink/` folder, grouped the TRD and mix diagrams under
+  `media/project_schoolboy_trd/` and `media/project_schoolboy_trd_mix/`, and extracted the 25 bare
+  SVG diagrams of the base projects note into `media/project_schoolboy_base/` with embeds. All 82
+  diagrams have doubled declared `width`/`height` (viewBox unchanged) and an explicit `#F8FAFC`
+  light background so they render crisp and non-transparent in both the new and installed builds.
+
 ## Iteration 126 — inline formulas reflow to their rendered width — 2026-12-23
 
 - **Inline formula reflow.** A collapsed inline formula (picture rasterised, caret not touching

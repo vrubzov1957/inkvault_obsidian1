@@ -611,3 +611,9 @@ Changes to the architectural rules in the implementation handbook require an ADR
   rendered picture when the caret does not touch them, so prose wraps around the rendered formula
   without side gaps or a blank second row; formula rows re-prepare when an image result lands,
   typography or column width changes; tables and raw-source mode keep the old presentation.
+- [ADR-0295](0295-iteration-127-hidpi-rasterisation-logical-image-size.md)
+  — `InlineImageState::Ready` stores logical CSS size while the BGRA buffer carries HiDPI samples;
+  the decode worker rasterises SVG (up to 2×, bounded by a 4 MiB per-image budget) and formulas
+  (144 DPI at 1×, 192 DPI at 2×) at the window's device scale published through one atomic, with
+  cache invalidation and stale-result rejection on a scale change; the paint hot path adds only one
+  float compare per frame.

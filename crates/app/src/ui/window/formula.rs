@@ -13,13 +13,9 @@ use crate::inline_image::{
 use async_channel::Sender;
 use std::cell::RefCell;
 
-/// The scale a formula raster is drawn at.
+/// Formula rasters carry `96 * dpr` samples per CSS pixel, divided back to logical CSS size on
+/// the worker when the PNG is decoded (`InlineImageState::Ready` stores the logical size).
 ///
-/// The worker rasterizes at [`crate::inline_image::FORMULA_DPI`] (144) for a 96-dpi CSS pixel, so
-/// the picture is painted at two thirds of its pixel size. That gives a 16 px editor a 16 px
-/// formula with 1.5× the samples, the same trade the inline-image path makes for photos.
-pub(super) const FORMULA_DISPLAY_SCALE: f32 = 96.0 / 144.0;
-
 /// The editor's body font size in **device pixels**, at least 1.
 ///
 /// The formula is set in the reader's reading size, not a fixed 12 pt: an editor zoomed to 22 px

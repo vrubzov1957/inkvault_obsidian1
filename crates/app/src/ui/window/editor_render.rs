@@ -1503,6 +1503,7 @@ pub(super) fn render_editor_block(
         let request = InlineImageRequest {
             key,
             source: source_of_bytes,
+            dpr: crate::inline_image::active_dpr(),
         };
         if inline_image_requests.try_send(request).is_ok() {
             inline_image_cache.borrow_mut().mark_pending(key, owner);
@@ -1938,7 +1939,6 @@ pub(super) fn render_editor_block(
                 let band = formula_band_px(reading_mode, font_scale);
                 let scale = (max_width / natural_width)
                     .min(band / natural_height)
-                    .min(FORMULA_DISPLAY_SCALE)
                     .clamp(0.01, 1.0);
                 let display_width = (natural_width * scale).max(1.0);
                 let display_height = (natural_height * scale).max(1.0);
