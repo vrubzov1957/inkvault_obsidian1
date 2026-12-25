@@ -29,6 +29,7 @@ tracing-appender.workspace = true
 directories.workspace = true
 regex.workspace = true
 image.workspace = true
+fast_image_resize.workspace = true
 latex-rust.workspace = true
 resvg.workspace = true
 thiserror.workspace = true

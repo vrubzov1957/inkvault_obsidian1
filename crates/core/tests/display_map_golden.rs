@@ -1354,15 +1354,15 @@ fn a_leading_frontmatter_block_is_an_annotation_and_not_markdown() {
         "---\nname: iterative-development\n# not a heading\nnote: **not strong**\n---\nbody\n";
     let map = build_display_map(source, Revision(70), 99);
 
-    for index in 0..5 {
+    for (index, block) in map.blocks.iter().enumerate().take(5) {
         assert_eq!(
-            map.blocks[index].block_style,
+            block.block_style,
             TextStyleId::Frontmatter,
             "block {index} is part of the annotation: {:?}",
-            map.blocks[index].runs
+            block.runs
         );
         assert!(
-            map.blocks[index].runs.iter().all(|run| matches!(
+            block.runs.iter().all(|run| matches!(
                 run,
                 VisualRun::Text {
                     style: TextStyleId::Frontmatter,
@@ -1370,7 +1370,7 @@ fn a_leading_frontmatter_block_is_an_annotation_and_not_markdown() {
                 }
             )),
             "block {index} holds one raw run: {:?}",
-            map.blocks[index].runs
+            block.runs
         );
     }
     // The raw text survives byte for byte, which is what keeps the annotation editable.

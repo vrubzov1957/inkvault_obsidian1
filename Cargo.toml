@@ -14,15 +14,15 @@ exclude = ["vendor/oxcrypt-core"]
 resolver = "3"
 
 [workspace.package]
-version = "0.1.129"
+version = "0.1.130"
 edition = "2024"
-rust-version = "1.99"
+rust-version = "1.100"
 license = "BUSL-1.1"
 
 # The iteration this tree is (iteration 129, ADR-0221, ADR-0278).
 #
-# The patch number above **is** the iteration: `[workspace.package] version = "0.1.129"` and
-# `iteration = 129` below must agree, and the binary reports `0.1.129`. No suffix and no dash are
+# The patch number above **is** the iteration: `[workspace.package] version = "0.1.130"` and
+# `iteration = 130` below must agree, and the binary reports `0.1.130`. No suffix and no dash are
 # appended, so the version a reader sees, the artefact name and the release tag are one string.
 # `scripts/project_version.py` and `crates/app/build.rs` both enforce the agreement; no Rust file
 # spells either number a second time.
@@ -30,19 +30,19 @@ license = "BUSL-1.1"
 # A release tree keeps the same number: there is no separate release spelling, and no version ever
 # carries a trailing `-`.
 [workspace.metadata.inkvault]
-iteration = 129
+iteration = 130
 
 [workspace.dependencies]
 # `gpui-pre` is the rolling republish of Zed's `gpui` main branch; its library is named `gpui`,
 # so the rename here is what keeps every `use gpui::…` in the workspace unchanged. The `gpui`
 # crate on crates.io is a one-off October 2025 snapshot that is no longer updated. Pinned
 # exactly: GPUI is pre-1.0 and breaks on minor bumps (ADR-0253).
-gpui = { package = "gpui-pre", version = "=0.3.9" }
+gpui = { package = "gpui-pre", version = "=0.3.16" }
 # The platform constructor. GPUI 0.3.x no longer exposes `Application::new()`; an app is built by
 # `gpui_platform::application()`, which picks the host's windowing and text backends. `font-kit`
 # is the macOS text system, `x11`/`wayland` are the Linux backends (inert elsewhere), and both
 # Linux features are required because the backend panics on the first frame without one.
-gpui-platform = { package = "gpui-pre-platform", version = "=0.3.9", features = [
+gpui-platform = { package = "gpui-pre-platform", version = "=0.3.16", features = [
     "font-kit",
     "x11",
     "wayland",
@@ -77,6 +77,11 @@ directories = "6"
 fs2 = "0.4"
 trash = "5"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "gif"] }
+# Downscaling for large raster photos before they reach the inline-image cache (iteration 130).
+# Pure Rust with SIMD/NEON, MIT OR Apache-2.0, no C or platform code: one implementation for
+# macOS, Windows and Linux. Pinned exactly because the layout of its resize API is part of the
+# decode contract.
+fast_image_resize = "=6.2.0"
 regex = "1"
 # The spelling engine's membership test and candidate generator. Pure Rust, no FFI, and it reads the
 # Hunspell dictionaries the bundled `ru_RU`/`en_US` data already is — which is why it was chosen over
@@ -96,7 +101,8 @@ wasmtime-wasi = { version = "=48.0.12", default-features = false, features = ["p
 pulldown-cmark = { version = "=0.13.6", default-features = false }
 # Block LaTeX formulas. Pure Rust, MIT/Apache-2.0, and it rasterizes through `tiny-skia`, which the
 # image stack already carries. 3.0.1 is the first release whose API emits PNG bytes directly; it
-# requires Rust 1.99, which is why iteration 102 moved the pinned toolchain. Pinned exactly: a
+# requires Rust 1.99 (the pinned toolchain is 1.100.0 since iteration 130, for gpui-pre 0.3.16).
+# Pinned exactly: a
 # 3.x minor may change the AST/renderer contract, and a formula must be reproducible from one
 # lockfile. See ADR-0215.
 latex-rust = { version = "=3.0.1", default-features = false, features = ["std", "png"] }
@@ -104,7 +110,7 @@ latex-rust = { version = "=3.0.1", default-features = false, features = ["std", 
 # depends on exactly this line for its own SVG icons, so adding it directly cannot introduce a
 # second resvg in the graph. The feature set names the same four gpui enables, so a diagram with text
 # or an embedded raster does not lose it.
-resvg = { version = "=0.46.0", default-features = false, features = ["text", "system-fonts", "memmap-fonts", "raster-images"] }
+resvg = { version = "=0.49.0", default-features = false, features = ["text", "system-fonts", "memmap-fonts", "raster-images"] }
 
 # `deny` rather than `forbid` so that exactly one module can opt in with `#[allow(unsafe_code)]`:
 # the macOS pasteboard read in `crates/app/src/rich_clipboard.rs`, which is the only way to get the

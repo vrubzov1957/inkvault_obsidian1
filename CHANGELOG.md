@@ -1,5 +1,31 @@
 # Changelog
 
+## Iteration 130 — display-targeted SVG and raster rasters, CPU + GPU cache budget, GPUI 0.3.16 — 2026-12-25
+
+- **SVG at display size.** SVG diagrams rasterise at `display size × DPR` with a 64 px width
+  bucket (rounding down when ≥ 98 % is kept), keeping the declared logical size for layout. A
+  wider column or zoom lazily re-rasterises visible diagrams once per bucket on the background
+  worker while the old raster stays on screen (no flicker). ADR-0298.
+- **CPU + GPU cache budget.** `INLINE_IMAGE_CACHE_MAX_BYTES` is 64 MiB with a 128 MiB combined
+  CPU + GPU estimate (1.25× GPU overhead for gpui 0.3.9 `etagere` padding); rasters drawn in the
+  current frame are protected from eviction; other documents' rasters are evicted first and
+  inactive documents expire after 15 s; `Failed` entries retry after 30 s; the file cache key
+  includes `(mtime, len)` (2 s memo); worker channels shrink from 8 to 4.
+- **Raster photos.** Images up to ~100 MP (16384 px per side) now decode instead of failing over
+  16.78 MP; big photos downscale to the display box with `fast_image_resize` (Bilinear, pure Rust)
+  after `into_rgba8()` (no clone), and keep their source logical size.
+- **GPUI 0.3.16 and Rust 1.100.0.** `gpui-pre`/`gpui-pre-platform` move from `=0.3.9` to `=0.3.16`
+  (dedicated textures for large tiles, automatic release of inactive GPU image tiles), `resvg`
+  follows to `=0.49.0` (no duplicate SVG engine), and the pinned toolchain/MSRV move from
+  `1.99.1`/`1.99` to `1.100.0`/`1.100` because `gpui-pre-macros 0.3.16` uses `str::trim_prefix`
+  stabilised in Rust 1.100.
+- **Crash fix.** Opening a note with inline images aborted the app with `RefCell already borrowed`
+  (`editor_render.rs`): the cache lookup's `if let` scrutinee held the `RefMut` into the body,
+  where the lazy-refresh check borrowed the cache again. The lookup and refresh now share one
+  borrow; `source-audit.sh` (`PY130A`) guards the pattern.
+- **Deferred:** parsed `usvg::Tree` cache and a macOS ImageIO fast path are documented as future
+  optimisations in ADR-0298 and the iteration report.
+
 ## Iteration 129 — locked split tabs, caret-independent embeds, table find navigation, ignored-file dimming — 2026-12-25
 
 - **Tab lock in split tabs.** A locked tab now refuses changing the file of any pane (tree,

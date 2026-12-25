@@ -215,13 +215,14 @@ pub(crate) fn open(settings: AppSettings, cx: &mut App) {
         titlebar.title = Some(tr("About InkVault").into());
     }
     let zoom = settings.ui_zoom;
-    let _ = cx.open_window(options, move |window, cx| {
+    cx.open_window(options, move |window, cx| {
         window.set_rem_size(px(BASE_REM_SIZE * zoom));
         *window_cell()
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(window.window_handle());
         cx.new(|cx| AboutWindow::new(settings.clone(), cx))
-    });
+    })
+    .detach_and_log_err(cx);
 }
 
 impl Render for AboutWindow {

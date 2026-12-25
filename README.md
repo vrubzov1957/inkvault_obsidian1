@@ -10,7 +10,7 @@
 </p>
 
 <p align="center">
-  <a href="https://www.rust-lang.org"><img src="https://img.shields.io/badge/rust-1.99-000.svg?logo=rust" alt="Rust 1.99"></a>
+  <a href="https://www.rust-lang.org"><img src="https://img.shields.io/badge/rust-1.100-000.svg?logo=rust" alt="Rust 1.100"></a>
   <img src="https://img.shields.io/badge/UI-GPUI%200.3.9-000000.svg" alt="GPUI 0.3.9">
   <img src="https://img.shields.io/badge/platform-macOS%20%7C%20Windows%20%7C%20Linux-lightgrey.svg" alt="Platforms">
   <img src="https://img.shields.io/badge/license-BUSL--1.1-blue.svg" alt="License: BUSL-1.1">
@@ -80,7 +80,7 @@ The build is shaped by almost-daily use on a real vault: hundreds ADRs and more 
 
 ## Build and run
 
-Requirements: Rust 1.99 (pinned by `rust-toolchain.toml`), `just`, and the platform toolchain.
+Requirements: Rust 1.100 (pinned by `rust-toolchain.toml`), `just`, and the platform toolchain.
 
 ```bash
 git clone https://github.com/vrubzov1957/inkvault_obsidian1.git

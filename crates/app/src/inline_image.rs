@@ -9,6 +9,7 @@ use latex_rust::{
     Color, Dim, MathBox, MathFont, MathStyle, PngOptions, layout_with_em_size_pt, parse, render_png,
 };
 use std::{
+    cell::RefCell,
     collections::{HashMap, HashSet},
     fmt,
     io::{Cursor, Read},
@@ -19,6 +20,7 @@ use std::{
         atomic::{AtomicU32, Ordering},
     },
     thread,
+    time::{Duration, Instant, UNIX_EPOCH},
 };
 
 const MAX_ENCODED_DATA_URI_BYTES: usize = 32 * 1024 * 1024;
@@ -29,7 +31,52 @@ const MAX_ENCODED_DATA_URI_BYTES: usize = 32 * 1024 * 1024;
 /// is looking for.
 pub(crate) const MAX_IMAGE_DIMENSION: u32 = 8192;
 pub(crate) const MAX_DECODED_IMAGE_BYTES: usize = 64 * 1024 * 1024;
-pub const INLINE_IMAGE_CACHE_MAX_BYTES: usize = 128 * 1024 * 1024;
+/// CPU-side ceiling for the decoded BGRA buffers the inline-image cache holds (iteration 130).
+///
+/// The cache also budgets an estimated GPU copy of every ready raster through
+/// [`INLINE_IMAGE_CACHE_TOTAL_BUDGET_BYTES`], so this is the tighter of the two limits.
+pub const INLINE_IMAGE_CACHE_MAX_BYTES: usize = 64 * 1024 * 1024;
+/// Combined CPU + GPU estimate budget for the inline-image cache (iteration 130).
+///
+/// gpui 0.3.9's sprite atlas pads large tiles (a dedicated texture is at least 1024 px tall and
+/// `etagere` bucket padding adds 25–35 %), so the GPU copy is estimated at
+/// [`gpu_estimate_bytes`] of the CPU bytes. The effective CPU ceiling is therefore
+/// `128 / 2.25 ≈ 56.9 MiB`, which holds 8–14 display-sized rasters — more than the 3–6 the
+/// editor paints at once.
+pub const INLINE_IMAGE_CACHE_TOTAL_BUDGET_BYTES: usize = 128 * 1024 * 1024;
+/// Source photographs are downscaled before they enter the cache (iteration 130), so the source
+/// limits are separate from the output ceilings above: a 24 MP camera photo now decodes instead of
+/// failing at the old 16.78 MP cap.
+const MAX_SOURCE_IMAGE_DIMENSION: u32 = 16384;
+const MAX_SOURCE_IMAGE_PIXELS: u64 = 100_000_000;
+const MAX_SOURCE_DECODE_ALLOC_BYTES: u64 = 512 * 1024 * 1024;
+/// Per-SVG raster ceiling under display-targeted rasterisation (8 MiB = ~2 Mpx of BGRA).
+const SVG_TARGET_MAX_RASTER_BYTES: usize = 8 * 1024 * 1024;
+/// Display-targeted rasters round their width to this bucket, so a window resize re-decodes at
+/// most once per 64 px.
+const RASTER_BUCKET_PX: f32 = 64.0;
+/// A `Failed` entry retries after this delay instead of staying in the cache forever.
+const FAILED_RETRY_AFTER: Duration = Duration::from_secs(30);
+/// Ready rasters of inactive documents are dropped after this grace once the active document
+/// changes, so switching files releases the old file's memory without a hard clear on every tab
+/// change.
+const INACTIVE_DOCUMENT_GRACE: Duration = Duration::from_secs(15);
+/// How long a resolved file stamp (`path -> mtime, len`) is reused on the paint thread before the
+/// file is checked again, so an externally replaced image gets a new cache key without a `stat`
+/// on every frame.
+const FILE_STAMP_TTL: Duration = Duration::from_secs(2);
+
+/// Estimated GPU bytes for one cached raster: its pixel buffer plus 25 % for atlas padding.
+#[must_use]
+fn gpu_estimate_bytes(cpu_bytes: usize) -> usize {
+    cpu_bytes.saturating_add(cpu_bytes / 4)
+}
+
+/// Whether a CPU buffer of this size overflows the combined CPU + GPU budget.
+#[must_use]
+fn total_budget_exceeded(cpu_bytes: usize) -> bool {
+    cpu_bytes.saturating_add(gpu_estimate_bytes(cpu_bytes)) > INLINE_IMAGE_CACHE_TOTAL_BUDGET_BYTES
+}
 /// The window's HiDPI scale, as f32 bits, read by the decode worker on every request. One relaxed
 /// atomic load per decode and one float compare per shell frame: nothing on the paint hot path
 /// parses, allocates or waits on the worker.
@@ -188,7 +235,7 @@ impl InlineImageSource {
     fn hash_identity(&self) -> InlineImageKey {
         match self {
             Self::DataUri(target) | Self::Remote(target) => image_content_key(target),
-            Self::File(path) => image_content_key(&path.to_string_lossy()),
+            Self::File(path) => image_content_key(&file_identity_target(path)),
             Self::Vault {
                 path, namespace, ..
             } => image_content_key(&format!("inkvault-vault:{namespace}:{}", path.0)),
@@ -335,6 +382,59 @@ pub fn resolve_image_source(
     })
 }
 
+thread_local! {
+    static FILE_STAMPS: RefCell<HashMap<PathBuf, (Instant, u128, u64)>> = RefCell::new(HashMap::new());
+}
+
+/// Read a file's `(mtime nanos, len)` stamp, reusing a two-second memo on the paint thread.
+///
+/// The cache key for a file must change when the file is replaced on disk, but hashing the key
+/// happens for every visible picture on every frame. A short memo keeps the `stat` off the
+/// per-frame path while still noticing an external replacement within two seconds.
+fn file_stamp(path: &Path) -> (u128, u64) {
+    let now = Instant::now();
+    let cached = FILE_STAMPS.with(|stamps| {
+        stamps
+            .borrow()
+            .get(path)
+            .filter(|(at, _, _)| now.saturating_duration_since(*at) < FILE_STAMP_TTL)
+            .map(|(_, modified, len)| (*modified, *len))
+    });
+    if let Some(stamp) = cached {
+        return stamp;
+    }
+    let stamp = std::fs::metadata(path).map_or((0, 0), |metadata| {
+        let modified = metadata
+            .modified()
+            .ok()
+            .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
+            .map_or(0, |duration| duration.as_nanos());
+        (modified, metadata.len())
+    });
+    FILE_STAMPS.with(|stamps| {
+        let mut stamps = stamps.borrow_mut();
+        if stamps.len() >= 512 {
+            stamps.clear();
+        }
+        stamps.insert(path.to_path_buf(), (now, stamp.0, stamp.1));
+    });
+    stamp
+}
+
+/// The string a file source hashes into its cache key: path plus its current disk stamp.
+fn file_identity_target(path: &Path) -> String {
+    let (modified, len) = file_stamp(path);
+    format!(
+        "inkvault-file:v1:{modified}:{len}:{}",
+        path.to_string_lossy()
+    )
+}
+
+#[cfg(test)]
+fn clear_file_stamp_cache() {
+    FILE_STAMPS.with(|stamps| stamps.borrow_mut().clear());
+}
+
 fn is_decodable_image_path(path: &Path) -> bool {
     path.extension()
         .and_then(|extension| extension.to_str())
@@ -404,12 +504,36 @@ pub struct InlineImageOwner {
     pub line_index: usize,
 }
 
+/// The CSS-pixel box an image row is drawn in (iteration 130).
+///
+/// Passed with a decode request so the worker rasterises the picture for the size it is actually
+/// shown at instead of the size declared inside the file. The picture's logical CSS size is
+/// unaffected: only the number of device samples changes.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ImageDisplayBox {
+    pub max_width: f32,
+    pub max_height: f32,
+}
+
+impl ImageDisplayBox {
+    #[must_use]
+    pub fn new(max_width: f32, max_height: f32) -> Self {
+        Self {
+            max_width: max_width.max(1.0),
+            max_height: max_height.max(1.0),
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct InlineImageRequest {
     pub key: InlineImageKey,
     pub source: InlineImageSource,
     /// HiDPI scale sampled on the paint thread when the request was dispatched.
     pub dpr: f32,
+    /// Display box in CSS pixels for image rows; `None` keeps the pre-130 sizing (formulas, the
+    /// data-URI fast path and the image preview tab).
+    pub target_box: Option<ImageDisplayBox>,
 }
 
 /// The synthetic owner an image *tab* preview decodes under (iteration 82, correction §11).
@@ -468,6 +592,7 @@ pub fn image_state_for_owner(
                     key,
                     source,
                     dpr: active_dpr(),
+                    target_box: None,
                 })
                 .is_ok()
             {
@@ -498,6 +623,9 @@ pub struct DecodedInlineImage {
     pub logical_width: u32,
     /// Logical CSS height the row lays the picture out at.
     pub logical_height: u32,
+    /// Largest physical width a re-rasterisation may usefully produce (`width` for a raster
+    /// limited by its source pixels, the DPR and raster-budget ceiling for an SVG).
+    pub native_width: u32,
     /// For a formula raster, the fraction of its total height that lies above the TeX baseline.
     /// `None` for SVG and raster images; the inline overlay then keeps its centred placement.
     pub baseline_fraction: Option<f32>,
@@ -532,14 +660,24 @@ fn worker_loop(rx: Receiver<InlineImageRequest>, tx: Sender<InlineImageResult>) 
     while let Ok(request) = rx.recv_blocking() {
         let result = InlineImageResult {
             key: request.key,
-            decoded: load_and_decode(&request.source, request.dpr),
+            decoded: load_and_decode_for_box(&request.source, request.dpr, request.target_box),
             dpr: request.dpr,
         };
         let _ = tx.send_blocking(result);
     }
 }
 
+/// Decode without a display box (the pre-130 sizing, kept for tests).
+#[cfg(test)]
 fn load_and_decode(source: &InlineImageSource, dpr: f32) -> Result<DecodedInlineImage, String> {
+    load_and_decode_for_box(source, dpr, None)
+}
+
+fn load_and_decode_for_box(
+    source: &InlineImageSource,
+    dpr: f32,
+    target_box: Option<ImageDisplayBox>,
+) -> Result<DecodedInlineImage, String> {
     let mut formula_baseline = None;
     let (bytes, formula_dpi) = match source {
         InlineImageSource::DataUri(target) => (decode_data_uri_bytes(target)?, None),
@@ -569,7 +707,13 @@ fn load_and_decode(source: &InlineImageSource, dpr: f32) -> Result<DecodedInline
             (png, Some(dpi))
         }
     };
-    let mut decoded = decode_image_bytes(&bytes, dpr)?;
+    // Only pictures are rasterised for a display box: a formula is typeset for one font size at
+    // `formula_dpi(dpr)` and is already sized for its row.
+    let image_target = match source {
+        InlineImageSource::Formula { .. } => None,
+        _ => target_box,
+    };
+    let mut decoded = decode_image_bytes_for_box(&bytes, dpr, image_target)?;
     if let Some(dpi) = formula_dpi {
         // The formula is drawn at `96 / dpi` of its raster size, so `logical_*` is the CSS size
         // regardless of whether the worker used 144 DPI (1× display) or 192 DPI (Retina).
@@ -880,6 +1024,20 @@ struct InlineImageCacheEntry {
     waiters: HashSet<InlineImageOwner>,
     decoded_bytes: usize,
     last_access: u64,
+    /// Last frame (`InlineImageCache::frame`) whose render asked for this entry.
+    seen_frame: u64,
+    /// Most recent document that drew this entry, for active-document eviction priority.
+    owner_doc: Option<DocumentId>,
+    /// A result whose rows had already left the paint region when it landed; evicted first.
+    stale: bool,
+    /// When a `Failed` result was stored, for the retry TTL.
+    failed_at: Option<Instant>,
+    /// Physical width of the current `Ready` raster (0 when not ready).
+    raster_width: u32,
+    /// Largest useful physical width for a re-rasterisation of this entry.
+    refresh_ceiling: u32,
+    /// Width bucket already requested for a background re-rasterisation of this entry.
+    refresh_pending: Option<u32>,
 }
 
 #[derive(Default)]
@@ -888,12 +1046,41 @@ pub struct InlineImageCache {
     decoded_bytes: usize,
     access_tick: u64,
     evicted_images: Vec<Arc<RenderImage>>,
+    /// Render frames counted through [`Self::begin_frame`]; entries asked for in the current
+    /// frame are the ones on screen and are not evicted while any other candidate exists.
+    frame: u64,
+    /// Document that most recently drew an image; rasters of other documents are evicted first.
+    active_doc: Option<DocumentId>,
+    /// When set, ready rasters of inactive documents are dropped after this instant.
+    inactive_deadline: Option<Instant>,
 }
 
 impl InlineImageCache {
     fn bump_access_tick(&mut self) -> u64 {
         self.access_tick = self.access_tick.saturating_add(1);
         self.access_tick
+    }
+
+    /// Start a new render frame. The window calls this once per `render`; entries fetched from
+    /// `get` until the next call are the ones the current frame paints.
+    pub fn begin_frame(&mut self) {
+        self.frame = self.frame.saturating_add(1);
+    }
+
+    fn note_active_doc(&mut self, document_id: DocumentId) {
+        if self.active_doc == Some(document_id) {
+            return;
+        }
+        let had_other_ready = self.entries.values().any(|entry| {
+            matches!(entry.state, InlineImageState::Ready { .. })
+                && entry.owner_doc.is_some_and(|doc| doc != document_id)
+        });
+        self.active_doc = Some(document_id);
+        self.inactive_deadline = if had_other_ready {
+            Some(Instant::now() + INACTIVE_DOCUMENT_GRACE)
+        } else {
+            None
+        };
     }
 
     /// Returns the current state. Pending consumers are registered as waiters so one content-keyed
@@ -904,8 +1091,12 @@ impl InlineImageCache {
         owner: InlineImageOwner,
     ) -> Option<InlineImageState> {
         let tick = self.bump_access_tick();
+        let frame = self.frame;
+        self.note_active_doc(owner.document_id);
         let entry = self.entries.get_mut(&key)?;
         entry.last_access = tick;
+        entry.seen_frame = frame;
+        entry.owner_doc = Some(owner.document_id);
         if matches!(&entry.state, InlineImageState::Pending) {
             entry.waiters.insert(owner);
         }
@@ -914,9 +1105,13 @@ impl InlineImageCache {
 
     pub fn mark_pending(&mut self, key: InlineImageKey, owner: InlineImageOwner) {
         let tick = self.bump_access_tick();
+        let frame = self.frame;
+        self.note_active_doc(owner.document_id);
         match self.entries.get_mut(&key) {
             Some(entry) => {
                 entry.last_access = tick;
+                entry.seen_frame = frame;
+                entry.owner_doc = Some(owner.document_id);
                 if matches!(&entry.state, InlineImageState::Pending) {
                     entry.waiters.insert(owner);
                 }
@@ -929,9 +1124,66 @@ impl InlineImageCache {
                         waiters: HashSet::from([owner]),
                         decoded_bytes: 0,
                         last_access: tick,
+                        seen_frame: frame,
+                        owner_doc: Some(owner.document_id),
+                        stale: false,
+                        failed_at: None,
+                        raster_width: 0,
+                        refresh_ceiling: 0,
+                        refresh_pending: None,
                     },
                 );
             }
+        }
+    }
+
+    /// Ask for a background re-rasterisation of a `Ready` entry when the current display box
+    /// needs a wider raster than the one cached (iteration 130).
+    ///
+    /// Returns `true` once per new width bucket: the caller then dispatches a request carrying
+    /// `target_box`. The cached raster stays `Ready` and on screen until the new result lands, so
+    /// a window resize never flickers. Entries already at their ceiling (a photo at its own pixel
+    /// width) are never refreshed again.
+    pub fn refresh_if_needed(
+        &mut self,
+        key: InlineImageKey,
+        owner: InlineImageOwner,
+        target_box: ImageDisplayBox,
+        dpr: f32,
+    ) -> bool {
+        let frame = self.frame;
+        let tick = self.bump_access_tick();
+        let Some(entry) = self.entries.get_mut(&key) else {
+            return false;
+        };
+        entry.last_access = tick;
+        entry.seen_frame = frame;
+        entry.owner_doc = Some(owner.document_id);
+        let InlineImageState::Ready { width, height, .. } = &entry.state else {
+            return false;
+        };
+        if entry.refresh_ceiling == 0 || entry.raster_width >= entry.refresh_ceiling {
+            return false;
+        }
+        let logical_width = (*width).max(1) as f32;
+        let logical_height = (*height).max(1) as f32;
+        let css_scale = (target_box.max_width / logical_width)
+            .min(target_box.max_height / logical_height)
+            .clamp(0.01, 1.0);
+        let needed_px = (logical_width * css_scale * dpr.clamp(1.0, DPR_MAX)).max(1.0);
+        let wanted = bucketed_raster_width(needed_px, entry.refresh_ceiling as f32);
+        if wanted <= entry.raster_width || entry.refresh_pending == Some(wanted) {
+            return false;
+        }
+        entry.refresh_pending = Some(wanted);
+        true
+    }
+
+    /// Cancel a recorded refresh request when the worker queue refused it, so the next frame can
+    /// try again.
+    pub fn cancel_refresh(&mut self, key: InlineImageKey) {
+        if let Some(entry) = self.entries.get_mut(&key) {
+            entry.refresh_pending = None;
         }
     }
 
@@ -940,33 +1192,46 @@ impl InlineImageCache {
     ///
     /// Returns the exact document/revision rows that were waiting while this content key decoded.
     pub fn apply_result(&mut self, result: InlineImageResult) -> Vec<InlineImageOwner> {
-        let waiters = self
-            .entries
-            .remove(&result.key)
-            .map(|entry| {
+        let (waiters, seen_frame, owner_doc, stale_before) = match self.entries.remove(&result.key)
+        {
+            Some(entry) => {
                 if let InlineImageState::Ready { image, .. } = entry.state {
                     self.decoded_bytes = self.decoded_bytes.saturating_sub(entry.decoded_bytes);
                     self.evicted_images.push(image);
                 }
-                entry.waiters
-            })
-            .unwrap_or_default();
+                (
+                    entry.waiters,
+                    entry.seen_frame,
+                    entry.owner_doc,
+                    entry.stale,
+                )
+            }
+            None => (HashSet::new(), 0, None, false),
+        };
         // A decode that started before a DPR change must not be cached at the old density; its
         // waiters are still released so they can dispatch a fresh request at the new scale.
         if result.dpr != active_dpr() {
             return waiters.into_iter().collect();
         }
         let tick = self.bump_access_tick();
+        let frame = self.frame;
+        // A result whose rows were not asked for in the current frame arrived after the row left
+        // the paint region; keep it (it may be needed again) but evict it first.
+        let stale = stale_before || seen_frame < frame;
 
-        let (state, decoded_bytes) = match result.decoded {
+        let (state, decoded_bytes, raster_width, refresh_ceiling) = match result.decoded {
             Ok(decoded) => {
                 let bytes = decoded.pixels.len();
+                let raster_width = decoded.width;
+                let refresh_ceiling = decoded.native_width;
                 if bytes > MAX_DECODED_IMAGE_BYTES {
-                    (InlineImageState::Failed, 0)
+                    (InlineImageState::Failed, 0, 0, 0)
                 } else {
                     self.evict_ready_to_fit(bytes);
-                    if self.decoded_bytes.saturating_add(bytes) > INLINE_IMAGE_CACHE_MAX_BYTES {
-                        (InlineImageState::Failed, 0)
+                    let cpu_after = self.decoded_bytes.saturating_add(bytes);
+                    if cpu_after > INLINE_IMAGE_CACHE_MAX_BYTES || total_budget_exceeded(cpu_after)
+                    {
+                        (InlineImageState::Failed, 0, 0, 0)
                     } else if let Some(buffer) =
                         image::RgbaImage::from_raw(decoded.width, decoded.height, decoded.pixels)
                     {
@@ -980,25 +1245,82 @@ impl InlineImageCache {
                                 baseline_fraction: decoded.baseline_fraction,
                             },
                             bytes,
+                            raster_width,
+                            refresh_ceiling,
                         )
                     } else {
-                        (InlineImageState::Failed, 0)
+                        (InlineImageState::Failed, 0, 0, 0)
                     }
                 }
             }
-            Err(_) => (InlineImageState::Failed, 0),
+            Err(_) => (InlineImageState::Failed, 0, 0, 0),
         };
-
+        let failed_at = matches!(state, InlineImageState::Failed).then(Instant::now);
         self.entries.insert(
             result.key,
             InlineImageCacheEntry {
                 state,
                 waiters: HashSet::new(),
                 decoded_bytes,
-                last_access: tick,
+                last_access: if stale { 0 } else { tick },
+                seen_frame,
+                owner_doc,
+                stale,
+                failed_at,
+                raster_width,
+                refresh_ceiling,
+                refresh_pending: None,
             },
         );
         waiters.into_iter().collect()
+    }
+
+    /// Drop `Failed` entries past their retry delay and ready rasters of documents that have not
+    /// been active since the grace period expired. Returns `true` when something changed, so the
+    /// window repaints and releases the evicted GPU tiles through `window.drop_image`.
+    pub fn maintenance(&mut self, now: Instant) -> bool {
+        let mut changed = false;
+        let frame = self.frame;
+        let active_doc = self.active_doc;
+        let expired_failed = self
+            .entries
+            .iter()
+            .filter(|(_, entry)| {
+                entry
+                    .failed_at
+                    .is_some_and(|at| now.saturating_duration_since(at) >= FAILED_RETRY_AFTER)
+            })
+            .map(|(key, _)| *key)
+            .collect::<Vec<_>>();
+        for key in expired_failed {
+            self.entries.remove(&key);
+            changed = true;
+        }
+        if let Some(deadline) = self.inactive_deadline
+            && now >= deadline
+        {
+            self.inactive_deadline = None;
+            let inactive = self
+                .entries
+                .iter()
+                .filter(|(_, entry)| {
+                    matches!(&entry.state, InlineImageState::Ready { .. })
+                        && entry.owner_doc.is_some_and(|doc| Some(doc) != active_doc)
+                        && entry.seen_frame < frame
+                })
+                .map(|(key, _)| *key)
+                .collect::<Vec<_>>();
+            for key in inactive {
+                if let Some(entry) = self.entries.remove(&key) {
+                    self.decoded_bytes = self.decoded_bytes.saturating_sub(entry.decoded_bytes);
+                    if let InlineImageState::Ready { image, .. } = entry.state {
+                        self.evicted_images.push(image);
+                    }
+                    changed = true;
+                }
+            }
+        }
+        changed
     }
 
     /// Drop every cached raster when the window's HiDPI scale changes (monitor move, display
@@ -1012,18 +1334,17 @@ impl InlineImageCache {
                 self.evicted_images.push(image);
             }
         }
+        self.inactive_deadline = None;
         self.bump_access_tick();
     }
 
     fn evict_ready_to_fit(&mut self, incoming_bytes: usize) {
-        while self.decoded_bytes.saturating_add(incoming_bytes) > INLINE_IMAGE_CACHE_MAX_BYTES {
-            let candidate = self
-                .entries
-                .iter()
-                .filter(|(_, entry)| matches!(&entry.state, InlineImageState::Ready { .. }))
-                .min_by_key(|(_, entry)| entry.last_access)
-                .map(|(key, _)| *key);
-            let Some(candidate) = candidate else {
+        loop {
+            let cpu_after = self.decoded_bytes.saturating_add(incoming_bytes);
+            if cpu_after <= INLINE_IMAGE_CACHE_MAX_BYTES && !total_budget_exceeded(cpu_after) {
+                break;
+            }
+            let Some(candidate) = self.pick_eviction_candidate() else {
                 break;
             };
             let Some(entry) = self.entries.remove(&candidate) else {
@@ -1036,6 +1357,37 @@ impl InlineImageCache {
                 self.evicted_images.push(image);
             }
         }
+    }
+
+    /// Choose the least valuable `Ready` entry to evict.
+    ///
+    /// Entries drawn in the current frame are protected while any entry outside the frame
+    /// exists; a single image larger than the remaining budget may still evict the oldest
+    /// on-screen entry as a safety fallback. Among candidates, entries from another document go
+    /// first, then stale results, then oldest `last_access` (LRU).
+    fn pick_eviction_candidate(&mut self) -> Option<InlineImageKey> {
+        let active_doc = self.active_doc;
+        let frame = self.frame;
+        let rank = |entry: &InlineImageCacheEntry| {
+            (
+                entry.seen_frame >= frame,
+                !entry.owner_doc.is_some_and(|doc| Some(doc) != active_doc),
+                !entry.stale,
+                entry.last_access,
+            )
+        };
+        self.entries
+            .iter()
+            .filter(|(_, entry)| matches!(&entry.state, InlineImageState::Ready { .. }))
+            .filter(|(_, entry)| entry.seen_frame < frame)
+            .min_by_key(|(_, entry)| rank(entry))
+            .or_else(|| {
+                self.entries
+                    .iter()
+                    .filter(|(_, entry)| matches!(&entry.state, InlineImageState::Ready { .. }))
+                    .min_by_key(|(_, entry)| rank(entry))
+            })
+            .map(|(key, _)| *key)
     }
 
     pub fn take_evicted_images(&mut self) -> Vec<Arc<RenderImage>> {
@@ -1109,6 +1461,25 @@ fn svg_options() -> resvg::usvg::Options<'static> {
     }
 }
 
+/// Round a needed physical width to a 64 px bucket without overshooting (iteration 130).
+///
+/// Rounds down to the bucket floor when that keeps at least 98 % of the needed width (a 2 %
+/// shortage on a dense diagram is invisible to the eye), otherwise up to the next bucket. The
+/// result is clamped to `ceiling_px`, so a bucket never rasterises above the source, DPR or
+/// raster-budget ceiling.
+#[must_use]
+fn bucketed_raster_width(needed_px: f32, ceiling_px: f32) -> u32 {
+    let ceiling = ceiling_px.max(1.0).floor();
+    let needed = needed_px.max(1.0).min(ceiling);
+    let floor = (needed / RASTER_BUCKET_PX).floor() * RASTER_BUCKET_PX;
+    let width = if floor >= needed * 0.98 {
+        floor
+    } else {
+        (needed / RASTER_BUCKET_PX).ceil() * RASTER_BUCKET_PX
+    };
+    width.clamp(1.0, ceiling).round() as u32
+}
+
 /// Rasterise one SVG document into the BGRA frame the rest of the image path speaks.
 ///
 /// The document's own width/height is its **logical** CSS size, never upscaled by layout; the
@@ -1117,22 +1488,64 @@ fn svg_options() -> resvg::usvg::Options<'static> {
 /// 1× bitmap. A document larger than [`MAX_IMAGE_DIMENSION`] is scaled down before allocation, so a
 /// hostile `<svg width="100000">` cannot ask for an unbounded buffer. Type inside the picture uses
 /// the system font stack resvg was built with (the same build gpui uses for its icons).
+#[cfg(test)]
+#[allow(dead_code)] // pre-130 entry point kept for the decoder audit guard; tests call the box form
 fn decode_svg_bytes(bytes: &[u8], dpr: f32) -> Result<DecodedInlineImage, String> {
+    decode_svg_for_box(bytes, dpr, None)
+}
+
+/// Rasterise an SVG for a display box (iteration 130): the physical size is the display size ×
+/// DPR, rounded to a 64 px bucket and capped by the raster budget, `MAX_IMAGE_DIMENSION` and the
+/// device ceiling. `logical_width`/`logical_height` stay the declared `tree.size()`, so layout is
+/// unchanged. `target_box = None` keeps the pre-130 HiDPI boost for callers without a box.
+fn decode_svg_for_box(
+    bytes: &[u8],
+    dpr: f32,
+    target_box: Option<ImageDisplayBox>,
+) -> Result<DecodedInlineImage, String> {
     let tree = resvg::usvg::Tree::from_data(bytes, &svg_options())
         .map_err(|error| format!("could not parse SVG: {error}"))?;
     let size = tree.size();
     let natural_width = size.width().max(1.0);
     let natural_height = size.height().max(1.0);
-    // The HiDPI boost is bounded by a per-image pixel budget so a dense 25-diagram note cannot
-    // evict its own cache on Retina. `budget_scale.max(1.0)` guarantees we never shrink below the
-    // SVG's declared logical size.
-    let budget_scale =
-        ((SVG_DPR_MAX_RASTER_BYTES / 4) as f32 / (natural_width * natural_height).max(1.0)).sqrt();
-    let dpr = dpr.clamp(1.0, DPR_MAX).min(budget_scale.max(1.0));
-    let base_scale = (MAX_IMAGE_DIMENSION as f32 / natural_width)
-        .min(MAX_IMAGE_DIMENSION as f32 / natural_height)
-        .min(1.0);
-    let scale = base_scale * dpr;
+    let dpr_eff = dpr.clamp(1.0, DPR_MAX);
+    let (scale, native_width) = if let Some(target_box) = target_box {
+        // Rasterise for the box the row is drawn in: display size × DPR, capped by the raster
+        // budget, `MAX_IMAGE_DIMENSION` and the device ceiling. A slow tiny-skia width can only
+        // cost the background worker once per 64 px bucket, never a frame.
+        let css_scale = (target_box.max_width / natural_width)
+            .min(target_box.max_height / natural_height)
+            .clamp(0.01, 1.0);
+        let scale_ceiling = (MAX_IMAGE_DIMENSION as f32 / natural_width)
+            .min(MAX_IMAGE_DIMENSION as f32 / natural_height)
+            .min(
+                ((SVG_TARGET_MAX_RASTER_BYTES / 4) as f32
+                    / (natural_width * natural_height).max(1.0))
+                .sqrt(),
+            )
+            .min(dpr_eff)
+            .max(1.0 / natural_width.min(natural_height));
+        let needed_px = (natural_width * css_scale * dpr_eff).max(1.0);
+        let ceiling_px = (natural_width * scale_ceiling).max(1.0);
+        let width = bucketed_raster_width(needed_px, ceiling_px);
+        let native_width = ceiling_px.round().clamp(1.0, MAX_IMAGE_DIMENSION as f32) as u32;
+        (width as f32 / natural_width, native_width)
+    } else {
+        // The pre-130 HiDPI boost is bounded by a per-image pixel budget so a dense 25-diagram
+        // note cannot evict its own cache on Retina. `budget_scale.max(1.0)` guarantees we never
+        // shrink below the SVG's declared logical size.
+        let budget_scale = ((SVG_DPR_MAX_RASTER_BYTES / 4) as f32
+            / (natural_width * natural_height).max(1.0))
+        .sqrt();
+        let effective_dpr = dpr_eff.min(budget_scale.max(1.0));
+        let base_scale = (MAX_IMAGE_DIMENSION as f32 / natural_width)
+            .min(MAX_IMAGE_DIMENSION as f32 / natural_height)
+            .min(1.0);
+        let native = (natural_width * dpr_eff * base_scale.max(1.0))
+            .round()
+            .clamp(1.0, MAX_IMAGE_DIMENSION as f32) as u32;
+        (base_scale * effective_dpr, native)
+    };
     let width = (natural_width * scale).round().max(1.0) as u32;
     let height = (natural_height * scale).round().max(1.0) as u32;
     validate_dimensions(width, height)?;
@@ -1156,6 +1569,7 @@ fn decode_svg_bytes(bytes: &[u8], dpr: f32) -> Result<DecodedInlineImage, String
         height,
         logical_width: natural_width.round().max(1.0) as u32,
         logical_height: natural_height.round().max(1.0) as u32,
+        native_width,
         baseline_fraction: None,
         pixels,
     })
@@ -1234,41 +1648,118 @@ pub fn rasterize_svg_rgba(bytes: &[u8], max_edge: u32) -> Option<(Vec<u8>, u32, 
     Some((pixels, width, height))
 }
 
+#[cfg(test)]
 fn decode_image_bytes(bytes: &[u8], dpr: f32) -> Result<DecodedInlineImage, String> {
+    decode_image_bytes_for_box(bytes, dpr, None)
+}
+
+/// Target physical size for a raster image: the display box × DPR rounded to a 64 px width
+/// bucket, never above the source pixels; without a box the source is kept but clamped to the
+/// output ceilings (`MAX_IMAGE_DIMENSION`, `MAX_DECODED_IMAGE_BYTES`) so the preview tab still
+/// decodes large photos.
+fn raster_target_size(
+    source_width: u32,
+    source_height: u32,
+    dpr: f32,
+    target_box: Option<ImageDisplayBox>,
+) -> (u32, u32) {
+    let source_width_f = source_width.max(1) as f32;
+    let source_height_f = source_height.max(1) as f32;
+    let dpr_eff = dpr.clamp(1.0, DPR_MAX);
+    let output_scale = (MAX_IMAGE_DIMENSION as f32 / source_width_f)
+        .min(MAX_IMAGE_DIMENSION as f32 / source_height_f)
+        .min(
+            ((MAX_DECODED_IMAGE_BYTES / 4) as f32 / (source_width_f * source_height_f).max(1.0))
+                .sqrt(),
+        )
+        .min(1.0);
+    let Some(target_box) = target_box else {
+        if output_scale >= 0.999 {
+            return (source_width, source_height);
+        }
+        let width = ((source_width_f * output_scale).round().max(1.0) as u32).min(source_width);
+        let height = ((source_height_f * output_scale).round().max(1.0) as u32).min(source_height);
+        return (width, height);
+    };
+    let css_scale = (target_box.max_width / source_width_f)
+        .min(target_box.max_height / source_height_f)
+        .clamp(0.01, 1.0);
+    let needed_px = (source_width_f * css_scale * dpr_eff).max(1.0);
+    let ceiling_px = (source_width_f * output_scale).max(1.0);
+    let width = bucketed_raster_width(needed_px, ceiling_px).min(source_width);
+    if width >= source_width {
+        return (source_width, source_height);
+    }
+    let scale = width as f32 / source_width_f;
+    let height = ((source_height_f * scale).round().max(1.0) as u32).min(source_height);
+    (width, height)
+}
+
+/// Downscale straight-alpha RGBA with one cross-platform resize (Bilinear keeps the worker cost
+/// close to the old full-size decode; see ADR-0298).
+fn downscale_rgba(
+    rgba: Vec<u8>,
+    source_width: u32,
+    source_height: u32,
+    width: u32,
+    height: u32,
+) -> Result<Vec<u8>, String> {
+    use fast_image_resize::{
+        FilterType, PixelType, ResizeAlg, ResizeOptions, Resizer, images::Image,
+    };
+    let source = Image::from_vec_u8(source_width, source_height, rgba, PixelType::U8x4)
+        .map_err(|_| "could not prepare the image for downscaling".to_owned())?;
+    let mut target = Image::new(width, height, PixelType::U8x4);
+    let mut resizer = Resizer::new();
+    let options = ResizeOptions::new().resize_alg(ResizeAlg::Convolution(FilterType::Bilinear));
+    resizer
+        .resize(&source, &mut target, Some(&options))
+        .map_err(|_| "could not downscale the image".to_owned())?;
+    Ok(target.into_vec())
+}
+
+fn decode_image_bytes_for_box(
+    bytes: &[u8],
+    dpr: f32,
+    target_box: Option<ImageDisplayBox>,
+) -> Result<DecodedInlineImage, String> {
     if bytes.is_empty() {
         return Err("empty image payload".into());
     }
     if looks_like_svg(bytes) {
-        return decode_svg_bytes(bytes, dpr);
+        return decode_svg_for_box(bytes, dpr, target_box);
     }
 
     // Probe dimensions before a full decode so a small compressed image cannot expand to an
-    // unbounded bitmap. This check runs off the UI thread together with the actual decode.
+    // unbounded bitmap. Photos above the old 16.78 MP cap are allowed now: they are downscaled to
+    // the display box before they reach the cache (iteration 130).
     let reader = image::ImageReader::new(Cursor::new(bytes))
         .with_guessed_format()
         .map_err(|_| "could not identify image format".to_owned())?;
     let format = reader
         .format()
         .ok_or_else(|| "could not identify image format".to_owned())?;
-    let (width, height) = reader
+    let (source_width, source_height) = reader
         .into_dimensions()
         .map_err(|_| "could not read image dimensions".to_owned())?;
-    validate_dimensions(width, height)?;
+    validate_source_dimensions(source_width, source_height)?;
 
     // `image` 0.25.x supports strict width/height limits plus a best-effort allocation limit.
-    // Apply both in addition to our explicit post-decode byte check.
+    // The source decode runs under the source ceilings; the output is validated against the
+    // cache ceilings after the downscale.
     let mut limits = image::Limits::default();
-    limits.max_image_width = Some(MAX_IMAGE_DIMENSION);
-    limits.max_image_height = Some(MAX_IMAGE_DIMENSION);
-    limits.max_alloc = Some(MAX_DECODED_IMAGE_BYTES as u64);
+    limits.max_image_width = Some(MAX_SOURCE_IMAGE_DIMENSION);
+    limits.max_image_height = Some(MAX_SOURCE_IMAGE_DIMENSION);
+    limits.max_alloc = Some(MAX_SOURCE_DECODE_ALLOC_BYTES);
     let mut reader = image::ImageReader::with_format(Cursor::new(bytes), format);
     reader.limits(limits);
     let decoded = reader
         .decode()
         .map_err(|_| "could not decode embedded image".to_owned())?;
-    let width = decoded.width();
-    let height = decoded.height();
-    validate_dimensions(width, height)?;
+    let source_width = decoded.width();
+    let source_height = decoded.height();
+    validate_source_dimensions(source_width, source_height)?;
+    let (width, height) = raster_target_size(source_width, source_height, dpr, target_box);
     // **BGRA, not RGBA.** gpui's `RenderImage` is documented as "in BGRA format" and `as_bytes`
     // hands the frame's raw buffer straight to the sprite atlas, which samples it as `bgra8unorm`.
     // Feeding it RGBA does not fail — it swaps red and blue, which is why every photograph in the
@@ -1276,7 +1767,13 @@ fn decode_image_bytes(bytes: &[u8], dpr: f32) -> Result<DecodedInlineImage, Stri
     // here, once, at the single point where bytes become a texture: a second swap at paint time
     // would be a second answer to the same question, and the minimap's own atlas is built from its
     // own bytes.
-    let mut pixels = decoded.to_rgba8().into_raw();
+    let rgba = decoded.into_rgba8().into_raw();
+    let mut pixels = if width == source_width && height == source_height {
+        rgba
+    } else {
+        downscale_rgba(rgba, source_width, source_height, width, height)?
+    };
+    validate_dimensions(width, height)?;
     pixels_to_bgra(&mut pixels, false);
     if pixels.len() > MAX_DECODED_IMAGE_BYTES {
         return Err("decoded image exceeds the preview memory limit".into());
@@ -1284,11 +1781,27 @@ fn decode_image_bytes(bytes: &[u8], dpr: f32) -> Result<DecodedInlineImage, Stri
     Ok(DecodedInlineImage {
         width,
         height,
-        logical_width: width,
-        logical_height: height,
+        logical_width: source_width,
+        logical_height: source_height,
+        native_width: source_width,
         baseline_fraction: None,
         pixels,
     })
+}
+
+/// Validate a source image's own dimensions before decoding it (iteration 130): up to 16384 px
+/// per side and 100 MP, far above the old 16.78 MP ceiling, so a modern camera photo decodes.
+fn validate_source_dimensions(width: u32, height: u32) -> Result<(), String> {
+    if width == 0 || height == 0 {
+        return Err("image has zero dimensions".into());
+    }
+    if width > MAX_SOURCE_IMAGE_DIMENSION || height > MAX_SOURCE_IMAGE_DIMENSION {
+        return Err("image dimensions exceed the preview limit".into());
+    }
+    if u64::from(width).saturating_mul(u64::from(height)) > MAX_SOURCE_IMAGE_PIXELS {
+        return Err("image dimensions exceed the preview limit".into());
+    }
+    Ok(())
 }
 
 fn validate_dimensions(width: u32, height: u32) -> Result<(), String> {
@@ -1495,6 +2008,7 @@ mod tests {
             height: 8,
             logical_width: 8,
             logical_height: 8,
+            native_width: 8,
             baseline_fraction: None,
             pixels: vec![0; 8 * 8 * 4],
         };
@@ -1967,5 +2481,428 @@ mod tests {
         assert!(cache.get(key, owner).is_none());
         cache.invalidate_for_dpr_change();
         assert!(cache.get(key, owner).is_none());
+    }
+
+    // --- Iteration 130: display-targeted rasters, cache budget, hygiene ---------------
+
+    const SVG_900X540: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" width="900" height="540" viewBox="0 0 900 540"><rect width="900" height="540" fill="#F8FAFC"/></svg>"##;
+
+    fn test_key(seed: u32) -> EmbeddedImageContentKey {
+        EmbeddedImageContentKey {
+            hash_a: u64::from(seed),
+            hash_b: u64::from(seed) * 31 + 7,
+            len: 100 + seed as usize,
+        }
+    }
+
+    fn test_owner(document: u64, line: usize) -> InlineImageOwner {
+        InlineImageOwner {
+            document_id: DocumentId(document),
+            revision: Revision(1),
+            line_index: line,
+        }
+    }
+
+    /// A tiny synthetic `RenderImage` wrapped in a `Ready` cache entry with the given accounting
+    /// numbers, so budget tests do not allocate tens of megabytes of pixels.
+    fn ready_entry(
+        bytes: usize,
+        seen_frame: u64,
+        owner_doc: Option<u64>,
+        last_access: u64,
+        stale: bool,
+    ) -> InlineImageCacheEntry {
+        let buffer = image::RgbaImage::new(1, 1);
+        let image = Arc::new(RenderImage::new(vec![image::Frame::new(buffer)]));
+        InlineImageCacheEntry {
+            state: InlineImageState::Ready {
+                image,
+                width: 1,
+                height: 1,
+                baseline_fraction: None,
+            },
+            waiters: HashSet::new(),
+            decoded_bytes: bytes,
+            last_access,
+            seen_frame,
+            owner_doc: owner_doc.map(DocumentId),
+            stale,
+            failed_at: None,
+            raster_width: 1,
+            refresh_ceiling: 1,
+            refresh_pending: None,
+        }
+    }
+
+    fn insert_ready(
+        cache: &mut InlineImageCache,
+        key: InlineImageKey,
+        bytes: usize,
+        seen_frame: u64,
+        owner_doc: Option<u64>,
+        last_access: u64,
+    ) {
+        cache.decoded_bytes += bytes;
+        cache.entries.insert(
+            key,
+            ready_entry(bytes, seen_frame, owner_doc, last_access, false),
+        );
+    }
+
+    #[test]
+    fn display_target_rounds_to_a_64px_bucket_without_overshooting() {
+        // 1400 -> 1408 (the 98 % rule rejects the 1344 floor).
+        assert_eq!(bucketed_raster_width(1400.0, 4000.0), 1408);
+        // 1800 -> 1792 (the 1792 floor is 99.6 % of the need, so it beats overshooting to 1856).
+        assert_eq!(bucketed_raster_width(1800.0, 4000.0), 1792);
+        // 2400 -> 2368 (98.7 % of the need).
+        assert_eq!(bucketed_raster_width(2400.0, 4000.0), 2368);
+        // 10 -> 64 has no 98 % floor; the ceiling caps it at the image's own 10 px.
+        assert_eq!(bucketed_raster_width(10.0, 10.0), 10);
+        // A ceiling below the next bucket wins over rounding up.
+        assert_eq!(bucketed_raster_width(1500.0, 1470.0), 1470);
+    }
+
+    #[test]
+    fn svg_display_target_keeps_logical_size_and_proportions() {
+        let decoded =
+            decode_svg_for_box(SVG_900X540, 2.0, Some(ImageDisplayBox::new(700.0, 696.0)))
+                .expect("decode");
+        assert_eq!((decoded.logical_width, decoded.logical_height), (900, 540));
+        assert_eq!(decoded.width, 1408);
+        assert!((i64::from(decoded.height) - 845).abs() <= 1, "{decoded:?}");
+        let expected_ratio = 900.0 / 540.0;
+        let actual_ratio = f64::from(decoded.width) / f64::from(decoded.height);
+        assert!(
+            (actual_ratio - expected_ratio).abs() / expected_ratio < 0.01,
+            "proportions drifted: {actual_ratio} vs {expected_ratio}"
+        );
+        // The Retina display box is covered: 700 CSS px at DPR 2 needs 1400 device pixels.
+        assert!(decoded.width >= 1400);
+        assert_eq!(decoded.native_width, 1800);
+    }
+
+    #[test]
+    fn a_narrower_column_rasterises_a_smaller_svg_with_the_same_logical_size() {
+        let narrow = decode_svg_for_box(SVG_900X540, 2.0, Some(ImageDisplayBox::new(400.0, 696.0)))
+            .expect("narrow");
+        let wide = decode_svg_for_box(SVG_900X540, 2.0, Some(ImageDisplayBox::new(700.0, 696.0)))
+            .expect("wide");
+        assert!(
+            narrow.width < wide.width,
+            "narrow {} vs wide {}",
+            narrow.width,
+            wide.width
+        );
+        assert_eq!(
+            (narrow.logical_width, narrow.logical_height),
+            (wide.logical_width, wide.logical_height)
+        );
+        assert_eq!(narrow.logical_width, 900);
+    }
+
+    #[test]
+    fn a_tiny_svg_is_not_upscaled_to_a_bucket() {
+        let svg = br##"<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"><rect width="10" height="10" fill="#ff0000"/></svg>"##;
+        let decoded =
+            decode_svg_for_box(svg, 1.0, Some(ImageDisplayBox::new(700.0, 696.0))).expect("decode");
+        assert_eq!((decoded.width, decoded.height), (10, 10));
+        assert_eq!(decoded.native_width, 10);
+    }
+
+    #[test]
+    fn raster_target_downsizes_big_photos_to_the_display_box() {
+        // The vault's 3120×4208 JPEG at a 700×696 CSS box on Retina: about 1032×1392, not 50 MiB.
+        let (width, height) =
+            raster_target_size(3120, 4208, 2.0, Some(ImageDisplayBox::new(700.0, 696.0)));
+        assert_eq!(width, 1024);
+        assert_eq!(height, 1381);
+        // Never upscale a raster past its own pixels.
+        assert_eq!(
+            raster_target_size(100, 80, 2.0, Some(ImageDisplayBox::new(700.0, 696.0))),
+            (100, 80)
+        );
+        // Without a display box a source larger than the output ceilings is clamped, not rejected.
+        let (width, height) = raster_target_size(6000, 4000, 2.0, None);
+        assert!(width <= MAX_IMAGE_DIMENSION && height <= MAX_IMAGE_DIMENSION);
+        assert!(u64::from(width) * u64::from(height) * 4 <= MAX_DECODED_IMAGE_BYTES as u64);
+    }
+
+    #[test]
+    fn sources_above_the_old_ceiling_are_allowed_and_downscaled() {
+        // 6000×4000 = 24 MP: over the old 16.78 MP output ceiling, now a valid source.
+        assert!(validate_source_dimensions(6000, 4000).is_ok());
+        assert!(validate_dimensions(6000, 4000).is_err());
+        let (width, height) =
+            raster_target_size(6000, 4000, 2.0, Some(ImageDisplayBox::new(700.0, 696.0)));
+        assert!(width < 6000 && height < 4000);
+        assert!(validate_dimensions(width, height).is_ok());
+        // A source over 100 MP or over 16384 px per side is still refused before decoding.
+        assert!(validate_source_dimensions(11000, 10000).is_err());
+        assert!(validate_source_dimensions(17000, 10).is_err());
+        assert!(validate_source_dimensions(0, 10).is_err());
+    }
+
+    #[test]
+    fn a_raster_is_downscaled_to_the_display_box_and_keeps_bgra_and_logical_size() {
+        use image::{ExtendedColorType, ImageEncoder};
+        let mut encoded = Vec::new();
+        let mut rgba = vec![0_u8; 400 * 300 * 4];
+        for pixel in rgba.as_chunks_mut::<4>().0 {
+            *pixel = [255, 0, 0, 255];
+        }
+        image::codecs::png::PngEncoder::new(&mut encoded)
+            .write_image(&rgba, 400, 300, ExtendedColorType::Rgba8)
+            .expect("encode png");
+        let decoded =
+            decode_image_bytes_for_box(&encoded, 1.0, Some(ImageDisplayBox::new(100.0, 100.0)))
+                .expect("decode");
+        assert_eq!((decoded.logical_width, decoded.logical_height), (400, 300));
+        assert_eq!(decoded.width, 128);
+        assert_eq!(decoded.height, 96);
+        assert_eq!(decoded.pixels.len(), 128 * 96 * 4);
+        assert_eq!(decoded.native_width, 400);
+        let centre = (48 * 128 + 64) * 4;
+        assert_eq!(&decoded.pixels[centre..centre + 4], &[0, 0, 255, 255]);
+    }
+
+    #[test]
+    fn a_replaced_file_gets_a_new_cache_key() {
+        let dir = std::env::temp_dir().join(format!(
+            "inkvault-file-stamp-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let path = dir.join("picture.png");
+        std::fs::write(&path, b"first").expect("write");
+        clear_file_stamp_cache();
+        let source = InlineImageSource::File(path.clone());
+        let first = source.cache_key(None);
+        std::fs::write(&path, b"second, longer payload").expect("rewrite");
+        clear_file_stamp_cache();
+        let second = source.cache_key(None);
+        assert_ne!(first, second, "the file stamp must change the cache key");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cache_budget_counts_cpu_and_gpu_together() {
+        assert!(
+            !total_budget_exceeded(56 * 1024 * 1024),
+            "56 MiB CPU + 1.25× GPU stays inside 128 MiB"
+        );
+        assert!(
+            total_budget_exceeded(58 * 1024 * 1024),
+            "58 MiB CPU + 1.25× GPU exceeds 128 MiB"
+        );
+        const {
+            assert!(
+                INLINE_IMAGE_CACHE_MAX_BYTES == 64 * 1024 * 1024,
+                "the CPU ceiling is 64 MiB"
+            );
+        }
+    }
+
+    #[test]
+    fn visible_rasters_are_not_evicted_while_unseen_rasters_exist() {
+        let mut cache = InlineImageCache::default();
+        cache.begin_frame();
+        cache.active_doc = Some(DocumentId(1));
+        let visible = test_key(1);
+        let unseen = test_key(2);
+        insert_ready(&mut cache, visible, 30 * 1024 * 1024, 1, Some(1), 1);
+        insert_ready(&mut cache, unseen, 20 * 1024 * 1024, 0, Some(1), 2);
+        cache.evict_ready_to_fit(16 * 1024 * 1024);
+        assert!(
+            cache.entries.contains_key(&visible),
+            "on-screen raster evicted"
+        );
+        assert!(!cache.entries.contains_key(&unseen), "unseen raster kept");
+        assert_eq!(cache.take_evicted_images().len(), 1);
+    }
+
+    #[test]
+    fn fallback_evicts_on_screen_rasters_when_one_image_exceeds_the_budget() {
+        let mut cache = InlineImageCache::default();
+        cache.begin_frame();
+        cache.active_doc = Some(DocumentId(1));
+        let visible = test_key(1);
+        insert_ready(&mut cache, visible, 40 * 1024 * 1024, 1, Some(1), 1);
+        cache.evict_ready_to_fit(50 * 1024 * 1024);
+        assert!(!cache.entries.contains_key(&visible));
+        assert_eq!(cache.take_evicted_images().len(), 1);
+    }
+
+    #[test]
+    fn another_documents_rasters_are_evicted_before_the_active_documents() {
+        let mut cache = InlineImageCache::default();
+        cache.begin_frame();
+        cache.active_doc = Some(DocumentId(1));
+        let active = test_key(1);
+        let other = test_key(2);
+        insert_ready(&mut cache, active, 25 * 1024 * 1024, 0, Some(1), 1);
+        insert_ready(&mut cache, other, 25 * 1024 * 1024, 0, Some(2), 100);
+        cache.evict_ready_to_fit(16 * 1024 * 1024);
+        assert!(cache.entries.contains_key(&active), "active document kept");
+        assert!(
+            !cache.entries.contains_key(&other),
+            "other document evicted first"
+        );
+    }
+
+    #[test]
+    fn active_document_change_expires_inactive_rasters_after_the_grace_period() {
+        let mut cache = InlineImageCache::default();
+        cache.begin_frame();
+        cache.active_doc = Some(DocumentId(1));
+        let old = test_key(1);
+        insert_ready(&mut cache, old, 4 * 1024 * 1024, 1, Some(1), 1);
+        cache.begin_frame();
+        // A row of document 2 asks for a picture: the active document changes.
+        let new_key = test_key(2);
+        let owner2 = test_owner(2, 0);
+        assert!(cache.get(new_key, owner2).is_none());
+        cache.mark_pending(new_key, owner2);
+        let now = Instant::now();
+        assert!(
+            !cache.maintenance(now),
+            "grace period must not expire at once"
+        );
+        assert!(cache.entries.contains_key(&old));
+        assert!(
+            cache.maintenance(now + INACTIVE_DOCUMENT_GRACE + Duration::from_secs(1)),
+            "grace expiry must report a change"
+        );
+        assert!(!cache.entries.contains_key(&old));
+        assert!(
+            cache.entries.contains_key(&new_key),
+            "the active document stays"
+        );
+        assert_eq!(cache.take_evicted_images().len(), 1);
+    }
+
+    #[test]
+    fn failed_entries_retry_after_the_ttl() {
+        let mut cache = InlineImageCache::default();
+        cache.begin_frame();
+        let key = test_key(3);
+        let owner = test_owner(1, 0);
+        cache.mark_pending(key, owner);
+        cache.apply_result(InlineImageResult {
+            key,
+            decoded: Err("temporary failure".into()),
+            dpr: active_dpr(),
+        });
+        let now = Instant::now();
+        assert!(!cache.maintenance(now));
+        assert!(matches!(
+            cache.get(key, owner),
+            Some(InlineImageState::Failed)
+        ));
+        assert!(cache.maintenance(now + FAILED_RETRY_AFTER + Duration::from_secs(1)));
+        assert!(cache.get(key, owner).is_none(), "the failed entry retries");
+    }
+
+    #[test]
+    fn a_stale_result_is_demoted_and_evicted_first() {
+        let mut cache = InlineImageCache {
+            active_doc: Some(DocumentId(1)),
+            ..Default::default()
+        };
+        cache.begin_frame();
+        let stale_key = test_key(4);
+        let owner = test_owner(1, 0);
+        cache.mark_pending(stale_key, owner);
+        // The row leaves the paint region before the result lands.
+        cache.begin_frame();
+        let decoded = DecodedInlineImage {
+            width: 2,
+            height: 2,
+            logical_width: 2,
+            logical_height: 2,
+            native_width: 2,
+            baseline_fraction: None,
+            pixels: vec![0; 2 * 2 * 4],
+        };
+        cache.apply_result(InlineImageResult {
+            key: stale_key,
+            decoded: Ok(decoded),
+            dpr: active_dpr(),
+        });
+        {
+            let stale_entry = cache.entries.get_mut(&stale_key).expect("stored");
+            assert!(stale_entry.stale, "the unseen result is marked stale");
+            assert_eq!(stale_entry.last_access, 0, "stale entries sort last");
+            // Give it a heavy payload and a newer access so only the stale flag can order it.
+            stale_entry.decoded_bytes = 20 * 1024 * 1024;
+            stale_entry.last_access = 999;
+        }
+        cache.decoded_bytes = 20 * 1024 * 1024;
+        // An unseen, non-stale entry with an older access would normally go first; the stale
+        // entry still goes first because it was never shown.
+        let fresh_unseen = test_key(5);
+        insert_ready(&mut cache, fresh_unseen, 30 * 1024 * 1024, 1, Some(1), 5);
+        cache.evict_ready_to_fit(10 * 1024 * 1024);
+        assert!(!cache.entries.contains_key(&stale_key));
+        assert!(cache.entries.contains_key(&fresh_unseen));
+    }
+
+    #[test]
+    fn refresh_is_requested_once_per_bucket_and_keeps_the_old_raster_ready() {
+        let mut cache = InlineImageCache::default();
+        cache.begin_frame();
+        cache.active_doc = Some(DocumentId(1));
+        let key = test_key(6);
+        let owner = test_owner(1, 0);
+        insert_ready(&mut cache, key, 1408 * 845 * 4, 1, Some(1), 1);
+        if let Some(entry) = cache.entries.get_mut(&key) {
+            entry.state = InlineImageState::Ready {
+                image: Arc::new(RenderImage::new(vec![image::Frame::new(
+                    image::RgbaImage::new(1, 1),
+                )])),
+                width: 900,
+                height: 540,
+                baseline_fraction: None,
+            };
+            entry.raster_width = 1408;
+            entry.refresh_ceiling = 1800;
+        }
+        // The 700 CSS box asks for 1400 device pixels: the 1408 raster already covers it.
+        let narrow = ImageDisplayBox::new(700.0, 696.0);
+        assert!(!cache.refresh_if_needed(key, owner, narrow, 2.0));
+        // A wider column asks for 1800 device pixels: one refresh is requested (bucket 1792).
+        let wide = ImageDisplayBox::new(900.0, 696.0);
+        assert!(cache.refresh_if_needed(key, owner, wide, 2.0));
+        assert!(
+            !cache.refresh_if_needed(key, owner, wide, 2.0),
+            "the same bucket must be requested once"
+        );
+        // The old raster is still Ready and on screen while the refresh decodes.
+        assert!(matches!(
+            cache.get(key, owner),
+            Some(InlineImageState::Ready { .. })
+        ));
+        // The refresh result replaces the raster and parks the old image for `drop_image`.
+        let decoded = DecodedInlineImage {
+            width: 1792,
+            height: 1075,
+            logical_width: 900,
+            logical_height: 540,
+            native_width: 1800,
+            baseline_fraction: None,
+            pixels: vec![0; 1792 * 1075 * 4],
+        };
+        cache.apply_result(InlineImageResult {
+            key,
+            decoded: Ok(decoded),
+            dpr: active_dpr(),
+        });
+        assert_eq!(cache.take_evicted_images().len(), 1);
+        let updated = cache.entries.get(&key).expect("updated entry");
+        assert_eq!(updated.raster_width, 1792);
+        assert!(matches!(updated.state, InlineImageState::Ready { .. }));
+        // The ceiling is reached: a wider box never requests another decode.
+        assert!(!cache.refresh_if_needed(key, owner, ImageDisplayBox::new(4000.0, 4000.0), 2.0));
     }
 }

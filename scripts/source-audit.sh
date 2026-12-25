@@ -1774,7 +1774,7 @@ check "inline Live Preview reveal is scoped to exact source ranges" bash -c 'gq 
 check "Markdown highlight survives collapsed delimiters as semantic boundaries" bash -c 'gq -q "HiddenHighlight" crates/core/src/display_map/model.rs && gq -q "project_highlight" crates/core/src/display_map/builder.rs && gq -q "MARKDOWN_HIGHLIGHT_BG" crates/app/src/ui/editor_block.rs && gq -q "highlight_delimiters_hide_without_destroying_nested_strong_projection" crates/core/tests/display_map_golden.rs'
 check "rich clipboard preserves Obsidian-style marks brackets and list continuation" bash -c 'gq -q "preserves_browser_citation_brackets_and_literal_stars" crates/app/src/rich_clipboard.rs && gq -q "generic_block_css_does_not_invent_semantic_bold_but_span_css_does" crates/app/src/rich_clipboard.rs && gq -q "list_line_breaks_keep_obsidian_style_continuation_indent" crates/app/src/rich_clipboard.rs && gq -q "block_content_inside_list_stays_under_the_list_item" crates/app/src/rich_clipboard.rs && gq -q "mark_tag_maps_to_obsidian_highlight_syntax" crates/app/src/rich_clipboard.rs'
 check "embedded image cache identity is computed during DisplayMap projection" bash -c 'gq -q "EmbeddedImageContentKey" crates/core/src/display_map/model.rs && gq -q "content_key: embedded_image_content_key(target)" crates/core/src/display_map/builder.rs && gq -q "let key = source_of_bytes.cache_key(image.content_key)" crates/app/src/ui/window && ! gq -q "fn inline_image_key" crates/app/src/inline_image.rs && gq -q "Self::DataUri(_) | Self::Formula { .. } =>" crates/app/src/inline_image.rs && gq -q "projected.unwrap_or_else(|| self.hash_identity())" crates/app/src/inline_image.rs'
-check "embedded data-image decoding is bounded coalesced and non-networked" bash -c 'gq -q "inkvault-inline-image" crates/app/src/inline_image.rs && gq -q "MAX_IMAGE_DIMENSION: u32 = 8192" crates/app/src/inline_image.rs && gq -q "MAX_DECODED_IMAGE_BYTES: usize = 64 \* 1024 \* 1024" crates/app/src/inline_image.rs && gq -q "INLINE_IMAGE_CACHE_MAX_BYTES: usize = 128 \* 1024 \* 1024" crates/app/src/inline_image.rs && gq -q "last_access" crates/app/src/inline_image.rs && gq -q "evict_ready_to_fit" crates/app/src/inline_image.rs && gq -q "one_content_key_coalesces_waiters_across_document_revisions" crates/app/src/inline_image.rs && gq -q "https://example.com/image.png" crates/app/src/inline_image.rs && gq -q "window.drop_image" crates/app/src/ui/window'
+check "embedded data-image decoding is bounded coalesced and non-networked" bash -c 'gq -q "inkvault-inline-image" crates/app/src/inline_image.rs && gq -q "MAX_IMAGE_DIMENSION: u32 = 8192" crates/app/src/inline_image.rs && gq -q "MAX_DECODED_IMAGE_BYTES: usize = 64 \* 1024 \* 1024" crates/app/src/inline_image.rs && gq -q "INLINE_IMAGE_CACHE_MAX_BYTES: usize = 64 \* 1024 \* 1024" crates/app/src/inline_image.rs && gq -q "INLINE_IMAGE_CACHE_TOTAL_BUDGET_BYTES: usize = 128 \* 1024 \* 1024" crates/app/src/inline_image.rs && gq -q "last_access" crates/app/src/inline_image.rs && gq -q "evict_ready_to_fit" crates/app/src/inline_image.rs && gq -q "one_content_key_coalesces_waiters_across_document_revisions" crates/app/src/inline_image.rs && gq -q "https://example.com/image.png" crates/app/src/inline_image.rs && gq -q "window.drop_image" crates/app/src/ui/window'
 check "minimap owns exact source-to-visual prefix and fixed-pitch sticky window" bash -c 'gq -q "source_visual_starts" crates/app/src/minimap/model.rs && gq -q "MINIMAP_VISUAL_ROW_PITCH_PX: u32 = 2" crates/app/src/minimap/model.rs && gq -q "minimap_scroll_geometry" crates/app/src/ui/minimap.rs && gq -q "minimap_map_offset" crates/app/src/ui/minimap.rs && gq -q "source_to_visual_mapping_remains_exact_when_raster_rows_are_sampled" crates/app/src/minimap/worker.rs'
 check "the scrollbar extent is document-wide and its position is a continuous visual row" bash -c 'python3 -S - <<"PY2"
 from pathlib import Path
@@ -2107,7 +2107,7 @@ assert "association was deferred" in research, "the research doc must record the
 assert "the deferral is resolved" in research, "and that Iteration 51 resolved it"
 assert "association disabled" not in research, "the stale Iteration 23 claim must be gone"
 PY2'
-check "Iteration 23 plugin authoring preflight pins rustup toolchain and WASI target" bash -c 'gq -q "TOOLCHAIN=\"1.99.1\"" scripts/plugin-preflight.sh && gq -q "TARGET=\"wasm32-wasip2\"" scripts/plugin-preflight.sh && gq -q "PLUGIN_TOOLCHAIN={{toolchain}} bash.*scripts/plugin-cargo.sh" plugins/markdown-cleanup/Justfile && gq -q "just cargo build.*--target wasm32-wasip2" plugins/markdown-cleanup/Justfile && gq -q "plugin-sample-preflight" Justfile && gq -q "wasm32-wasip2" docs/plugins/quickstart.md'
+check "Iteration 23 plugin authoring preflight pins rustup toolchain and WASI target" bash -c 'gq -q "TOOLCHAIN=\"1.100.0\"" scripts/plugin-preflight.sh && gq -q "TARGET=\"wasm32-wasip2\"" scripts/plugin-preflight.sh && gq -q "PLUGIN_TOOLCHAIN={{toolchain}} bash.*scripts/plugin-cargo.sh" plugins/markdown-cleanup/Justfile && gq -q "just cargo build.*--target wasm32-wasip2" plugins/markdown-cleanup/Justfile && gq -q "plugin-sample-preflight" Justfile && gq -q "wasm32-wasip2" docs/plugins/quickstart.md'
 check "Iteration 23 cleanup keeps localhost and non-routable HTTP links inline as code" bash -c 'gq -q "fn is_local_or_non_routable_url" crates/markdown-cleanup/src/lib.rs && gq -q "fn local_link_replacement" crates/markdown-cleanup/src/lib.rs && gq -q "localhost_and_private_links_stay_inline_as_code_instead_of_annotations" crates/markdown-cleanup/src/lib.rs && gq -q "special_non_routable_ranges_are_not_moved_to_links_appendix" crates/markdown-cleanup/src/lib.rs && gq -q "public_links_keep_existing_numbered_annotation_behavior" crates/markdown-cleanup/src/lib.rs'
 check "Iteration 23 external workspace is marked private cached bounded and conflict checked" bash -c 'gq -q "EXTERNAL_FILE_MAX_BYTES: u64 = 64 \* 1024 \* 1024" crates/core/src/external_workspace.rs && gq -q "EXTERNAL_WORKSPACE_MARKER" crates/core/src/external_workspace.rs && gq -q "export_external_entry" crates/core/src/external_workspace.rs && gq -q "external file changed since it was imported; refusing to overwrite" crates/core/src/external_workspace.rs && gq -q "empty_dirty_cache_is_not_replaced_on_reimport" crates/core/src/external_workspace.rs && gq -q "is_external_workspace_root" crates/app/src/bootstrap.rs'
 check "Iteration 23 external workspace autosaves mirrors and explicit save alone exports original" bash -c 'gq -q "mark_cache_saved" crates/app/src/ui/window && gq -q "pending_external_exports" crates/app/src/ui/window && gq -q "pending_external_save_targets" crates/app/src/ui/window && gq -q "fn spawn_external_export" crates/app/src/ui/window && gq -q "export_external_entry_to" crates/app/src/ui/window && gq -q "SaveIntent::Explicit" crates/app/src/ui/window && gq -q "create_unsourced_mirror" crates/app/src/ui/window && gq -q "FileOperationKind::Move" crates/app/src/ui/window'
@@ -10004,7 +10004,7 @@ render = Path("crates/app/src/ui/window/editor_render.rs").read_text(encoding="u
 # a row can never outrank the list that contains it. Capture runs first, and stopping there prevents
 # the bubble phase entirely.
 assert "if phase != DispatchPhase::Capture" in render, "the table must claim in the capture phase"
-assert ".on_scroll_wheel(" not in render, (
+assert ".on_scroll(" not in render, (
     "a bubble handler here is dead code at best: the list has already scrolled"
 )
 # ... and it must only stop propagation when it actually took the gesture, or the note becomes
@@ -12360,9 +12360,11 @@ decode = read("crates/app/src/inline_image.rs")
 assert "as_chunks_mut::<4>()" in decode, "the channel swap is not the chunked one"
 assert "pixel.swap(0, 2);" in decode, "no swap at the decoder"
 assert decode.count("swap(0, 2)") == 1, "the swap is not a single point"
-# The decode is the only RGBA-shaped buffer in the module: a second `to_rgba8` would be a second
-# frame that never met the swap.
-assert decode.count("to_rgba8") == 1, "a second RGBA buffer appeared beside the swapped one"
+# The decode is the only RGBA-shaped buffer in the module, and it takes the decoded buffer
+# without a clone (iteration 130): `into_rgba8` moves it, a second conversion or a cloning one
+# would be a second frame that never met the swap.
+assert decode.count("into_rgba8") == 1, "the raster decode lost its in-place RGBA buffer"
+assert decode.count(".to_rgba8(") == 0, "a cloning RGBA conversion reappeared beside the swapped one"
 assert "pub pixels: Vec<u8>" in decode, "the buffer moved"
 assert "**BGRA**" in decode, "the buffer no longer says which order its channels are in"
 # No renderer re-swaps what the decoder already got right.
@@ -15618,7 +15620,7 @@ assert "## Iteration 126 " in Path("CHANGELOG.md").read_text(encoding="utf-8")
 assert Path("docs/working/inkvault-iteration-126-worklog.md").is_file()
 report = Path("docs/iteration_reports/inkvault-iteration-126-report.md").read_text(encoding="utf-8")
 assert "## Status" in report and re.search(r"\*\*(SUCCESS|PARTIAL|BLOCKED)\*\*", report)
-assert "0.1.129" in Path("Cargo.toml").read_text(encoding="utf-8")
+assert "0.1.130" in Path("Cargo.toml").read_text(encoding="utf-8")
 print("ok")
 PY126A'
 
@@ -15670,8 +15672,8 @@ assert "## Iteration 127 " in Path("CHANGELOG.md").read_text(encoding="utf-8")
 assert Path("docs/working/inkvault-iteration-127-worklog.md").is_file()
 report = Path("docs/iteration_reports/inkvault-iteration-127-report.md").read_text(encoding="utf-8")
 assert "## Status" in report and re.search(r"\*\*(SUCCESS|PARTIAL|BLOCKED)\*\*", report)
-assert "0.1.129" in Path("Cargo.toml").read_text(encoding="utf-8")
-assert re.search(r"\"version\": \"0\.1\.129\"", Path("packager.json").read_text(encoding="utf-8"))
+assert "0.1.130" in Path("Cargo.toml").read_text(encoding="utf-8")
+assert re.search(r"\"version\": \"0\.1\.130\"", Path("packager.json").read_text(encoding="utf-8"))
 print("ok")
 PY127A'
 
@@ -15722,14 +15724,14 @@ for name in ["inkvault-rex.json", "inkvault-nexus.json"]:
 
 settings = Path("crates/app/src/ui/window/settings.rs").read_text(encoding="utf-8")
 assert "overflow_x_scroll()" in settings
-assert "on_scroll_wheel(|_: &gpui::ScrollWheelEvent, _, cx| cx.stop_propagation())" in settings
-assert settings.count("on_scroll_wheel(|_: &gpui::ScrollWheelEvent, _, cx| cx.stop_propagation())") >= 2
+assert "on_scroll(|_: &gpui::ScrollEvent, _, cx| cx.stop_propagation())" in settings
+assert settings.count("on_scroll(|_: &gpui::ScrollEvent, _, cx| cx.stop_propagation())") >= 2
 assert "fn settings_section_icon(" in settings
 for icon in ["general", "appearance", "themes", "terminal", "shell", "search", "shortcuts", "ergonomics", "ai", "about", "debug", "history"]:
     assert Path("crates/app/assets/icons/settings-" + icon + ".svg").is_file()
 
 overlays = Path("crates/app/src/ui/window/overlays.rs").read_text(encoding="utf-8")
-assert "on_scroll_wheel(cx.listener" in overlays
+assert "on_scroll(cx.listener" in overlays
 assert "fn next_image_viewer_zoom(" in overlays
 assert "fn image_viewer_zoom_clamps_and_follows_the_wheel_sign" in overlays
 assert "fn clamp_image_viewer_pan(" in overlays
@@ -15750,8 +15752,8 @@ assert "## Iteration 128 " in Path("CHANGELOG.md").read_text(encoding="utf-8")
 assert Path("docs/working/inkvault-iteration-128-worklog.md").is_file()
 report = Path("docs/iteration_reports/inkvault-iteration-128-report.md").read_text(encoding="utf-8")
 assert "## Status" in report and re.search(r"\*\*(SUCCESS|PARTIAL|BLOCKED)\*\*", report)
-assert "0.1.129" in Path("Cargo.toml").read_text(encoding="utf-8")
-assert re.search(r"\"version\": \"0\.1\.129\"", Path("packager.json").read_text(encoding="utf-8"))
+assert "0.1.130" in Path("Cargo.toml").read_text(encoding="utf-8")
+assert re.search(r"\"version\": \"0\.1\.130\"", Path("packager.json").read_text(encoding="utf-8"))
 print("ok")
 PY128A'
 
@@ -15821,11 +15823,86 @@ assert "## Iteration 129 " in Path("CHANGELOG.md").read_text(encoding="utf-8")
 assert Path("docs/working/inkvault-iteration-129-worklog.md").is_file()
 report = Path("docs/iteration_reports/inkvault-iteration-129-report.md").read_text(encoding="utf-8")
 assert "## Status" in report and re.search(r"\*\*(SUCCESS|PARTIAL|BLOCKED)\*\*", report)
-assert "0.1.129" in Path("Cargo.toml").read_text(encoding="utf-8")
-assert "iteration = 129" in Path("Cargo.toml").read_text(encoding="utf-8")
-assert re.search(r"\"version\": \"0\.1\.129\"", Path("packager.json").read_text(encoding="utf-8"))
+assert "0.1.130" in Path("Cargo.toml").read_text(encoding="utf-8")
+assert "iteration = 130" in Path("Cargo.toml").read_text(encoding="utf-8")
+assert re.search(r"\"version\": \"0\.1\.130\"", Path("packager.json").read_text(encoding="utf-8"))
 print("ok")
 PY129A'
+
+check "Iteration 130 display-targeted rasters, CPU+GPU cache budget and GPUI upgrade" bash -c 'python3 -S - <<"PY130A"
+from pathlib import Path
+import re
+
+src = Path("crates/app/src/inline_image.rs").read_text(encoding="utf-8")
+assert "INLINE_IMAGE_CACHE_MAX_BYTES: usize = 64 * 1024 * 1024" in src
+assert "INLINE_IMAGE_CACHE_TOTAL_BUDGET_BYTES: usize = 128 * 1024 * 1024" in src
+assert "fn gpu_estimate_bytes(cpu_bytes: usize) -> usize" in src
+assert "pub struct ImageDisplayBox" in src
+assert "pub target_box: Option<ImageDisplayBox>" in src
+assert "fn decode_svg_for_box(" in src
+assert "fn bucketed_raster_width(" in src
+assert "const RASTER_BUCKET_PX: f32 = 64.0" in src
+assert "const SVG_TARGET_MAX_RASTER_BYTES: usize = 8 * 1024 * 1024" in src
+assert "const MAX_SOURCE_IMAGE_DIMENSION: u32 = 16384" in src
+assert "const MAX_SOURCE_IMAGE_PIXELS: u64 = 100_000_000" in src
+assert "const MAX_SOURCE_DECODE_ALLOC_BYTES: u64 = 512 * 1024 * 1024" in src
+assert "fn validate_source_dimensions(" in src
+assert "fn raster_target_size(" in src
+assert "fn downscale_rgba(" in src
+assert "fast_image_resize" in src
+assert "const FAILED_RETRY_AFTER: Duration" in src
+assert "const INACTIVE_DOCUMENT_GRACE: Duration" in src
+assert "fn file_identity_target(" in src
+assert "pub fn begin_frame(&mut self)" in src
+assert "pub fn refresh_if_needed(" in src
+assert "pub fn maintenance(&mut self, now: Instant) -> bool" in src
+assert "fn pick_eviction_candidate(&mut self)" in src
+assert "fn decode_image_bytes_for_box(" in src
+for test in [
+    "display_target_rounds_to_a_64px_bucket_without_overshooting",
+    "svg_display_target_keeps_logical_size_and_proportions",
+    "raster_target_downsizes_big_photos_to_the_display_box",
+    "sources_above_the_old_ceiling_are_allowed_and_downscaled",
+    "visible_rasters_are_not_evicted_while_unseen_rasters_exist",
+    "failed_entries_retry_after_the_ttl",
+    "refresh_is_requested_once_per_bucket_and_keeps_the_old_raster_ready",
+]:
+    assert "fn " + test in src, test
+
+render = Path("crates/app/src/ui/window/editor_render.rs").read_text(encoding="utf-8")
+assert "let image_target_box = ImageDisplayBox::new(" in render
+assert "target_box: Some(image_target_box)" in render
+assert "refresh_if_needed(" in render
+# The cache lookup and the refresh decision share ONE `RefMut` in a plain block. An
+# `if let Some(state) = inline_image_cache.borrow_mut().get(...)` scrutinee keeps its temporary
+# guard alive for the whole body, so the `borrow_mut()` inside it panicked with "RefCell already
+# borrowed" on the paint thread as soon as an image became Ready (iteration 130 crash fix).
+assert "if let Some(state) = inline_image_cache.borrow_mut().get" not in render
+assert "let mut cache = inline_image_cache.borrow_mut();" in render
+assert "cache.refresh_if_needed(" in render
+
+window = Path("crates/app/src/ui/window/mod.rs").read_text(encoding="utf-8")
+assert "InlineImageWorker::spawn(4)" in window
+assert ".maintenance(std::time::Instant::now())" in window
+assert "self.inline_image_cache.borrow_mut().begin_frame();" in window
+
+workspace = Path("Cargo.toml").read_text(encoding="utf-8")
+assert "fast_image_resize = \"=6.2.0\"" in workspace
+lock = Path("Cargo.lock").read_text(encoding="utf-8")
+assert "name = \"fast_image_resize\"" in lock
+
+adr = "0298-iteration-130-display-targeted-rasters-cpu-gpu-cache-budget.md"
+assert Path("docs/adr/" + adr).is_file()
+assert adr in Path("docs/adr/README.md").read_text(encoding="utf-8")
+assert "## Iteration 130 " in Path("CHANGELOG.md").read_text(encoding="utf-8")
+assert Path("docs/working/inkvault-iteration-130-worklog.md").is_file()
+report = Path("docs/iteration_reports/inkvault-iteration-130-report.md").read_text(encoding="utf-8")
+assert "## Status" in report and re.search(r"\*\*(SUCCESS|PARTIAL|BLOCKED)\*\*", report)
+assert "0.1.130" in workspace
+assert "iteration = 130" in workspace
+assert re.search("\"version\": \"0\\.1\\.130\"", Path("packager.json").read_text(encoding="utf-8"))
+print("ok")
+PY130A'
 
 # --- Worker: report and stop -------------------------------------------------
 #

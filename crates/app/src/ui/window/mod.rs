@@ -14,9 +14,9 @@ use crate::{
     },
     image_media::LocaliseWorker,
     inline_image::{
-        InlineImageCache, InlineImageContext, InlineImageOwner, InlineImageRequest,
-        InlineImageSource, InlineImageState, InlineImageWorker, preview_image_state,
-        resolve_image_source,
+        ImageDisplayBox, InlineImageCache, InlineImageContext, InlineImageOwner,
+        InlineImageRequest, InlineImageSource, InlineImageState, InlineImageWorker,
+        preview_image_state, resolve_image_source,
     },
     minimap::{MinimapRequest, MinimapSnapshot, MinimapWorker},
     models::vault_model::PaneId,
@@ -96,7 +96,7 @@ use gpui::{
     Edges, ElementInputHandler, Entity, EntityInputHandler, FocusHandle, Focusable, FontWeight,
     HighlightStyle, Hsla, KeyDownEvent, ListAlignment, ListOffset, ListScrollEvent, ListState,
     MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, Render, Rgba,
-    ScrollWheelEvent, ShapedLine, SharedString, StatefulInteractiveElement, StyledText, TextAlign,
+    ScrollEvent, ShapedLine, SharedString, StatefulInteractiveElement, StyledText, TextAlign,
     TextLayout, TextRun, UTF16Selection, WeakEntity, Window, WindowControlArea, canvas, div, fill,
     font, img, list, outline, point, prelude::*, px, relative, rems, size,
 };
@@ -3909,13 +3909,14 @@ impl WorkspaceWindow {
                                     let dy = *dy;
                                     match cx.update_window(debug_window, move |_root, window, cx| {
                                         window.dispatch_event(
-                                            gpui::PlatformInput::ScrollWheel(ScrollWheelEvent {
+                                            gpui::PlatformInput::Scroll(ScrollEvent {
                                                 position,
                                                 delta: gpui::ScrollDelta::Pixels(point(
                                                     px(dx), px(dy),
                                                 )),
                                                 modifiers: gpui::Modifiers::default(),
                                                 touch_phase: gpui::TouchPhase::Moved,
+                                                source: gpui::ScrollSource::Pointer,
                                             }),
                                             cx,
                                         );
@@ -4148,7 +4149,9 @@ impl WorkspaceWindow {
         // the first `set_playback`, so opening a vault does not take the now playing slot.
         let (media_session, media_session_events) = MediaSession::new();
         let minimap_worker = MinimapWorker::spawn(4);
-        let inline_image_worker = InlineImageWorker::spawn(8);
+        // Four request/result slots (iteration 130): the worker already takes ~25–30 ms per SVG,
+        // so a deeper queue after a scroll jump only buffers stale work and in-flight rasters.
+        let inline_image_worker = InlineImageWorker::spawn(4);
         let image_localise_worker = LocaliseWorker::spawn();
         let plugin_store = PluginStore::system();
         let plugin_catalog = plugin_store.discover();
@@ -4838,6 +4841,16 @@ impl WorkspaceWindow {
                         .splice(owner.line_index..owner.line_index + 1, 1);
                 }
             }
+            changed = true;
+        }
+        // Retry failed decodes after their TTL and drop inactive documents' rasters once the
+        // active-document grace period has passed (iteration 130). A change repaints, and the
+        // next render hands evicted images to `window.drop_image`.
+        if self
+            .inline_image_cache
+            .borrow_mut()
+            .maintenance(std::time::Instant::now())
+        {
             changed = true;
         }
         while let Ok(outcome) = self.image_localise_worker.results.try_recv() {
@@ -14250,11 +14263,7 @@ impl WorkspaceWindow {
             .map_or(0.0, |measured| measured.pixels)
     }
 
-    fn scroll_editor_from_minimap_wheel(
-        &mut self,
-        event: &ScrollWheelEvent,
-        cx: &mut Context<Self>,
-    ) {
+    fn scroll_editor_from_minimap_wheel(&mut self, event: &ScrollEvent, cx: &mut Context<Self>) {
         if self.vault.active_document.is_none()
             || self.editor_is_historical_preview()
             || self
@@ -22068,7 +22077,7 @@ impl WorkspaceWindow {
                     cx.notify();
                 }
             }))
-            .on_scroll_wheel(|_: &ScrollWheelEvent, _, cx| cx.stop_propagation())
+            .on_scroll(|_: &ScrollEvent, _, cx| cx.stop_propagation())
             .child(panel);
         Some(container.into_any_element())
     }
@@ -24081,7 +24090,7 @@ impl WorkspaceWindow {
             .overflow_hidden()
             // The virtual list owns the wheel gesture; this wrapper only observes it so the scroll
             // distance telemetry that used to ride the scrolling container still reports.
-            .on_scroll_wheel(|event: &ScrollWheelEvent, _, _| {
+            .on_scroll(|event: &ScrollEvent, _, _| {
                 let delta = event.delta.pixel_delta(px(MINIMAP_WHEEL_LINE_PX));
                 render_telemetry::add(
                     Counter::GlobalSearchScrollDistancePx,
@@ -26793,7 +26802,7 @@ impl WorkspaceWindow {
             .id("spotlight-results")
             .w_full()
             .overflow_y_scroll()
-            .on_scroll_wheel(|event: &ScrollWheelEvent, _, _| {
+            .on_scroll(|event: &ScrollEvent, _, _| {
                 let delta = event.delta.pixel_delta(px(MINIMAP_WHEEL_LINE_PX));
                 render_telemetry::add(
                     Counter::SpotlightScrollDistancePx,
@@ -30332,7 +30341,7 @@ impl Render for EditorSurface {
                 .left(rems(0.0 / 16.0))
                 .occlude()
                 .cursor_pointer()
-                .on_scroll_wheel(move |event: &ScrollWheelEvent, _, app| {
+                .on_scroll(move |event: &ScrollEvent, _, app| {
                     app.stop_propagation();
                     let _ = scroll_weak.update(app, |workspace, cx| {
                         workspace.scroll_editor_from_minimap_wheel(event, cx);
@@ -30424,7 +30433,7 @@ impl Render for EditorSurface {
             // and gpui answers with the innermost hovered element's — which is why the hand is decided
             // per row and not here (iteration 98, item 2).
             .cursor(CursorStyle::IBeam)
-            .on_scroll_wheel(move |event: &ScrollWheelEvent, _, app| {
+            .on_scroll(move |event: &ScrollEvent, _, app| {
                 let delta = event.delta.pixel_delta(px(MINIMAP_WHEEL_LINE_PX));
                 render_telemetry::add(
                     Counter::EditorScrollDistancePx,
@@ -31239,6 +31248,9 @@ impl Render for WorkspaceWindow {
         // above it reads the shell.
         self.refresh_effective_shell();
         self.notice_unknown_profile_if_needed();
+        // Count one render frame for the inline-image cache: rows fetched from now until the next
+        // render are the pictures on screen, which the cache protects from eviction.
+        self.inline_image_cache.borrow_mut().begin_frame();
         for image in self.inline_image_cache.borrow_mut().take_evicted_images() {
             let _ = window.drop_image(image);
         }

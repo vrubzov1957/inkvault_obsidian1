@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -eu
 
-TOOLCHAIN="1.99.1"
+TOOLCHAIN="1.100.0"
 TARGET="wasm32-wasip2"
 FIX=0
 if [ "${1:-}" = "--fix" ]; then

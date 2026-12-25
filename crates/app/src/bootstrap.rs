@@ -4,6 +4,7 @@ use crate::{
     theme,
     ui::{LandingWindow, SettingsWindow, WorkspaceWindow},
 };
+use gpui::TaskExt as _;
 use gpui::{
     AnyWindowHandle, App, AppContext, Bounds, Pixels, PlatformDisplay, Point, Size,
     TitlebarOptions, Window, WindowBounds, WindowOptions, point, px, size,
@@ -456,7 +457,7 @@ pub fn open_landing(settings: AppSettings, diagnostics: bool, cx: &mut App) {
         size(px(AUXILIARY_WINDOW_WIDTH), px(AUXILIARY_WINDOW_HEIGHT)),
         cx,
     );
-    let _ = cx.open_window(
+    cx.open_window(
         main_window_options(bounds, size(px(900.0), px(580.0)), cx),
         move |window, cx| {
             window.on_window_should_close(cx, |window, _cx| {
@@ -465,7 +466,8 @@ pub fn open_landing(settings: AppSettings, diagnostics: bool, cx: &mut App) {
             });
             cx.new(|_| LandingWindow::new(settings, diagnostics, window))
         },
-    );
+    )
+    .detach_and_log_err(cx);
 }
 
 pub fn open_vault_manager(
@@ -479,14 +481,15 @@ pub fn open_vault_manager(
         size(px(AUXILIARY_WINDOW_WIDTH), px(AUXILIARY_WINDOW_HEIGHT)),
         cx,
     );
-    let _ = cx.open_window(
+    cx.open_window(
         window_options(bounds, size(px(900.0), px(580.0)), cx),
         move |window, cx| {
             cx.new(|_| {
                 LandingWindow::for_vault_manager(settings, diagnostics, target_workspace, window)
             })
         },
-    );
+    )
+    .detach_and_log_err(cx);
 }
 
 /// Window options for the About panel (iteration 104, item 2).
@@ -516,7 +519,7 @@ pub fn open_settings_window(
         titlebar.title = Some("InkVault Settings".into());
     }
     let zoom = settings.ui_zoom;
-    let _ = cx.open_window(options, move |window, cx| {
+    cx.open_window(options, move |window, cx| {
         window.set_rem_size(px(16.0 * zoom));
         let settings_view = cx.new(|settings_cx| {
             SettingsWindow::new(
@@ -538,7 +541,8 @@ pub fn open_settings_window(
                 .unwrap_or(true)
         });
         settings_view
-    });
+    })
+    .detach_and_log_err(cx);
 }
 
 pub fn prepare_external_and_open(
@@ -1077,7 +1081,7 @@ fn open_workspace(
             cx,
         )
     };
-    let _ = cx.open_window(window_options, move |window, cx| {
+    cx.open_window(window_options, move |window, cx| {
         if owns_main_window_state {
             window.on_window_should_close(cx, |window, _cx| {
                 persist_main_window_state(window);
@@ -1085,7 +1089,8 @@ fn open_workspace(
             });
         }
         cx.new(|cx| WorkspaceWindow::new(init, AppModel::new(settings, diagnostics), window, cx))
-    });
+    })
+    .detach_and_log_err(cx);
     cx.activate(true);
 }
 
@@ -1156,7 +1161,7 @@ fn open_landing_with_error_role(
             cx,
         )
     };
-    let _ = cx.open_window(window_options, move |window, cx| {
+    cx.open_window(window_options, move |window, cx| {
         if owns_main_window_state {
             window.on_window_should_close(cx, |window, _cx| {
                 persist_main_window_state(window);
@@ -1167,7 +1172,8 @@ fn open_landing_with_error_role(
             LandingWindow::with_error(settings, diagnostics, error, window)
                 .with_busy_vault(refused_vault)
         })
-    });
+    })
+    .detach_and_log_err(cx);
 }
 
 #[cfg(test)]

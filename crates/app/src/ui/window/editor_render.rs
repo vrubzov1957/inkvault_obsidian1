@@ -470,7 +470,7 @@ pub(super) fn scrollbar_capsule_bounds(
 /// of snapped, so this is the one primitive that preserves the fraction. The four corners are
 /// quarter circles of radius `width / 2` (the bar is 7 px wide at 1x, so it is a capsule at any
 /// height), approximated with the standard cubic control of `0.5522848 * radius`.
-pub(super) fn scrollbar_capsule_path(rect: Bounds<Pixels>) -> Option<gpui::Path<Pixels>> {
+pub(super) fn scrollbar_capsule_path(rect: Bounds<Pixels>) -> Option<gpui::Path> {
     let x0 = f32::from(rect.left());
     let y0 = f32::from(rect.top());
     let x1 = f32::from(rect.right());
@@ -1449,6 +1449,23 @@ pub(super) fn render_editor_block(
     let source_line = source
         .get(block.source.start.0..block.source.end.0)
         .unwrap_or("");
+    // Indentation guides represent source indentation, not presentation wrapping. Derive the
+    // levels from the Markdown source line so hidden markers/replacements cannot invent guides.
+    // The guide itself is clipped to the first shaped row below, so a soft-wrapped continuation
+    // does not look like another source-level indent (matching Obsidian's source hierarchy cue).
+    let indent_guides = if is_code {
+        0
+    } else {
+        editor_block::indent_guide_count(source_line)
+    };
+    let image_indent = editor_block::indent_guide_step(indent_space_advance) * indent_guides as f32;
+    // The CSS box an image row draws its picture in (iteration 130): the same pair the row
+    // passes to `image_display_size` below. Sent with a decode request so SVG and raster images
+    // rasterise for the size they are shown at; the logical size of the picture does not change.
+    let image_target_box = ImageDisplayBox::new(
+        (readable_width - image_indent).max(32.0),
+        image_ceiling_px(reading_mode, font_scale),
+    );
     let standalone_image = prepared.image.clone();
     // What this row must draw as a picture (iteration 97, item 7a; amended by ADR-0249).
     //
@@ -1485,10 +1502,11 @@ pub(super) fn render_editor_block(
         // cache already holds. Ask it **before** resolving the target: resolving copies the whole
         // base64 string into a new `InlineImageSource`, which on a two-megabyte image is a
         // megabyte-scale allocation on every frame even when the decoded picture is ready.
-        if let Some(key) = image.content_key
-            && let Some(state) = inline_image_cache.borrow_mut().get(key, owner)
-        {
-            return Some(state);
+        if let Some(key) = image.content_key {
+            let cached = inline_image_cache.borrow_mut().get(key, owner);
+            if let Some(state) = cached {
+                return Some(state);
+            }
         }
         let target = source.get(image.target.clone())?;
         // A remote target is only resolvable once this note has said yes to the network. `None` is
@@ -1499,13 +1517,48 @@ pub(super) fn render_editor_block(
             return None;
         }
         let key = source_of_bytes.cache_key(image.content_key);
-        if let Some(state) = inline_image_cache.borrow_mut().get(key, owner) {
+        // One borrow covers the lookup and the refresh decision. `get` returns an owned state, so
+        // the `RefMut` must not stay alive into the block below: calling `borrow_mut()` again while
+        // the `if let` scrutinee temporary is still held panics with "RefCell already borrowed" on
+        // the paint thread, which aborts the app (iteration 130 fix).
+        let cached = {
+            let mut cache = inline_image_cache.borrow_mut();
+            match cache.get(key, owner) {
+                Some(state) => {
+                    // A wider column, zoom or window needs more device pixels than the cached
+                    // raster holds: re-rasterise in the background once per 64 px bucket while the
+                    // old raster stays on screen until the new one lands (iteration 130).
+                    let refresh = matches!(state, InlineImageState::Ready { .. })
+                        && cache.refresh_if_needed(
+                            key,
+                            owner,
+                            image_target_box,
+                            crate::inline_image::active_dpr(),
+                        );
+                    Some((state, refresh))
+                }
+                None => None,
+            }
+        };
+        if let Some((state, refresh)) = cached {
+            if refresh {
+                let request = InlineImageRequest {
+                    key,
+                    source: source_of_bytes.clone(),
+                    dpr: crate::inline_image::active_dpr(),
+                    target_box: Some(image_target_box),
+                };
+                if inline_image_requests.try_send(request).is_err() {
+                    inline_image_cache.borrow_mut().cancel_refresh(key);
+                }
+            }
             return Some(state);
         }
         let request = InlineImageRequest {
             key,
             source: source_of_bytes,
             dpr: crate::inline_image::active_dpr(),
+            target_box: Some(image_target_box),
         };
         if inline_image_requests.try_send(request).is_ok() {
             inline_image_cache.borrow_mut().mark_pending(key, owner);
@@ -1572,16 +1625,6 @@ pub(super) fn render_editor_block(
         )
     };
 
-    // Indentation guides represent source indentation, not presentation wrapping. Derive the
-    // levels from the Markdown source line so hidden markers/replacements cannot invent guides.
-    // The guide itself is clipped to the first shaped row below, so a soft-wrapped continuation
-    // does not look like another source-level indent (matching Obsidian's source hierarchy cue).
-    let indent_guides = if is_code {
-        0
-    } else {
-        editor_block::indent_guide_count(source_line)
-    };
-    let image_indent = editor_block::indent_guide_step(indent_space_advance) * indent_guides as f32;
     // The rectangle the picture is drawn in, resolved once (see [`image_display_size`]).
     let picture_size = inline_preview.as_ref().and_then(|preview| {
         image_display_size(
@@ -2399,7 +2442,7 @@ pub(super) fn render_editor_block(
                             move |bounds, _, window, _| {
                                 let weak = scroll_weak.clone();
                                 window.on_mouse_event(
-                                    move |event: &ScrollWheelEvent, phase, window, cx: &mut App| {
+                                    move |event: &ScrollEvent, phase, window, cx: &mut App| {
                                         // Capture only: the bubble pass would be the one the list
                                         // already wins.
                                         if phase != DispatchPhase::Capture
@@ -2725,7 +2768,7 @@ pub(super) fn render_editor_block(
                     move |bounds, _, window, _| {
                         let weak = scroll_weak.clone();
                         window.on_mouse_event(
-                            move |event: &ScrollWheelEvent, phase, window, cx: &mut App| {
+                            move |event: &ScrollEvent, phase, window, cx: &mut App| {
                                 // Capture only: the editor's virtual list wins the bubble pass, as
                                 // it does over a wide table, so a row can only outrank it here.
                                 if phase != DispatchPhase::Capture

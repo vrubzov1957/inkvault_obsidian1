@@ -100,11 +100,13 @@ pub(super) fn apply_window_command(
 
 /// One keystroke, through the keymap and the action handlers exactly as a pressed key is.
 ///
-/// `Keystroke::parse` answers `None` for a string that is not a binding, and that is a request
-/// error rather than a silent no-op: a driver that typed `cmd+shift+z` instead of `cmd-shift-z`
-/// should be told, not left to believe the app ignored the key.
+/// `Keystroke::parse_with_os` answers an error for a string that is not a binding, and that is a
+/// request error rather than a silent no-op: a driver that typed `cmd+shift+z` instead of
+/// `cmd-shift-z` should be told, not left to believe the app ignored the key. The stroke is a
+/// command argument, not a `'static` literal, so it goes through the dynamic parser with the
+/// host OS that the application already reports.
 fn dispatch_stroke(stroke: &str, window: &mut Window, cx: &mut App) -> bool {
-    let Ok(keystroke) = gpui::Keystroke::parse(stroke) else {
+    let Ok(keystroke) = gpui::Keystroke::parse_with_os(stroke, cx.platform_info().os) else {
         tracing::warn!(target: "inkvault::debug", stroke, "unparseable keystroke");
         return false;
     };

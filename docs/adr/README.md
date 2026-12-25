@@ -632,3 +632,10 @@ Changes to the architectural rules in the implementation handbook require an ADR
   find/replace navigation resolves per-cell painted geometry and find replacements cancel the
   queued caret reveal; Git-ignored folders, descendants and nested rules are dimmed from one
   `git check-ignore` batch with a derived theme-aware `text.ignored` colour.
+- [ADR-0298](0298-iteration-130-display-targeted-rasters-cpu-gpu-cache-budget.md)
+  — SVG rasters are display-size × DPR with a 64 px bucket and lazy, flicker-free re-rasterisation
+  on wider columns; the image cache budgets 64 MiB CPU and 128 MiB CPU + estimated GPU, protects
+  on-screen rasters, evicts other documents first, retries `Failed` after 30 s and keys files by
+  `(mtime, len)`; raster photos over 16.78 MP decode and downscale to the display box with
+  `fast_image_resize` (cross-platform) using `into_rgba8()`; worker channels shrink to 4; parsed
+  `usvg::Tree` caching is deferred; `gpui-pre` moves to 0.3.16.
