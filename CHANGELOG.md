@@ -1,5 +1,24 @@
 # Changelog
 
+## Iteration 129 — locked split tabs, caret-independent embeds, table find navigation, ignored-file dimming — 2026-12-25
+
+- **Tab lock in split tabs.** A locked tab now refuses changing the file of any pane (tree,
+  palette, history, Read Aloud) and shows `Tab is locked — unlock it first`; switching focus between
+  panes stays allowed and opening a new tab still works. Model navigation and history have
+  backstops. ADR-0297.
+- **Caret-independent wikilink embeds.** `![[…]]` stays a rendered image when the caret touches it
+  (no source swap), Left from its right edge steps to its start, the `</>` control shows the source
+  strip without hiding the picture, inline math still reveals, and global Source mode shows raw
+  Markdown only.
+- **Find/replace navigation in tables.** Table rows resolve their painted per-cell geometry for
+  find visibility and centring, and a find replacement cancels the queued caret reveal, so
+  next/previous/replace-and-next land on the hit and do not jump back to the table top.
+- **Complete, stronger Git-ignored dimming.** One off-thread `git check-ignore --no-index --stdin`
+  batch dims ignored folders, their descendants, globs and nested `.gitignore` matches in flat and
+  tree lists. A derived `text.ignored` theme role blends `text_muted` toward the sidebar ground
+  (darker on dark themes, lighter on light themes), overridable via `text.ignored`, with no
+  per-frame blending cost.
+
 ## Iteration 128 — formula scripts, reveal, i18n, Nexus/Rex themes, image zoom, Git copy menus — 2026-12-24
 
 - **Formula scripts and baseline alignment.** LaTeX is normalised before parsing (`{}` before a

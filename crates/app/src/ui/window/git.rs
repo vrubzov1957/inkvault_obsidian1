@@ -175,6 +175,41 @@ impl WorkspaceWindow {
         }
     }
 
+    /// Ask the worker which currently listed tree paths Git's ignore rules match.
+    ///
+    /// A batch request rather than one process per row: all folders, notes and images go to
+    /// `git check-ignore --no-index --stdin` in one call, and the answer covers ignored folders,
+    /// descendants inside them, nested `.gitignore` rules and globs. While Git is not ready the
+    /// set stays empty, so a vault without Git paints ordinary rows.
+    pub(super) fn request_ignored_tree_paths(&mut self) {
+        if !matches!(self.git.repo_state, GitRepoState::Ready) {
+            return;
+        }
+        let paths = self
+            .vault
+            .tree
+            .nodes
+            .iter()
+            .map(|node| node.relative_path.0.to_string())
+            .collect::<Vec<_>>();
+        if paths.is_empty() {
+            if !self.git.ignored_tree_paths.is_empty() {
+                self.git.ignored_tree_paths = Arc::new(HashSet::new());
+            }
+            self.git.ignored_tree_generation = 0;
+            return;
+        }
+        let generation = self.git.next_generation();
+        if self
+            .git_worker
+            .requests
+            .try_send(GitRequest::IgnoredTreePaths { generation, paths })
+            .is_ok()
+        {
+            self.git.ignored_tree_generation = generation;
+        }
+    }
+
     /// The one `.gitignore` action that is true for `path`.
     ///
     /// The sidebar carries an invisible ignored state per relative path; the menu asks it instead
@@ -638,6 +673,7 @@ impl WorkspaceWindow {
                 self.git.clear_file_state();
                 if matches!(state, GitRepoState::Ready) {
                     self.request_ignored_paths();
+                    self.request_ignored_tree_paths();
                     self.git.status_refresh_due = Some(Instant::now());
                     self.git.changes_refresh_due = Some(Instant::now());
                     self.git.next_auto_commit_due = None;
@@ -804,6 +840,7 @@ impl WorkspaceWindow {
                         }
                         self.git.ignored_paths = Arc::new(paths);
                         self.request_ignored_paths();
+                        self.request_ignored_tree_paths();
                         self.show_notice(if ignored {
                             tr("Added to .gitignore")
                         } else {
@@ -843,6 +880,22 @@ impl WorkspaceWindow {
                     Err(message) => {
                         self.git.error = Some(message);
                         cx.notify();
+                    }
+                }
+            }
+            GitResult::IgnoredTreePaths { generation, paths } => {
+                if generation != self.git.ignored_tree_generation {
+                    return;
+                }
+                match paths {
+                    Ok(paths) => {
+                        self.git.ignored_tree_paths = Arc::new(paths.into_iter().collect());
+                        cx.notify();
+                    }
+                    // Keep the last good dimming set if Git could not answer; a transient error
+                    // must not make the whole list flash back to ordinary text.
+                    Err(message) => {
+                        self.git.error = Some(message);
                     }
                 }
             }
@@ -1574,6 +1627,7 @@ impl WorkspaceWindow {
         // A rule may have been added by hand since the last snapshot. Entering the panel is the
         // natural refresh point, and the request is read-only.
         self.request_ignored_paths();
+        self.request_ignored_tree_paths();
         // Entering the panel is the reader's request to see the list, so the active file is revealed
         // once more (iteration 79, item 4).
         self.git_changes_revealed_path = None;

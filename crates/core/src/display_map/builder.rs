@@ -2095,7 +2095,10 @@ fn project_wikilink(
         .split_once('|')
         .map_or((content, None), |(target, alias)| (target, Some(alias)));
     let reveal_markers = reveal.reveals(base + cursor, base + end);
-    if embed && !reveal_markers {
+    // A picture is caret-independent here too (ADR-0249, iteration 129): `![[…]]` renders as one
+    // image run whatever the caret does, just like `![](…)`. Only a document read as source (where
+    // `images` is `Revealed`) turns the embed back into wikilink text.
+    if embed && reveal.images == ImageReveal::Collapsed {
         let target_start = content_start;
         let target_end = content_start + target.len();
         out.push(VisualRun::Image {
@@ -3157,6 +3160,64 @@ mod image_reveal_tests {
                 .any(|run| matches!(run, VisualRun::Image { .. })),
             "a picture is one image run whatever the caret is doing: {:?}",
             map.blocks[1].runs
+        );
+    }
+
+    /// A wikilink embed is a picture too, caret-independent since iteration 129.
+    ///
+    /// The `![[…]]` path used to fall through to wikilink source whenever the caret touched the
+    /// construct, even though `![](…)` had been caret-independent since ADR-0249. The new Obsidian
+    /// Live Preview keeps the picture while editing; source is the `</>` control's business.
+    #[test]
+    fn a_wikilink_embed_stays_an_image_while_the_caret_is_on_its_line() {
+        let source =
+            "intro\n![[media/project_schoolboy_starlink/comms_stage2_snr_lora_qam.svg]]\ntail\n";
+        let target = "media/project_schoolboy_starlink/comms_stage2_snr_lora_qam.svg";
+        for needle in [target, "![[", "]]"] {
+            let caret = SourceOffset(source.find(needle).expect("caret position"));
+            let map = build_display_map_with_cursor(source, Revision(1), 1, Some(caret));
+            let block = &map.blocks[1];
+            assert_eq!(
+                block.visible_text(),
+                format!("IMAGE · {target}"),
+                "the wikilink embed stays one picture at caret {needle:?}: {:?}",
+                block.runs
+            );
+            let (construct, image_target) = block
+                .runs
+                .iter()
+                .find_map(|run| match run {
+                    VisualRun::Image { source, target, .. } => {
+                        Some((source.clone(), target.clone()))
+                    }
+                    _ => None,
+                })
+                .expect("the embed is an image run");
+            assert_eq!(
+                &source[construct.start.0..construct.end.0],
+                format!("![[{target}]]")
+            );
+            assert_eq!(&source[image_target.start.0..image_target.end.0], target);
+            assert!(
+                inline_reveal_spans_at(source, 1, caret).is_empty(),
+                "a picture never enters the caret reveal key"
+            );
+        }
+    }
+
+    /// Source mode shows raw Markdown only: a wikilink embed is text there, not a picture.
+    /// This matches Obsidian's Source mode, where images are not rendered (`show_source`).
+    #[test]
+    fn source_mode_shows_a_wikilink_embed_as_source() {
+        let source = "![[media/photo.svg]]\n";
+        let map = build_display_map_with_source_mode(source, Revision(1), 0, None, true);
+        assert_eq!(map.blocks[0].visible_text(), "![[media/photo.svg]]");
+        assert!(
+            !map.blocks[0]
+                .runs
+                .iter()
+                .any(|run| matches!(run, VisualRun::Image { .. })),
+            "source mode has no pictures at all"
         );
     }
 

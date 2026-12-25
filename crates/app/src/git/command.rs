@@ -4,7 +4,8 @@ use super::{
 };
 use crate::platform::paths::comparable_path;
 use std::{
-    io::Read,
+    collections::HashSet,
+    io::{Read, Write},
     path::{Path, PathBuf},
     process::{Command, Output, Stdio},
     sync::{Mutex, OnceLock},
@@ -461,11 +462,29 @@ pub(super) fn git_command(root: &Path) -> Command {
     command
 }
 
-pub(super) fn run(mut command: Command) -> Result<Output, String> {
+pub(super) fn run(command: Command) -> Result<Output, String> {
+    run_with_stdin(command, None)
+}
+
+/// Run one Git child, optionally feeding `input` to its stdin while both output pipes are drained.
+///
+/// The stdin writer is a separate thread so a large batch (every path in a vault) cannot fill the
+/// pipe and deadlock against Git writing its answer before reading the next path.
+fn run_with_stdin(mut command: Command, input: Option<&[u8]>) -> Result<Output, String> {
     command.stdout(Stdio::piped()).stderr(Stdio::piped());
+    if input.is_some() {
+        command.stdin(Stdio::piped());
+    }
     let mut child = command
         .spawn()
         .map_err(|error| format!("Could not launch Git: {error}"))?;
+    let stdin_writer = input.map(|bytes| {
+        let mut stdin = child.stdin.take().expect("piped stdin was requested");
+        let bytes = bytes.to_vec();
+        thread::spawn(move || {
+            let _ = stdin.write_all(&bytes);
+        })
+    });
     let mut stdout = child
         .stdout
         .take()
@@ -493,6 +512,9 @@ pub(super) fn run(mut command: Command) -> Result<Output, String> {
             None if started.elapsed() >= GIT_COMMAND_TIMEOUT => {
                 let _ = child.kill();
                 let _ = child.wait();
+                if let Some(writer) = stdin_writer {
+                    let _ = writer.join();
+                }
                 let _ = stdout_reader.join();
                 let _ = stderr_reader.join();
                 return Err(format!(
@@ -503,6 +525,9 @@ pub(super) fn run(mut command: Command) -> Result<Output, String> {
             None => thread::sleep(Duration::from_millis(10)),
         }
     };
+    if let Some(writer) = stdin_writer {
+        let _ = writer.join();
+    }
     let stdout = stdout_reader
         .join()
         .map_err(|_| "Git stdout reader thread panicked".to_owned())?
@@ -2065,6 +2090,44 @@ pub fn path_is_ignored(root: &Path, path: &str) -> Result<bool, String> {
     }
 }
 
+/// Every path in `paths` that Git's ignore rules match, asked in one `check-ignore` batch.
+///
+/// The list includes folders (a rule `build/` matches `build` itself) and every descendant inside
+/// an ignored folder, nested `.gitignore` files, globs, negations and `core.excludesFile`. Empty
+/// input returns an empty set without launching Git. Exit status 1 means "none matched", not a
+/// failure; only an unexpected status or spawn error is reported.
+pub fn ignored_paths_for(root: &Path, paths: &[String]) -> Result<HashSet<String>, String> {
+    if paths.is_empty() {
+        return Ok(HashSet::new());
+    }
+    let mut command = git_command(root);
+    // `check-ignore` takes pathnames, not pathspecs, so the literal-pathspec variable must be off
+    // (the same reason `path_is_ignored` removes it).
+    command.env_remove("GIT_LITERAL_PATHSPECS");
+    command.args(["check-ignore", "--no-index", "-z", "--stdin"]);
+    let mut input = Vec::new();
+    for path in paths {
+        input.extend_from_slice(path.as_bytes());
+        input.push(0);
+    }
+    let output = run_with_stdin(command, Some(&input))?;
+    match output.status.code() {
+        Some(0) | Some(1) => {
+            let mut ignored = HashSet::new();
+            for entry in output.stdout.split(|byte| *byte == 0) {
+                if entry.is_empty() {
+                    continue;
+                }
+                if let Ok(path) = std::str::from_utf8(entry) {
+                    ignored.insert(path.to_owned());
+                }
+            }
+            Ok(ignored)
+        }
+        _ => Err(stderr_message(&output)),
+    }
+}
+
 /// The paths `.gitignore` names explicitly, as the sidebar's invisible per-path state.
 ///
 /// Only exact path rules are returned: a line containing `*`, `?`, `[` or `!` describes a pattern,
@@ -2318,6 +2381,74 @@ mod tests {
         // A missing file is the default (nothing ignored), not an error.
         let root = temp_repo();
         assert_eq!(read_gitignore_paths(&root).unwrap(), Vec::<String>::new());
+    }
+
+    /// Iteration 129, item 4: the dimming set comes from Git's real ignore rules, not from the
+    /// exact lines of the root `.gitignore`. An ignored folder and every descendant inside it are
+    /// matched, a nested `.gitignore` applies inside its own subtree, and an unrelated file stays
+    /// outside the set.
+    #[test]
+    fn ignored_paths_for_matches_folders_descendants_and_nested_gitignore_rules() {
+        if !git_available() {
+            return;
+        }
+        let root = temp_repo();
+        init_repo(&root);
+        fs::create_dir_all(root.join("ignored/sub")).expect("ignored folder");
+        fs::create_dir_all(root.join("nested")).expect("nested folder");
+        fs::write(root.join(".gitignore"), "ignored/\n*.log\n").expect("root ignore");
+        fs::write(root.join("nested/.gitignore"), "*.tmp\n").expect("nested ignore");
+        for path in [
+            "ignored/a.md",
+            "ignored/sub/b.md",
+            "a.log",
+            "nested/c.tmp",
+            "nested/keep.md",
+            "keep.md",
+        ] {
+            fs::write(root.join(path), "x").expect("fixture file");
+        }
+        let paths = [
+            "ignored",
+            "ignored/a.md",
+            "ignored/sub",
+            "ignored/sub/b.md",
+            "a.log",
+            "nested",
+            "nested/c.tmp",
+            "nested/keep.md",
+            "keep.md",
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect::<Vec<_>>();
+        let ignored = ignored_paths_for(&root, &paths).expect("Git answers check-ignore");
+        for expected in [
+            "ignored",
+            "ignored/a.md",
+            "ignored/sub",
+            "ignored/sub/b.md",
+            "a.log",
+            "nested/c.tmp",
+        ] {
+            assert!(
+                ignored.contains(expected),
+                "{expected} should be ignored: {ignored:?}"
+            );
+        }
+        for expected in ["nested", "nested/keep.md", "keep.md"] {
+            assert!(
+                !ignored.contains(expected),
+                "{expected} should not be ignored: {ignored:?}"
+            );
+        }
+        assert!(
+            ignored_paths_for(&root, &[])
+                .expect("empty batch")
+                .is_empty(),
+            "an empty path list spawns no work and matches nothing"
+        );
+        let _ = fs::remove_dir_all(&root);
     }
 
     /// The auto-commit notice is **typed**, not a sentence (iteration 97, item 2a).

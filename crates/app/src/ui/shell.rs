@@ -87,6 +87,8 @@ pub const SCROLLBAR_THUMB: ThemeColorToken = ThemeColorToken(ThemeColorRole::Scr
 pub const TEXT: ThemeColorToken = ThemeColorToken(ThemeColorRole::Text);
 pub const TEXT_CHROME: ThemeColorToken = ThemeColorToken(ThemeColorRole::TextChrome);
 pub const TEXT_MUTED: ThemeColorToken = ThemeColorToken(ThemeColorRole::TextMuted);
+/// Git-ignored file-list text: stronger than `TEXT_MUTED` and blended toward the sidebar ground.
+pub const TEXT_IGNORED: ThemeColorToken = ThemeColorToken(ThemeColorRole::TextIgnored);
 pub const EDITOR_TEXT: ThemeColorToken = ThemeColorToken(ThemeColorRole::EditorForeground);
 pub const ICON: ThemeColorToken = ThemeColorToken(ThemeColorRole::Icon);
 pub const ICON_MUTED: ThemeColorToken = ThemeColorToken(ThemeColorRole::IconMuted);

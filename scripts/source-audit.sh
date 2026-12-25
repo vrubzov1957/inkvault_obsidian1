@@ -3277,9 +3277,9 @@ def body(name):
 # What the lock stops: a locked tab refuses to close and refuses to change the file it shows.
 assert "locked" in body("close_tab"), "closing a locked tab must be refused"
 assert "return false" in body("close_tab")
-# Iteration 123: the lock protects the pane layout, not the file inside the active pane.
+# Iteration 129: the lock pins the files shown in every pane as well as the pane layout.
 for free in ("navigate_active", "go_back", "go_forward"):
-    assert "active_tab_is_locked" not in body(free), f"{free} stays allowed in a locked tab"
+    assert "active_tab_is_locked" in body(free), f"{free} must respect the lock"
 for layout in ("open_in_split", "close_pane"):
     assert "locked" in body(layout), f"{layout} must respect the lock"
 # What the lock must NOT stop: reaching the tab, and moving it. A lock that hid its own tab from
@@ -3319,7 +3319,8 @@ assert "pending_tab_close" not in bulk, "the deferral belongs to request_close_t
 close = body("request_close_tab")
 assert "tab_is_locked" in close and "show_notice" in close, "a refused close must say why"
 nav = body("navigate_to_file")
-assert "active_tab_is_locked" not in nav, "a locked tab still allows changing the file in its active pane"
+assert "active_tab_is_locked" in nav, "a locked tab refuses changing the file of any pane"
+assert "Tab is locked — unlock it first" in nav, "the refusal explains itself"
 assert "NavigationDisposition::CurrentTab" in nav, "opening a new tab is not blocked by a lock"
 PY50D'
 check "Iteration 50 spelling corrections lead the editor context menu" bash -c 'gq -q "struct ContextMenuSpelling" crates/app/src/ui/window && gq -q "const CONTEXT_MENU_SPELLING_ROWS: usize = 3;" crates/app/src/ui/window && gq -q "fn editor_offset_for_pointer" crates/app/src/ui/window && gq -q "fn request_context_menu_spelling" crates/app/src/ui/window && gq -q "fn apply_context_menu_spelling" crates/app/src/ui/window && gq -q "fn replace_spelling" crates/app/src/ui/window && gq -q "fn spell_suggestion_request_at" crates/app/src/ui/window && python3 -S - <<"PY50E"
@@ -5179,7 +5180,7 @@ assert "editor_source_line_is_on_screen" not in scroll, "the retired block test 
 assert "pending_scroll_source_line" not in scroll, "the centred field is what carries a find hit"
 assert "self.editor.pending_scroll_line = None;" in scroll, "the block-index scroll is cleared so a frame carries one"
 row = body("editor_row_bounds_at_offset")
-assert "spoken_row_extent" in row and "row_rect_is_visible" not in row, "the painted row of the hit is measured"
+assert "editor_visual_row_geometry(&rows, block_index, local_byte)" in row and "row_rect_is_visible" not in row, "the painted row of the hit is measured"
 assert "editor_pointer_rows" in row, "from the row geometry the frame captured"
 visibility = body("editor_row_at_offset_is_visible")
 assert "row_rect_is_visible" in visibility and "viewport_bounds()" in visibility, "the row is tested against the viewport"
@@ -5212,9 +5213,13 @@ assert "let target_units = source_line as f32 - half_viewport / metric;" in abov
 # no scroll at all. The row geometry answers that half too, so the return must not come back.
 assert "pull_up <= 0.0" not in source, "a hit below the middle of a wrapped block must still scroll"
 measure = body("editor_row_offset_in_block")
-assert "spoken_row_extent" in measure, "the row is the same row the Read Aloud band names"
-assert "row_top - block_top" in measure, "both ends from one captured snapshot, so the difference is scroll-invariant"
+assert "editor_visual_row_geometry(&rows, block_index, local_byte)" in measure, "the row is read through the shared resolver"
+assert "bounds.top() - block_top" in measure, "both ends from one captured snapshot, so the difference is scroll-invariant"
 assert "self.editor_list.item_count() != map.blocks.len()" in measure, "captured rows are read only while the list and the projection agree"
+geometry = body("editor_visual_row_geometry")
+assert "spoken_row_extent" in geometry, "the row is the same row the Read Aloud band names"
+assert "editor_table_cell_at_byte" in geometry, "a table row resolves through its painted cells"
+assert "row.layout" in geometry, "a plain row keeps its own layout path"
 resolve = body("editor_block_for_offset")
 assert "source()" not in resolve, "the byte is resolved through the projection, not by materialising the rope"
 assert "position(|block| offset <= block.source.end.0)" in resolve, "a byte on a line ending belongs to the block it ends"
@@ -9409,10 +9414,10 @@ branch = body[body.index("if matches!(disposition, NavigationDisposition::Curren
 assert "self.vault.active_document.is_some()" in branch, (
     "an unloaded file is still a navigation"
 )
-# Iteration 123: a locked tab no longer refuses navigation, so only the no-op arrival remains in
-# the gate; the lock belongs to the pane layout.
+# Iteration 129: the lock pins the file of every pane, so a locked CurrentTab change is refused
+# with RefusedLocked while the no-op arrival still comes first for the file already shown.
 assert "return NavigationOutcome::AlreadyShown;" in branch
-assert "return NavigationOutcome::RefusedLocked;" not in branch
+assert "return NavigationOutcome::RefusedLocked;" in branch
 assert capture > 0
 PY81FU4'
 
@@ -14984,8 +14989,8 @@ nav_gate = mod.split("fn navigate_to_file(", 1)[1].split("fn navigate_to_file_no
 assert "PendingReadAloudNavigation" in nav_gate or "pending_read_aloud_navigation" in nav_gate, (
     "the file-change guard waits for the reader continuity choice"
 )
-assert "active_tab_is_locked" not in nav_gate, (
-    "iteration 123 lets the file change inside a locked tab"
+assert "active_tab_is_locked" in nav_gate, (
+    "iteration 129 locks the files shown in every pane again"
 )
 model = read("crates/app/src/models/vault_model.rs")
 assert "prune_unreferenced_clean_documents(\n        &mut self,\n        keep: &HashSet<DocumentId>,\n    )" in model, (
@@ -15613,7 +15618,7 @@ assert "## Iteration 126 " in Path("CHANGELOG.md").read_text(encoding="utf-8")
 assert Path("docs/working/inkvault-iteration-126-worklog.md").is_file()
 report = Path("docs/iteration_reports/inkvault-iteration-126-report.md").read_text(encoding="utf-8")
 assert "## Status" in report and re.search(r"\*\*(SUCCESS|PARTIAL|BLOCKED)\*\*", report)
-assert "0.1.128" in Path("Cargo.toml").read_text(encoding="utf-8")
+assert "0.1.129" in Path("Cargo.toml").read_text(encoding="utf-8")
 print("ok")
 PY126A'
 
@@ -15665,8 +15670,8 @@ assert "## Iteration 127 " in Path("CHANGELOG.md").read_text(encoding="utf-8")
 assert Path("docs/working/inkvault-iteration-127-worklog.md").is_file()
 report = Path("docs/iteration_reports/inkvault-iteration-127-report.md").read_text(encoding="utf-8")
 assert "## Status" in report and re.search(r"\*\*(SUCCESS|PARTIAL|BLOCKED)\*\*", report)
-assert "0.1.128" in Path("Cargo.toml").read_text(encoding="utf-8")
-assert re.search(r"\"version\": \"0\.1\.128\"", Path("packager.json").read_text(encoding="utf-8"))
+assert "0.1.129" in Path("Cargo.toml").read_text(encoding="utf-8")
+assert re.search(r"\"version\": \"0\.1\.129\"", Path("packager.json").read_text(encoding="utf-8"))
 print("ok")
 PY127A'
 
@@ -15745,10 +15750,82 @@ assert "## Iteration 128 " in Path("CHANGELOG.md").read_text(encoding="utf-8")
 assert Path("docs/working/inkvault-iteration-128-worklog.md").is_file()
 report = Path("docs/iteration_reports/inkvault-iteration-128-report.md").read_text(encoding="utf-8")
 assert "## Status" in report and re.search(r"\*\*(SUCCESS|PARTIAL|BLOCKED)\*\*", report)
-assert "0.1.128" in Path("Cargo.toml").read_text(encoding="utf-8")
-assert re.search(r"\"version\": \"0\.1\.128\"", Path("packager.json").read_text(encoding="utf-8"))
+assert "0.1.129" in Path("Cargo.toml").read_text(encoding="utf-8")
+assert re.search(r"\"version\": \"0\.1\.129\"", Path("packager.json").read_text(encoding="utf-8"))
 print("ok")
 PY128A'
+
+check "Iteration 129 locked split tabs, caret-free embeds, table find and ignored dimming" bash -c 'python3 -S - <<"PY129A"
+from pathlib import Path
+import re
+
+vault = Path("crates/app/src/models/vault_model.rs").read_text(encoding="utf-8")
+assert vault.count("if self.active_tab_is_locked() {") >= 3
+assert "changing the file shown in any pane" in vault
+
+window = Path("crates/app/src/ui/window/mod.rs").read_text(encoding="utf-8")
+assert window.count("NavigationOutcome::RefusedLocked") >= 2
+assert window.count("self.vault.active_tab_is_locked()") >= 4
+assert "fn table_segment_at_byte<I>" in window
+assert "DoubleEndedIterator + ExactSizeIterator" in window
+assert "fn editor_table_cell_at_byte(" in window
+assert "fn editor_visual_row_geometry(" in window
+assert window.count("editor_visual_row_geometry(&rows, block_index, local_byte)") >= 2
+assert "self.git.ignored_tree_paths.clone()" in window
+assert window.count("TEXT_IGNORED") >= 4
+
+find = Path("crates/app/src/ui/window/find.rs").read_text(encoding="utf-8")
+assert "self.cancel_pending_caret_reveal();" in find
+assert "The caret reveal `platform_edit_applied` just queued" in find
+
+builder = Path("crates/core/src/display_map/builder.rs").read_text(encoding="utf-8")
+assert "if embed && reveal.images == ImageReveal::Collapsed {" in builder
+for name in (
+    "a_wikilink_embed_stays_an_image_while_the_caret_is_on_its_line",
+    "source_mode_shows_a_wikilink_embed_as_source",
+):
+    assert name in builder
+
+atomic = Path("crates/app/src/ui/window/atomic_inline.rs").read_text(encoding="utf-8")
+assert "a_wikilink_embed_is_stepped_over_as_one_unit" in atomic
+
+tests = Path("crates/app/src/ui/window/tests.rs").read_text(encoding="utf-8")
+assert "table_segment_at_byte_prefers_the_cell_that_opens_at_a_boundary" in tests
+assert "a locked tab refuses history navigation" in tests
+
+command = Path("crates/app/src/git/command.rs").read_text(encoding="utf-8")
+assert "pub fn ignored_paths_for(root: &Path, paths: &[String])" in command
+assert "\"check-ignore\", \"--no-index\", \"-z\", \"--stdin\"" in command
+assert "fn run_with_stdin(" in command
+assert "ignored_paths_for_matches_folders_descendants_and_nested_gitignore_rules" in command
+worker = Path("crates/app/src/git/worker.rs").read_text(encoding="utf-8")
+assert "GitRequest::IgnoredTreePaths" in worker and "GitResult::IgnoredTreePaths" in worker
+state = Path("crates/app/src/models/git_state.rs").read_text(encoding="utf-8")
+assert "pub ignored_tree_paths: Arc<HashSet<String>>" in state
+
+theme_model = Path("crates/app/src/theme/model.rs").read_text(encoding="utf-8")
+assert "pub text_ignored: Option<ColorSpec>" in theme_model
+assert "pub text_ignored: Rgba" in theme_model
+assert "text_ignored, \"text.ignored\"" in theme_model
+assert "fn ignored_text_color(text_muted: Rgba, sidebar_background: Rgba) -> Rgba" in theme_model
+theme = Path("crates/app/src/theme/mod.rs").read_text(encoding="utf-8")
+assert "ThemeColorRole::TextIgnored => self.text_ignored" in theme
+assert "ignored_text_moves_toward_the_sidebar_ground_in_both_appearances" in theme
+shell = Path("crates/app/src/ui/shell.rs").read_text(encoding="utf-8")
+assert "pub const TEXT_IGNORED: ThemeColorToken = ThemeColorToken(ThemeColorRole::TextIgnored);" in shell
+
+adr = "0297-iteration-129-locked-split-tabs-caret-free-embeds-table-find-and-ignored-dimming.md"
+assert Path("docs/adr/" + adr).is_file()
+assert adr in Path("docs/adr/README.md").read_text(encoding="utf-8")
+assert "## Iteration 129 " in Path("CHANGELOG.md").read_text(encoding="utf-8")
+assert Path("docs/working/inkvault-iteration-129-worklog.md").is_file()
+report = Path("docs/iteration_reports/inkvault-iteration-129-report.md").read_text(encoding="utf-8")
+assert "## Status" in report and re.search(r"\*\*(SUCCESS|PARTIAL|BLOCKED)\*\*", report)
+assert "0.1.129" in Path("Cargo.toml").read_text(encoding="utf-8")
+assert "iteration = 129" in Path("Cargo.toml").read_text(encoding="utf-8")
+assert re.search(r"\"version\": \"0\.1\.129\"", Path("packager.json").read_text(encoding="utf-8"))
+print("ok")
+PY129A'
 
 # --- Worker: report and stop -------------------------------------------------
 #

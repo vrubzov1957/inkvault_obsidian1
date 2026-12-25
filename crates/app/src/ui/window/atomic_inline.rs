@@ -463,6 +463,32 @@ mod tests {
         );
     }
 
+    /// Iteration 129, item 2: a wikilink embed is one atomic picture for the arrow keys too.
+    /// Left from past the closing `]]` lands at the start of the construct (the start of the line),
+    /// and Right from the start crosses the whole embed instead of walking into its target.
+    #[test]
+    fn a_wikilink_embed_is_stepped_over_as_one_unit() {
+        let source = "intro\n![[media/photo.svg]]\ntail\n";
+        let start = at(source, "![[");
+        let end = SourceOffset(at(source, "]]").0 + 2);
+        let map = map(source);
+        assert_eq!(
+            image_step_target(&map, end, false),
+            Some(start),
+            "Left from the right edge of the picture lands at its left edge"
+        );
+        assert_eq!(
+            image_step_target(&map, start, true),
+            Some(end),
+            "Right from the left edge crosses the whole embed"
+        );
+        assert_eq!(
+            image_step_target(&map, end, true),
+            None,
+            "a key past the embed is an ordinary step"
+        );
+    }
+
     #[test]
     fn a_caret_before_a_picture_steps_over_it_but_a_selection_does_not() {
         // The two gestures answer different questions, and this pins the boundary: the step moves a

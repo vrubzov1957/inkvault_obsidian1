@@ -53,8 +53,9 @@ pub struct NavigationTab {
     pub panes: Vec<TabPane>,
     /// Index into `panes` of the focused pane.
     pub active_pane: usize,
-    /// A locked tab is pinned: it refuses to close and refuses to change its pane layout (no pane
-    /// added, removed or moved). The file shown inside the active pane can still change.
+    /// A locked tab is pinned: it refuses to close, refuses to change its pane layout (no pane
+    /// added, removed or moved), and refuses to change the file shown in any of its panes.
+    /// Switching focus between panes of the same locked tab is allowed; it changes no file.
     ///
     /// The flag lives on the tab rather than in a side table so a tab cannot be moved, closed and
     /// reopened while leaving a stale lock behind. Persisted in the session, so a lock survives a
@@ -383,7 +384,11 @@ impl VaultModel {
         if self.active_tab_shows_file_in_other_pane(file_id) {
             return tab_id;
         }
-        // The lock protects the pane layout, not the file shown inside a pane (iteration 123).
+        // Backstop for the lock: the caller checks first so it can show the corner notice, and
+        // refusing here as well keeps a path that forgets from changing a locked tab's file.
+        if self.active_tab_is_locked() {
+            return tab_id;
+        }
         if let Some(tab) = self.active_tab_mut()
             && let Some(pane) = tab.active_pane_mut()
         {
@@ -595,8 +600,8 @@ impl VaultModel {
         true
     }
 
-    /// Whether the active tab is locked. A lock pins the tab's pane layout and prevents closing it;
-    /// changing the file inside a pane stays allowed (iteration 123).
+    /// Whether the active tab is locked. A lock pins the tab: it prevents closing, pane-layout
+    /// changes, and changing the file shown in any pane.
     #[must_use]
     pub fn active_tab_is_locked(&self) -> bool {
         self.active_tab().is_some_and(|tab| tab.locked)
@@ -614,6 +619,9 @@ impl VaultModel {
     /// file is already open in another one silently throws away the reader's place in the file in
     /// front of them.
     pub fn go_back(&mut self) -> Option<FileId> {
+        if self.active_tab_is_locked() {
+            return None;
+        }
         let target = self.active_pane_history_target(true)?;
         if self.active_tab_shows_file_in_other_pane(target) {
             return None;
@@ -631,6 +639,9 @@ impl VaultModel {
     }
 
     pub fn go_forward(&mut self) -> Option<FileId> {
+        if self.active_tab_is_locked() {
+            return None;
+        }
         let target = self.active_pane_history_target(false)?;
         if self.active_tab_shows_file_in_other_pane(target) {
             return None;

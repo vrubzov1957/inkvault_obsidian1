@@ -2195,6 +2195,32 @@ fn pointer_cell(left: f32, width: f32, visible_offset: usize) -> EditorPointerCe
     }
 }
 
+/// Iteration 129, item 3: a rendered table row is measured through its cell segments. A byte on a
+/// cell boundary belongs to the segment that opens there, an empty segment claims its own offset,
+/// and a byte past the row falls back to the last segment.
+#[test]
+fn table_segment_at_byte_prefers_the_cell_that_opens_at_a_boundary() {
+    let spans = [(0usize, 5usize), (5, 4), (10, 0)];
+    assert_eq!(table_segment_at_byte(spans.into_iter(), 0), Some(0));
+    assert_eq!(table_segment_at_byte(spans.into_iter(), 4), Some(0));
+    assert_eq!(
+        table_segment_at_byte(spans.into_iter(), 5),
+        Some(1),
+        "the first byte of the second cell is measured in that cell, not at the end of the first"
+    );
+    assert_eq!(table_segment_at_byte(spans.into_iter(), 8), Some(1));
+    assert_eq!(
+        table_segment_at_byte(spans.into_iter(), 10),
+        Some(2),
+        "an empty segment owns its visible offset"
+    );
+    assert_eq!(
+        table_segment_at_byte([(0usize, 5usize)].into_iter(), 9),
+        Some(0),
+        "past the end falls back to the last segment"
+    );
+}
+
 fn row_bounds(top: f32, height: f32) -> Bounds<Pixels> {
     Bounds::new(
         Point {
@@ -2982,9 +3008,9 @@ fn a_find_field_click_that_acquires_focus_selects_all() {
     assert!(!find_pointer_selects_all(false, 1, true));
 }
 
-/// Iteration 123, item 9: a tab holds ordered panes; "Open in Split" adds a pane to the active tab
-/// and makes it active; a locked tab refuses pane-layout changes but still allows changing the
-/// file in its active pane, and the tab title follows that pane.
+/// Iteration 123, item 9 / iteration 129, item 1: a tab holds ordered panes; "Open in Split" adds a
+/// pane to the active tab and makes it active; a locked tab refuses pane-layout changes **and**
+/// changing the file of its active pane, while switching focus between panes stays allowed.
 #[test]
 fn split_panes_open_activate_close_and_respect_the_tab_lock() {
     use inkvault_core::{
@@ -3076,14 +3102,21 @@ fn split_panes_open_activate_close_and_respect_the_tab_lock() {
     assert!(model.navigate_active(c) == tab);
     assert_eq!(
         model.active_file(),
-        Some(c),
-        "the active file may change inside a locked tab"
+        Some(a),
+        "a locked tab refuses to change the file in its active pane"
     );
     assert_eq!(
         model.active_tab().expect("tab").current_file(),
-        Some(c),
-        "the tab title follows the active pane"
+        Some(a),
+        "the tab title stays on the locked pane's file"
     );
+    assert!(
+        model.activate_pane(second),
+        "switching focus between panes of a locked tab is allowed"
+    );
+    assert_eq!(model.active_file(), Some(b));
+    assert!(model.activate_pane(first));
+    assert_eq!(model.active_file(), Some(a));
     assert!(
         !model.close_pane(second),
         "a locked tab refuses pane removal"
@@ -3092,7 +3125,23 @@ fn split_panes_open_activate_close_and_respect_the_tab_lock() {
     assert!(model.set_tab_locked(tab, false));
     assert!(model.close_pane(second));
     assert_eq!(model.active_tab().expect("tab").panes.len(), 1);
+    assert_eq!(model.active_file(), Some(a));
+    assert!(model.navigate_active(c) == tab);
+    assert_eq!(
+        model.active_file(),
+        Some(c),
+        "an unlocked tab navigates its pane again"
+    );
+    // History changes the file too, so a locked tab refuses it at the model backstop as well.
+    assert!(model.set_tab_locked(tab, true));
+    assert_eq!(
+        model.go_back(),
+        None,
+        "a locked tab refuses history navigation"
+    );
     assert_eq!(model.active_file(), Some(c));
+    assert!(model.set_tab_locked(tab, false));
+    assert_eq!(model.go_back(), Some(a));
     assert!(
         !model.close_pane(first),
         "the last pane is never closed here"

@@ -79,7 +79,7 @@ use crate::{
             BG_SIDEBAR, BG_TAB, BG_TAB_ACTIVE, BG_TAB_BAR, BG_TAB_INACTIVE, BORDER, CODE,
             EDITOR_SELECTION_BG, ERROR, ICON, ICON_MUTED, LINK, READ_ALOUD_LINE_BG,
             SCROLLBAR_THUMB, SEARCH_MATCH_BG, SEARCH_MATCH_OUTLINE, SUCCESS, TEXT, TEXT_CHROME,
-            TEXT_MUTED, UI_FONT_FAMILY, WARNING,
+            TEXT_IGNORED, TEXT_MUTED, UI_FONT_FAMILY, WARNING,
         },
         sidebar::{FLAT_TWO_LINE_ROW_HEIGHT, SIDEBAR_TOOLBAR_HEIGHT, TREE_ROW_HEIGHT},
         status_bar::status_bar_readout_label,
@@ -1809,6 +1809,91 @@ impl PendingEditorBlockLayout {
             image: Some(image),
         }
     }
+}
+
+/// The cell segment that owns `local_byte` in a rendered Markdown table row.
+///
+/// A cell can be split into several line segments (a `<br>` in a cell), and every segment is
+/// captured with the visible offset where its text starts in the row's visible text. A byte on a
+/// boundary belongs to the segment that **opens** there, so a hit on the first byte of the second
+/// cell is measured in that cell rather than at the end of the first. The reverse fallback covers
+/// the end of the row and a newline between segments, and an empty segment claims its own offset.
+fn table_segment_at_byte<I>(mut spans: I, local_byte: usize) -> Option<usize>
+where
+    I: Iterator<Item = (usize, usize)> + Clone + DoubleEndedIterator + ExactSizeIterator,
+{
+    spans
+        .clone()
+        .position(|(offset, len)| local_byte >= offset && local_byte < offset.saturating_add(len))
+        .or_else(|| {
+            spans
+                .clone()
+                .position(|(offset, len)| len == 0 && offset == local_byte)
+        })
+        .or_else(|| spans.rposition(|(offset, _)| local_byte >= offset))
+}
+
+fn editor_table_cell_at_byte(
+    cells: &[EditorPointerCellLayout],
+    local_byte: usize,
+) -> Option<&EditorPointerCellLayout> {
+    let index = table_segment_at_byte(
+        cells
+            .iter()
+            .map(|cell| (cell.visible_offset, cell.layout.len())),
+        local_byte,
+    )?;
+    cells.get(index)
+}
+
+/// The painted rectangle of the visual row holding `local_byte` in `block_index`, and the top of
+/// that block, read from one captured pointer-row snapshot.
+///
+/// A plain row resolves through its own layout. A rendered Markdown table row has no row-level
+/// layout: it is a strip of cells, each captured with its own layout, visible offset and painted
+/// bounds. Resolving the cell segment here lets find visibility, find centring and the shared
+/// scroll-refinement path treat a table cell like any other visual row (iteration 129).
+fn editor_visual_row_geometry(
+    rows: &[EditorPointerRowLayout],
+    block_index: usize,
+    local_byte: usize,
+) -> Option<(Bounds<Pixels>, Pixels)> {
+    let row = rows.iter().find(|row| row.block_index == block_index)?;
+    let block_top = rows
+        .iter()
+        .filter(|row| row.block_index == block_index)
+        .map(|row| row.bounds.top())
+        .min()?;
+    if let Some(layout) = row.layout.as_ref() {
+        // A hanging-prefix row shapes its marker and its body as two layouts and hands back the
+        // body one, so the row-relative byte comes back out of the body's own byte space.
+        let layout_byte = local_byte.saturating_sub(row.visible_offset);
+        let (top, width) = layout.spoken_row_extent(layout_byte)?;
+        return Some((
+            Bounds::new(
+                Point {
+                    x: row.bounds.left(),
+                    y: top,
+                },
+                size(width.max(px(1.0)), layout.line_height()),
+            ),
+            block_top,
+        ));
+    }
+    let cells = row.cells.borrow();
+    let cell = editor_table_cell_at_byte(&cells, local_byte)?;
+    let cell_byte = local_byte.saturating_sub(cell.visible_offset);
+    let (top, width) = cell.layout.spoken_row_extent(cell_byte)?;
+    Some((
+        Bounds::new(
+            Point {
+                x: cell.bounds.left(),
+                y: top,
+            },
+            size(width.max(px(1.0)), cell.layout.line_height()),
+        ),
+        block_top,
+    ))
 }
 
 #[derive(Clone, Debug)]
@@ -5762,6 +5847,9 @@ impl WorkspaceWindow {
             }
         }
         self.vault.replace_tree(tree);
+        // A reconcile can add, remove or rename ignored paths (or bring a new nested .gitignore into
+        // view); refresh the dimming set from Git's own rules off the UI thread.
+        self.request_ignored_tree_paths();
         // The optimistic rename name retires only once the snapshot that replaced the tree actually
         // carries the destination path. A watcher reconcile that arrives before the operation's own
         // reconcile still holds the old path, and retiring on it would reintroduce the very jump the
@@ -6632,6 +6720,17 @@ impl WorkspaceWindow {
         file_id: FileId,
         disposition: NavigationDisposition,
     ) -> NavigationOutcome {
+        // A locked tab is pinned to the files shown in its panes. Refusing here rather than only
+        // inside the model is what lets the user be told why the click did nothing, and it keeps
+        // the Read Aloud guard from asking a question the lock already answered.
+        if matches!(disposition, NavigationDisposition::CurrentTab)
+            && self.vault.active_tab_is_locked()
+            && self.vault.active_file() != Some(file_id)
+        {
+            self.vault.selected_node = self.vault.active_file();
+            self.show_notice(tr("Tab is locked — unlock it first"));
+            return NavigationOutcome::RefusedLocked;
+        }
         // Re-selecting the file the current tab already shows is not navigation (iteration 81,
         // follow-up). It used to run the whole capture → re-create → restore cycle and land the note
         // back at the top, which is the one thing the reader did not ask for: clicking the row you
@@ -6694,6 +6793,15 @@ impl WorkspaceWindow {
         let is_image = matches!(&node.kind, VaultNodeKind::Image(_));
         if !is_image && !matches!(&node.kind, VaultNodeKind::Markdown) {
             return NavigationOutcome::Unsupported;
+        }
+        // Backstop for the lock; `navigate_to_file` already reported the refusal. Navigating to
+        // the file the tab already shows is not a content change, and a new tab stays allowed.
+        if matches!(disposition, NavigationDisposition::CurrentTab)
+            && self.vault.active_tab_is_locked()
+            && self.vault.active_file() != Some(file_id)
+        {
+            self.show_notice(tr("Tab is locked — unlock it first"));
+            return NavigationOutcome::RefusedLocked;
         }
         let relative_path = node.relative_path.clone();
         self.capture_active_view_state();
@@ -7233,6 +7341,7 @@ impl WorkspaceWindow {
             return;
         }
         if !self.suppress_read_aloud_file_guard
+            && !self.vault.active_tab_is_locked()
             && self
                 .vault
                 .active_document
@@ -7245,6 +7354,17 @@ impl WorkspaceWindow {
     }
 
     fn navigate_history_now(&mut self, back: bool) {
+        // A locked tab's panes are pinned to their files, so history cannot change them either.
+        // Only warn when a step existed: a locked tab with nothing to go back to stays silent.
+        let has_history = if back {
+            self.vault.can_go_back()
+        } else {
+            self.vault.can_go_forward()
+        };
+        if has_history && self.vault.active_tab_is_locked() {
+            self.show_notice(tr("Tab is locked — unlock it first"));
+            return;
+        }
         self.capture_active_view_state();
         self.search.pending_jump = None;
         self.reset_git_view_for_navigation();
@@ -13660,17 +13780,8 @@ impl WorkspaceWindow {
         let block = map.blocks.get(block_index)?;
         let local_byte = editor_block::source_to_visible_byte(block, SourceOffset(offset))?;
         let rows = self.editor_pointer_rows.borrow();
-        let block_top = rows
-            .iter()
-            .filter(|row| row.block_index == block_index)
-            .map(|row| row.bounds.top())
-            .min()?;
-        let row = rows.iter().find(|row| row.block_index == block_index)?;
-        // A hanging-prefix row shapes its marker and its body as two layouts and hands back the body
-        // one, so the row-relative byte has to come back out of the body's own byte space.
-        let layout_byte = local_byte.saturating_sub(row.visible_offset);
-        let (row_top, _width) = row.layout.as_ref()?.spoken_row_extent(layout_byte)?;
-        Some((row_top - block_top).max(px(0.0)))
+        let (bounds, block_top) = editor_visual_row_geometry(&rows, block_index, local_byte)?;
+        Some((bounds.top() - block_top).max(px(0.0)))
     }
 
     /// The painted rectangle of the visual row that holds `offset`, in window coordinates.
@@ -13701,29 +13812,8 @@ impl WorkspaceWindow {
         let block = map.blocks.get(block_index)?;
         let local_byte = editor_block::source_to_visible_byte(block, offset)?;
         let rows = self.editor_pointer_rows.borrow();
-        // A block may be painted as several rows (a table row per cell set, a hanging marker plus
-        // its body). Pick the row whose byte span contains the hit; the first one is the fallback
-        // for layouts that do not carry a length.
-        let row = rows
-            .iter()
-            .filter(|row| row.block_index == block_index)
-            .find(|row| {
-                row.layout.as_ref().is_some_and(|layout| {
-                    local_byte >= row.visible_offset
-                        && local_byte <= row.visible_offset.saturating_add(layout.len())
-                })
-            })
-            .or_else(|| rows.iter().find(|row| row.block_index == block_index))?;
-        let layout = row.layout.as_ref()?;
-        let layout_byte = local_byte.saturating_sub(row.visible_offset);
-        let (top, width) = layout.spoken_row_extent(layout_byte)?;
-        Some(Bounds::new(
-            Point {
-                x: row.bounds.left(),
-                y: top,
-            },
-            size(width.max(px(1.0)), layout.line_height()),
-        ))
+        let (bounds, _block_top) = editor_visual_row_geometry(&rows, block_index, local_byte)?;
+        Some(bounds)
     }
 
     /// Whether the visual row holding `offset` is fully inside the editor viewport.
@@ -20210,9 +20300,10 @@ impl WorkspaceWindow {
         let sidebar_width = self.app.settings.sidebar_width;
         let decorations = self.vault.decorations.clone();
         let external_entries = self.external_entry_statuses();
-        // Git-ignored paths, for the muted name (iteration 112, item 13). The set is empty while Git
-        // is disabled or still probing, so the ordinary row colour is what a vault without Git gets.
-        let ignored_paths = self.git.ignored_paths.clone();
+        // Git-ignored paths, for the dimmed name (iteration 112, item 13; iteration 129 widens it
+        // to folders, descendants and nested .gitignore rules). The set is empty while Git is
+        // disabled or still probing, so the ordinary row colour is what a vault without Git gets.
+        let ignored_paths = self.git.ignored_tree_paths.clone();
         let rows_for_list = rows.clone();
         let tree_dragging = self
             .tree_drag
@@ -20280,7 +20371,7 @@ impl WorkspaceWindow {
             };
             let tree_label = decorations.tree_label(&row.node.relative_path);
             let external_status = external_entry.map(|(status, _)| *status);
-            let ignored = !is_folder && ignored_paths.contains(row.node.relative_path.0.as_str());
+            let ignored = ignored_paths.contains(row.node.relative_path.0.as_str());
             // The container a picture file is in, always visible at the row's right edge
             // (iteration 116, item 5). A note and a folder have no format, so the row is unchanged.
             let image_format = image_format_label(&row.node.kind);
@@ -20322,9 +20413,10 @@ impl WorkspaceWindow {
                 .min_w(rems(0.0 / 16.0))
                 .overflow_hidden()
                 .whitespace_nowrap()
-                // A file Git ignores is still listed and still opens; the muted colour says its
-                // changes will not be versioned (iteration 112, item 13).
-                .when(ignored, |label| label.text_color(TEXT_MUTED));
+                // A file or folder Git ignores is still listed and still opens; the stronger
+                // ignored colour says its changes will not be versioned (iteration 112, item 13;
+                // iteration 129 deepened it from TEXT_MUTED).
+                .when(ignored, |label| label.text_color(TEXT_IGNORED));
             if let Some(edit) = rename_edit.as_ref().filter(|edit| edit.file_id == id) {
                 if edit.surface == RenameSurface::Tree {
                     let cursor = clamp_char_boundary(&edit.value, edit.cursor);
@@ -20598,7 +20690,7 @@ impl WorkspaceWindow {
                         icons::TREE_FILE
                     },
                     15.0,
-                    TEXT_MUTED,
+                    if ignored { TEXT_IGNORED } else { TEXT_MUTED },
                 ))
                 .when_some(external_status_mark, |line, control| line.child(control))
                 .child(label.flex_1())
@@ -20863,7 +20955,9 @@ impl WorkspaceWindow {
         let preview_text_size = rems((tree_font_size * FLAT_TWO_LINE_PREVIEW_SCALE) / 16.0);
         let preview_shape_size = tree_font_size * tree_ui_zoom * FLAT_TWO_LINE_PREVIEW_SCALE;
         let previews = self.flat_preview_cache.clone();
-        let ignored_paths = self.git.ignored_paths.clone();
+        // The same full Git-ignored set as the tree (iteration 129); a flat row's path is checked
+        // directly, so files inside an ignored folder dim without the folder row being visible.
+        let ignored_paths = self.git.ignored_tree_paths.clone();
         let files = list(self.flat_list.clone(), move |index, window, _app| {
             let _telemetry = render_telemetry::scope(Stage::SidebarFlatRowMaterialize);
             render_telemetry::increment(Counter::SidebarFlatRowsMaterialized);
@@ -20936,7 +21030,7 @@ impl WorkspaceWindow {
                 .flex_1()
                 .overflow_hidden()
                 .whitespace_nowrap()
-                .when(ignored, |name| name.text_color(TEXT_MUTED));
+                .when(ignored, |name| name.text_color(TEXT_IGNORED));
             if let Some(edit) = rename_edit
                 .as_ref()
                 .filter(|edit| edit.file_id == id && edit.surface == RenameSurface::Flat)
@@ -21210,7 +21304,11 @@ impl WorkspaceWindow {
                             .overflow_hidden()
                             .whitespace_nowrap()
                             .text_size(rems((tree_font_size * 0.88) / 16.0))
-                            .text_color(TEXT_MUTED.with_alpha(0.72))
+                            .text_color(if ignored {
+                                TEXT_IGNORED.with_alpha(0.75)
+                            } else {
+                                TEXT_MUTED.with_alpha(0.72)
+                            })
                             .child(folder),
                     )
                 });

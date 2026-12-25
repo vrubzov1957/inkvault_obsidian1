@@ -367,6 +367,12 @@ impl WorkspaceWindow {
                     _ => None,
                 };
                 self.platform_edit_applied(document_id, &outcome, cx);
+                // A find replacement is not typing: the bar owns the viewport. For Replace
+                // nothing moves at all, and Replace-and-Next reveals the next match from the
+                // worker's result. The caret reveal `platform_edit_applied` just queued would
+                // otherwise run once the find tween lands and pull the viewport back to the
+                // replaced row (iteration 129, item 3).
+                self.cancel_pending_caret_reveal();
                 cx.notify();
                 summary
             }

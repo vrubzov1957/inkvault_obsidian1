@@ -626,3 +626,9 @@ Changes to the architectural rules in the implementation handbook require an ADR
   scrolling the page) and coloured icon tiles; the fullscreen image viewer zooms with wheel and
   corner controls and pans by left-drag with an open/closed hand cursor; Git changes/history rows
   open copy menus at the pointer.
+- [ADR-0297](0297-iteration-129-locked-split-tabs-caret-free-embeds-table-find-and-ignored-dimming.md)
+  — locked tabs refuse file changes in every pane while pane focus switching stays allowed;
+  `![[…]]` embeds stay rendered under the caret and show raw Markdown only in Source mode; table
+  find/replace navigation resolves per-cell painted geometry and find replacements cancel the
+  queued caret reveal; Git-ignored folders, descendants and nested rules are dimmed from one
+  `git check-ignore` batch with a derived theme-aware `text.ignored` colour.

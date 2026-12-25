@@ -80,6 +80,8 @@ pub enum ThemeColorRole {
     Text,
     TextChrome,
     TextMuted,
+    /// Git-ignored rows: `text.muted` blended toward the sidebar ground.
+    TextIgnored,
     Icon,
     IconMuted,
     Accent,
@@ -165,6 +167,7 @@ impl ThemeColors {
             ThemeColorRole::Text => self.text,
             ThemeColorRole::TextChrome => self.text_chrome,
             ThemeColorRole::TextMuted => self.text_muted,
+            ThemeColorRole::TextIgnored => self.text_ignored,
             ThemeColorRole::Icon => self.icon,
             ThemeColorRole::IconMuted => self.icon_muted,
             ThemeColorRole::Accent => self.accent,
@@ -404,6 +407,7 @@ mod tests {
             ThemeColorRole::Text,
             ThemeColorRole::TextChrome,
             ThemeColorRole::TextMuted,
+            ThemeColorRole::TextIgnored,
             ThemeColorRole::Icon,
             ThemeColorRole::IconMuted,
             ThemeColorRole::Accent,
@@ -428,5 +432,28 @@ mod tests {
             assert!(dark.a > 0.0);
             assert!(light.a > 0.0);
         }
+    }
+
+    /// Iteration 129, item 4: ignored row text is blended halfway from `text.muted` toward the
+    /// sidebar ground, so on a light theme it is lighter and on a dark theme it is darker and the
+    /// difference from muted text is visible.
+    #[test]
+    fn ignored_text_moves_toward_the_sidebar_ground_in_both_appearances() {
+        let dark = ThemeColors::classic_dark();
+        let light = ThemeColors::light();
+        let luminance = |color: gpui::Rgba| 0.2126 * color.r + 0.7152 * color.g + 0.0722 * color.b;
+        assert!(
+            luminance(dark.text_ignored) < luminance(dark.text_muted),
+            "dark ignored text must be darker than muted text"
+        );
+        assert!(
+            luminance(light.text_ignored) > luminance(light.text_muted),
+            "light ignored text must be lighter than muted text"
+        );
+        assert!(
+            luminance(dark.text_ignored) > luminance(dark.sidebar_background)
+                && luminance(light.text_ignored) < luminance(light.sidebar_background),
+            "ignored text stays between muted text and the sidebar ground"
+        );
     }
 }

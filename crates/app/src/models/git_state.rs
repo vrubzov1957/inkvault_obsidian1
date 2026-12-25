@@ -47,6 +47,10 @@ pub struct GitUiState {
     /// invisible per-file state to decide between Add and Remove; it is never painted.
     pub ignored_paths: Arc<HashSet<String>>,
     pub ignored_generation: u64,
+    /// Every tree path Git's ignore rules match, including folders and descendants inside ignored
+    /// folders. This is what both file lists dim; empty until the worker answers.
+    pub ignored_tree_paths: Arc<HashSet<String>>,
+    pub ignored_tree_generation: u64,
     pub next_auto_commit_due: Option<Instant>,
     pub last_status_signature: Option<(DocumentId, Revision, String)>,
     pub active_status: Option<ActiveGitFileStatus>,
@@ -95,6 +99,8 @@ impl Default for GitUiState {
             changes_refresh_due: None,
             ignored_paths: Arc::new(HashSet::new()),
             ignored_generation: 0,
+            ignored_tree_paths: Arc::new(HashSet::new()),
+            ignored_tree_generation: 0,
             next_auto_commit_due: None,
             last_status_signature: None,
             active_status: None,
@@ -152,6 +158,8 @@ impl GitUiState {
         self.changes_refresh_due = None;
         self.ignored_paths = Arc::new(HashSet::new());
         self.ignored_generation = 0;
+        self.ignored_tree_paths = Arc::new(HashSet::new());
+        self.ignored_tree_generation = 0;
         self.next_auto_commit_due = None;
         self.trash_entries = Arc::from([]);
         self.trash_loading = false;

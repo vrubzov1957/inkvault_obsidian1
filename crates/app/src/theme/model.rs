@@ -77,6 +77,11 @@ pub struct ThemeStyleRefinement {
     pub text_chrome: Option<ColorSpec>,
     #[serde(rename = "text.muted")]
     pub text_muted: Option<ColorSpec>,
+    /// Forgotten/ignored row text. Defaults to a blend of `text.muted` toward the sidebar ground,
+    /// so on a light theme it is lighter and on a dark theme it is darker (iteration 129); a theme
+    /// may state it explicitly with `text.ignored`.
+    #[serde(rename = "text.ignored")]
+    pub text_ignored: Option<ColorSpec>,
     #[serde(rename = "icon")]
     pub icon: Option<ColorSpec>,
     #[serde(rename = "icon.muted")]
@@ -219,6 +224,9 @@ pub struct ThemeColors {
     pub text: Rgba,
     pub text_chrome: Rgba,
     pub text_muted: Rgba,
+    /// Git-ignored rows: `text.muted` blended halfway toward `sidebar.background`. Precomputed
+    /// for the two fallback palettes to the same 8-bit values `apply_refinement` derives.
+    pub text_ignored: Rgba,
     pub icon: Rgba,
     pub icon_muted: Rgba,
     pub accent: Rgba,
@@ -277,6 +285,7 @@ impl ThemeColors {
             text: rgba(0xdadadaff),
             text_chrome: rgba(0xbfc6cfff),
             text_muted: rgba(0x9aa1aaff),
+            text_ignored: rgba(0x595f65ff),
             icon: rgba(0xbfc6cfff),
             icon_muted: rgba(0x9aa1aaff),
             accent: rgba(0xff82b2ff),
@@ -333,6 +342,7 @@ impl ThemeColors {
             text: rgba(0x24292fff),
             text_chrome: rgba(0x4c5561ff),
             text_muted: rgba(0x69727cff),
+            text_ignored: rgba(0xafb4baff),
             icon: rgba(0x4c5561ff),
             icon_muted: rgba(0x69727cff),
             accent: rgba(0xb72c6dff),
@@ -409,6 +419,7 @@ impl ThemeColors {
         apply!(text, "text");
         apply!(text_chrome, "text.chrome");
         apply!(text_muted, "text.muted");
+        apply!(text_ignored, "text.ignored");
         apply!(icon, "icon");
         apply!(icon_muted, "icon.muted");
         apply!(accent, "accent");
@@ -487,7 +498,33 @@ impl ThemeColors {
         if style.text_muted.is_some() && style.icon_muted.is_none() {
             self.icon_muted = self.text_muted;
         }
+        // Derived after every other token so a theme that changes its sidebar ground or muted text
+        // gets a matching ignored colour without a new token in every bundled JSON file.
+        if style.text_ignored.is_none() {
+            self.text_ignored = ignored_text_color(self.text_muted, self.sidebar_background);
+        }
         Ok(())
+    }
+}
+
+/// How far ignored row text moves from `text.muted` toward `sidebar.background`.
+const IGNORED_TEXT_BACKGROUND_MIX: f32 = 0.5;
+
+/// The theme-derived colour of a git-ignored row.
+///
+/// One blend, computed once when a theme is resolved and never on a render path. Rounding to
+/// 8-bit channels keeps the fallback palettes and the portable classic theme byte-identical.
+fn ignored_text_color(text_muted: Rgba, sidebar_background: Rgba) -> Rgba {
+    let mix = |foreground: f32, background: f32| {
+        let value = foreground * (1.0 - IGNORED_TEXT_BACKGROUND_MIX)
+            + background * IGNORED_TEXT_BACKGROUND_MIX;
+        ((value * 255.0).round() / 255.0).clamp(0.0, 1.0)
+    };
+    Rgba {
+        r: mix(text_muted.r, sidebar_background.r),
+        g: mix(text_muted.g, sidebar_background.g),
+        b: mix(text_muted.b, sidebar_background.b),
+        a: 1.0,
     }
 }
 

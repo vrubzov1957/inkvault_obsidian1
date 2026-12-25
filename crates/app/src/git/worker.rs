@@ -113,6 +113,12 @@ pub enum GitRequest {
     IgnoredPaths {
         generation: u64,
     },
+    /// Ask Git's ignore machinery which tree paths (folders and files) are ignored, so both file
+    /// lists can dim ignored folders and everything inside them (iteration 129).
+    IgnoredTreePaths {
+        generation: u64,
+        paths: Vec<String>,
+    },
     SetStaged {
         generation: u64,
         path: String,
@@ -264,6 +270,10 @@ pub enum GitResult {
         changed: Result<bool, String>,
     },
     IgnoredPaths {
+        generation: u64,
+        paths: Result<Vec<String>, String>,
+    },
+    IgnoredTreePaths {
         generation: u64,
         paths: Result<Vec<String>, String>,
     },
@@ -479,6 +489,10 @@ fn process_request(root: &std::path::Path, request: GitRequest, tx: &Sender<GitR
         GitRequest::IgnoredPaths { generation } => GitResult::IgnoredPaths {
             generation,
             paths: command::read_gitignore_paths(root),
+        },
+        GitRequest::IgnoredTreePaths { generation, paths } => GitResult::IgnoredTreePaths {
+            generation,
+            paths: command::ignored_paths_for(root, &paths).map(|set| set.into_iter().collect()),
         },
         GitRequest::SetStaged {
             generation,
