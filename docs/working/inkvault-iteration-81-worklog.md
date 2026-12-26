@@ -244,7 +244,7 @@ scroll position, its overlays, and a `WindowRole` (`Vault` or `Note(document_id)
 
 * renders the editor and the tab strip only — no sidebar, no right pane, no status bar, no activity
   rail, and `WindowOptions.titlebar` left at the OS default so the note's name is the window title
-  (the reference is `/Users/user/Dev/simplenote-macos`, which does exactly this);
+  (the reference is `simplenote-macos`, which does exactly this);
 * is opened by a double-click on a file row in the tree or the flat list when the reader holds Option
   (a plain double-click keeps today's behaviour of focusing the note in the main window);
 * writes through the same adapter as the main window, so the two surfaces are one document, one undo

@@ -197,7 +197,7 @@ bash scripts/cargo_toolchain.sh --run test --workspace --locked --offline
 bash scripts/source-audit.sh
 python3 scripts/project_version.py --check
 python3 scripts/i18n_catalog.py --check
-python3 /Users/user/Dev/skills_collection1/iterative-development/scripts/check_report.py docs/iteration_reports/inkvault-iteration-130-report.md
+python3 iterative-development/scripts/check_report.py docs/iteration_reports/inkvault-iteration-130-report.md
 ```
 
 ## Not done and limitations

@@ -196,7 +196,7 @@ undo of the correction and not of some later keystroke.
 `edit_history` applies the range with `document.editor.select(range.start, range.end)` — the same
 API `select_all_editor` uses. Dismissal is free: an arrow key or a click sets an ordinary
 selection through the editor's own cursor machinery, which is exactly the Simplenote behaviour the
-reader pointed at (`/Users/user/Dev/simplenote-macos`). The boundary character is never touched —
+reader pointed at (`simplenote-macos`). The boundary character is never touched —
 undo already leaves it, and the selection covers only the restored window's word.
 
 ---

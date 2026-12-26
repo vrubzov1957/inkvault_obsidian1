@@ -16,7 +16,7 @@ it could draw it under the source text. A `data:` payload was the one exception 
 through projection, preparation and shaping on every frame.
 
 The reader then reported the frame rate: on
-`/Users/user/Desktop/1212/Без названия 2.md` (2 180 395 bytes, 8 lines, image lines of 200 479,
+`1212/Без названия 2.md` (2 180 395 bytes, 8 lines, image lines of 200 479,
 17 976 and 1 961 863 bytes) the editor fell **below 10 fps — but only while the caret was on the
 picture's line or on the blank line next to it**. Moving the caret one row away restored the frame
 rate.

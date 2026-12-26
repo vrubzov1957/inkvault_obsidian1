@@ -270,7 +270,7 @@ Recipes существуют, но signed/notarized DMG, notices, Gatekeeper smo
 Рекомендуется применить patch поверх рабочего checkout, чтобы сохранить настоящий `Cargo.lock`.
 
 ```bash
-cd /Users/user/Dev/inkvault_obsidian1
+cd inkvault_obsidian1
 
 # Сначала проверить patch без изменения файлов.
 patch -p1 --dry-run < /path/to/inkvault-bootstrap-v1-to-v1.1-fix.patch

@@ -9,7 +9,7 @@ for the item you are touching, then §6 (execution log) for what is already done
 
 ## 0. Baseline / jurisdiction
 
-- Repo: `/Users/user/Dev/inkvault_obsidian1` — InkVault, a Rust + GPUI 0.2.2 Markdown vault editor
+- Repo: `inkvault_obsidian1` — InkVault, a Rust + GPUI 0.2.2 Markdown vault editor
   (Obsidian analog). Workspace members: `crates/{app,core,markdown-cleanup,plugin-runtime,search-index}`.
 - Baseline commit: `8504876` ("feat: add system file association, inline title scroll, minimap drift
   lock, and Read Aloud improvements") — that **is** iteration 51. Tree was **clean** at start.

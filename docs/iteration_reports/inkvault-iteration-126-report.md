@@ -94,7 +94,7 @@ bash ./scripts/cargo_toolchain.sh --run clippy --workspace --all-targets --all-f
 bash ./scripts/cargo_toolchain.sh --run test --workspace --locked
 bash ./scripts/source-audit.sh
 python3 scripts/project_version.py --check
-python3 /Users/user/Dev/skills_collection1/iterative-development/scripts/check_report.py docs/iteration_reports/inkvault-iteration-126-report.md
+python3 iterative-development/scripts/check_report.py docs/iteration_reports/inkvault-iteration-126-report.md
 ```
 
 ## Verification

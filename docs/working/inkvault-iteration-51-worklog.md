@@ -9,7 +9,7 @@ resuming in §3, then §6 for what is already done.
 
 ## 0. Baseline / jurisdiction
 
-- Repo: `/Users/user/Dev/inkvault_obsidian1` — InkVault, a Rust + GPUI 0.2.2 Markdown vault editor
+- Repo: `inkvault_obsidian1` — InkVault, a Rust + GPUI 0.2.2 Markdown vault editor
   (Obsidian analog). Workspace members: `crates/{app,core,markdown-cleanup,plugin-runtime,search-index}`.
 - Baseline commit: `81521bb` ("feat: add tab locking, media session, and context menu spelling"),
   which **is** iteration 50. Tree was clean at start (`git status` showed only `?? docs/working/`).

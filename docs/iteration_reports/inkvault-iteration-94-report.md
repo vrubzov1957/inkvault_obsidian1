@@ -126,7 +126,7 @@ probed by changing one ADR's date, and passed again after the restore.
 
 - `cargo build --release` is unchanged in shape; no new dependency was added for the localization
   layer.
-- The probe worktree `/Users/user/Dev/inkvault-i18n-probe` (branch `i18n-probe`) carried the whole
+- The probe worktree `inkvault-i18n-probe` (branch `i18n-probe`) carried the whole
   conversion. Its gates were green — `check` 0 errors 0 warnings, 27 test binaries, `954/954` guards —
   before anything was applied to `main`, and `diff -r` between the two trees was byte-identical apart
   from the new `editor_block.rs` tests. It is removed at the end of the iteration.

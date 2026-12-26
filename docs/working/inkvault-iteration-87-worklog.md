@@ -125,7 +125,7 @@ sometimes it does not, and mostly at the start of a line".
 
 ### 0.6 Item 11b — where Simplenote gets its abbreviations
 
-`/Users/user/Dev/simplenote-macos/Simplenote/SPTextView.swift` is a plain `NSTextView`; there is no
+`simplenote-macos/Simplenote/SPTextView.swift` is a plain `NSTextView`; there is no
 autocorrect table anywhere in that repository (`grep` for `autocorrect`, `AutomaticTextReplacement`,
 `NSSpellChecker` over the whole tree finds nothing). The `тп` → `т.п.` expansion the reader sees is
 **macOS's own text replacement**, i.e. platform data. InkVault runs its own engine (handbook rule S2),

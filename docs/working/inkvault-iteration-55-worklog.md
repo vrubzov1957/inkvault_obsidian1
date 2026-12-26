@@ -167,7 +167,7 @@ Status: `TODO` / `WIP` / `DONE` / `BLOCKED`. Evidence goes in the column.
 | C10 | The plugin chooser's two command cards are the same height and neither is shrunk | T10 | DONE | card `.flex_none()`, chrome compacted `p_4`/`gap_3`/`py_2`; `Iteration 55 a command card is never the child that gives way` |
 | C11 | A find outline is drawn in the layout that holds the range (markers, wraps, projection) | T10 | DONE | `find_match_outline_overlay` on both paths; `range_row_rects` without `text`; collapsed-run covering rule; `Iteration 55 a find outline is drawn in the layout that holds the range` |
 | C12 | A find hit is centred on its own **row**, not its block | T10 | DONE | `pending_centred_scroll_offset` (a byte) + `centred_scroll_row_offset` / `editor_row_offset_in_block` / `editor_block_for_offset`; `Iteration 55 a find hit is centred on its own row and only scrolls when it is off screen` |
-| F1 | The app no longer crashes on launch (the round-4 outline read its layout too early) | T11 | DONE | `find_match_outline_overlay` reads the layout in the paint closure; guard PY55W gained 2 assertions; probe `33/33`; verified by running the built binary against `/Users/user/Desktop/1212` |
+| F1 | The app no longer crashes on launch (the round-4 outline read its layout too early) | T11 | DONE | `find_match_outline_overlay` reads the layout in the paint closure; guard PY55W gained 2 assertions; probe `33/33`; verified by running the built binary against `1212` |
 | V1 | The four-command gate is green | T7 | DONE | audit `PASS=763 FAIL=0` (90 s); fmt/clippy clean; tests `595 passed / 0 failed` |
 | V2 | Every new/changed guard is proven non-vacuous | T6 | DONE | second-pass probe `27/27`; third-pass probe `22/22`; fourth-pass probe `31/31`; full list `86/86` after 7 stale/vacuous cases were repaired |
 | D1 | ADR-0054 + ADR-0055 + handbook 35.41/35.42 + report + archive | T7 | DONE | both ADRs Accepted and in `docs/adr/README.md`; report in `docs/iteration_reports/` |
@@ -511,6 +511,6 @@ shaped. That is exactly where `range_row_rects` already read it on the unsplit p
 is why no unit test saw the regression: it needs a real window, a real `prepaint`, and a block.
 
 Reproduction was the lever: the built binary run against the vault that crashed it
-(`/Users/user/Desktop/1212`) aborted in ~1.4 s with the panic at `window.rs:34659`; after the fix the window
+(`1212`) aborted in ~1.4 s with the panic at `window.rs:34659`; after the fix the window
 stays up. Guard PY55W gained two assertions (the empty-range check is the only build-time decision;
 `layout.len()` must appear after the paint closure opens) and the probe list gained two cases → `33/33`.

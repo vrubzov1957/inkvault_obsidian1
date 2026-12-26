@@ -1,7 +1,7 @@
 # Iteration 93 worklog — Git path lineage, the rename field, the temporary vault, the vault switcher, selection bands, reflow and find
 
 **Baseline:** `2bc1113` (iteration 92). Clean worktree at the start (`git status --short` empty).
-**Host:** macOS (`darwin`), git 2.56.0 available. The reader's own vault `/Users/user/Desktop/1212`
+**Host:** macOS (`darwin`), git 2.56.0 available. The reader's own vault `1212`
 is present and is used as a read-only witness for item 1.
 **Scope:** the reader's eleven items.
 
@@ -48,7 +48,7 @@ This file is the iteration's memory. Update it after every completed step, not a
 |---|---|---|---|
 | 1a | `--follow` follows **copies**, not only renames, which is what attaches another note's history | ran the previous agent's probe on git 2.56: `git log --follow --obs-93.md` walks past the `C094` copy | **Confirmed** |
 | 1b | `--find-copies` is not the cause | same probe without `-C`, and with `--no-renames`, still walks through the copy | **Confirmed** — `--follow` forces copy detection internally |
-| 1c | the reader's vault shows exactly this | `git log --follow -- обс-93.md` in `/Users/user/Desktop/1212`: 22 rows, crossing `bb565f8` (`R`), `7ececdc` (`C094` from `обс-92.md`), `c0284be` (`R`), `08e442b` (`C099` from `обс-91.md`), … back to 2026-10-14 | **Confirmed** |
+| 1c | the reader's vault shows exactly this | `git log --follow -- обс-93.md` in `1212`: 22 rows, crossing `bb565f8` (`R`), `7ececdc` (`C094` from `обс-92.md`), `c0284be` (`R`), `08e442b` (`C099` from `обс-91.md`), … back to 2026-10-14 | **Confirmed** |
 | 1d | the app's own history links are **renames**, never copies | `trash.rs`: the rescue stages `git add` + `commit --only` over the deleted path and the copy so the pair is `R100`; restore and delete use `git mv`; every test asserts `--follow` | **Confirmed** — cutting at `C` cannot break a mechanism the app owns |
 | 1e | a copy boundary can be found with one cheap query | `git log --follow -M -C --diff-filter=C -n1 --format=%H -- обс-93.md` → `7ececdc` on the reader's vault | **Confirmed** |
 | 2 | the rename lane has no live duplicate check | `commit_rename` validates the stem's *syntax* only (`validate_rename_stem`); the collision surfaces later from the filesystem operation | **Confirmed** |
@@ -184,7 +184,7 @@ donor's two commits) and by the rename test that still finds `baseline` through 
 | Command | Result |
 |---|---|
 | `git status --short` (start) | clean |
-| `git log --follow ... /Users/user/Desktop/1212` probes | see §3 1c/1e |
+| `git log --follow ... 1212` probes | see §3 1c/1e |
 | `cargo test -p inkvault-app --bins a_copied_note_does_not_inherit` | passed (1 test) after the `copy_boundary` cut |
 | `cargo fmt --all --check` | pass |
 | `cargo check --workspace --all-targets --locked` | pass |

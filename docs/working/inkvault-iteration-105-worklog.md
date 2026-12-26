@@ -100,7 +100,7 @@ States: `not started` · `in progress` · `partial (remaining: …)` · `done` �
 ## 8. Verification log
 
 Harness: `cargo run -p inkvault-core --release --locked --example bench_typing -- <file> --keys 40`
-on `/Users/user/Desktop/1212/годот-графика-клод-3-20261029.md` (748 137 bytes, 7 491 lines).
+on `1212/годот-графика-клод-3-20261029.md` (748 137 bytes, 7 491 lines).
 
 | Stage (µs per keystroke, median) | Before | After |
 |---|---|---|

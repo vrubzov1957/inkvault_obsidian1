@@ -307,7 +307,7 @@ Gate 6 не мешает текущему compiler bring-up, но мешает �
 Рекомендованный порядок для текущего checkout с настоящим `Cargo.lock`:
 
 ```bash
-cd /Users/user/Dev/inkvault_obsidian1
+cd inkvault_obsidian1
 
 # Перенести/распаковать source v1.2 поверх checkout, но сохранить настоящий Cargo.lock.
 

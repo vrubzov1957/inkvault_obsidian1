@@ -157,7 +157,7 @@ Implement the memory optimisations researched in `tmp/inkvault-svg-memory-resear
 
 | Command | Result | Notes |
 |---|---|---|
-| `python3 /Users/user/Dev/skills_collection1/iterative-development/scripts/repo_recon.py .` | not run | recon done by direct file reads |
+| `python3 iterative-development/scripts/repo_recon.py .` | not run | recon done by direct file reads |
 | `cargo test -p inkvault-app --locked --offline inline_image::tests` | passed | 42 passed, 0 failed (after fixing 5 initial test fixture/accounting failures) |
 | `cargo test --workspace --locked --offline` (before GPUI bump) | passed | exit 0 |
 | `cargo check --workspace --all-targets` (after GPUI bump, Rust 1.100.0) | passed | exit 0; 1 dead-code warning on the compatibility wrapper, allowed |

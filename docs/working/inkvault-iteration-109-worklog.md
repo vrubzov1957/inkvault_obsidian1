@@ -209,7 +209,7 @@ junk test moved into `is_os_junk_path`. `dist/cases.iteration-109.json` holds 20
 
 ### 11.1 The measurement that named the culprit
 
-The reader: below 10 fps on `/Users/user/Desktop/1212/Без названия 2.md`, but **only** while the
+The reader: below 10 fps on `1212/Без названия 2.md`, but **only** while the
 caret is on the picture's line (or the blank line beside it), and fine one row away. A cost that
 depends on the caret's *row* and not on the document points at the projection cache key, not at the
 projection: `inline_reveal_spans_at` runs every frame, before the cache is consulted.

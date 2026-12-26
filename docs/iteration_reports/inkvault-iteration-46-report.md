@@ -73,7 +73,7 @@ InkVault:
 - `docs/adr/0037-iteration-46-tts-transport-liveness-and-render-control.md`, `docs/adr/README.md`,
   handbook §35.25, this report.
 
-Server (`/Users/user/Dev/voxcpm2_tts1`):
+Server (`voxcpm_tts`):
 
 - `server.py` → `ASYNCIO_TIMEOUT_ERRORS`, `DISCONNECT_PROBE_TIMEOUT_SECONDS`, `_client_disconnected`,
   encode deadline derived from `FFMPEG_TIMEOUT_SECONDS + 15.0`.

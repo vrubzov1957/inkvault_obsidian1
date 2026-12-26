@@ -15,7 +15,7 @@ now also says *where the restored word sits*, and the editor selects it. No rule
 `cmd+z` immediately after an autocorrection took the replacement back out and left the caret
 wherever the undo happened to put it. The reader then had to find the restored word by eye before
 typing over it. Simplenote (whose macOS implementation the project has long used as the reference
-for the substitution semantics — `/Users/user/Dev/simplenote-macos`) leaves the restored word
+for the substitution semantics — `/simplenote-macos`) leaves the restored word
 **selected**: the reader sees exactly what came back, and typing replaces it, an arrow key or a
 click collapses the selection, and the next undo step proceeds from there. The reader asked for
 that behaviour, with the boundary character that closed the correction left untouched — undo

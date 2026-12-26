@@ -8,7 +8,7 @@
 **Task source:** the user's nine-item brief for iteration 73. Item 1 continues the iteration-72
 autocorrect work; items 2–9 are UI/UX corrections and features.
 
-**Reference material (read, not modified):** `/Users/user/Dev/simplenote-macos` — read to learn *why*
+**Reference material (read, not modified):** `simplenote-macos` — read to learn *why*
 Simplenote's correction feels strong. Finding: Simplenote ships **no** autocorrect code of its own
 (no `NSSpellChecker`/`correction`/`autocorrect` symbol anywhere in the tree). It relies on AppKit's
 `NSTextView` **system** autocorrection, i.e. the macOS `NSSpellChecker` engine, which corrects on the

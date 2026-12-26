@@ -212,7 +212,7 @@ list.
 
 `scripts/i18n_convert.py` wraps UI literals in `tr("…")`; `scripts/i18n_catalog.py --check` audits the
 catalogs. Both were written because 615 call sites across 19 files is not a hand edit. The
-conversion was developed **entirely in a throwaway worktree** (`/Users/user/Dev/inkvault-i18n-probe`,
+conversion was developed **entirely in a throwaway worktree** (`inkvault-i18n-probe`,
 branch `i18n-probe`) on the user's instruction, and applied to `main` only once that tree was green on
 every gate and the remaining work was cosmetic. `diff -r` between the two trees was byte-identical
 apart from the new tests.
@@ -306,7 +306,7 @@ moved:
 A fourth guard was added last — `Iteration 94 the decision records, worklog and report are bundled` —
 and probed by changing one ADR's date: it failed, and passed again after the restore.
 
-**The probe worktree is gone.** `/Users/user/Dev/inkvault-i18n-probe` and branch `i18n-probe` were
+**The probe worktree is gone.** `inkvault-i18n-probe` and branch `i18n-probe` were
 removed after `diff -r` showed `main` holding the newer version of every file that differed (the probe
 had the pre-`tr_args` snapshot of both scripts). Nothing unique to it survived; the gates it was
 created to validate are the ones recorded above.

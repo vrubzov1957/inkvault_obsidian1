@@ -437,7 +437,7 @@ one unconditional `return false;`. `dist/cases.iteration-109.json` carries 20 mu
 ## Third pass — the frame rate on the reader's 2 MB note (item 15, ADR-0249)
 
 The reader reported that the editor drops **below 10 fps** on
-`/Users/user/Desktop/1212/Без названия 2.md` (2 180 395 bytes, 8 lines, image lines of 200 479,
+`1212/Без названия 2.md` (2 180 395 bytes, 8 lines, image lines of 200 479,
 17 976 and 1 961 863 bytes) — but only while the caret is on the picture's line or on the blank line
 next to it, and never one row away.
 

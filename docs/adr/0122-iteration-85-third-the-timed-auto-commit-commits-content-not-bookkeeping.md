@@ -8,7 +8,7 @@
 
 ## Context
 
-The reader's vault at `/Users/user/Desktop/1212` holds fifteen commits that contain no note:
+The reader's vault at `1212` holds fifteen commits that contain no note:
 
 ```
 a24033a InkVault automatic commit   -  -  .inkvault/.DS_Store

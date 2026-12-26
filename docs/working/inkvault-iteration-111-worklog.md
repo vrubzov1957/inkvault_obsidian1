@@ -27,7 +27,7 @@ tree-sitter / companion versions that requires.
   and the ADRs say iteration 110. `just version` therefore prints `0.1.0-106`. Iteration 111 sets
   it to `111`; the mismatch is recorded in the report rather than silently "fixed" to 110.
 - Current GPUI: `gpui = "=0.2.2"` (`Cargo.toml:36`), no `gpui-component`, no `gpui_platform`.
-- Reference project: `/Users/user/Dev/dbdelve`, which already builds against `gpui-pre` 0.3.9 and
+- Reference project: `dbdelve`, which already builds against `gpui-pre` 0.3.9 and
   `gpui-pre-platform` 0.3.9.
 
 ## 3. Code map (GPUI surface)

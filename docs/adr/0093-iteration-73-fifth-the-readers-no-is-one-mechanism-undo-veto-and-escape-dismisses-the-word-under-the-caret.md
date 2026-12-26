@@ -23,7 +23,7 @@ Two failures, one root:
   name — had no way to say "this one is mine": the moment the word grew long enough to be flagged,
   the recommendation appeared.
 
-What Simplenote does confirms the shape. `SPTextView` in `/Users/user/Dev/simplenote-macos` is a
+What Simplenote does confirms the shape. `SPTextView` in `simplenote-macos` is a
 plain `NSTextView` with no custom autocorrect layer at all; AppKit owns the semantics, and its
 semantics are: **a reverted substitution is a rejected one** — `cmd+z` out of an autocorrection
 and AppKit records the rejection, so the same substitution is not re-applied; and Escape rejects.

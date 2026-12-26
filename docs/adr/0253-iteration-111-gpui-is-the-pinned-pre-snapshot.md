@@ -17,7 +17,7 @@ its **library is still named `gpui`**, its platforms are separate crates (`gpui-
 from `Application::new()` to `gpui_platform::application()`.
 
 The reader asked for the complete move, including whatever companion versions it needs. The
-reference project `/Users/user/Dev/dbdelve` already builds against `gpui-pre` 0.3.9 and
+reference project `dbdelve` already builds against `gpui-pre` 0.3.9 and
 `gpui-pre-platform` 0.3.9, which is the exact pair this ADR adopts.
 
 The old supplement recommended staying on 0.2.2 because the new line was a different architecture

@@ -280,7 +280,7 @@ What is *not* yet established, and is being measured next:
 
 ### Reference: what a GPU-terminal does differently (terminal_warp2, to be filled)
 
-The terminal emulator in `/Users/user/Dev/terminal_warp2` is also built on GPUI and solves the same
+The terminal emulator Nexus is also built on GPUI and solves the same
 shape of problem — a long, continuously edited buffer that must repaint in well under a frame. The
 investigation records which of its decisions transfer to a Markdown editor and which do not:
 

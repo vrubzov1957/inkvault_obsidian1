@@ -10,7 +10,7 @@
 compile/test/fmt/clippy gates остались `not-run`; на macOS-хосте этого repo они выполнены повторно и
 проходят (см. addendum в разделе Checks). Статус остаётся `PARTIAL`, а не `SUCCESS`, потому что
 независимые от компиляции обязательные gates всё ещё не выполнены: реальный corpus count `Варса` на
-пользовательском vault `/Users/user/Desktop/1212`, macOS/Windows target-runtime smoke и обязательная
+пользовательском vault `1212`, macOS/Windows target-runtime smoke и обязательная
 desktop manual matrix.
 
 Роли входов соблюдены: `obs_v40` — baseline; half-result — overlay/patch первой половины;
@@ -72,7 +72,7 @@ trim, Git history, Flat rename, current-vault click, TTS). Отдельный fi
   содержимого документов.
 - Добавлены Cyrillic/prefix/case/whole-word/regex и **120 occurrences across 60 files** regression
   tests в source (выше старого 50-row ceiling).
-- Реальный `/Users/user/Desktop/1212` отсутствует, поэтому независимое фактическое число `Варса`
+- Реальный `1212` отсутствует, поэтому независимое фактическое число `Варса`
   остаётся manual acceptance gate.
 
 ### 4. Spell underline continuity
@@ -315,7 +315,7 @@ trim, Git history, Flat rename, current-vault click, TTS). Отдельный fi
 - `cargo build --workspace --locked` / `just debug-dev` / `just perf-dev` / `just bench-search`
   → **not-run** → toolchain/`just` отсутствуют.
 - `cargo report future-incompatibilities --id 1` → **not-run** → `cargo` отсутствует.
-- Independent `/Users/user/Desktop/1212` exact/casefold/prefix/infix `Варса` corpus probe →
+- Independent `1212` exact/casefold/prefix/infix `Варса` corpus probe →
   **not-run** → vault не смонтирован в sandbox.
 - macOS NSSpellChecker suggestions + minimized watcher/TTS/UI smoke → **not-run** → current host Linux.
 - Windows ISpellChecker suggestions + watcher/UI smoke → **not-run** → current host Linux.
@@ -468,7 +468,7 @@ Manual acceptance после native gates:
 
 1. Первым шагом выполнить native `fmt → tests → clippy → deny → check → build` и исправить только
    реальные compiler/runtime findings, не расширяя architecture заранее.
-2. На `/Users/user/Desktop/1212` снять independent `Варса` corpus counts + new search telemetry и
+2. На `1212` снять independent `Варса` corpus counts + new search telemetry и
    зафиксировать expected product semantics числами.
 3. На macOS и Windows пройти spell-suggestion, watcher visible/minimized, paste, tooltip/popup и TTS
    smoke; отдельно проверить Windows embedded spell script runtime.

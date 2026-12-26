@@ -363,7 +363,7 @@ The shape: extract `VaultModel` into `Entity<VaultModel>` held by the app and ha
 `WorkspaceWindow` keeps only what is per-window (its `ListState`s, layouts, scroll position, overlays)
 and gains a `WindowRole` (`Vault` or `Note(document_id)`). A note window renders the editor and the tab
 strip only, leaves the OS titlebar alone so the note's name is the window title (the reference is
-`/Users/user/Dev/simplenote-macos`, which does exactly this), opens on Option+double-click in the tree
+`simplenote-macos`, which does exactly this), opens on Option+double-click in the tree
 or the flat list, writes through the same adapter, and closes without asking.
 
 **The blocker, named precisely:** the per-window caches (`editor_block_layouts`, `editor_pointer_rows`,
@@ -759,7 +759,7 @@ lights, no sidebars, no status bar; opened by a fast double-click in the file tr
 
 **Task.** First extract the per-window state into a shared entity and prove the single-window
 behaviour is byte-identical (the four gates + the audit must stay exactly where they are), *then*
-add the window. `/Users/user/Dev/simplenote-macos` is the reference implementation the reader
+add the window. `simplenote-macos` is the reference implementation the reader
 named. Do not start from the window chrome — the entity split is the task; the chrome is a
 consequence.
 
@@ -774,7 +774,7 @@ What is not done, and the constraint attached to each: no automatic switch of th
 that is ever wanted, it must live **behind** the platform pipeline — the platform spell checker owns
 the primary path, the autocorrect is the fallback, and the original brief forbids reshaping that
 architecture); no per-application or global toggle; and nothing was borrowed from
-`/Users/user/Dev/eva_search2` — deliberately, because its language detection leans on a clean
+`eva_search` — deliberately, because its language detection leans on a clean
 corpus plus index, which a note vault with typos is not; the original brief's own rule was "if it
 differs fundamentally, do not rebuild ours". A cheap, honest completion is a **platform matrix**:
 state in code and settings which engine runs where (macOS/Windows → platform checker; Linux → the

@@ -156,7 +156,7 @@ git-lfs"*.
 
 ### Reconnaissance
 
-The vault they named (`/Users/user/Desktop/1212`) is the evidence, and it separates two faults:
+The vault they named (`1212`) is the evidence, and it separates two faults:
 
 ```
 $ git log --oneline | wc -l            # 15 commits with no note in them
@@ -251,4 +251,3 @@ they have text to hug" asserted `open_emphasis("**", "**")` for each of the four
 construct iteration 85 replaced. It now pins the whole new arm
 (`"strong" | "b" => self.open_emphasis(InlineStyle::bold()),`) — a prefix pin would still pass if one
 tag were rewired to a different style.
-

@@ -18,7 +18,7 @@ edge-case reference that the next implementation and its unit tests must follow.
 
 - Branch `main`, HEAD `46f394d` (iteration 109, third pass), working tree clean, no stash.
 - Toolchain pinned 1.99.1; every cargo invocation through `scripts/cargo_toolchain.sh` or `just`.
-- The reader's live vault for reproduction: `/Users/user/Desktop/1212` (read only).
+- The reader's live vault for reproduction: `1212` (read only).
 
 ### 2.1 Evidence gathered from the reader's vault (read only)
 

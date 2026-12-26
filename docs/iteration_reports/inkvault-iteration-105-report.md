@@ -264,7 +264,7 @@ The keystroke cost did not move: **9.72 ms** on the reader's 748 KB note after t
 | Benchmark | `cargo run -p inkvault-core --release --locked --example bench_typing -- <note> --keys 30` | see below |
 | Live bridge | `--debug-bridge <port>` + `tools/ux-probe/ux_probe.py` | the tag's insert, delete and step, and the per-line arrows, observed as caret offsets |
 
-Per keystroke on `/Users/user/Desktop/1212/годот-графика-клод-3-20261029.md` (748 137 bytes,
+Per keystroke on `1212/годот-графика-клод-3-20261029.md` (748 137 bytes,
 7 491 lines), median µs:
 
 | Stage | Before | After |

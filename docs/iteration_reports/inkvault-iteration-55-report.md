@@ -275,7 +275,7 @@ layout is shaped. That is exactly where `range_row_rects` already read it on the
 iteration, which is why no unit test saw the regression: it needs a real window, a real `prepaint`, and a
 block.
 
-**Verified by running the built binary** against the vault that crashed it (`/Users/user/Desktop/1212`):
+**Verified by running the built binary** against the vault that crashed it (`1212`):
 before the fix it aborted ~1.4 s after launch with the panic at `window.rs:34659` in
 `find_match_outline_overlay` reached from `render_editor_block`; after the fix the window stays up. The
 guard `Iteration 55 a find outline is drawn in the layout that holds the range` gained two assertions —

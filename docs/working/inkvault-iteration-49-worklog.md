@@ -10,7 +10,7 @@
 
 ## 0. Baseline / jurisdiction
 
-- Repo: `/Users/user/Dev/inkvault_obsidian1` (git `main`, HEAD `6b7007f`). This *is* the baseline
+- Repo: `inkvault_obsidian1` (git `main`, HEAD `6b7007f`). This *is* the baseline
   "current" — there is no separate archive. Working from the repo itself.
 - Stack: Rust 2024, cargo workspace, GPUI 0.2.2 (`gpui = "=0.2.2"`), 5 members:
   `crates/app` (UI/GPUI), `crates/core` (document/display-map/vault), `crates/markdown-cleanup`

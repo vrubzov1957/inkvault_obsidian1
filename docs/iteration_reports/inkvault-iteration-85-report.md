@@ -142,7 +142,7 @@ iterations in a row have already caught.
 
 The reader's third report of the iteration was about the vault rather than the converter: the timed
 auto-commit produces commits for files that did not change. Their vault
-(`/Users/user/Desktop/1212`) proved it precisely — fifteen commits whose entire content is
+(`1212`) proved it precisely — fifteen commits whose entire content is
 bookkeeping:
 
 ```
